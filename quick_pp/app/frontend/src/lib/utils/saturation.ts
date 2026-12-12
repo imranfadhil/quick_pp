@@ -160,6 +160,33 @@ export function rwFromSalinityGen9(tempC: number, salinityPpm: number): number {
 }
 
 /**
+ * Physical lower bound on aqueous NaCl brine resistivity at halite saturation (265,000 ppm) [ohm.m].
+ * Mirrors quick_pp.saturation.halite_saturated_rw.
+ */
+export function haliteSaturatedRw(tempC: number): number {
+	return rwFromSalinityGen9(tempC, 265000);
+}
+
+/**
+ * Derive Waxman-Smits Qv [meq/cm3] from Dual-Water Swb (Clavier et al., 1984): Qv = Swb / (alpha * vQ_H).
+ * Mirrors quick_pp.saturation.estimate_qv_from_swb.
+ */
+export function estimateQvFromSwb(
+	swb: number,
+	salinityPpm?: number | null,
+	vqRef = 0.3
+): number {
+	if (!Number.isFinite(swb)) return Number.NaN;
+	const vqH = Math.max(0.05, Number.isFinite(vqRef) ? vqRef : 0.3);
+	let alpha = 1.0;
+	if (salinityPpm != null && Number.isFinite(salinityPpm) && salinityPpm > 0) {
+		const nw = salinityPpm / 58443;
+		alpha = Math.max(1.0, Math.min(2.5, Math.sqrt(0.4 / Math.max(nw, 0.01))));
+	}
+	return Math.max(0, Math.min(1, swb)) / (alpha * vqH);
+}
+
+/**
  * Arps temperature shift for measured Rw from refTempC to targetTempC (degC).
  */
 export function arpsShiftRw(rwRef: number, refTempC: number, targetTempC: number): number {
@@ -219,14 +246,16 @@ export function resolvePressureSystemAtDepth(
 
 /**
  * Resolve effective salinity (ppm wt) and direct Rw_ref (if provided) for a given depth
- * from project Fluid Systems, falling back to fallbackSalinity when untagged/blank.
+ * from project Fluid Systems, falling back to fallbackSalinity (or nearest-system salinity
+ * when fallbackMode === 'nearest_salinity') when untagged/blank.
  */
 export function resolveFluidSystemWaterAtDepth(
 	depthM: number,
 	tops: readonly TopPressureSystemInput[],
 	fluidSystems: readonly FluidSystemRwInput[],
 	fallbackSalinity: number,
-	useFluidSystems = true
+	useFluidSystems = true,
+	fallbackMode: 'default' | 'nearest_salinity' = 'default'
 ): {
 	salinityPpm: number;
 	rwRef: number | null;
@@ -234,85 +263,102 @@ export function resolveFluidSystemWaterAtDepth(
 	systemName: string | null;
 	salinitySource: string | null;
 	fromFluidSystem: boolean;
+	propagated: boolean;
 } {
 	const fallback = Math.max(100, Number.isFinite(fallbackSalinity) ? fallbackSalinity : 35000);
-	if (!useFluidSystems || !fluidSystems || fluidSystems.length === 0) {
-		return {
-			salinityPpm: fallback,
-			rwRef: null,
-			rwRefTempC: 25,
-			systemName: null,
-			salinitySource: null,
-			fromFluidSystem: false
-		};
-	}
-	const psName = resolvePressureSystemAtDepth(depthM, tops);
-	if (!psName) {
-		return {
-			salinityPpm: fallback,
-			rwRef: null,
-			rwRefTempC: 25,
-			systemName: null,
-			salinitySource: null,
-			fromFluidSystem: false
-		};
-	}
-	const psLower = psName.toLowerCase();
-	const fs = fluidSystems.find((f) => String(f.name ?? '').trim().toLowerCase() === psLower);
-	if (!fs) {
-		return {
-			salinityPpm: fallback,
-			rwRef: null,
-			rwRefTempC: 25,
-			systemName: psName,
-			salinitySource: null,
-			fromFluidSystem: false
-		};
-	}
-	const rwRef =
-		fs.rw_ref != null && Number.isFinite(Number(fs.rw_ref)) && Number(fs.rw_ref) > 0
-			? Number(fs.rw_ref)
-			: null;
-	const rwRefTempC =
-		fs.rw_ref_temp_c != null && Number.isFinite(Number(fs.rw_ref_temp_c))
-			? Number(fs.rw_ref_temp_c)
-			: 25;
-	const salRaw =
-		fs.formation_water_salinity_ppm != null &&
-		Number.isFinite(Number(fs.formation_water_salinity_ppm)) &&
-		Number(fs.formation_water_salinity_ppm) > 0
-			? Number(fs.formation_water_salinity_ppm)
-			: null;
-
-	if (rwRef !== null) {
-		const derivedSal = salRaw ?? salinityFromRwGen9(rwRef, rwRefTempC);
-		return {
-			salinityPpm: Math.max(100, Number.isFinite(derivedSal) ? derivedSal : fallback),
-			rwRef,
-			rwRefTempC,
-			systemName: fs.name,
-			salinitySource: fs.salinity_source ?? null,
-			fromFluidSystem: true
-		};
-	}
-	if (salRaw !== null) {
-		return {
-			salinityPpm: Math.max(100, salRaw),
-			rwRef: null,
-			rwRefTempC: 25,
-			systemName: fs.name,
-			salinitySource: fs.salinity_source ?? null,
-			fromFluidSystem: true
-		};
-	}
-	return {
+	const emptyFallback = (systemName: string | null = null, salinitySource: string | null = null) => ({
 		salinityPpm: fallback,
 		rwRef: null,
 		rwRefTempC: 25,
-		systemName: fs.name,
-		salinitySource: fs.salinity_source ?? null,
-		fromFluidSystem: false
+		systemName,
+		salinitySource,
+		fromFluidSystem: false,
+		propagated: false
+	});
+	if (!useFluidSystems || !fluidSystems || fluidSystems.length === 0) {
+		return emptyFallback();
+	}
+
+	const extractWater = (fs: FluidSystemRwInput, propagated: boolean) => {
+		const rwRef =
+			fs.rw_ref != null && Number.isFinite(Number(fs.rw_ref)) && Number(fs.rw_ref) > 0
+				? Number(fs.rw_ref)
+				: null;
+		const rwRefTempC =
+			fs.rw_ref_temp_c != null && Number.isFinite(Number(fs.rw_ref_temp_c))
+				? Number(fs.rw_ref_temp_c)
+				: 25;
+		const salRaw =
+			fs.formation_water_salinity_ppm != null &&
+			Number.isFinite(Number(fs.formation_water_salinity_ppm)) &&
+			Number(fs.formation_water_salinity_ppm) > 0
+				? Number(fs.formation_water_salinity_ppm)
+				: null;
+		if (rwRef !== null) {
+			const derivedSal = salRaw ?? salinityFromRwGen9(rwRef, rwRefTempC);
+			return {
+				salinityPpm: Math.max(100, Number.isFinite(derivedSal) ? derivedSal : fallback),
+				rwRef,
+				rwRefTempC,
+				systemName: fs.name,
+				salinitySource: fs.salinity_source ?? null,
+				fromFluidSystem: !propagated,
+				propagated
+			};
+		}
+		if (salRaw !== null) {
+			return {
+				salinityPpm: Math.max(100, salRaw),
+				rwRef: null,
+				rwRefTempC: 25,
+				systemName: fs.name,
+				salinitySource: fs.salinity_source ?? null,
+				fromFluidSystem: !propagated,
+				propagated
+			};
+		}
+		return null;
 	};
+
+	const findFs = (psName: string | null) => {
+		if (!psName) return null;
+		const psLower = psName.toLowerCase();
+		return fluidSystems.find((f) => String(f.name ?? '').trim().toLowerCase() === psLower) ?? null;
+	};
+
+	const psName = resolvePressureSystemAtDepth(depthM, tops);
+	const directFs = findFs(psName);
+	if (directFs) {
+		const resolved = extractWater(directFs, false);
+		if (resolved) return resolved;
+	}
+
+	if (fallbackMode === 'nearest_salinity' && Number.isFinite(depthM) && tops.length > 0) {
+		// Mirror backend ffill-then-bfill across tops with defined water salinity/Rw_ref
+		const validTops = tops
+			.map((t) => {
+				const d = Number(t.depth);
+				const ps = String(t.pressure_system ?? '').trim() || null;
+				const fs = findFs(ps);
+				const w = fs ? extractWater(fs, true) : null;
+				return Number.isFinite(d) && w ? { depth: d, water: w } : null;
+			})
+			.filter((x): x is { depth: number; water: NonNullable<ReturnType<typeof extractWater>> } => x !== null)
+			.sort((a, b) => a.depth - b.depth);
+		if (validTops.length > 0) {
+			// ffill: latest valid top at or above depthM
+			let bestAbove: (typeof validTops)[number] | null = null;
+			for (const vt of validTops) {
+				if (vt.depth <= depthM) bestAbove = vt;
+				else break;
+			}
+			if (bestAbove) return bestAbove.water;
+			// bfill: shallowest valid top below depthM
+			return validTops[0].water;
+		}
+	}
+
+	return emptyFallback(directFs?.name ?? psName ?? null, directFs?.salinity_source ?? null);
 }
 
 /**
@@ -382,6 +428,7 @@ export function estimateBqvReferenceRw(
 		tops?: readonly TopPressureSystemInput[];
 		fluidSystems?: readonly FluidSystemRwInput[];
 		useFluidSystems?: boolean;
+		fluidFallbackMode?: 'default' | 'nearest_salinity';
 		tempCurve?: readonly number[];
 	}
 ): { rw: number; tempC: number; systemName: string | null; salinityPpm: number } {
@@ -419,7 +466,8 @@ export function estimateBqvReferenceRw(
 		options?.tops ?? [],
 		options?.fluidSystems ?? [],
 		settings.waterSalinity,
-		options?.useFluidSystems ?? true
+		options?.useFluidSystems ?? true,
+		options?.fluidFallbackMode ?? 'default'
 	);
 	const est = estimateTempAndRw(temperatureDepth, settings, {
 		overrideTempC,

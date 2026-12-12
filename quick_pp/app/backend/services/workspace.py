@@ -188,13 +188,16 @@ from quick_pp.saturation import (
     estimate_b_waxman_smits,
     estimate_flushed_zone_saturation,
     estimate_qv,
+    estimate_qv_from_swb,
     estimate_qvn,
     estimate_rw_temperature_salinity,
     estimate_rwa,
     estimate_rwb,
+    estimate_shale_resistivity,
     estimate_swb,
     extract_fluid_contacts_and_limits,
     fit_swirr_correlation,
+    halite_saturated_rw,
     indonesian_saturation,
     is_unit_a_continuous_m_model,
     normalized_waxman_smits_saturation,
@@ -4584,6 +4587,14 @@ class WorkspaceSaturationRequest(WorkspaceFilterBase, QcWeightedInputsMixin):
             "water_salinity is the fallback for untagged/blank intervals"
         ),
     )
+    fluid_fallback_mode: Literal["default", "nearest_salinity"] = Field(
+        "default",
+        description=(
+            "How untagged/blank intervals resolve salinity when use_fluid_systems=True: "
+            "'default' (use water_salinity fallback) or 'nearest_salinity' (salinity-only ffill/bfill "
+            "from the nearest tagged pressure system without propagating hydrocarbon PVT)"
+        ),
+    )
     use_fpt_temp: bool = Field(
         True,
         description=(
@@ -4624,22 +4635,25 @@ class WorkspaceSaturationRequest(WorkspaceFilterBase, QcWeightedInputsMixin):
     b_intercept: Optional[float] = Field(
         None, description="Optional Waxman-Smits m* intercept override (defaults to m)"
     )
-    qv_method: Literal["cec", "qvn", "crossplot"] = Field(
+    qv_method: Literal["cec", "qvn", "crossplot", "dual_water"] = Field(
         "cec",
-        description="Qv estimation method: 'cec' (from cec_clay & rho_dry_clay), 'qvn' (Juhasz normalized Qvn), or 'crossplot' (crossplot-calibrated effective CEC)",
+        description=(
+            "Qv estimation method: 'cec' (from cec_clay & rho_dry_clay), 'qvn' (Juhasz normalized Qvn), "
+            "'crossplot' (crossplot-calibrated effective CEC), or 'dual_water' (Clavier Qv = Swb / vQ)"
+        ),
     )
     cec_clay: float = Field(0.1, description="Clay cation exchange capacity (meq/g)")
     rho_dry_clay: float = Field(2.71, description="Dry clay bulk density (g/cc)")
     rsh: float = Field(
         2.0,
         gt=0,
-        description="Shale resistivity used by Simandoux and Indonesian (ohm.m)",
+        description="Shale resistivity used by Simandoux, Indonesian, and Dual Water 'shale' mode (ohm.m)",
     )
     swb_mode: Literal["phie_phit", "vsh_phish", "constant"] = Field(
         "phie_phit",
         description=(
             "Bound-water saturation source for Dual Water: 'phie_phit' (depth-varying 1 - PHIE/PHIT), "
-            "'vsh_phish' (depth-varying VCLAY * PHIT_SH / PHIT), or 'constant' (scalar swb)"
+            "'vsh_phish' (depth-varying VCLAY_wet * PHIT_SH / PHIT), or 'constant' (scalar swb)"
         ),
     )
     swb: float = Field(
@@ -4648,10 +4662,11 @@ class WorkspaceSaturationRequest(WorkspaceFilterBase, QcWeightedInputsMixin):
         le=1,
         description="Constant bound-water saturation override for Dual Water when swb_mode='constant' (fraction)",
     )
-    rwb_mode: Literal["shale", "clavier_temp", "constant"] = Field(
+    rwb_mode: Literal["shale", "shale_trend", "clavier_temp", "constant"] = Field(
         "shale",
         description=(
             "Bound-water resistivity source for Dual Water: 'shale' (PHIT_SH^m * Rsh / a), "
+            "'shale_trend' (depth-varying PHIT_SH(z)^m * Rsh(z) / a paired on pure-shale beds), "
             "'clavier_temp' (Clavier temperature-shifted Rwb(T)), or 'constant' (scalar rwb)"
         ),
     )
@@ -12334,8 +12349,13 @@ def workspace_porosity(
             ),
             dtype=float,
         )
+        # vclay_bulk is dry-clay bulk volume fraction: V_cl,dry = V_cl,mat * (1 - PHIT - VKERO).
+        # Because phit_sh_v is wet-shale porosity phi_sh = V_cbw / (V_cl,dry + V_cbw), the exact
+        # clay-bound water volume is V_cbw = V_cl,dry * phi_sh / (1 - phi_sh), ensuring a 100%
+        # pure clay shale (V_cl,mat = 1, PHIT = PHIT_SH) yields PHIE = 0 and SWB = 1.0.
+        vclay_cbw_v = vclay_bulk * phit_sh_v / np.clip(1.0 - phit_sh_v, 0.20, 1.0)
         phie_v = np.clip(
-            phit_v - (vclay_bulk * phit_sh_v),
+            phit_v - vclay_cbw_v,
             0.0,
             np.clip(phit_v, 0.0, 1.0),
         )
@@ -12535,9 +12555,12 @@ def workspace_porosity(
                                     1.0,
                                 )
                     vclay_bh_bulk = vsh_v * np.clip(1.0 - phit_bh, 0.0, 1.0)
-                    phie_bh = np.clip(
-                        phit_bh - vclay_bh_bulk * phit_sh_bh, 0.0, phit_bh
+                    vclay_bh_cbw = (
+                        vclay_bh_bulk
+                        * phit_sh_bh
+                        / np.clip(1.0 - phit_sh_bh, 0.20, 1.0)
                     )
+                    phie_bh = np.clip(phit_bh - vclay_bh_cbw, 0.0, phit_bh)
                     phit_s.loc[bh_gr] = phit_bh
                     phid_s.loc[bh_gr] = phid_bh
                     phit_sh_s.loc[bh_gr] = phit_sh_bh
@@ -14733,15 +14756,48 @@ def workspace_saturation(
             temp_source = "env_temp_c"
 
         salinity_default = max(float(req.water_salinity), 100.0)
+        fluid_fallback_mode = str(
+            getattr(req, "fluid_fallback_mode", "default") or "default"
+        ).lower()
         fs_rows_sat = None
         fluid_salinity_meta: Optional[Dict[str, Any]] = None
         if req.use_fluid_systems:
             fs_rows_sat = load_fluid_system_rows(project_id, df)
             sal_arr, rw_salinity_arr, _, fluid_salinity_meta = (
                 resolve_water_salinity_and_rw(
-                    fs_rows_sat, temp_grad_arr, default_salinity=salinity_default
+                    fs_rows_sat,
+                    temp_grad_arr,
+                    default_salinity=salinity_default,
+                    fallback_mode=fluid_fallback_mode,
                 )
             )
+            if fluid_salinity_meta is not None and "ZONES" in df.columns:
+                untagged_mask = np.asarray(fs_rows_sat.keys == "", dtype=bool)
+                if not untagged_mask.all():
+                    # Also count rows whose pressure_system lacked both salinity and rw_ref
+                    has_fs_w = (
+                        np.isfinite(fs_rows_sat.values["rw_ref"])
+                        & (fs_rows_sat.values["rw_ref"] > 0.0)
+                    ) | (
+                        np.isfinite(fs_rows_sat.values["formation_water_salinity_ppm"])
+                        & (fs_rows_sat.values["formation_water_salinity_ppm"] > 0.0)
+                    )
+                    unmatched_mask = ~has_fs_w
+                    if unmatched_mask.any():
+                        z_unmatched = (
+                            df.loc[unmatched_mask, "ZONES"]
+                            .dropna()
+                            .astype(str)
+                            .str.strip()
+                        )
+                        z_list = list(
+                            dict.fromkeys(
+                                z
+                                for z in z_unmatched.tolist()
+                                if z and z.lower() != "nan"
+                            )
+                        )
+                        fluid_salinity_meta["untagged_zones"] = z_list
         else:
             sal_arr = np.full(len(df), salinity_default, dtype=float)
             rw_salinity_arr = np.asarray(
@@ -14797,53 +14853,69 @@ def workspace_saturation(
                     dtype=float,
                 ).ravel()
 
+        # Convert dry-clay bulk volume V_cl,dry to wet-shale equivalent V_sh,wet = V_cl,dry / (1 - PHIT_SH)
+        # so clay-bound water V_cbw = V_sh,wet * PHIT_SH yields PHIE = 0 and SWB = Qvn = 1 in pure clay shale.
+        one_minus_phish = (1.0 - phit_sh_s.clip(0.0, 0.80)).clip(lower=0.20)
+        vclay_ws_wet = (vclay_ws_dry / one_minus_phish).clip(0.0, 1.0)
+        vclay_bulk_wet = (vclay_dry_bulk / one_minus_phish).clip(0.0, 1.0)
+
         # Effective porosity on the same basis as `phit` (sand-lamina level under Thomas-Stieber,
         # bulk otherwise). Simandoux and Indonesian are formulated on PHIE and return SWE natively.
         if use_ts:
-            phie_eval = (phit - vclay_ws_dry * phit_sh_s).clip(lower=0.0)
+            phie_eval = (phit - vclay_ws_wet * phit_sh_s).clip(lower=0.0)
             phie_eval = pd.concat([phie_eval, phit], axis=1).min(axis=1, skipna=False)
         else:
             phie_eval = phie_bulk
 
-        qvn_s = pd.Series(np.nan, index=df.index, dtype=float)
-        if req.qv_method.lower() == "qvn":
-            qvn_mask = (
-                vclay_ws_dry.notna()
-                & phit.notna()
-                & phit_sh_s.notna()
-                & (phit > 0)
-                & (phit_sh_s > 0)
+        # Dual Water depth-varying SWB(z) computed before Qv so qv_method='dual_water' can derive Qv = Swb / vQ
+        swb_mode = str(getattr(req, "swb_mode", "phie_phit") or "phie_phit").lower()
+        rwb_mode = str(getattr(req, "rwb_mode", "shale") or "shale").lower()
+
+        if swb_mode == "constant":
+            swb_eval_s = pd.Series(
+                float(np.clip(req.swb, 0.0, 1.0)), index=df.index, dtype=float
             )
-            if qvn_mask.any():
-                qvn_s.loc[qvn_mask] = np.clip(
-                    np.asarray(
-                        estimate_qvn(
-                            vclay_ws_dry[qvn_mask].to_numpy(dtype=float),
-                            phit[qvn_mask].to_numpy(dtype=float),
-                            phit_sh_s[qvn_mask].to_numpy(dtype=float),
-                        ),
-                        dtype=float,
-                    ).ravel(),
-                    0.0,
-                    1.0,
-                )
-        elif req.qv_method.lower() in {"cec", "crossplot"}:
-            # Crossplot mode supplies its calibrated effective CEC through cec_clay.
-            qv_mask = vclay_ws_dry.notna() & phit.notna() & (phit > 0)
-            if qv_mask.any():
-                qvn_s.loc[qv_mask] = np.asarray(
-                    estimate_qv(
-                        vclay_ws_dry[qv_mask].to_numpy(dtype=float),
-                        phit[qv_mask].to_numpy(dtype=float),
-                        rho_clay=float(req.rho_dry_clay),
-                        cec_clay=float(req.cec_clay),
+            swb_bulk_s = swb_eval_s.copy()
+        elif swb_mode == "vsh_phish":
+            swb_eval_s = pd.Series(
+                estimate_swb(
+                    phit.to_numpy(dtype=float),
+                    vclay_ws_wet.to_numpy(dtype=float),
+                    phit_sh_s.to_numpy(dtype=float),
+                ),
+                index=df.index,
+                dtype=float,
+            )
+            swb_bulk_s = (
+                pd.Series(
+                    estimate_swb(
+                        phit_bulk.to_numpy(dtype=float),
+                        vclay_bulk_wet.to_numpy(dtype=float),
+                        phit_sh_s.to_numpy(dtype=float),
                     ),
+                    index=df.index,
                     dtype=float,
-                ).ravel()
+                )
+                if use_ts
+                else swb_eval_s.copy()
+            )
         else:
-            raise HTTPException(
-                status_code=422,
-                detail=f"Unsupported Qv estimation method: {req.qv_method}",
+            # Default 'phie_phit': exact clay-bound water fraction 1 - PHIE / PHIT
+            swb_eval_s = (1.0 - phie_eval / phit.where(phit > 1e-6)).clip(0.0, 1.0)
+            fallback_eval_swb = pd.Series(
+                estimate_swb(
+                    phit.to_numpy(dtype=float),
+                    vclay_ws_wet.to_numpy(dtype=float),
+                    phit_sh_s.to_numpy(dtype=float),
+                ),
+                index=df.index,
+                dtype=float,
+            )
+            swb_eval_s = swb_eval_s.where(swb_eval_s.notna(), fallback_eval_swb)
+            swb_bulk_s = (
+                (1.0 - phie_bulk / phit_bulk.where(phit_bulk > 1e-6)).clip(0.0, 1.0)
+                if use_ts
+                else swb_eval_s.copy()
             )
 
         # Determine continuous m if requested (water-leg calibrated or empirical sandstone/carbonate models)
@@ -14878,6 +14950,146 @@ def workspace_saturation(
                 m_calc_phie_s = pd.Series(m_calc_phie_arr, index=df.index, dtype=float)
             else:
                 m_calc_phie_s = m_calc_s
+
+        # Dual Water depth-varying RWB(z) computed before Qv so qv_method='dual_water' can
+        # match Dual Water excess clay conductivity exactly: B*Qv = Swb*(1/Rwb - 1/Rw).
+        m_dw_full = (
+            m_calc_s
+            if req.apply_continuous_m
+            else pd.Series(float(req.m), index=df.index, dtype=float)
+        )
+        # Exclude coal seams and flagged organic source rocks from baseline Rsh(z) trend
+        rsh_excl_mask = phit_bulk.notna() & (phit_bulk <= 0.0)
+        if "COAL_FLAG" in df.columns:
+            rsh_excl_mask = rsh_excl_mask | (
+                pd.to_numeric(df["COAL_FLAG"], errors="coerce").fillna(0.0) >= 0.5
+            )
+        if "VCOAL" in df.columns:
+            rsh_excl_mask = rsh_excl_mask | (
+                pd.to_numeric(df["VCOAL"], errors="coerce").fillna(0.0) >= 0.5
+            )
+        if "SOURCE_ROCK_FLAG" in df.columns:
+            rsh_excl_mask = rsh_excl_mask | (
+                pd.to_numeric(df["SOURCE_ROCK_FLAG"], errors="coerce").fillna(0.0)
+                >= 0.5
+            )
+        rsh_trend_s = pd.Series(float(req.rsh), index=df.index, dtype=float)
+        if rwb_mode == "constant":
+            rwb_s = pd.Series(max(float(req.rwb), 1e-4), index=df.index, dtype=float)
+        elif rwb_mode == "clavier_temp":
+            rwb_s = pd.Series(
+                estimate_rwb(method="clavier_temp", temp_c=temp_grad_arr),
+                index=df.index,
+                dtype=float,
+            )
+        elif rwb_mode == "shale_trend":
+            # Depth-varying Rsh(z) paired with PHIT_SH(z) on pure-shale beds so Rwb(z)
+            # stays physically consistent across compaction trends.
+            vsh_for_rsh = (
+                shale_volume.to_numpy(dtype=float)
+                if shale_volume.notna().any()
+                else vclay_bulk.to_numpy(dtype=float)
+            )
+            rsh_trend_arr = np.asarray(
+                estimate_shale_resistivity(
+                    rt=rt_raw.to_numpy(dtype=float),
+                    vshale=vsh_for_rsh,
+                    exclude_mask=rsh_excl_mask.to_numpy(dtype=bool),
+                    fallback_rsh=float(req.rsh),
+                ),
+                dtype=float,
+            ).ravel()
+            rsh_trend_s = pd.Series(rsh_trend_arr, index=df.index, dtype=float)
+            rwb_s = pd.Series(
+                estimate_rwb(
+                    method="shale_trend",
+                    phit_sh=phit_sh_s.to_numpy(dtype=float),
+                    rsh=rsh_trend_arr,
+                    a=a_eff,
+                    m=m_dw_full.to_numpy(dtype=float),
+                ),
+                index=df.index,
+                dtype=float,
+            )
+        else:
+            # Default 'shale': Rwb = PHIT_SH^m * Rsh / a
+            rwb_s = pd.Series(
+                estimate_rwb(
+                    method="shale",
+                    phit_sh=phit_sh_s.to_numpy(dtype=float),
+                    rsh=float(req.rsh),
+                    a=a_eff,
+                    m=m_dw_full.to_numpy(dtype=float),
+                ),
+                index=df.index,
+                dtype=float,
+            )
+
+        qvn_s = pd.Series(np.nan, index=df.index, dtype=float)
+        qv_method_norm = str(req.qv_method or "cec").strip().lower()
+        if qv_method_norm == "qvn":
+            qvn_mask = (
+                vclay_ws_wet.notna()
+                & phit.notna()
+                & phit_sh_s.notna()
+                & (phit > 0)
+                & (phit_sh_s > 0)
+            )
+            if qvn_mask.any():
+                qvn_s.loc[qvn_mask] = np.clip(
+                    np.asarray(
+                        estimate_qvn(
+                            vclay_ws_wet[qvn_mask].to_numpy(dtype=float),
+                            phit[qvn_mask].to_numpy(dtype=float),
+                            phit_sh_s[qvn_mask].to_numpy(dtype=float),
+                        ),
+                        dtype=float,
+                    ).ravel(),
+                    0.0,
+                    1.0,
+                )
+        elif qv_method_norm == "dual_water":
+            # Exact Dual-Water <-> Waxman-Smits excess conductivity equivalence:
+            # Qv = max(Swb * (1/Rwb - 1/Rw) / B, 0) — honors calibrated Rwb/Rw/B and yields
+            # realistic clay-mineralogy-matched Qv with exact closure against Dual Water.
+            dw_qv_mask = (
+                swb_eval_s.notna()
+                & rwb_s.notna()
+                & rw_s.notna()
+                & b_s.notna()
+                & phit.notna()
+                & (phit > 0)
+            )
+            if dw_qv_mask.any():
+                qvn_s.loc[dw_qv_mask] = np.asarray(
+                    estimate_qv_from_swb(
+                        swb_eval_s[dw_qv_mask].to_numpy(dtype=float),
+                        rwb=rwb_s[dw_qv_mask].to_numpy(dtype=float),
+                        rw=rw_s[dw_qv_mask].to_numpy(dtype=float),
+                        b_ws=b_s[dw_qv_mask].to_numpy(dtype=float),
+                        salinity_ppm=sal_arr[dw_qv_mask.to_numpy(dtype=bool)],
+                    ),
+                    dtype=float,
+                ).ravel()
+        elif qv_method_norm in {"cec", "crossplot"}:
+            # Crossplot mode supplies its calibrated effective CEC through cec_clay.
+            # Standard CEC Qv uses dry-clay bulk volume Vcld = Vclay_mat * (1 - PHIT).
+            qv_mask = vclay_ws_dry.notna() & phit.notna() & (phit > 0)
+            if qv_mask.any():
+                qvn_s.loc[qv_mask] = np.asarray(
+                    estimate_qv(
+                        vclay_ws_dry[qv_mask].to_numpy(dtype=float),
+                        phit[qv_mask].to_numpy(dtype=float),
+                        rho_clay=float(req.rho_dry_clay),
+                        cec_clay=float(req.cec_clay),
+                    ),
+                    dtype=float,
+                ).ravel()
+        else:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Unsupported Qv estimation method: {req.qv_method}",
+            )
 
         # 3. Archie SWT (strictly depth-aligned)
         swt_archie_s = pd.Series(np.nan, index=df.index, dtype=float)
@@ -14939,14 +15151,14 @@ def workspace_saturation(
                 m_star_arr = np.clip(m_base_ws, 1.0, 4.0)
             m_star_s.loc[ws_mask] = m_star_arr
             a_factor = max(float(a_eff), 1e-4)
-            if req.qv_method.lower() == "qvn":
-                # Dimensionless Juhasz Qvn must use Normalized Waxman-Smits with
-                # B*Qv_sh = (a / (phit_sh^m* * Rsh)) - (1 / Rw), not standard B [S*m^2/meq].
+            if qv_method_norm == "qvn":
+                # Dimensionless Juhasz Qvn uses wet-shale equivalent volume V_sh,wet so pure
+                # clay shale yields Qvn = 1.0 and Normalized Waxman-Smits yields Swt = 1.0.
                 swt_w = normalized_waxman_smits_saturation(
                     rt[ws_mask].to_numpy(dtype=float),
                     rw_ws,
                     phi_ws,
-                    vshale=vclay_ws_arr,
+                    vshale=vclay_ws_wet[ws_mask].to_numpy(dtype=float),
                     phit_shale=phit_sh_s[ws_mask].to_numpy(dtype=float),
                     rt_shale=float(req.rsh),
                     a=a_factor,
@@ -15036,84 +15248,7 @@ def workspace_saturation(
             )
         swt_indonesian_s.loc[indonesian_mask_all & ~indonesian_mask] = 1.0
 
-        # Dual Water depth-varying SWB(z) and RWB(z)
-        swb_mode = str(getattr(req, "swb_mode", "phie_phit") or "phie_phit").lower()
-        rwb_mode = str(getattr(req, "rwb_mode", "shale") or "shale").lower()
-
-        if swb_mode == "constant":
-            swb_eval_s = pd.Series(
-                float(np.clip(req.swb, 0.0, 1.0)), index=df.index, dtype=float
-            )
-            swb_bulk_s = swb_eval_s.copy()
-        elif swb_mode == "vsh_phish":
-            swb_eval_s = pd.Series(
-                estimate_swb(
-                    phit.to_numpy(dtype=float),
-                    vclay_ws_dry.to_numpy(dtype=float),
-                    phit_sh_s.to_numpy(dtype=float),
-                ),
-                index=df.index,
-                dtype=float,
-            )
-            swb_bulk_s = (
-                pd.Series(
-                    estimate_swb(
-                        phit_bulk.to_numpy(dtype=float),
-                        vclay_bulk.to_numpy(dtype=float),
-                        phit_sh_s.to_numpy(dtype=float),
-                    ),
-                    index=df.index,
-                    dtype=float,
-                )
-                if use_ts
-                else swb_eval_s.copy()
-            )
-        else:
-            # Default 'phie_phit': exact clay-bound water fraction 1 - PHIE / PHIT
-            swb_eval_s = (1.0 - phie_eval / phit.where(phit > 1e-6)).clip(0.0, 1.0)
-            fallback_eval_swb = pd.Series(
-                estimate_swb(
-                    phit.to_numpy(dtype=float),
-                    vclay_ws_dry.to_numpy(dtype=float),
-                    phit_sh_s.to_numpy(dtype=float),
-                ),
-                index=df.index,
-                dtype=float,
-            )
-            swb_eval_s = swb_eval_s.where(swb_eval_s.notna(), fallback_eval_swb)
-            swb_bulk_s = (
-                (1.0 - phie_bulk / phit_bulk.where(phit_bulk > 1e-6)).clip(0.0, 1.0)
-                if use_ts
-                else swb_eval_s.copy()
-            )
-
-        m_dw_full = (
-            m_calc_s
-            if req.apply_continuous_m
-            else pd.Series(float(req.m), index=df.index, dtype=float)
-        )
-        if rwb_mode == "constant":
-            rwb_s = pd.Series(max(float(req.rwb), 1e-4), index=df.index, dtype=float)
-        elif rwb_mode == "clavier_temp":
-            rwb_s = pd.Series(
-                estimate_rwb(method="clavier_temp", temp_c=temp_grad_arr),
-                index=df.index,
-                dtype=float,
-            )
-        else:
-            # Default 'shale': Rwb = PHIT_SH^m * Rsh / a
-            rwb_s = pd.Series(
-                estimate_rwb(
-                    method="shale",
-                    phit_sh=phit_sh_s.to_numpy(dtype=float),
-                    rsh=float(req.rsh),
-                    a=a_eff,
-                    m=m_dw_full.to_numpy(dtype=float),
-                ),
-                index=df.index,
-                dtype=float,
-            )
-
+        # Dual Water SWT (using SWB(z) and RWB(z) computed above)
         dual_water_mask = (
             archie_mask & phit.notna() & swb_eval_s.notna() & rwb_s.notna()
         )
@@ -15278,7 +15413,28 @@ def workspace_saturation(
                 sat_warnings.append(
                     f"Dual Water Rwb (median {rwb_med:.3f} ohm.m) exceeds formation Rw (median {rw_med_val:.3f} ohm.m): "
                     "Dual Water will predict higher Sw than Archie in shaly beds (salinity-reversal regime). "
-                    "Verify Rwb calibration or switch Rwb mode to Shale / Clavier Temp."
+                    "Verify Rwb calibration or switch Rwb mode to Shale Trend / Clavier Temp."
+                )
+            # Physical lower-bound QC: Rwb cannot be more conductive than halite-saturated brine at T
+            halite_rw_arr = np.asarray(
+                halite_saturated_rw(temp_grad_arr), dtype=float
+            ).ravel()
+            rwb_chk = rwb_s.to_numpy(dtype=float)
+            low_rwb_mask = (
+                np.isfinite(rwb_chk)
+                & np.isfinite(halite_rw_arr)
+                & (~coal_or_zero_phi.to_numpy(dtype=bool))
+                & (rwb_chk < halite_rw_arr * 0.95)
+            )
+            n_low_rwb = int(np.sum(low_rwb_mask))
+            if n_low_rwb > 0:
+                min_rwb_val = float(np.nanmin(rwb_chk[low_rwb_mask]))
+                med_halite_rw = float(np.nanmedian(halite_rw_arr[low_rwb_mask]))
+                sat_warnings.append(
+                    f"Dual Water Rwb drops below halite-saturated brine resistivity "
+                    f"(min {min_rwb_val:.4f} < {med_halite_rw:.4f} ohm.m at formation T) on {n_low_rwb} sample(s): "
+                    "shales will predict artificially low SWT. Switch Rwb Source to Clavier Temp Rwb(T) or "
+                    "Shale Trend Rsh(z), or raise Rsh."
                 )
         n_below_swb = int(
             (
@@ -15387,6 +15543,28 @@ def workspace_saturation(
                 sat_warnings.append(
                     f"{prefix}Formation water salinity ({med_sal_g:,.0f} ppm) exceeds surface halite saturation (~260,000 ppm wt); "
                     "verify units (ppm wt vs mg/L) and brine density."
+                )
+
+        if fluid_salinity_meta is not None and not use_pickett_rw:
+            fb_rows_n = int(fluid_salinity_meta.get("fallback_rows") or 0)
+            prop_rows_n = int(fluid_salinity_meta.get("propagated_rows") or 0)
+            untagged_z = fluid_salinity_meta.get("untagged_zones") or []
+            z_suffix = (
+                f" in zone(s) {', '.join(untagged_z[:6])}"
+                + (f" (+{len(untagged_z) - 6} more)" if len(untagged_z) > 6 else "")
+                if untagged_z
+                else ""
+            )
+            if fb_rows_n > 0:
+                sat_warnings.append(
+                    f"Fluid Systems left {fb_rows_n} untagged row(s){z_suffix} on Fallback Salinity "
+                    f"({salinity_default:,.0f} ppm). Tag those tops with a Pressure System, adjust Fallback Salinity, "
+                    "or enable salinity-only nearest propagation."
+                )
+            elif prop_rows_n > 0:
+                sat_warnings.append(
+                    f"Salinity-only nearest propagation applied to {prop_rows_n} untagged row(s){z_suffix} "
+                    "(hydrocarbon PVT is not propagated across stratigraphic boundaries)."
                 )
 
         bvw_s = phit_bulk * primary_swt
@@ -15787,11 +15965,15 @@ def workspace_saturation(
             m_star=m_star_s.to_numpy(dtype=float),
             n=float(req.n),
             vshale=shale_volume.to_numpy(dtype=float),
-            vclay=vclay_ws_dry.to_numpy(dtype=float),
+            vclay=(
+                vclay_ws_wet.to_numpy(dtype=float)
+                if qv_method_norm == "qvn"
+                else vclay_ws_dry.to_numpy(dtype=float)
+            ),
             phit_shale=phit_sh_s.to_numpy(dtype=float),
             rsh=float(req.rsh),
             qv=qvn_s.to_numpy(dtype=float),
-            qv_method=req.qv_method.lower(),
+            qv_method=qv_method_norm,
             temp_c=temp_grad_arr,
             swb=swb_bulk_s.to_numpy(dtype=float),
             rwb=rwb_s.to_numpy(dtype=float),
@@ -15893,6 +16075,7 @@ def workspace_saturation(
                 "RWA": rwa_s,
                 "SWB": swb_bulk_s,
                 "RWB": rwb_s,
+                "RSH_TREND": rsh_trend_s,
                 "B": b_s,
                 "QVN": qvn_s,
                 "M_STAR": m_star_s,
@@ -16029,6 +16212,7 @@ def workspace_saturation(
                 "continuous_m_model": str(req.continuous_m_model or "constant"),
                 "water_salinity": float(salinity_ppm),
                 "use_fluid_systems": bool(req.use_fluid_systems),
+                "fluid_fallback_mode": fluid_fallback_mode,
                 "fluid_systems_salinity": fluid_salinity_meta,
                 "temp_source": temp_source,
                 "rw_val": float(np.nanmedian(rw_arr)) if len(rw_arr) > 0 else 0.08,

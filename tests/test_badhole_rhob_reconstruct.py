@@ -886,10 +886,11 @@ def test_workspace_litho_poro_joint_nd_eliminates_false_clay_bias_in_severe_wash
     assert "nphi_used" in p_nd
     assert p_nd["badhole_nphi_summary"]["reconstructed_count"] == 8
 
-    # Joint RHOB+NPHI repair eliminates false VCLAY inflation, rescues collapsed PHIE,
-    # and reduces PHIT error vs RHOB-only!
+    # Joint RHOB+NPHI repair eliminates false VCLAY inflation, rescues collapsed PHIE
+    # in sand/shaly-sand beds (pure shale stays cleanly at PHIE = 0), and reduces PHIT error!
     assert float(np.mean(vclay_nd)) < float(np.mean(vclay_rhob_only)) - 0.15
-    assert np.all(phie_nd > phie_rhob_only)
+    assert np.all(phie_nd >= phie_rhob_only)
+    assert np.any(phie_nd > phie_rhob_only + 0.03)
     assert float(np.mean(phie_nd)) > float(np.mean(phie_rhob_only)) + 0.01
     err_phit_ro = float(np.mean(np.abs(phit_rhob_only - w["phi_true"][25:33])))
     err_phit_nd = float(np.mean(np.abs(phit_nd - w["phi_true"][25:33])))

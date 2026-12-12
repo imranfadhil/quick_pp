@@ -140,6 +140,8 @@ export function buildReportModelParams(): Record<string, unknown> {
 		continuous_m_model: sp.continuousMModel,
 		water_leg_calibrated_m: sp.waterLegCalibratedM,
 		water_salinity: sp.waterSalinity,
+		use_fluid_systems: sp.useFluidSystems ?? true,
+		fluid_fallback_mode: sp.fluidFallbackMode ?? 'default',
 		rw_val: sp.rwPickett,
 		qv_method: sp.qvMethod,
 		cec: sp.cecClay,

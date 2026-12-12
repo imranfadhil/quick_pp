@@ -150,6 +150,7 @@
 	} from '$lib/utils/poreThroat';
 	import {
 		estimateBqvReferenceRw,
+		estimateQvFromSwb,
 		estimateTempAndRw,
 		fillMissingCurve,
 		fitBqvCrossplot,
@@ -6275,8 +6276,11 @@
 
 			// --- TRACK 4: Qv / Qvn & Qv core (linear, dynamic scale) ---
 			// X-Axis: 'x5' (xaxis5)
-			const qvLabel = isQvnMode ? 'Qvn' : 'Qv';
+			const isDwQvMode = (sp.qvMethod ?? 'cec') === 'dual_water';
+			const qvLabel = isQvnMode ? 'Qvn' : isDwQvMode ? 'Qv (DW)' : 'Qv';
 			const qvUnit = isQvnMode ? 'v/v' : 'meq/mL';
+			const swbCurveForQv = wellData.curves['SWB'] ?? [];
+			const salCurveForQv = wellData.curves['RW_SAL'] ?? [];
 			const qvLogX: (number | null)[] = [];
 			const qvLogY: number[] = [];
 			for (const idx of indices) {
@@ -6288,15 +6292,31 @@
 					const rawQ = qvCurve[idx];
 					if (Number.isFinite(rawQ)) {
 						qVal = rawQ;
+					} else if (isDwQvMode) {
+						const pt = phitRaw[idx];
+						const pe = phieRaw[idx];
+						const swbVal = Number.isFinite(swbCurveForQv[idx])
+							? swbCurveForQv[idx]
+							: Number.isFinite(pt) && pt > 1e-4 && Number.isFinite(pe)
+								? Math.max(0, Math.min(1, 1 - pe / pt))
+								: Number.NaN;
+						if (Number.isFinite(swbVal)) {
+							const salVal = Number.isFinite(salCurveForQv[idx])
+								? salCurveForQv[idx]
+								: sp.waterSalinity;
+							qVal = estimateQvFromSwb(swbVal, salVal);
+						}
 					} else {
 						const phi = phitRaw[idx];
 						const rawClay = Number.isFinite(vclay[idx]) ? vclay[idx] : getVshale(idx);
 						if (Number.isFinite(phi) && phi > 0.02 && Number.isFinite(rawClay) && rawClay >= 0) {
 							const vclayBulk = Math.max(0, Math.min(1, rawClay * Math.max(0, 1 - phi)));
+							const phiSh = phiShByIdx.get(idx) ?? 0.15;
+							const vclayWet = Math.min(1, vclayBulk / Math.max(0.2, 1 - Math.min(0.8, phiSh)));
 							const rhoClay = Number.isFinite(sp.rhoDryClay) && sp.rhoDryClay > 0 ? sp.rhoDryClay : 2.71;
 							const cecClay = Number.isFinite(sp.cecClay) && sp.cecClay >= 0 ? sp.cecClay : 0.1;
 							qVal = isQvnMode
-								? Math.min(1.0, (vclayBulk * (phiShByIdx.get(idx) ?? 0.15)) / phi)
+								? Math.min(1.0, (vclayWet * phiSh) / phi)
 								: (vclayBulk * rhoClay * cecClay) / phi;
 						}
 					}

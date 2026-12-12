@@ -190,18 +190,26 @@ def resolve_water_salinity_and_rw(
     rows: FluidSystemRows,
     temp_c: np.ndarray,
     default_salinity: float = 35000.0,
+    fallback_mode: str = "default",
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, Optional[Dict[str, Any]]]:
     """Resolve per-row salinity (ppm wt), Rw (ohm.m), relative Rw uncertainty, and metadata.
 
     Precedence per row:
       1. Pressure system ``rw_ref @ rw_ref_temp_c`` (Arps-shifted directly to ``temp_c``).
       2. Pressure system ``formation_water_salinity_ppm`` (Bateman-Konen Gen-9 + Arps).
-      3. Request fallback ``default_salinity`` (Bateman-Konen Gen-9 + Arps).
+      3. When ``fallback_mode == 'nearest_salinity'`` and at least one row matched a Fluid System,
+         untagged/blank rows inherit **salinity / Rw_ref only** from the nearest tagged pressure
+         system along depth (``ffill`` then ``bfill``) — hydrocarbon PVT (oil API, GOR, gas SG)
+         is never propagated across stratigraphic boundaries.
+      4. Request fallback ``default_salinity`` (Bateman-Konen Gen-9 + Arps).
     """
     from quick_pp.saturation import estimate_rw_temperature_salinity, salinity_from_rw
 
     t_arr = np.asarray(temp_c, dtype=float)
     n = len(rows.keys)
+    fb_mode = str(fallback_mode or "default").strip().lower()
+    if fb_mode not in ("default", "nearest_salinity"):
+        fb_mode = "default"
     sal_default = max(float(default_salinity), 100.0)
     sal_arr = np.full(n, sal_default, dtype=float)
     rw_arr = np.asarray(
@@ -249,6 +257,63 @@ def resolve_water_salinity_and_rw(
             elif has_rw_ref[i]:
                 rel_unc_arr[i] = SALINITY_SOURCE_REL_UNCERTAINTY["water_sample"]
 
+    propagated_mask = np.zeros(n, dtype=bool)
+    if fb_mode == "nearest_salinity" and from_fs.any() and not from_fs.all():
+        # Propagate ONLY water salinity / Rw_ref (ffill then bfill) to untagged intervals.
+        sal_matched = pd.Series(np.where(from_fs, sal_arr, np.nan), dtype=float)
+        sal_prop = sal_matched.ffill().bfill().to_numpy(dtype=float)
+
+        # Preserve direct rw_ref if the nearest tagged system supplied measured rw_ref
+        rw_ref_matched = pd.Series(
+            np.where(has_rw_ref, rw_ref_arr, np.nan), dtype=float
+        )
+        rw_ref_t_matched = pd.Series(
+            np.where(
+                has_rw_ref,
+                np.where(np.isfinite(rw_ref_t_arr), rw_ref_t_arr, 25.0),
+                np.nan,
+            ),
+            dtype=float,
+        )
+        # Track whether nearest tagged row used rw_ref vs salinity (so a salinity-only system
+        # between an rw_ref system and an untagged zone doesn't leak stale rw_ref across it)
+        kind_matched = pd.Series(
+            np.where(has_rw_ref, 2.0, np.where(has_sal_fs, 1.0, np.nan)), dtype=float
+        )
+        kind_prop = kind_matched.ffill().bfill().to_numpy(dtype=float)
+        rw_ref_prop = rw_ref_matched.ffill().bfill().to_numpy(dtype=float)
+        rw_ref_t_prop = rw_ref_t_matched.ffill().bfill().to_numpy(dtype=float)
+
+        untagged = (~from_fs) & np.isfinite(sal_prop)
+        if untagged.any():
+            propagated_mask = untagged
+            sal_arr = np.where(untagged, np.maximum(sal_prop, 100.0), sal_arr)
+            rw_from_sal = np.asarray(
+                estimate_rw_temperature_salinity(t_arr, sal_arr), dtype=float
+            ).ravel()
+            rw_arr = np.where(untagged, rw_from_sal, rw_arr)
+
+            prop_rw_ref = (
+                untagged
+                & (kind_prop == 2.0)
+                & np.isfinite(rw_ref_prop)
+                & (rw_ref_prop > 0.0)
+            )
+            if prop_rw_ref.any():
+                t_ref_f_p = np.maximum(
+                    np.where(np.isfinite(rw_ref_t_prop), rw_ref_t_prop, 25.0)
+                    * 9.0
+                    / 5.0
+                    + 32.0,
+                    40.0,
+                )
+                t_f_p = np.maximum(t_arr * 9.0 / 5.0 + 32.0, 40.0)
+                rw_shifted_p = rw_ref_prop * (t_ref_f_p + 6.77) / (t_f_p + 6.77)
+                rw_arr = np.where(prop_rw_ref, rw_shifted_p, rw_arr)
+
+            # Extrapolating salinity across a stratigraphic boundary carries higher uncertainty
+            rel_unc_arr = np.where(untagged, np.maximum(rel_unc_arr, 0.20), rel_unc_arr)
+
     if not from_fs.any():
         return sal_arr, rw_arr, rel_unc_arr, None
 
@@ -283,10 +348,13 @@ def resolve_water_salinity_and_rw(
             "rows": cnt,
         }
 
+    prop_count = int(propagated_mask.sum())
     meta = {
         "rows": int(from_fs.sum()),
         "total_rows": n,
-        "fallback_rows": int(n - from_fs.sum()),
+        "propagated_rows": prop_count,
+        "fallback_rows": int(n - from_fs.sum() - prop_count),
+        "fallback_mode": fb_mode,
         "systems": used,
     }
     return sal_arr, rw_arr, rel_unc_arr, meta

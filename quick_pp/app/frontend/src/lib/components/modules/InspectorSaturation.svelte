@@ -42,6 +42,7 @@
 		fitBqvCrossplot,
 		fitBqvCrossplotLine,
 		fitBqvCrossplotWithFixedIntercept,
+		haliteSaturatedRw,
 		resolveBqvCalibrationIndices,
 		resolveFluidSystemWaterAtDepth
 	} from '$lib/utils/saturation';
@@ -81,7 +82,10 @@
 		water_salinity?: {
 			rows: number;
 			total_rows?: number;
+			propagated_rows?: number;
 			fallback_rows?: number;
+			fallback_mode?: string;
+			untagged_zones?: string[];
 			systems: Record<
 				string,
 				{
@@ -255,6 +259,7 @@
 	let activeFluidSystemsSummary = $derived.by(() => {
 		const sp = workbench.saturationParams;
 		const useFs = sp.useFluidSystems ?? true;
+		const fbMode = sp.fluidFallbackMode ?? 'default';
 		const dept = wellData.curves['DEPT'] ?? wellData.curves['DEPTH'] ?? [];
 		const tvd =
 			wellData.curves['TVDSS'] ?? wellData.curves['TVD'] ?? wellData.curves['DEPTH'] ?? dept;
@@ -275,6 +280,7 @@
 			}
 		>();
 		let matchedRows = 0;
+		let propagatedRows = 0;
 		let fallbackRows = 0;
 		for (const idx of indices) {
 			const md = dept[idx];
@@ -285,7 +291,8 @@
 				wellData.tops,
 				projectData.fluidSystems,
 				sp.waterSalinity,
-				useFs
+				useFs,
+				fbMode
 			);
 			const tOv = tCurve && Number.isFinite(tCurve[idx]) ? tCurve[idx] : null;
 			const est = estimateTempAndRw(z, sp, {
@@ -296,6 +303,7 @@
 			});
 			const key = water.fromFluidSystem && water.systemName ? water.systemName : '__fallback__';
 			if (water.fromFluidSystem) matchedRows++;
+			else if (water.propagated) propagatedRows++;
 			else fallbackRows++;
 			let entry = groups.get(key);
 			if (!entry) {
@@ -334,12 +342,15 @@
 				rwP50: Number(med(g.rwVals).toFixed(4)),
 				tempP50: Number(med(g.tempVals).toFixed(1))
 			}));
+		const untaggedZones = satFluidSystemsApplied?.water_salinity?.untagged_zones ?? [];
 		return {
 			systems,
 			matchedRows,
+			propagatedRows,
 			fallbackRows,
-			totalRows: matchedRows + fallbackRows,
-			allCovered: matchedRows > 0 && fallbackRows === 0
+			untaggedZones,
+			totalRows: matchedRows + propagatedRows + fallbackRows,
+			allCovered: matchedRows > 0 && fallbackRows === 0 && propagatedRows === 0
 		};
 	});
 
@@ -402,6 +413,7 @@
 				tops: wellData.tops,
 				fluidSystems: projectData.fluidSystems,
 				useFluidSystems: workbench.saturationParams.useFluidSystems ?? true,
+				fluidFallbackMode: workbench.saturationParams.fluidFallbackMode ?? 'default',
 				tempCurve: activeTempCurve
 			}
 		);
@@ -682,6 +694,7 @@
 				tops: wellData.tops,
 				fluidSystems: projectData.fluidSystems,
 				useFluidSystems: workbench.saturationParams.useFluidSystems ?? true,
+				fluidFallbackMode: workbench.saturationParams.fluidFallbackMode ?? 'default',
 				tempCurve: activeTempCurve
 			}
 		);
@@ -699,12 +712,21 @@
 		const swbVals: number[] = [];
 		const rwbVals: number[] = [];
 		const rwVals: number[] = [];
+		const rshTrendVals: number[] = [];
+		const haliteVals: number[] = [];
 		const swbCurve = wellData.curves['SWB'] ?? [];
 		const rwbCurve = wellData.curves['RWB'] ?? [];
 		const rwCurve = wellData.curves['RW'] ?? [];
+		const rshTrendCurve = wellData.curves['RSH_TREND'] ?? [];
+		const tempCurve = wellData.curves['TEMP_C'] ?? wellData.curves['TEMP_GRAD'] ?? activeTempCurve ?? [];
+		const tvdCurve = wellData.curves['TVDSS'] ?? wellData.curves['TVD'] ?? wellData.curves['DEPTH'] ?? [];
 		const phitCurve = wellData.curves['PHIT'] ?? [];
 		const phieCurve = wellData.curves['PHIE'] ?? [];
+		const coalCurve = wellData.curves['COAL_FLAG'] ?? [];
+		let lowRwbCount = 0;
+		let minRwb: number | null = null;
 		for (const idx of indices) {
+			if (Number.isFinite(coalCurve[idx]) && coalCurve[idx] >= 0.5) continue;
 			const sv = swbCurve[idx];
 			if (Number.isFinite(sv)) {
 				swbVals.push(sv);
@@ -712,16 +734,40 @@
 				swbVals.push(Math.max(0, Math.min(1, 1 - phieCurve[idx] / phitCurve[idx])));
 			}
 			const rv = rwbCurve[idx];
-			if (Number.isFinite(rv) && rv > 0) rwbVals.push(rv);
+			if (Number.isFinite(rv) && rv > 0) {
+				rwbVals.push(rv);
+				if (minRwb === null || rv < minRwb) minRwb = rv;
+				const tVal = Number.isFinite(tempCurve[idx])
+					? tempCurve[idx]
+					: estimateTempAndRw(Number.isFinite(tvdCurve[idx]) ? tvdCurve[idx] : 2000, sp).tempC;
+				const hRw = haliteSaturatedRw(tVal);
+				haliteVals.push(hRw);
+				if (rv < hRw * 0.95) lowRwbCount++;
+			}
 			const rwv = rwCurve[idx];
 			if (Number.isFinite(rwv) && rwv > 0) rwVals.push(rwv);
+			const rshv = rshTrendCurve[idx];
+			if (Number.isFinite(rshv) && rshv > 0) rshTrendVals.push(rshv);
 		}
 		const medSwb = sp.swbMode === 'constant' ? sp.swb : median(swbVals);
 		const medRwb = sp.rwbMode === 'constant' ? sp.rwb : median(rwbVals);
 		const medRw = median(rwVals) ?? (sp.rwMode === 'pickett' ? sp.rwPickett : null);
+		const medRshTrend = median(rshTrendVals);
+		const medHaliteRw = median(haliteVals);
 		const isReversal =
 			medRwb !== null && medRw !== null && medRw > 0 && medRwb > medRw * 1.05;
-		return { medSwb, medRwb, medRw, isReversal };
+		const isBelowHalite = lowRwbCount > 0;
+		return {
+			medSwb,
+			medRwb,
+			medRw,
+			medRshTrend,
+			minRwb,
+			medHaliteRw,
+			lowRwbCount,
+			isReversal,
+			isBelowHalite
+		};
 	});
 
 	$effect(() => {
@@ -807,6 +853,7 @@
 						meas_system: sp.measSystem,
 						water_salinity: sp.waterSalinity,
 						use_fluid_systems: sp.useFluidSystems ?? true,
+						fluid_fallback_mode: sp.fluidFallbackMode ?? 'default',
 						use_fpt_temp: sp.useFptTemp ?? true,
 						rw: sp.rwPickett,
 						a: sp.a,
@@ -1192,7 +1239,17 @@
 				<span class="text-xs font-medium text-[var(--text-primary)]">Primary Solver</span>
 				<select
 					bind:value={workbench.saturationParams.method}
-					onchange={() => executeSaturation(false)}
+					onchange={() => {
+						// When switching to Dual Water with an untouched default CEC, harmonize Qv to Swb/vQ
+						if (
+							workbench.saturationParams.method === 'dual_water' &&
+							workbench.saturationParams.qvMethod === 'cec' &&
+							Math.abs(workbench.saturationParams.cecClay - 0.1) < 1e-6
+						) {
+							workbench.saturationParams.qvMethod = 'dual_water';
+						}
+						executeSaturation(false);
+					}}
 					class="h-7 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 py-0 text-xs font-medium text-[var(--text-primary)]"
 				>
 					<option value="archie">Archie (SWT)</option>
@@ -1248,6 +1305,7 @@
 						class="h-7 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 py-0 text-xs font-medium text-[var(--text-primary)]"
 					>
 						<option value="shale">Shale (Φsh^m·Rsh/a)</option>
+						<option value="shale_trend">Shale Trend (Φsh^m·Rsh(z)/a)</option>
 						<option value="clavier_temp">Clavier Temp Rwb(T)</option>
 						<option value="constant">Constant</option>
 					</select>
@@ -1262,6 +1320,10 @@
 						step={0.1}
 						decimals={2}
 					/>
+				{:else if workbench.saturationParams.rwbMode === 'shale_trend'}
+					<div class="text-[9.5px] leading-snug text-[var(--text-muted)]">
+						Pairs depth-varying <span class="mono-num">Rsh(z)</span> (rolling log-median in clean shales{#if dwSummary.medRshTrend !== null}, P50 <strong class="mono-num text-[var(--text-primary)]">{dwSummary.medRshTrend.toFixed(2)} Ω·m</strong>{/if}) with <span class="mono-num">PHIT_SH(z)</span> across compaction trends.
+					</div>
 				{:else if workbench.saturationParams.rwbMode === 'constant'}
 					<NumericScrubber
 						label="Bound Water Resistivity (Rwb)"
@@ -1274,7 +1336,7 @@
 					/>
 				{/if}
 				<div
-					class="my-1 rounded-xs border px-2 py-1 text-[10px] {dwSummary.isReversal
+					class="my-1 rounded-xs border px-2 py-1 text-[10px] {dwSummary.isReversal || dwSummary.isBelowHalite
 						? 'border-amber-300 bg-amber-50/70 text-amber-900 dark:border-amber-800 dark:bg-amber-950/30 dark:text-amber-200'
 						: 'border-[var(--border-hairline)] bg-[var(--bg-muted)]/40 text-[var(--text-muted)]'}"
 				>
@@ -1294,6 +1356,39 @@
 						<div class="mt-0.5 text-[9.5px] leading-snug">
 							Rwb exceeds Rw ({dwSummary.medRw?.toFixed(3)} Ω·m): DW predicts higher Sw than Archie in
 							shaly zones (salinity-reversal regime).
+						</div>
+					{/if}
+					{#if dwSummary.isBelowHalite}
+						<div class="mt-1 space-y-1 text-[9.5px] leading-snug">
+							<div>
+								Rwb drops below halite-saturated brine ({dwSummary.minRwb?.toFixed(4)} &lt;
+								{dwSummary.medHaliteRw?.toFixed(4)} Ω·m at T) on {dwSummary.lowRwbCount} sample(s): shales
+								will predict artificially low SWT.
+							</div>
+							{#if workbench.saturationParams.rwbMode === 'shale'}
+								<div class="flex flex-wrap gap-1">
+									<button
+										type="button"
+										onclick={() => {
+											workbench.saturationParams.rwbMode = 'clavier_temp';
+											executeSaturation(false);
+										}}
+										class="rounded-2xs border border-amber-400 bg-white/80 px-1.5 py-0.5 text-[9px] font-semibold text-amber-900 hover:bg-amber-100 dark:bg-amber-950/60 dark:text-amber-100"
+									>
+										Use Clavier Temp
+									</button>
+									<button
+										type="button"
+										onclick={() => {
+											workbench.saturationParams.rwbMode = 'shale_trend';
+											executeSaturation(false);
+										}}
+										class="rounded-2xs border border-amber-400 bg-white/80 px-1.5 py-0.5 text-[9px] font-semibold text-amber-900 hover:bg-amber-100 dark:bg-amber-950/60 dark:text-amber-100"
+									>
+										Use Shale Trend Rsh(z)
+									</button>
+								</div>
+							{/if}
 						</div>
 					{/if}
 				</div>
@@ -2643,16 +2738,42 @@
 									</span>
 								</div>
 							{/each}
+							{#if activeFluidSystemsSummary.propagatedRows > 0}
+								<div class="flex items-center justify-between gap-1.5 border-t border-sky-200/70 pt-0.5 text-sky-900 dark:text-sky-200">
+									<span>Propagated (salinity-only · {activeFluidSystemsSummary.propagatedRows} rows)</span>
+									<span class="mono-num text-[8.5px]">Nearest system</span>
+								</div>
+							{/if}
 							{#if activeFluidSystemsSummary.fallbackRows > 0}
-								<div class="flex items-center justify-between gap-1.5 border-t border-sky-200/70 pt-0.5 opacity-80">
-									<span>Fallback (untagged · {activeFluidSystemsSummary.fallbackRows} rows)</span>
-									<span class="mono-num">
+								<div class="flex items-center justify-between gap-1.5 border-t border-amber-300/80 pt-0.5 text-amber-900 dark:text-amber-200">
+									<span>
+										Fallback (untagged · {activeFluidSystemsSummary.fallbackRows} rows{#if activeFluidSystemsSummary.untaggedZones.length > 0}: {activeFluidSystemsSummary.untaggedZones.slice(0, 3).join(', ')}{activeFluidSystemsSummary.untaggedZones.length > 3 ? '…' : ''}{/if})
+									</span>
+									<span class="mono-num shrink-0 font-semibold">
 										{Math.round(workbench.saturationParams.waterSalinity).toLocaleString()} ppm
 									</span>
 								</div>
 							{/if}
 						</div>
 					</div>
+					{#if activeFluidSystemsSummary.fallbackRows > 0 || activeFluidSystemsSummary.propagatedRows > 0}
+						<div class="grid grid-cols-[1fr_130px] items-center gap-x-2 py-0.5">
+							<span
+								class="text-[10.5px] font-medium text-[var(--text-secondary)]"
+								title="Salinity-only propagation applies ffill/bfill to water salinity / Rw_ref without propagating hydrocarbon PVT (oil API, GOR, gas SG) across stratigraphic boundaries."
+							>
+								Untagged Zones
+							</span>
+							<select
+								bind:value={workbench.saturationParams.fluidFallbackMode}
+								onchange={() => executeSaturation(false)}
+								class="h-6 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 py-0 text-[10.5px] font-medium text-[var(--text-primary)]"
+							>
+								<option value="default">Fixed Fallback Salinity</option>
+								<option value="nearest_salinity">Nearest System (Salinity Only)</option>
+							</select>
+						</div>
+					{/if}
 				{:else if workbench.saturationParams.useFluidSystems && projectData.fluidSystems.length === 0}
 					<div class="rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2 py-1 text-[9.5px] text-[var(--text-muted)]">
 						No project Fluid Systems defined yet — using fallback salinity below.
@@ -2949,28 +3070,59 @@
 			{/if}
 		</ParameterSection>
 
-		{#if workbench.saturationParams.method === 'waxman_smits'}
+		{#if workbench.saturationParams.method === 'waxman_smits' || workbench.saturationParams.method === 'dual_water'}
 			<ParameterSection
 				title="Shale Conductivity (B & Qv)"
 				badge={workbench.saturationParams.qvMethod === 'qvn'
 					? 'JUHASZ Qvn'
-					: workbench.saturationParams.qvMethod === 'crossplot'
-						? 'CROSSPLOT CEC'
-						: 'CLAY CEC Qv'}
+					: workbench.saturationParams.qvMethod === 'dual_water'
+						? 'DW Swb/vQ'
+						: workbench.saturationParams.qvMethod === 'crossplot'
+							? 'CROSSPLOT CEC'
+							: 'CLAY CEC Qv'}
 			>
+				{#if workbench.saturationParams.method === 'dual_water'}
+					<div class="mb-1.5 rounded-xs border border-sky-200 bg-sky-50/70 px-2 py-1 text-[9.5px] leading-snug text-sky-950 dark:border-sky-800 dark:bg-sky-950/30 dark:text-sky-100">
+						Used by the <strong>Waxman-Smits</strong> comparison curve and <strong>Qv</strong> track in
+						<em>Sw Composite</em>.
+						{#if workbench.saturationParams.qvMethod !== 'dual_water'}
+							<button
+								type="button"
+								onclick={() => {
+									workbench.saturationParams.qvMethod = 'dual_water';
+									executeSaturation(false);
+								}}
+								class="mt-1 block rounded-2xs border border-sky-400 bg-white/80 px-1.5 py-0.5 text-[9px] font-semibold text-sky-900 hover:bg-sky-100 dark:bg-sky-950/60 dark:text-sky-100"
+							>
+								Sync Qv to Dual Water (Swb / vQ)
+							</button>
+						{/if}
+					</div>
+				{/if}
 				<div class="mb-1 grid grid-cols-[1fr_130px] items-center gap-x-2 py-0.5">
 					<span class="text-xs font-medium text-[var(--text-primary)]">Qv Method</span>
 					<select
 						bind:value={workbench.saturationParams.qvMethod}
+						onchange={() => executeSaturation(false)}
 						class="h-7 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 py-0 text-xs font-medium text-[var(--text-primary)]"
 					>
+						<option value="dual_water">Dual Water (Swb / vQ)</option>
 						<option value="cec">Clay CEC & Density</option>
 						<option value="qvn">Juhasz Normalized Qvn</option>
 						<option value="crossplot">Crossplot-calibrated CEC</option>
 					</select>
 				</div>
 
-				{#if workbench.saturationParams.qvMethod === 'cec'}
+				{#if workbench.saturationParams.qvMethod === 'dual_water'}
+					<div
+						class="rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] p-1.5 text-[10px] leading-snug text-[var(--text-secondary)]"
+					>
+						Matches Dual-Water excess clay conductivity directly:
+						<strong class="mono-num">Qv = Swb·(1/Rwb − 1/Rw) / B</strong> (Clavier et al., 1984),
+						harmonizing Waxman-Smits with your calibrated <span class="mono-num">Swb</span> &amp;
+						<span class="mono-num">Rwb</span> without requiring core CEC.
+					</div>
+				{:else if workbench.saturationParams.qvMethod === 'cec'}
 					<NumericScrubber
 						label="Clay CEC"
 						bind:value={workbench.saturationParams.cecClay}
@@ -3011,12 +3163,12 @@
 						class="rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] p-1.5 text-[10.5px] text-[var(--text-secondary)]"
 					>
 						Computes normalized <strong class="mono-num"
-							>Qvn = VCLAY × PHIT_SH / PHIT</strong
+							>Qvn = Vsh,wet × PHIT_SH / PHIT</strong
 						> from log-derived shale porosity (Juhasz, 1981).
 					</div>
 				{/if}
 
-				{#if workbench.saturationParams.qvMethod !== 'qvn'}
+				{#if workbench.saturationParams.qvMethod === 'cec' || workbench.saturationParams.qvMethod === 'crossplot'}
 					<NumericScrubber
 						label="Dry Clay Density"
 						bind:value={workbench.saturationParams.rhoDryClay}

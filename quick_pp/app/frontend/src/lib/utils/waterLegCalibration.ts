@@ -72,6 +72,7 @@ export interface FluidWaterLegContext {
 	tops?: readonly TopPressureSystemInput[];
 	fluidSystems?: readonly FluidSystemRwInput[];
 	useFluidSystems?: boolean;
+	fluidFallbackMode?: 'default' | 'nearest_salinity';
 	tempCurve?: readonly number[];
 }
 
@@ -100,7 +101,8 @@ export function getRwAtDepth(
 			fluidContext.tops ?? [],
 			fluidContext.fluidSystems ?? [],
 			sp.waterSalinity,
-			true
+			true,
+			fluidContext.fluidFallbackMode ?? sp.fluidFallbackMode ?? 'default'
 		);
 		return estimateTempAndRw(depthM, sp, {
 			overrideTempC,

@@ -573,16 +573,18 @@ def estimate_rwb(
 ):
     """Estimate Dual-Water clay-bound water resistivity Rwb [ohm.m].
 
-    Supports two physically grounded estimation modes:
-      * ``'shale'``: Pure-shale calibration ``Rwb = phit_sh^m * Rsh / a``, ensuring a 100%
-        water-bearing pure shale (``Swb = 1, phit = phit_sh, Rt = Rsh``) yields ``Swt = 1.0``.
+    Supports physically grounded estimation modes:
+      * ``'shale'`` / ``'shale_trend'``: Pure-shale calibration ``Rwb = phit_sh^m * Rsh / a``,
+        ensuring a 100% water-bearing pure shale (``Swb = 1, phit = phit_sh, Rt = Rsh``) yields
+        ``Swt = 1.0``. Pass a depth-varying ``rsh`` array (e.g. from ``estimate_shale_resistivity``)
+        alongside depth-varying ``phit_sh`` so compaction trends stay self-consistent.
       * ``'clavier_temp'``: Clavier, Coates & Dumanoir (1984) bound-water resistivity shifted
         to formation temperature via Arps' relation
         ``Rwb(T) = rwb_ref * (temp_ref + 21.5) / (T + 21.5)``, where ``rwb_ref ≈ 0.146 ohm.m``
         at 25 degC (from ``v_Q = 0.30 cm3/meq`` and ``beta_25 = 2.05 S·m2/meq``).
 
     Args:
-        method (str, optional): ``'shale'`` or ``'clavier_temp'``. Defaults to ``'shale'``.
+        method (str, optional): ``'shale'``, ``'shale_trend'``, or ``'clavier_temp'``. Defaults to ``'shale'``.
         phit_sh (np.ndarray or float, optional): Shale total porosity [fraction] for ``'shale'`` mode.
         rsh (np.ndarray or float, optional): Pure shale resistivity [ohm.m] for ``'shale'`` mode.
         a (np.ndarray or float, optional): Tortuosity factor. Defaults to 1.0.
@@ -1349,6 +1351,190 @@ def estimate_rt_shale(rt, vshale):
     rt_shale = rt_shale.ffill().bfill()
     logger.debug(f"Shale porosity range: {rt_shale.min():.3f} - {rt_shale.max():.3f}")
     return rt_shale
+
+
+def halite_saturated_rw(temp_c, salinity_ppm: float = 265_000.0):
+    """Physical lower bound on aqueous NaCl brine resistivity at halite saturation [ohm.m].
+
+    Used as a Dual-Water QC diagnostic: clay-bound water resistivity ``Rwb`` falling below
+    halite-saturated brine resistivity at formation temperature (~0.036 ohm.m at 25 degC,
+    ~0.013 ohm.m at 110 degC) indicates an unphysically conductive shale calibration
+    (typically low ``PHIT_SH`` paired with a fixed scalar ``Rsh``).
+    """
+    return estimate_rw_temperature_salinity(temp_c, float(salinity_ppm))
+
+
+def estimate_shale_resistivity(
+    rt,
+    vshale=None,
+    shale_vsh_cutoff: float = 0.65,
+    window: int = 31,
+    exclude_mask=None,
+    fallback_rsh: float = 2.0,
+):
+    """Estimate a smooth depth-varying pure-shale resistivity trend Rsh(z) [ohm.m].
+
+    Mirrors ``quick_pp.porosity.estimate_shale_porosity`` on the pure-shale mask so that
+    depth-varying ``PHIT_SH(z)`` and ``Rsh(z)`` stay mutually consistent across shale
+    compaction trends (``Rwb(z) = PHIT_SH(z)^m * Rsh(z) / a``). Computes a centered rolling
+    median in ``log10(Rt)`` space across non-excluded pure-shale beds and linearly
+    interpolates in log-space across reservoir sands, avoiding bias from coal shoulders,
+    organic source rocks, or tight streaks.
+
+    Args:
+        rt (np.ndarray or float): Deep / true resistivity log [ohm.m].
+        vshale (np.ndarray, optional): Shale or clay volume [fraction] for pure-shale mask.
+        shale_vsh_cutoff (float, optional): Minimum Vshale for pure-shale mask. Defaults to 0.65.
+        window (int, optional): Centered rolling median window (samples). Defaults to 31.
+        exclude_mask (np.ndarray, optional): Boolean mask of non-baseline samples to exclude
+            (e.g. coal seams, flagged organic source rocks, or bad-hole spikes).
+        fallback_rsh (float, optional): Scalar fallback when fewer than 3 shale samples exist.
+
+    Returns:
+        np.ndarray or float: Smooth shale resistivity trend [ohm.m], clipped to ``[0.1, 200.0]``.
+    """
+    is_scalar = np.isscalar(rt) and vshale is None
+    rt_arr = np.asarray(rt, dtype=float)
+    orig_shape = rt_arr.shape
+    rt_flat = rt_arr.ravel()
+    n = rt_flat.size
+    fb = float(
+        np.clip(
+            fallback_rsh if np.isfinite(fallback_rsh) and fallback_rsh > 0 else 2.0,
+            0.1,
+            200.0,
+        )
+    )
+
+    if n == 0:
+        return np.array([], dtype=float)
+    if is_scalar:
+        val = float(rt_flat[0])
+        return float(np.clip(val, 0.1, 200.0)) if (np.isfinite(val) and val > 0) else fb
+
+    valid = np.isfinite(rt_flat) & (rt_flat > 0.05) & (rt_flat < 500.0)
+    if exclude_mask is not None:
+        excl = np.broadcast_to(np.asarray(exclude_mask, dtype=bool), orig_shape).ravel()
+        valid = valid & (~excl)
+
+    shale_mask = np.zeros(n, dtype=bool)
+    if vshale is not None and n >= 3:
+        vsh_flat = np.broadcast_to(np.asarray(vshale, dtype=float), orig_shape).ravel()
+        valid_v = valid & np.isfinite(vsh_flat)
+        shale_mask = valid_v & (vsh_flat >= float(shale_vsh_cutoff))
+        if int(shale_mask.sum()) < 5 and np.any(valid_v):
+            thresh = max(0.50, float(np.nanquantile(vsh_flat[valid_v], 0.80)))
+            shale_mask = valid_v & (vsh_flat >= thresh)
+
+    if int(shale_mask.sum()) >= 3:
+        log_vals = np.where(shale_mask, np.log10(np.clip(rt_flat, 0.1, 200.0)), np.nan)
+        win = max(1, int(window))
+        smoothed_log = (
+            pd.Series(log_vals)
+            .rolling(win, center=True, min_periods=1)
+            .median()
+            .where(shale_mask)
+        )
+        trend_log = smoothed_log.interpolate(
+            method="linear", limit_direction="both"
+        ).to_numpy(dtype=float)
+        result = np.where(
+            np.isfinite(trend_log), np.clip(np.power(10.0, trend_log), 0.1, 200.0), fb
+        )
+    else:
+        result = np.full(n, fb, dtype=float)
+
+    return result.reshape(orig_shape)
+
+
+def estimate_qv_from_swb(
+    swb,
+    salinity_ppm=None,
+    vq_ref: float = 0.30,
+    rwb=None,
+    rw=None,
+    b_ws=None,
+):
+    """Derive Waxman-Smits Qv [meq/cm3] from Dual-Water calibration (Clavier et al., 1984).
+
+    Supports two physically consistent modes:
+
+      1. **Exact Dual-Water conductivity match** (when ``rwb``, ``rw``, and Waxman-Smits ``b_ws``
+         are provided): equates Dual Water's excess clay-bound conductivity
+         ``Swb * (1/Rwb - 1/Rw)`` directly to Waxman-Smits ``B * Qv``:
+
+         .. math::
+
+             Q_v = \\max\\!\\left(\\frac{S_{wb}}{B}\\left(\\frac{1}{R_{wb}} - \\frac{1}{R_w}\\right),\\ 0\\right)
+
+         This automatically honors the user's calibrated ``Rwb`` (clay mineralogy / shale trend /
+         Clavier temp) and ensures exact closure ``SWT_WAXMAN == SWT_DUAL_WATER`` when ``m* == m``
+         and ``Rwb <= Rw`` (including ``SWT = 1.0`` in pure water-bearing shales).
+
+      2. **Clavier bound-water double-layer estimate** (when ``rwb``/``rw``/``b_ws`` are omitted):
+         uses ``Qv = Swb / (alpha * v_Q^H)`` with ``v_Q^H = 0.30 cm3/meq`` and Gouy-Chapman
+         diffuse-layer expansion ``alpha = clip(sqrt(0.40 / n_w), 1.0, 2.5)`` for brackish/fresh
+         brines (``n_w = salinity_ppm / 58443`` mol/L).
+
+    Args:
+        swb (np.ndarray or float): Clay-bound water saturation [fraction, 0-1].
+        salinity_ppm (np.ndarray or float, optional): NaCl-equivalent salinity [ppm wt] for
+            diffuse-layer expansion ``alpha`` (used when ``rwb``/``rw``/``b_ws`` are omitted).
+        vq_ref (float, optional): High-salinity bound-water volume ``v_Q^H`` [cm3/meq].
+            Defaults to 0.30.
+        rwb (np.ndarray or float, optional): Bound-water resistivity [ohm.m].
+        rw (np.ndarray or float, optional): Formation free-water resistivity [ohm.m].
+        b_ws (np.ndarray or float, optional): Waxman-Smits equivalent conductance ``B`` [S·m2/meq].
+
+    Returns:
+        np.ndarray or float: Cation exchange capacity per unit pore volume ``Qv`` [meq/cm3].
+    """
+    if rwb is not None and rw is not None and b_ws is not None:
+        is_scalar = all(np.ndim(x) == 0 for x in (swb, rwb, rw, b_ws))
+        swb_b, rwb_b, rw_b, b_b = np.broadcast_arrays(
+            np.asarray(swb, dtype=float),
+            np.asarray(rwb, dtype=float),
+            np.asarray(rw, dtype=float),
+            np.asarray(b_ws, dtype=float),
+        )
+        valid = (
+            np.isfinite(swb_b)
+            & np.isfinite(rwb_b)
+            & (rwb_b > 0.0)
+            & np.isfinite(rw_b)
+            & (rw_b > 0.0)
+            & np.isfinite(b_b)
+            & (b_b > 1e-6)
+        )
+        qv = np.full(swb_b.shape, np.nan, dtype=float)
+        if np.any(valid):
+            excess_c = np.maximum((1.0 / rwb_b[valid]) - (1.0 / rw_b[valid]), 0.0)
+            qv[valid] = np.clip(swb_b[valid], 0.0, 1.0) * excess_c / b_b[valid]
+        return float(qv.item()) if is_scalar else qv
+
+    is_scalar = np.ndim(swb) == 0 and (
+        salinity_ppm is None or np.ndim(salinity_ppm) == 0
+    )
+    swb_arr = np.asarray(swb, dtype=float)
+    vq_h = max(float(vq_ref), 0.05)
+
+    if salinity_ppm is not None:
+        swb_b, sal_b = np.broadcast_arrays(
+            swb_arr, np.asarray(salinity_ppm, dtype=float)
+        )
+        nw = np.where(np.isfinite(sal_b) & (sal_b > 0.0), sal_b / 58443.0, 0.60)
+        alpha = np.clip(np.sqrt(0.40 / np.maximum(nw, 0.01)), 1.0, 2.5)
+    else:
+        swb_b = swb_arr
+        alpha = np.ones_like(swb_b, dtype=float)
+
+    vq = alpha * vq_h
+    qv = np.where(
+        np.isfinite(swb_b),
+        np.clip(swb_b, 0.0, 1.0) / vq,
+        np.nan,
+    )
+    return float(qv.item()) if is_scalar else qv
 
 
 def estimate_qv(vcld, phit, rho_clay=2.65, cec_clay=0.062):

@@ -148,6 +148,7 @@ export const SINGLE_WELL_REGIONAL_DEFAULTS: Record<ParamModuleKey, Record<string
 		rwVal: 0.05,
 		waterSalinity: 30000,
 		useFluidSystems: true,
+		fluidFallbackMode: 'default',
 		useFptTemp: true,
 		rsh: 2.0,
 		swbMode: 'phie_phit',
@@ -630,13 +631,19 @@ function legacyWellEntry(
 			waterSalinity: num(cfg.water_salinity),
 			useFluidSystems:
 				typeof cfg.use_fluid_systems === 'boolean' ? cfg.use_fluid_systems : undefined,
+			fluidFallbackMode: ['default', 'nearest_salinity'].includes(cfg.fluid_fallback_mode)
+				? cfg.fluid_fallback_mode
+				: undefined,
 			rwPickett: num(cfg.rw_val),
+			qvMethod: ['cec', 'qvn', 'crossplot', 'dual_water'].includes(cfg.qv_method)
+				? cfg.qv_method
+				: undefined,
 			rsh: num(cfg.sw_rsh),
 			swbMode: ['phie_phit', 'vsh_phish', 'constant'].includes(cfg.sw_swb_mode)
 				? cfg.sw_swb_mode
 				: undefined,
 			swb: num(cfg.sw_swb),
-			rwbMode: ['shale', 'clavier_temp', 'constant'].includes(cfg.sw_rwb_mode)
+			rwbMode: ['shale', 'shale_trend', 'clavier_temp', 'constant'].includes(cfg.sw_rwb_mode)
 				? cfg.sw_rwb_mode
 				: undefined,
 			rwb: num(cfg.sw_rwb)

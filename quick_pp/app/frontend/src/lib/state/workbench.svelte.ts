@@ -396,6 +396,8 @@ export interface SaturationModelParams {
 	waterSalinity: number;
 	/** Use project Fluids salinity / measured Rw_ref per pressure system (default true). */
 	useFluidSystems: boolean;
+	/** Fallback behavior for untagged intervals when useFluidSystems is enabled. */
+	fluidFallbackMode: 'default' | 'nearest_salinity';
 	/** Calibrate formation temperature to FPT/MDT static temperatures when present (default true). */
 	useFptTemp: boolean;
 	rwPickett: number;
@@ -405,7 +407,7 @@ export interface SaturationModelParams {
 	tempGradient: number;
 	surfaceTemp: number;
 	bMethod: string;
-	qvMethod: 'cec' | 'qvn' | 'crossplot';
+	qvMethod: 'cec' | 'qvn' | 'crossplot' | 'dual_water';
 	cecClay: number;
 	rhoDryClay: number;
 	bqvFitMode: 'auto' | 'manual';
@@ -423,7 +425,7 @@ export interface SaturationModelParams {
 	rsh: number;
 	swbMode: 'phie_phit' | 'vsh_phish' | 'constant';
 	swb: number;
-	rwbMode: 'shale' | 'clavier_temp' | 'constant';
+	rwbMode: 'shale' | 'shale_trend' | 'clavier_temp' | 'constant';
 	rwb: number;
 	fluidTypingMethod: FluidTypingMethod;
 	gasCrossoverCutoff: number;
@@ -1632,6 +1634,7 @@ class WorkbenchState {
 		measSystem: 'metric',
 		waterSalinity: 35000,
 		useFluidSystems: true,
+		fluidFallbackMode: 'default',
 		useFptTemp: true,
 		rwPickett: 0.08,
 		a: 1.0,

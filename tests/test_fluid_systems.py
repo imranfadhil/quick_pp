@@ -418,3 +418,63 @@ def test_vectorized_byrnes_cluff_and_uncertainty_rw_propagation():
     )
     # Upper (higher Rw=0.25) has much higher P50 Sw than Lower (Rw=0.03) at equal Rt/PHIT
     assert float(out["SW_P50"].iloc[:6].mean()) > float(out["SW_P50"].iloc[6:].mean())
+
+
+def test_salinity_only_nearest_propagation_never_leaks_hc_pvt():
+    """Opt-in fallback_mode='nearest_salinity' propagates salinity/Rw_ref (ffill/bfill) to untagged
+    overburden/underburden while keeping hydrocarbon PVT (oil_api/gas_sg) strictly untagged."""
+    df = pd.DataFrame(
+        {
+            "PRESSURE_SYSTEM": [None, None, "Brent_Upper", "Brent_Lower", None],
+            "ZONES": ["Shetland", "Shetland", "Tarbert", "Broom", "Drake"],
+        }
+    )
+    systems = {
+        "brent_upper": {
+            "name": "Brent_Upper",
+            "formation_water_salinity_ppm": 18000.0,
+            "rw_ref": None,
+            "rw_ref_temp_c": None,
+            "oil_api": 34.0,
+            "gor_scf_stb": 600.0,
+            "gas_sg": None,
+            "salinity_source": "water_sample",
+        },
+        "brent_lower": {
+            "name": "Brent_Lower",
+            "formation_water_salinity_ppm": 22000.0,
+            "rw_ref": None,
+            "rw_ref_temp_c": None,
+            "oil_api": 32.0,
+            "gor_scf_stb": 500.0,
+            "gas_sg": None,
+            "salinity_source": "pickett",
+        },
+    }
+    rows = fs_service.resolve_fluid_system_rows(df, systems)
+    temp_c = np.full(5, 100.0)
+
+    # Default mode leaves Shetland & Drake on 35,000 ppm fallback
+    sal_def, _, unc_def, meta_def = fs_service.resolve_water_salinity_and_rw(
+        rows, temp_c, default_salinity=35000.0, fallback_mode="default"
+    )
+    np.testing.assert_allclose(sal_def, [35000.0, 35000.0, 18000.0, 22000.0, 35000.0])
+    assert meta_def["fallback_rows"] == 3
+    assert meta_def["propagated_rows"] == 0
+
+    # Nearest salinity mode bfills Shetland from Brent_Upper (18k) and ffills Drake from Brent_Lower (22k)
+    sal_prop, _, unc_prop, meta_prop = fs_service.resolve_water_salinity_and_rw(
+        rows, temp_c, default_salinity=35000.0, fallback_mode="nearest_salinity"
+    )
+    np.testing.assert_allclose(sal_prop, [18000.0, 18000.0, 18000.0, 22000.0, 22000.0])
+    assert meta_prop["propagated_rows"] == 3
+    assert meta_prop["fallback_rows"] == 0
+    # Propagated rows carry elevated Rw uncertainty (>= 0.20)
+    assert unc_prop[0] >= 0.20 and unc_prop[4] >= 0.20
+    assert unc_prop[2] == pytest.approx(0.05)
+
+    # Hydrocarbon PVT (oil_api / phase inference) is NEVER leaked to untagged Shetland/Drake
+    assert np.isnan(rows.array("oil_api")[0])
+    assert np.isnan(rows.array("oil_api")[4])
+    phase = fs_service.infer_hc_phase(rows, np.full(5, "", dtype=object))
+    assert list(phase) == ["", "", "OIL", "OIL", ""]

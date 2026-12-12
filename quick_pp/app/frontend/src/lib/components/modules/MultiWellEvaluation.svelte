@@ -292,6 +292,7 @@
 				meas_system: sp.measSystem,
 				water_salinity: sp.waterSalinity,
 				use_fluid_systems: sp.useFluidSystems ?? true,
+				fluid_fallback_mode: sp.fluidFallbackMode ?? 'default',
 				use_fpt_temp: sp.useFptTemp ?? true,
 				rw: sp.rwPickett,
 				a: sp.a,

@@ -14,8 +14,11 @@ from quick_pp.saturation import (
     estimate_b_waxman_smits,
     estimate_m_star,
     estimate_qv,
+    estimate_qv_from_swb,
     estimate_rwb,
+    estimate_shale_resistivity,
     estimate_swb,
+    halite_saturated_rw,
     normalized_waxman_smits_saturation,
 )
 from quick_pp.uncertainty import run_log_uncertainty
@@ -609,3 +612,189 @@ def test_run_log_uncertainty_dual_water():
     assert np.all(np.isfinite(p50))
     assert np.all((p10 <= p50 + 1e-9) & (p50 <= p90 + 1e-9))
     assert float(np.nanmedian(p50)) < 0.70
+
+
+def test_estimate_shale_resistivity_and_qv_from_swb_physics():
+    """Rsh(z) tracks compaction smoothly while excluding coal/source rock; Qv=Swb/vQ stays bounded."""
+    n = 90
+    # Upper shale (Rt=5), sand + coal spike (Rt=150), lower shale (Rt=8)
+    vsh = np.concatenate([np.full(30, 0.85), np.full(30, 0.10), np.full(30, 0.90)])
+    rt = np.concatenate([np.full(30, 5.0), np.full(30, 25.0), np.full(30, 8.0)])
+    # Inject a coal/source-rock high-Rt spike inside upper shale that must be excluded
+    rt[10:15] = 120.0
+    excl = np.zeros(n, dtype=bool)
+    excl[10:15] = True
+
+    rsh_z = estimate_shale_resistivity(
+        rt, vshale=vsh, exclude_mask=excl, fallback_rsh=2.0
+    )
+    assert rsh_z.shape == (n,)
+    assert np.allclose(rsh_z[:25], 5.0, atol=0.3)
+    assert np.allclose(rsh_z[65:], 8.0, atol=0.3)
+    assert np.all((rsh_z[30:60] >= 4.9) & (rsh_z[30:60] <= 8.1))
+
+    # Halite-saturated brine resistivity at 25 degC and 110 degC
+    assert 0.030 < halite_saturated_rw(25.0) < 0.042
+    assert 0.010 < halite_saturated_rw(110.0) < 0.016
+
+    # Clavier Qv = Swb / (alpha * vQ_H): exact high-salinity value, fresh-water expansion, bounded
+    assert estimate_qv_from_swb(0.0, salinity_ppm=35000.0) == pytest.approx(0.0)
+    assert estimate_qv_from_swb(0.30, salinity_ppm=35000.0) == pytest.approx(
+        1.0, rel=1e-6
+    )
+    assert estimate_qv_from_swb(1.0, salinity_ppm=35000.0) == pytest.approx(
+        1.0 / 0.30, rel=1e-6
+    )
+    qv_fresh = estimate_qv_from_swb(0.30, salinity_ppm=5000.0)
+    qv_saline = estimate_qv_from_swb(0.30, salinity_ppm=50000.0)
+    assert 0.0 < qv_fresh < qv_saline  # alpha > 1 expands vQ in fresh water
+
+
+def test_workspace_phie_wet_shale_cbw_rsh_trend_and_dw_qv(monkeypatch):
+    """End-to-end verification of wet-shale CBW PHIE=0 in pure shale, Rsh(z) Dual Water,
+    halite-saturation Rwb warning, and Dual-Water-derived Qv."""
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from sqlalchemy.pool import StaticPool
+
+    from quick_pp.app.backend.services import database as db_service
+    from quick_pp.app.backend.services import workspace as ws_service
+    from quick_pp.app.backend.utils import auth as auth_mod
+    from quick_pp.app.backend.utils import db as utils_db
+    from quick_pp.database.models import Base
+    from quick_pp.database.objects import Project, Well
+
+    engine = create_engine(
+        "sqlite:///:memory:",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    Base.metadata.create_all(engine)
+    session = sessionmaker(bind=engine)()
+
+    proj = Project(db_session=session, name="ShaleCompactionProj")
+    proj.save()
+    pid = proj.project_id
+
+    # 30 samples: upper shale (PHIT~0.08, Rt=6), oil sand (PHIT~0.22, Rt=25),
+    # deeply compacted lower shale (PHIT~0.05, Rt=9) — mirrors Heather Shetland/Brent/Drake!
+    n = 30
+    depths = np.linspace(3200.0, 3229.0, n)
+    vclay = np.concatenate([np.full(10, 1.0), np.full(10, 0.10), np.full(10, 1.0)])
+    vsand = 1.0 - vclay
+    # Compute RHOB consistent with rho_ma (2.71 clay, 2.65 quartz), rho_fl=1.0
+    rho_ma = vclay * 2.71 + vsand * 2.65
+    phit_target = np.concatenate(
+        [np.full(10, 0.08), np.full(10, 0.22), np.full(10, 0.05)]
+    )
+    rhob = rho_ma - phit_target * (rho_ma - 1.0)
+    nphi = np.concatenate([np.full(10, 0.30), np.full(10, 0.20), np.full(10, 0.26)])
+    rt = np.concatenate([np.full(10, 6.0), np.full(10, 25.0), np.full(10, 9.0)])
+    gr = np.concatenate([np.full(10, 120.0), np.full(10, 30.0), np.full(10, 125.0)])
+
+    df = pd.DataFrame(
+        {
+            "DEPTH": depths,
+            "TVD": depths,
+            "TVDSS": depths,
+            "WELL_NAME": ["Well-Comp"] * n,
+            "GR": gr,
+            "RHOB": rhob,
+            "NPHI": nphi,
+            "RT": rt,
+            "VCLAY": vclay,
+            "VSAND": vsand,
+            "VSHALE": vclay,
+        }
+    )
+    well = Well(db_session=session, project_id=pid, name="Well-Comp", uwi="COMP-1")
+    well.save()
+    proj.update_data(df)
+    proj.save()
+    session.commit()
+
+    class DummyCtx:
+        def __init__(self, s):
+            self._s = s
+
+        def __enter__(self):
+            return self._s
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+    monkeypatch.setattr(db_service, "get_db", lambda: DummyCtx(session))
+    monkeypatch.setattr(ws_service, "get_db", lambda: DummyCtx(session))
+    monkeypatch.setattr(auth_mod, "get_db", lambda: DummyCtx(session))
+    monkeypatch.setattr(auth_mod, "bootstrap_default_admin", lambda: None)
+    monkeypatch.setattr(utils_db, "get_db", lambda: DummyCtx(session))
+    ws_service.invalidate_well_cache(project_id=pid)
+
+    client = TestClient(app)
+
+    # 1. Porosity: pure clay shales must yield PHIE == 0.0 (not PHIT_SH^2!)
+    r_poro = client.post(
+        f"/quick_pp/workspace/projects/{pid}/wells/Well-Comp/porosity",
+        json={"method": "den", "lithology_model": "sand_shale", "save": True},
+    )
+    assert r_poro.status_code == 200, r_poro.text
+    poro_d = r_poro.json()["data"]
+    phie_out = np.asarray(poro_d["PHIE"], dtype=float)
+    assert np.allclose(phie_out[:8], 0.0, atol=1e-4)
+    assert np.allclose(phie_out[22:], 0.0, atol=1e-4)
+    assert np.all(phie_out[10:20] > 0.18)
+
+    # 2. Fixed Rsh=2.0 in deeply compacted shale triggers halite-saturation lower-bound QC warning
+    r_fixed = client.post(
+        f"/quick_pp/workspace/projects/{pid}/wells/Well-Comp/saturation",
+        json={
+            "method": "dual_water",
+            "rwb_mode": "shale",
+            "rsh": 2.0,
+            "water_salinity": 25000.0,
+            "m": 2.0,
+            "n": 2.0,
+            "save": False,
+        },
+    )
+    assert r_fixed.status_code == 200, r_fixed.text
+    assert any("halite-saturated" in w.lower() for w in r_fixed.json()["warnings"])
+
+    # 3. rwb_mode='shale_trend' + qv_method='dual_water' keeps Rwb physical, shales at SWT=1.0,
+    #    pay sand low SWT, and Qv bounded (Swb / vQ)
+    r_trend = client.post(
+        f"/quick_pp/workspace/projects/{pid}/wells/Well-Comp/saturation",
+        json={
+            "method": "dual_water",
+            "rwb_mode": "shale_trend",
+            "qv_method": "dual_water",
+            "rsh": 2.0,
+            "water_salinity": 25000.0,
+            "m": 2.0,
+            "n": 2.0,
+            "save": False,
+        },
+    )
+    assert r_trend.status_code == 200, r_trend.text
+    t_body = r_trend.json()
+    t_d = t_body["data"]
+    rsh_tr = np.asarray(t_d["RSH_TREND"], dtype=float)
+    swt_dw = np.asarray(t_d["SWT_DUAL_WATER"], dtype=float)
+    swt_ws = np.asarray(t_d["SWT_WAXMAN"], dtype=float)
+    qv_dw = np.asarray(t_d["QVN"], dtype=float)
+
+    # Rsh(z) tracks ~6 ohm.m upper and ~9 ohm.m lower
+    assert np.allclose(rsh_tr[:8], 6.0, atol=0.5)
+    assert np.allclose(rsh_tr[22:], 9.0, atol=0.5)
+    # Shales stay at SWT == 1.0 and pay sand stays oil-bearing
+    assert np.allclose(swt_dw[:8], 1.0, atol=1e-4)
+    assert np.allclose(swt_dw[22:], 1.0, atol=1e-4)
+    assert np.all(swt_dw[10:20] < 0.45)
+    # Dual-Water-derived Qv matches excess clay conductivity B*Qv = Swb*(1/Rwb - 1/Rw),
+    # yielding realistic sand/shale Qv and exact Waxman-Smits closure against Dual Water
+    assert np.all(np.isfinite(qv_dw))
+    assert np.all((qv_dw >= 0.0) & (qv_dw < 3.5))
+    assert np.all(qv_dw[10:20] < 0.3)
+    assert np.allclose(swt_ws[10:20], swt_dw[10:20], atol=1e-4)
+    assert np.allclose(swt_ws[:8], 1.0, atol=1e-4)
+    assert np.allclose(swt_ws[22:], 1.0, atol=1e-4)
