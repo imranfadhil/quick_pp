@@ -6,6 +6,7 @@ import { normalizeAndSortOverrides } from '$lib/utils/manualOverrides';
 import { satCurvesForMethod } from '$lib/utils/satBasis';
 import type { MudGasPeakItem } from '$lib/utils/mudGas';
 import { calibrateGamma, gammaEndpoints, gammaKey, gammaLabel, selectedGamma, setGammaEndpoints, syncHeaderToLithoParams } from '$lib/utils/lithology';
+import { sanitizeLoadedLithologyCurves } from '$lib/utils/lithologyPlot';
 import { syncHeaderToEnvParams } from '$lib/utils/envCorrQc';
 import {
 	selectSpliceInterval,
@@ -732,6 +733,8 @@ class WellDataState {
 
 	// Unsaved computed curve mnemonics per single-well module (cleared on well load or after saving that module)
 	pendingModuleCurves = $state<Record<string, string[]>>({});
+	/** Row indices modified by each pending module (null = full well; Set = scoped depth-filtered/brushed rows). */
+	pendingModuleRowIndices: Record<string, Set<number> | null> = {};
 	/** Parameter + selection snapshots captured when each module was last computed (persisted on Save). */
 	pendingParamSnapshots: Partial<Record<ParamModuleKey, ModuleParamsSnapshot>> = {};
 	private _overrideSaveInFlight: Record<string, boolean> = {};
@@ -2012,84 +2015,32 @@ class WellDataState {
 			}
 
 			// Detect carbonate / multi-mineral curves on well load and clean up legacy duplicate VSAND==VCALC / VSILT==VDOLO
-			const hasPositiveCurve = (col: string) =>
-				Array.isArray(numericCurves[col]) &&
-				numericCurves[col].some((v) => Number.isFinite(v) && v > 1e-3);
-			const isDuplicateArray = (a?: number[], b?: number[]) => {
-				if (!a || !b || a.length === 0 || a.length !== b.length) return false;
-				let compared = 0;
-				for (let i = 0; i < a.length; i += Math.max(1, Math.floor(a.length / 25))) {
-					if (Number.isFinite(a[i]) && Number.isFinite(b[i])) {
-						compared++;
-						if (Math.abs(a[i] - b[i]) > 1e-4) return false;
-					}
+			// without misclassifying clastic tight-cement streaks (TIGHT_FLAG) or matching zeros across depth filters.
+			const lithoSanitize = sanitizeLoadedLithologyCurves(
+				numericCurves,
+				data.config?.litho_model_key,
+				workbench.lithoParams.model
+			);
+			for (const [col, cleanedArr] of Object.entries(lithoSanitize.zeroedCurves)) {
+				numericCurves[col] = cleanedArr;
+				origCopy[col] = [...cleanedArr];
+				committedCopy[col] = [...cleanedArr];
+			}
+			if (lithoSanitize.inferredModel === 'carbonate') {
+				workbench.lithoParams.model = 'carbonate';
+				if (lithoSanitize.carbonateModel) {
+					workbench.lithoParams.carbonateModel = lithoSanitize.carbonateModel;
 				}
-				return compared > 0;
-			};
-
-			const hasMultiMineralCurves =
-				hasPositiveCurve('VCALC') ||
-				hasPositiveCurve('VDOLO') ||
-				hasPositiveCurve('VANHY') ||
-				hasPositiveCurve('VHALI') ||
-				hasPositiveCurve('VGLAUC') ||
-				hasPositiveCurve('VMUSC') ||
-				hasPositiveCurve('VBIOT');
-			if (hasMultiMineralCurves) {
-				if (isDuplicateArray(numericCurves['VSAND'], numericCurves['VCALC'])) {
-					numericCurves['VSAND'] = new Array(numericCurves['VSAND'].length).fill(0);
-					origCopy['VSAND'] = [...numericCurves['VSAND']];
+				if (lithoSanitize.carbonateType) {
+					workbench.lithoParams.carbonateType = lithoSanitize.carbonateType;
 				}
-				if (isDuplicateArray(numericCurves['VSILT'], numericCurves['VDOLO'])) {
-					numericCurves['VSILT'] = new Array(numericCurves['VSILT'].length).fill(0);
-					origCopy['VSILT'] = [...numericCurves['VSILT']];
+			} else if (lithoSanitize.inferredModel === 'multi_mineral') {
+				workbench.lithoParams.model = 'multi_mineral';
+				if (lithoSanitize.detectedMinerals && lithoSanitize.detectedMinerals.length > 0) {
+					workbench.lithoParams.minerals = lithoSanitize.detectedMinerals;
 				}
-				const detectedMinerals: string[] = [];
-				if (hasPositiveCurve('VSAND')) detectedMinerals.push('QUARTZ');
-				if (hasPositiveCurve('VCALC')) detectedMinerals.push('CALCITE');
-				if (hasPositiveCurve('VDOLO')) detectedMinerals.push('DOLOMITE');
-				if (hasPositiveCurve('VCLAY') || hasPositiveCurve('VSHALE'))
-					detectedMinerals.push('SHALE');
-				if (hasPositiveCurve('VANHY')) detectedMinerals.push('ANHYDRITE');
-				if (hasPositiveCurve('VHALI')) detectedMinerals.push('HALITE');
-				if (hasPositiveCurve('VKAOL')) detectedMinerals.push('KAOLINITE');
-				if (hasPositiveCurve('VFELD')) detectedMinerals.push('FELDSPAR');
-				if (hasPositiveCurve('VGYPS')) detectedMinerals.push('GYPSUM');
-				if (hasPositiveCurve('VPYRI')) detectedMinerals.push('PYRITE');
-				if (hasPositiveCurve('VCOAL')) detectedMinerals.push('COAL');
-				if (hasPositiveCurve('VILLI')) detectedMinerals.push('ILLITE');
-				if (hasPositiveCurve('VSMEC')) detectedMinerals.push('SMECTITE');
-				if (hasPositiveCurve('VCHLO')) detectedMinerals.push('CHLORITE');
-				if (hasPositiveCurve('VGLAUC')) detectedMinerals.push('GLAUCONITE');
-				if (hasPositiveCurve('VMUSC')) detectedMinerals.push('MUSCOVITE');
-				if (hasPositiveCurve('VBIOT')) detectedMinerals.push('BIOTITE');
-				if (hasPositiveCurve('VKFELD')) detectedMinerals.push('KFELD');
-				if (hasPositiveCurve('VALBI')) detectedMinerals.push('ALBITE');
-				if (hasPositiveCurve('VSIDE')) detectedMinerals.push('SIDERITE');
-				if (hasPositiveCurve('VANKE')) detectedMinerals.push('ANKERITE');
-				if (hasPositiveCurve('VKERO')) detectedMinerals.push('KEROGEN');
-				if (detectedMinerals.length > 0) {
-					const pureCarbonate = detectedMinerals.every((m) =>
-						['CALCITE', 'DOLOMITE', 'SHALE', 'COAL'].includes(m)
-					);
-					if (pureCarbonate && (data.config?.litho_model_key === 'carbonate' || !hasPositiveCurve('VSAND'))) {
-						workbench.lithoParams.model = 'carbonate';
-						workbench.lithoParams.carbonateModel =
-							hasPositiveCurve('VCALC') && hasPositiveCurve('VDOLO') ? 'double' : 'single';
-						if (!hasPositiveCurve('VCALC') && hasPositiveCurve('VDOLO')) {
-							workbench.lithoParams.carbonateType = 'dolostone';
-						} else {
-							workbench.lithoParams.carbonateType = 'limestone';
-						}
-					} else {
-						workbench.lithoParams.model = 'multi_mineral';
-						workbench.lithoParams.minerals = detectedMinerals;
-					}
-				}
-			} else if (hasPositiveCurve('VSAND') || hasPositiveCurve('VSILT')) {
-				if (workbench.lithoParams.model === 'multi_mineral') {
-					workbench.lithoParams.model = 'ssc';
-				}
+			} else if (lithoSanitize.inferredModel === 'ssc') {
+				workbench.lithoParams.model = 'ssc';
 			}
 
 			const rawCoreList = (data.core_samples || []).map((s: any) => ({
@@ -2447,6 +2398,7 @@ class WellDataState {
 			}
 			this.renamedCurves = initRenames;
 			this.pendingModuleCurves = {};
+			this.pendingModuleRowIndices = {};
 			this.pendingParamSnapshots = {};
 			moduleParams.reset();
 			workbench.brushedDepthIndices = new Set();
@@ -2806,7 +2758,7 @@ class WellDataState {
 		computedData: Record<string, (number | string | null)[]>,
 		newStats?: Record<string, CurveSummaryStats>,
 		targetIndices?: ReadonlySet<number> | null
-	) {
+	): Set<number> | null {
 		const baseDept = this.curves['DEPT'] ?? this.curves['DEPTH'] ?? [];
 		const incomingDept = (computedData['DEPTH'] ?? computedData['DEPT'] ?? []) as (
 			| number
@@ -2818,6 +2770,7 @@ class WellDataState {
 		}
 
 		const updated = { ...this.curves };
+		let modifiedIndices: Set<number> | null = null;
 
 		if (
 			!selectedIndices &&
@@ -2844,6 +2797,7 @@ class WellDataState {
 			baseDept.forEach((d, idx) => {
 				if (Number.isFinite(d)) depthToIdx.set(Number(d.toFixed(4)), idx);
 			});
+			modifiedIndices = new Set<number>();
 
 			for (const [col, vals] of Object.entries(computedData)) {
 				if (col === 'DEPTH' || col === 'DEPT' || col === 'WELL_NAME' || col === 'ZONES')
@@ -2866,7 +2820,11 @@ class WellDataState {
 						targetIdx !== undefined &&
 						(!selectedIndices || selectedIndices.has(targetIdx))
 					) {
-						const v = vals[i];
+						modifiedIndices.add(targetIdx);
+						const v =
+							positionalRows && incomingDept.length > 0 && incomingDept.length < baseDept.length
+								? vals[targetIdx]
+								: vals[i];
 						if (col === 'FLUID_TYPE') {
 							targetArr[targetIdx] =
 								v !== null && v !== undefined && String(v).trim() !== '' && String(v) !== 'NaN'
@@ -2905,6 +2863,7 @@ class WellDataState {
 			}
 		}
 		this.stats = mergedStats;
+		return modifiedIndices;
 	}
 
 	getBrushedCalculationIndices(): Set<number> | null {
@@ -2970,7 +2929,11 @@ class WellDataState {
 	 * Record curve mnemonics produced by a module's `Run` action so the module's `Save` button
 	 * becomes enabled and can persist them directly without re-running the calculation.
 	 */
-	markModuleComputed(moduleKey: string, computedDataOrCols: Record<string, unknown> | string[]) {
+	markModuleComputed(
+		moduleKey: string,
+		computedDataOrCols: Record<string, unknown> | string[],
+		modifiedIndices?: ReadonlySet<number> | null
+	) {
 		const rawCols = Array.isArray(computedDataOrCols)
 			? computedDataOrCols
 			: Object.keys(computedDataOrCols || {});
@@ -2995,6 +2958,52 @@ class WellDataState {
 			...this.pendingModuleCurves,
 			[moduleKey]: Array.from(existing)
 		};
+
+		// Track modified row indices so depth-filtered / brushed runs only persist their
+		// evaluated interval instead of overwriting out-of-filter depths across the whole well.
+		let resolvedIndices: Set<number> | null = null;
+		if (modifiedIndices !== undefined) {
+			resolvedIndices = modifiedIndices ? new Set(modifiedIndices) : null;
+		} else if (!Array.isArray(computedDataOrCols) && computedDataOrCols) {
+			const baseDept = this.curves['DEPT'] ?? this.curves['DEPTH'] ?? [];
+			const incDept = (computedDataOrCols['DEPTH'] ?? computedDataOrCols['DEPT']) as
+				| (number | null)[]
+				| undefined;
+			if (
+				Array.isArray(incDept) &&
+				incDept.length > 0 &&
+				baseDept.length > 0 &&
+				incDept.length < baseDept.length
+			) {
+				const depthToIdx = new Map<number, number>();
+				for (let i = 0; i < baseDept.length; i++) {
+					if (Number.isFinite(baseDept[i])) {
+						depthToIdx.set(Number(baseDept[i].toFixed(4)), i);
+					}
+				}
+				const mapped = new Set<number>();
+				for (const d of incDept) {
+					if (typeof d === 'number' && Number.isFinite(d)) {
+						const idx = depthToIdx.get(Number(d.toFixed(4)));
+						if (idx !== undefined) mapped.add(idx);
+					}
+				}
+				if (mapped.size > 0) resolvedIndices = mapped;
+			}
+		}
+
+		const hasPrior = Object.prototype.hasOwnProperty.call(
+			this.pendingModuleRowIndices,
+			moduleKey
+		);
+		const prior = this.pendingModuleRowIndices[moduleKey];
+		if (!hasPrior) {
+			this.pendingModuleRowIndices[moduleKey] = resolvedIndices;
+		} else if (prior === null || resolvedIndices === null) {
+			this.pendingModuleRowIndices[moduleKey] = null;
+		} else {
+			for (const idx of resolvedIndices) prior.add(idx);
+		}
 	}
 
 	hasPendingComputed(moduleKey: string): boolean {
@@ -3031,19 +3040,47 @@ class WellDataState {
 		const deptArr = this.curves['DEPT'] ?? this.curves['DEPTH'] ?? [];
 		if (deptArr.length === 0) return false;
 
+		// Determine whether all pending modules are scoped to specific evaluated row indices
+		// (e.g. depth filter or brushed selection); if so, persist only those rows so
+		// out-of-filter depths cannot be overwritten by stale/client-side values.
+		let scopedRowIndices: number[] | null = null;
+		if (!includeCoreShift && pendingModules.length > 0) {
+			const union = new Set<number>();
+			let allScoped = true;
+			for (const mk of pendingModules) {
+				const rowSet = this.pendingModuleRowIndices[mk];
+				if (!(rowSet instanceof Set) || rowSet.size === 0) {
+					allScoped = false;
+					break;
+				}
+				for (const idx of rowSet) {
+					if (idx >= 0 && idx < deptArr.length) union.add(idx);
+				}
+			}
+			if (allScoped && union.size > 0 && union.size < deptArr.length) {
+				scopedRowIndices = Array.from(union).sort((a, b) => a - b);
+			}
+		}
+
+		const mapCurveForSave = (col: string, arr: any[]): (number | string | null)[] => {
+			const fmt: (v: any) => number | string | null =
+				col === 'FLUID_TYPE'
+					? (v: any) =>
+							v !== null && v !== undefined && String(v).trim() !== '' && String(v) !== 'NaN'
+								? String(v)
+								: null
+					: (v: any) => (Number.isFinite(v) ? (v as number) : null);
+			if (scopedRowIndices) {
+				return scopedRowIndices.map((idx) => fmt(arr[idx]));
+			}
+			return arr.map((v) => fmt(v));
+		};
+
 		const curvesPayload: Record<string, (number | string | null)[]> = {};
 		for (const col of cols) {
 			const arr = this.curves[col];
 			if (arr && arr.length === deptArr.length) {
-				if (col === 'FLUID_TYPE') {
-					curvesPayload[col] = arr.map((v) =>
-						v !== null && v !== undefined && String(v).trim() !== '' && String(v) !== 'NaN'
-							? String(v)
-							: null
-					);
-				} else {
-					curvesPayload[col] = arr.map((v) => (Number.isFinite(v) ? (v as number) : null));
-				}
+				curvesPayload[col] = mapCurveForSave(col, arr);
 			}
 		}
 		if (includeCoreShift) {
@@ -3087,14 +3124,31 @@ class WellDataState {
 			}
 
 			if (Object.keys(curvesPayload).length > 0) {
+				const depthsToSend = scopedRowIndices
+					? scopedRowIndices.map((idx) => (Number.isFinite(deptArr[idx]) ? deptArr[idx] : null))
+					: deptArr.map((d) => (Number.isFinite(d) ? d : null));
 				await postJson(
 					`/quick_pp/workspace/projects/${encodeURIComponent(pid)}/wells/${encodeURIComponent(wid)}/save_computed`,
 					{
 						module: moduleKey,
-						depths: deptArr.map((d) => (Number.isFinite(d) ? d : null)),
+						depths: depthsToSend,
 						curves: curvesPayload
 					}
 				);
+
+				const nextCommitted = { ...this.committedBaseCurves };
+				for (const col of Object.keys(curvesPayload)) {
+					const curArr = this.curves[col];
+					if (!curArr) continue;
+					if (scopedRowIndices && nextCommitted[col]?.length === curArr.length) {
+						const merged = [...nextCommitted[col]];
+						for (const idx of scopedRowIndices) merged[idx] = curArr[idx];
+						nextCommitted[col] = merged;
+					} else {
+						nextCommitted[col] = [...curArr];
+					}
+				}
+				this.committedBaseCurves = nextCommitted;
 			}
 
 			if (includeCoreShift) {
@@ -3137,6 +3191,7 @@ class WellDataState {
 			const nextPending = { ...this.pendingModuleCurves };
 			for (const k of pendingModules) {
 				delete nextPending[k];
+				delete this.pendingModuleRowIndices[k];
 			}
 			this.pendingModuleCurves = nextPending;
 

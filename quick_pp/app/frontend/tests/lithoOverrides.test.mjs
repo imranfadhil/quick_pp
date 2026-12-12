@@ -267,3 +267,63 @@ test('litho manual overrides persist directly at well level and survive zone cha
 		await server.close();
 	}
 });
+
+test('depth-filtered saveModuleComputed only posts evaluated depths and preserves out-of-filter rows', async () => {
+	const server = await createServer({ server: { middlewareMode: true }, appType: 'custom' });
+	const originalFetch = globalThis.fetch;
+	try {
+		const { wellData } = await server.ssrLoadModule('/src/lib/state/wellData.svelte.ts');
+		const { workbench } = await server.ssrLoadModule('/src/lib/state/workbench.svelte.ts');
+
+		const depths = [2000, 2001, 2002, 2003];
+		wellData.curves = {
+			DEPT: depths,
+			DEPTH: depths,
+			VSAND: [Number.NaN, 0.2, 0.2, Number.NaN],
+			VCLAY: [Number.NaN, 0.8, 0.8, Number.NaN]
+		};
+		wellData.committedBaseCurves = {
+			DEPT: [...depths],
+			DEPTH: [...depths],
+			VSAND: [Number.NaN, 0.2, 0.2, Number.NaN],
+			VCLAY: [Number.NaN, 0.8, 0.8, Number.NaN]
+		};
+		wellData.pendingModuleCurves = {};
+		wellData.pendingModuleRowIndices = {};
+		workbench.projectId = 'test-proj';
+		workbench.wellId = 'test-well';
+
+		const filteredComputed = {
+			DEPTH: [2001, 2002],
+			VSAND: [0.72, 0.78],
+			VCLAY: [0.28, 0.22]
+		};
+		const modIdx = wellData.mergeComputedCurves(filteredComputed);
+		wellData.markModuleComputed('litho-poro', filteredComputed, modIdx);
+
+		let capturedBody = null;
+		globalThis.fetch = async (url, init) => {
+			if (typeof url === 'string' && url.includes('/save_computed')) {
+				capturedBody = JSON.parse(init?.body ?? '{}');
+				return new Response(JSON.stringify({ saved: true }), {
+					status: 200,
+					headers: { 'Content-Type': 'application/json' }
+				});
+			}
+			return new Response('{}', { status: 200, headers: { 'Content-Type': 'application/json' } });
+		};
+
+		const saved = await wellData.saveModuleComputed('litho-poro', 'Saved');
+		assert.ok(saved);
+		assert.deepEqual(capturedBody?.depths, [2001, 2002]);
+		assert.deepEqual(capturedBody?.curves?.VSAND, [0.72, 0.78]);
+		assert.deepEqual(capturedBody?.curves?.VCLAY, [0.28, 0.22]);
+		// Out-of-filter rows remain untouched NaN in both curves and committedBaseCurves
+		assert.ok(Number.isNaN(wellData.curves['VSAND'][0]));
+		assert.ok(Number.isNaN(wellData.committedBaseCurves['VSAND'][0]));
+		assert.equal(wellData.committedBaseCurves['VSAND'][1], 0.72);
+	} finally {
+		globalThis.fetch = originalFetch;
+		await server.close();
+	}
+});

@@ -1767,6 +1767,64 @@ def _gather_and_analyze_fpt_data(
     return fpt_summary, valid_points
 
 
+_REPORT_TIGHT_CEMENT_COLS = ("VCALC", "VDOLO", "VANHY", "VANKE", "VSIDE")
+
+
+def _resolve_report_litho_model_key(
+    full_df: pd.DataFrame, raw_litho_key: str = ""
+) -> str:
+    """Resolve the active lithology model key from config or evaluated curves.
+
+    Excludes tight-streak cement rows (TIGHT_FLAG >= 0.5) when checking carbonate/
+    evaporite columns so clastic wells with tight calcite/dolomite/anhydrite
+    streaks are not misclassified as multi-mineral.
+    """
+    key = str(raw_litho_key or "").strip().lower()
+    if key in ("multi_mineral", "multimineral", "multi-mineral"):
+        return "multi_mineral"
+    if key in ("carbonate", "carb", "single_carbonate", "double_carbonate"):
+        return "carbonate"
+    if key in ("ssc", "sand_silt_clay", "kuttan"):
+        return "ssc"
+    if key in ("sand_shale", "vsh_nd", "ss"):
+        return "sand_shale"
+    if key in ("vsh_gr", "gr", "gamma_ray"):
+        return "vsh_gr"
+    if key == "vsh_bulk":
+        return "vsh_bulk"
+
+    tight_mask = (
+        pd.to_numeric(full_df["TIGHT_FLAG"], errors="coerce").fillna(0.0) >= 0.5
+        if (not full_df.empty and "TIGHT_FLAG" in full_df.columns)
+        else None
+    )
+
+    def _has_pos(
+        col_name: str, threshold: float = 0.005, exclude_tight: bool = False
+    ) -> bool:
+        if full_df.empty or col_name not in full_df.columns:
+            return False
+        s_num = pd.to_numeric(full_df[col_name], errors="coerce")
+        if exclude_tight and tight_mask is not None:
+            s_num = s_num[~tight_mask]
+        s_num = s_num.dropna()
+        return bool((s_num > threshold).any())
+
+    has_carb_evap = any(
+        _has_pos(c, exclude_tight=(c in _REPORT_TIGHT_CEMENT_COLS))
+        for c in ("VCALC", "VDOLO", "VANHY", "VHALI", "VGYPS")
+    )
+    has_ssc_cols = _has_pos("VSAND") and _has_pos("VSILT")
+
+    if has_carb_evap:
+        return "multi_mineral"
+    if has_ssc_cols:
+        return "ssc"
+    if _has_pos("VCLAY") or _has_pos("VSH_GR"):
+        return "ssc" if _has_pos("VSAND") else "vsh_gr"
+    return "ssc"
+
+
 # ---------------------------------------------------------------------------
 # Step 1: Context Collector (`build_report_context`) & Gate-Check Validator
 # ---------------------------------------------------------------------------
@@ -6291,31 +6349,7 @@ def build_report_context(
         s_num = pd.to_numeric(full_df[col_name], errors="coerce").dropna()
         return bool((s_num > threshold).any())
 
-    has_carb_evap = any(
-        _has_positive_col(c) for c in ("VCALC", "VDOLO", "VANHY", "VHALI", "VGYPS")
-    )
-    has_ssc_cols = _has_positive_col("VSAND") and _has_positive_col("VSILT")
-
-    if raw_litho_key in ("multi_mineral", "multimineral", "multi-mineral"):
-        resolved_litho_key = "multi_mineral"
-    elif raw_litho_key in ("carbonate", "carb", "single_carbonate", "double_carbonate"):
-        resolved_litho_key = "carbonate"
-    elif raw_litho_key in ("ssc", "sand_silt_clay", "kuttan"):
-        resolved_litho_key = "ssc"
-    elif raw_litho_key in ("sand_shale", "vsh_nd", "ss"):
-        resolved_litho_key = "sand_shale"
-    elif raw_litho_key in ("vsh_gr", "gr", "gamma_ray"):
-        resolved_litho_key = "vsh_gr"
-    elif raw_litho_key == "vsh_bulk":
-        resolved_litho_key = "vsh_bulk"
-    elif has_carb_evap:
-        resolved_litho_key = "multi_mineral"
-    elif has_ssc_cols:
-        resolved_litho_key = "ssc"
-    elif _has_positive_col("VCLAY") or _has_positive_col("VSH_GR"):
-        resolved_litho_key = "ssc" if _has_positive_col("VSAND") else "vsh_gr"
-    else:
-        resolved_litho_key = "ssc"
+    resolved_litho_key = _resolve_report_litho_model_key(full_df, raw_litho_key)
 
     carb_cfg = (
         merged_configs.get("carbonate")

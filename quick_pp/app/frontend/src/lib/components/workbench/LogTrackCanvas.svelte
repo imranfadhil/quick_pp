@@ -22,7 +22,14 @@
 	import { classifyIntervalOverlay } from '$lib/utils/dataGrid';
 	import { depthAxisTicks, depthFromMeters, depthToMeters } from '$lib/utils/depthUnits';
 	import { analyzeTiePointSegments, type TieSegmentSeverity } from '$lib/utils/coreDepthShift';
-	import { scaleLithologyForPlot, stackFluidPoreVolumes } from '$lib/utils/lithologyPlot';
+	import {
+		TIGHT_CEMENT_CURVES,
+		evaluateLithologyClosureQc,
+		hasPositiveNonTightCurve,
+		isDuplicatePositiveCurve,
+		scaleLithologyForPlot,
+		stackFluidPoreVolumes
+	} from '$lib/utils/lithologyPlot';
 	import {
 		buildMobilityPoints,
 		buildMobilityTrace,
@@ -1536,20 +1543,6 @@
 		return intervals;
 	});
 
-	function isDuplicateOf(a: (number | null)[], b: (number | null)[]): boolean {
-		if (a.length === 0 || a.length !== b.length) return false;
-		let validPairs = 0;
-		for (let i = 0; i < a.length; i++) {
-			const va = a[i];
-			const vb = b[i];
-			if (va !== null && vb !== null) {
-				validPairs++;
-				if (Math.abs(va - vb) > 1e-4) return false;
-			}
-		}
-		return validPairs > 0;
-	}
-
 	function resolveActiveLithoSpecs(indices: number[]): Array<{
 		spec: LithologyTrackSpec;
 		arr: (number | null)[];
@@ -1569,17 +1562,27 @@
 			return indices.map((i) => (Number.isFinite(arr[i]) ? arr[i] : null));
 		};
 
+		const tightFlag = pick('TIGHT_FLAG');
+		const hasTightFlagRows = tightFlag.some((v) => v !== null && v >= 0.5);
+		const tightEnabled =
+			hasTightFlagRows ||
+			Boolean(workbench.lithoParams.enableTightFlagging) ||
+			(workbench.lithoParams.manualOverrides ?? []).some(
+				(o) => o.enabled !== false && o.tightMode === 'flag'
+			);
+		const tightMineralCols: readonly string[] = tightEnabled ? TIGHT_CEMENT_CURVES : [];
+
 		const vcalcCheck = pick('VCALC');
 		const vdoloCheck = pick('VDOLO');
-		const hasCarbonateCols =
-			vcalcCheck.some((v) => v !== null && v > 1e-4) ||
-			vdoloCheck.some((v) => v !== null && v > 1e-4);
+		const hasNonTightCarbonateCols =
+			hasPositiveNonTightCurve(vcalcCheck, tightFlag, 1e-4) ||
+			hasPositiveNonTightCurve(vdoloCheck, tightFlag, 1e-4);
 
-		const hasComplexCols = LITHOLOGY_TRACK_SPECS.some((s) => {
+		const hasNonTightComplexCols = LITHOLOGY_TRACK_SPECS.some((s) => {
 			if (['VCLAY', 'VSILT', 'VSAND', 'VCOAL', 'VCALC', 'VDOLO'].includes(s.mnemonic))
 				return false;
 			const a = pick(s.mnemonic);
-			return a.some((v) => v !== null && v > 1e-4);
+			return hasPositiveNonTightCurve(a, tightFlag, 1e-4);
 		});
 
 		const activeModel = workbench.lithoParams.model;
@@ -1591,6 +1594,9 @@
 		);
 		if (coalEnabled) {
 			allowedMultiMinSet.add('VCOAL');
+		}
+		for (const tm of tightMineralCols) {
+			allowedMultiMinSet.add(tm);
 		}
 
 		const out: Array<{ spec: LithologyTrackSpec; arr: (number | null)[] }> = [];
@@ -1605,17 +1611,15 @@
 			}
 			if (
 				activeModel === 'ssc' &&
-				!hasCarbonateCols &&
-				!hasComplexCols &&
-				!['VCLAY', 'VSILT', 'VSAND', ...(coalEnabled ? ['VCOAL'] : [])].includes(
-					spec.mnemonic
-				)
+				!hasNonTightCarbonateCols &&
+				!hasNonTightComplexCols &&
+				!['VCLAY', 'VSILT', 'VSAND', 'VCOAL', ...tightMineralCols].includes(spec.mnemonic)
 			) {
 				continue;
 			}
 			if (
 				activeModel === 'carbonate' &&
-				!['VCLAY', 'VCALC', 'VDOLO', ...(coalEnabled ? ['VCOAL'] : [])].includes(spec.mnemonic)
+				!['VCLAY', 'VCALC', 'VDOLO', 'VCOAL', ...tightMineralCols].includes(spec.mnemonic)
 			) {
 				continue;
 			}
@@ -1624,9 +1628,9 @@
 					activeModel === 'vsh_nd' ||
 					activeModel === 'vsh_gr' ||
 					activeModel === 'vsh_bulk') &&
-				!hasCarbonateCols &&
-				!hasComplexCols &&
-				!['VCLAY', 'VSAND', ...(coalEnabled ? ['VCOAL'] : [])].includes(spec.mnemonic)
+				!hasNonTightCarbonateCols &&
+				!hasNonTightComplexCols &&
+				!['VCLAY', 'VSAND', 'VCOAL', ...tightMineralCols].includes(spec.mnemonic)
 			) {
 				continue;
 			}
@@ -1641,16 +1645,16 @@
 			if (
 				spec.mnemonic === 'VSAND' &&
 				activeModel !== 'ssc' &&
-				vcalcCheck.some((v) => v !== null && v > 1e-4) &&
-				isDuplicateOf(arr, vcalcCheck)
+				hasPositiveNonTightCurve(vcalcCheck, tightFlag, 1e-4) &&
+				isDuplicatePositiveCurve(arr, vcalcCheck)
 			) {
 				continue;
 			}
 			if (
 				spec.mnemonic === 'VSILT' &&
 				activeModel !== 'ssc' &&
-				vdoloCheck.some((v) => v !== null && v > 1e-4) &&
-				isDuplicateOf(arr, vdoloCheck)
+				hasPositiveNonTightCurve(vdoloCheck, tightFlag, 1e-4) &&
+				isDuplicatePositiveCurve(arr, vdoloCheck)
 			) {
 				continue;
 			}
@@ -1727,8 +1731,25 @@
 		void projectData.activeDrtCutoffs;
 		void projectData.rockTypingResult;
 		void workbench.lithoParams.enableCoalFlagging;
+		void workbench.lithoParams.enableTightFlagging;
+		void workbench.lithoParams.manualOverrides;
 		void tsOverlayActive;
 		return resolveActiveLithoSpecs(wellData.visibleIndices);
+	});
+
+	let lithoClosureQc = $derived.by(() => {
+		const specs = activeLithoSpecs;
+		if (specs.length === 0) {
+			return evaluateLithologyClosureQc([], []);
+		}
+		const phitCurve = wellData.curves['PHIT'];
+		const visiblePhit = wellData.visibleIndices.map((i) =>
+			phitCurve && Number.isFinite(phitCurve[i]) ? phitCurve[i] : null
+		);
+		return evaluateLithologyClosureQc(
+			specs.map((s) => s.arr),
+			visiblePhit
+		);
 	});
 
 	function resolveRockTypeSeries(indices: number[]): {
@@ -7104,7 +7125,17 @@
 							class="mono-num flex items-center justify-between text-[8px] leading-none font-semibold whitespace-nowrap text-slate-700"
 						>
 							<span>0</span>
-							<span class="font-sans text-[8px] font-bold">LITHOLOGY ►</span>
+							<span class="inline-flex items-center gap-1 font-sans text-[8px] font-bold">
+								<span>LITHOLOGY ►</span>
+								{#if lithoClosureQc.hasIssue && lithoClosureQc.badgeLabel}
+									<span
+										class="rounded-2xs border border-amber-400/90 bg-amber-50 px-1 py-0 text-[7px] leading-tight font-semibold text-amber-800"
+										title={lithoClosureQc.tooltip ?? undefined}
+									>
+										⚠ {lithoClosureQc.badgeLabel}
+									</span>
+								{/if}
+							</span>
 							<span>1.0</span>
 						</div>
 						{#if activeLithoSpecs.length > 0}

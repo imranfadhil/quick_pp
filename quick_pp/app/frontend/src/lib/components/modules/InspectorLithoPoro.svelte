@@ -305,14 +305,56 @@
 		return { tightMode: 'keep', tightMineral: undefined };
 	}
 
+	const loadedFlagCounts = $derived.by(() => {
+		const idxs = wellData.visibleIndices;
+		const coalFlag = wellData.curves['COAL_FLAG'];
+		const vcoal = wellData.curves['VCOAL'];
+		const tightFlag = wellData.curves['TIGHT_FLAG'];
+		const hcFlag = wellData.curves['HC_FLAG'];
+		let coal = 0;
+		let tight = 0;
+		let hc = 0;
+		let hasCoalCurve = false;
+		let hasTightCurve = false;
+		let hasHcCurve = false;
+		for (const i of idxs) {
+			if (coalFlag && Number.isFinite(coalFlag[i])) {
+				hasCoalCurve = true;
+				if (coalFlag[i] >= 0.5) coal++;
+			} else if (!coalFlag && vcoal && Number.isFinite(vcoal[i])) {
+				hasCoalCurve = true;
+				if (vcoal[i] > 1e-3) coal++;
+			}
+			if (tightFlag && Number.isFinite(tightFlag[i])) {
+				hasTightCurve = true;
+				if (tightFlag[i] >= 0.5) tight++;
+			}
+			if (hcFlag && Number.isFinite(hcFlag[i])) {
+				hasHcCurve = true;
+				if (hcFlag[i] >= 0.5) hc++;
+			}
+		}
+		return { coal, tight, hc, hasCoalCurve, hasTightCurve, hasHcCurve };
+	});
+
 	const specialFlagsBadge = $derived.by(() => {
 		const lp = workbench.lithoParams;
 		const parts: string[] = [];
-		if (lp.enableCoalFlagging) {
-			parts.push(coalSummary ? `Coal ${coalSummary.final_count}` : 'Coal');
+		const coalCount = coalSummary
+			? coalSummary.final_count
+			: loadedFlagCounts.hasCoalCurve
+				? loadedFlagCounts.coal
+				: null;
+		const tightCount = tightSummary
+			? tightSummary.final_count
+			: loadedFlagCounts.hasTightCurve
+				? loadedFlagCounts.tight
+				: null;
+		if (lp.enableCoalFlagging || (coalCount ?? 0) > 0) {
+			parts.push(coalCount !== null ? `Coal ${coalCount}` : 'Coal');
 		}
-		if (lp.enableTightFlagging || (tightSummary?.final_count ?? 0) > 0) {
-			parts.push(tightSummary ? `Tight ${tightSummary.final_count}` : 'Tight');
+		if (lp.enableTightFlagging || (tightCount ?? 0) > 0) {
+			parts.push(tightCount !== null ? `Tight ${tightCount}` : 'Tight');
 		}
 		return parts.length > 0 ? parts.join(' · ') : 'Off';
 	});
@@ -783,12 +825,36 @@
 		if (lp.enableCoalFlagging) {
 			activeMnemonics.add('VCOAL');
 		}
+		const addTightMineralMnemonic = (m?: string) => {
+			const up = String(m ?? '')
+				.trim()
+				.toUpperCase();
+			if (up === 'AUTO') {
+				for (const tc of ['VCALC', 'VDOLO', 'VANHY', 'VANKE', 'VSIDE']) {
+					activeMnemonics.add(tc);
+				}
+				return;
+			}
+			const col = MINERAL_TO_CURVE_MNEMONIC[up];
+			if (col) activeMnemonics.add(col);
+		};
+		if (lp.enableTightFlagging) {
+			addTightMineralMnemonic(lp.tightMineral ?? 'CALCITE');
+		}
+		if (!lp.bypassManualOverrides) {
+			for (const ov of lp.manualOverrides ?? []) {
+				if (ov.enabled === false) continue;
+				if (ov.coalMode === 'flag') activeMnemonics.add('VCOAL');
+				if (ov.tightMode === 'flag') addTightMineralMnemonic(ov.tightMineral ?? 'CALCITE');
+			}
+		}
 
 		const zeroedUpdates: Record<string, number[]> = {};
-		const zeroArr = new Array(dept.length).fill(0);
 		for (const curveName of ALL_LITHOLOGY_CURVES) {
-			if (!activeMnemonics.has(curveName) && wellData.curves[curveName]) {
-				zeroedUpdates[curveName] = [...zeroArr];
+			const existing = wellData.curves[curveName];
+			if (!activeMnemonics.has(curveName) && existing) {
+				// Preserve NaN on unevaluated/no-log depths instead of writing synthetic 0.0 values
+				zeroedUpdates[curveName] = existing.map((v) => (Number.isFinite(v) ? 0 : Number.NaN));
 			}
 		}
 		return zeroedUpdates;
@@ -1423,8 +1489,12 @@
 
 			// Apply all computed curves from Steps 1–4 in a single atomic reactive update
 			if (Object.keys(batchedCurves).length > 0) {
-				wellData.mergeComputedCurves(batchedCurves, batchedStats, selectionIndices);
-				wellData.markModuleComputed('litho-poro', batchedCurves);
+				const modifiedIdx = wellData.mergeComputedCurves(
+					batchedCurves,
+					batchedStats,
+					selectionIndices
+				);
+				wellData.markModuleComputed('litho-poro', batchedCurves, modifiedIdx);
 			}
 
 			if (!selectionMode) {
@@ -1450,8 +1520,12 @@
 		} catch (e: any) {
 			if (runId !== lithoPoroRunId) return;
 			if (Object.keys(batchedCurves).length > 0) {
-				wellData.mergeComputedCurves(batchedCurves, batchedStats, selectionIndices);
-				wellData.markModuleComputed('litho-poro', batchedCurves);
+				const modifiedIdx = wellData.mergeComputedCurves(
+					batchedCurves,
+					batchedStats,
+					selectionIndices
+				);
+				wellData.markModuleComputed('litho-poro', batchedCurves, modifiedIdx);
 			}
 			wellData.lastError = e?.message || 'Lithology/Porosity error';
 		} finally {
@@ -1499,8 +1573,8 @@
 				}
 			);
 			if (res.data) {
-				wellData.mergeComputedCurves(res.data, res.stats, selectionIndices);
-				wellData.markModuleComputed('litho-poro', res.data);
+				const modifiedIdx = wellData.mergeComputedCurves(res.data, res.stats, selectionIndices);
+				wellData.markModuleComputed('litho-poro', res.data, modifiedIdx);
 			}
 			workbench.tsParams.enabled = true;
 			if (res.summary) {
@@ -1767,11 +1841,15 @@
 				}
 			);
 			if (res.data) {
-				wellData.mergeComputedCurves(res.data, res.stats, selectionIndices);
-				wellData.markModuleComputed('litho-poro', res.data);
+				const modifiedIdx = wellData.mergeComputedCurves(res.data, res.stats, selectionIndices);
+				wellData.markModuleComputed('litho-poro', res.data, modifiedIdx);
 			} else if (res.computed_curves) {
-				wellData.mergeComputedCurves(res.computed_curves, res.stats, selectionIndices);
-				wellData.markModuleComputed('litho-poro', res.computed_curves);
+				const modifiedIdx = wellData.mergeComputedCurves(
+					res.computed_curves,
+					res.stats,
+					selectionIndices
+				);
+				wellData.markModuleComputed('litho-poro', res.computed_curves, modifiedIdx);
 			}
 			mlSummary = {
 				confidence_level_pct: res.confidence_level_pct ?? Math.round((1 - conformalAlpha) * 100),
@@ -4367,7 +4445,9 @@
 			badge={workbench.lithoParams.logCorrectionMode === 'hc'
 				? hcSummary
 					? `HC · ${hcSummary.hc_flagged_count} pts`
-					: `HC · ${gammaLabel(workbench.lithoParams)} (${fmtNum(gammaEndpoints(workbench.lithoParams).clean, 0)}–${fmtNum(gammaEndpoints(workbench.lithoParams).shale, 0)})`
+					: loadedFlagCounts.hasHcCurve
+						? `HC · ${loadedFlagCounts.hc} pts`
+						: `HC · ${gammaLabel(workbench.lithoParams)} (${fmtNum(gammaEndpoints(workbench.lithoParams).clean, 0)}–${fmtNum(gammaEndpoints(workbench.lithoParams).shale, 0)})`
 				: 'Off'}
 		>
 			{#if !badholeStats.present}

@@ -353,6 +353,27 @@ class TestTightStreakWorkspaceIntegration(unittest.TestCase):
         df_hc = pd.DataFrame(hc_res["data"])
         self.assertTrue((df_hc.loc[dogger, "HC_FLAG"] == 0.0).all())
 
+    def test_report_model_inference_ignores_tight_streak_cement_columns(self):
+        """Clastic SSC wells with tight-streak VCALC/VDOLO/VANHY must not resolve as multi_mineral."""
+        from quick_pp.app.backend.services.report import _resolve_report_litho_model_key
+
+        df_ssc_tight = pd.DataFrame(
+            {
+                "VSAND": [0.70, 0.65, 0.0, 0.0, 0.68],
+                "VSILT": [0.10, 0.12, 0.0, 0.0, 0.11],
+                "VCLAY": [0.20, 0.23, 0.22, 0.18, 0.21],
+                "VCALC": [0.0, 0.0, 0.78, 0.82, 0.0],
+                "TIGHT_FLAG": [0.0, 0.0, 1.0, 1.0, 0.0],
+            }
+        )
+        self.assertEqual(_resolve_report_litho_model_key(df_ssc_tight, ""), "ssc")
+        self.assertEqual(_resolve_report_litho_model_key(df_ssc_tight, "ssc"), "ssc")
+
+        # Non-tight VCALC with no explicit config key still resolves to multi_mineral
+        df_mm = df_ssc_tight.copy()
+        df_mm["TIGHT_FLAG"] = 0.0
+        self.assertEqual(_resolve_report_litho_model_key(df_mm, ""), "multi_mineral")
+
 
 if __name__ == "__main__":
     unittest.main()
