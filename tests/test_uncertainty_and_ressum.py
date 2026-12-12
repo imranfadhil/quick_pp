@@ -629,3 +629,91 @@ def test_coal_and_badhole_excluded_from_ressum_and_lhs_uncertainty():
     rock_row = det_sum[det_sum["flag"] == "rock"].iloc[0]
     # Coal occupies 10 of 40 samples (5.0 m), so rock net must be strictly less than gross - 4.0 m
     assert rock_row["net"] <= all_row["gross"] - 4.0
+
+
+def test_base_anchored_uncertainty_straddles_interpreted_phit_and_swt():
+    """Verify P90-P10 confidence bands straddle computed Step 3 PHIT and Step 4 SWT
+    (even with calibrated RHOM, light hydrocarbon RHO_FL, and negative subsea TVDSS),
+    and collapse identically to the interpreted base case at zero perturbation.
+    """
+    n = 30
+    depth = np.linspace(3250.0, 3264.5, n)
+    # Negative subsea TVDSS (common convention) — must NOT reset temp to 25C/1500m
+    tvdss = -3100.0 - 0.8 * (depth - depth[0])
+
+    # Micaceous Brent-style oil sand: raw RHOB=2.47 would give naive density phi=0.11
+    # at rho_ma=2.65/rho_fl=1.0, whereas core-calibrated RHOM=2.74 + RHO_FL=0.80 gives PHIT=0.19
+    df = pd.DataFrame(
+        {
+            "DEPTH": depth,
+            "TVDSS": tvdss,
+            "ZONES": ["Etive"] * n,
+            "GR": np.full(n, 45.0),
+            "RHOB": np.full(n, 2.47),
+            "NPHI": np.full(n, 0.21),
+            "RT": np.full(n, 25.0),
+            "VCLAY": np.full(n, 0.15),
+            "RHOM": np.full(n, 2.74),
+            "RHO_FL": np.full(n, 0.80),
+            "PHIT": np.full(n, 0.19),
+            "PHIE": np.full(n, 0.165),
+            "SWT": np.full(n, 0.25),
+            "FLUID_TYPE": ["OIL"] * n,
+        }
+    )
+
+    param_bounds = {
+        "a": 1.0,
+        "m": (1.76, 2.06, 1.91, 0.075),
+        "n": (1.85, 2.15, 2.00, 0.075),
+        "rw_scale": (0.80, 1.20, 1.0, 0.10),
+        "rho_ma": (2.62, 2.68, 2.65, 0.015),
+        "rho_sh": (2.64, 2.76, 2.70, 0.030),
+    }
+
+    stoch = calc_stochastic_reservoir_summary(
+        df,
+        cutoffs={"VSHALE": 0.40, "PHIT": 0.08, "SWT": 0.75},
+        model="ssc",
+        saturation_method="dual_water",
+        n_samples=100,
+        param_bounds=param_bounds,
+        water_salinity=35000.0,
+        seed=42,
+    )
+    cpi = stoch["cpi_df"]
+
+    # 1. PHIT band must tightly straddle interpreted PHIT=0.19 (NOT drift to ~0.11!)
+    assert np.all(cpi["PHIT_P10"] < 0.19)
+    assert np.all(cpi["PHIT_P90"] > 0.19)
+    assert np.allclose(cpi["PHIT_P50"], 0.19, atol=0.01)
+
+    # 2. SWT band must tightly straddle interpreted SWT=0.25 (NOT drift to ~0.70!)
+    assert np.all(cpi["SW_P10"] < 0.25)
+    assert np.all(cpi["SW_P90"] > 0.25)
+    assert np.allclose(cpi["SW_P50"], 0.25, atol=0.025)
+
+    # 3. Net Pay P50 must reflect full oil zone (NOT collapse to 0.00!)
+    assert stoch["well_totals"]["net_p50"] > 10.0
+    assert stoch["well_totals"]["hcpv_p50"] > 1.2
+
+    # 4. Zero perturbation reproduces PHIT and SWT identically
+    zero_bounds = {
+        "a": 1.0,
+        "m": 1.91,
+        "n": 2.00,
+        "rw_scale": 1.0,
+        "rho_ma": 2.65,
+        "rho_sh": 2.70,
+    }
+    cpi_zero = run_log_uncertainty(
+        df,
+        model="ssc",
+        saturation_method="dual_water",
+        n_samples=10,
+        param_bounds=zero_bounds,
+        water_salinity=35000.0,
+        seed=42,
+    )
+    np.testing.assert_allclose(cpi_zero["PHIT_P50"], df["PHIT"], atol=1e-4)
+    np.testing.assert_allclose(cpi_zero["SW_P50"], df["SWT"], atol=1e-4)

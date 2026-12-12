@@ -253,6 +253,20 @@ def mc_volumetric_uncertainty(
     }
 
 
+def _bound_center(bound: Union[Tuple[float, ...], List[float], float, int]) -> float:
+    """Return the nominal center (mean / midpoint / scalar) of a parameter bound spec."""
+    if isinstance(bound, (int, float, np.number)):
+        return float(bound)
+    b = tuple(float(x) for x in bound)
+    if len(b) == 1:
+        return b[0]
+    if len(b) == 2:
+        return 0.5 * (b[0] + b[1])
+    if len(b) >= 4:
+        return b[2]
+    return b[0]
+
+
 def _vectorized_waxman_smits_saturation(
     rt: np.ndarray,
     rw: np.ndarray,
@@ -263,6 +277,7 @@ def _vectorized_waxman_smits_saturation(
     m: Union[np.ndarray, float] = 2.0,
     n: Union[np.ndarray, float] = 2.0,
     n_iter: int = 40,
+    clip_upper: Optional[float] = 1.0,
 ) -> np.ndarray:
     """Fast, vectorized Waxman-Smits saturation solver without tqdm overhead for 1D or 2D arrays.
 
@@ -295,19 +310,39 @@ def _vectorized_waxman_smits_saturation(
         Qv_arr = np.where(np.isfinite(Qv_arr) & (Qv_arr >= 0.0), Qv_arr, 0.3)
 
     rhs = a_arr * (safe_phit ** (-m_arr)) * safe_rw / safe_rt
-    swt = np.ones_like(rhs, dtype=float)
-    swt_i = np.zeros_like(rhs, dtype=float)
-
-    for _ in range(n_iter):
-        fx = (swt**n_arr) + safe_rw * B_arr * Qv_arr * (swt ** (n_arr - 1.0)) - rhs
-        delta_sat = np.abs(swt - swt_i) * 0.5
-        swt_i = swt
-        swt = np.where(fx < 0.0, swt + delta_sat, swt - delta_sat)
+    if clip_upper is None:
+        # Guaranteed bracketed bisection supporting unclipped Sw > 1.0 for ratio anchoring
+        lo = np.zeros_like(rhs, dtype=float)
+        hi = np.clip(
+            np.maximum(
+                2.0,
+                np.power(np.maximum(rhs, 1e-12), 1.0 / np.maximum(n_arr, 0.5)) * 1.1,
+            ),
+            1.0,
+            10.0,
+        )
+        for _ in range(n_iter):
+            mid = 0.5 * (lo + hi)
+            fx = (mid**n_arr) + safe_rw * B_arr * Qv_arr * (mid ** (n_arr - 1.0)) - rhs
+            lo = np.where(fx < 0.0, mid, lo)
+            hi = np.where(fx < 0.0, hi, mid)
+        swt = 0.5 * (lo + hi)
+    else:
+        swt = np.ones_like(rhs, dtype=float)
+        swt_i = np.zeros_like(rhs, dtype=float)
+        for _ in range(n_iter):
+            fx = (swt**n_arr) + safe_rw * B_arr * Qv_arr * (swt ** (n_arr - 1.0)) - rhs
+            delta_sat = np.abs(swt - swt_i) * 0.5
+            swt_i = swt
+            swt = np.where(fx < 0.0, swt + delta_sat, swt - delta_sat)
 
     invalid_mask = ~(
         (rt_arr > 0) & np.isfinite(rt_arr) & (phit_arr > 1e-3) & np.isfinite(phit_arr)
     )
-    swt = np.where(invalid_mask, 1.0, np.clip(swt, 0.0, 1.0))
+    if clip_upper is None:
+        swt = np.where(invalid_mask, 1.0, np.clip(swt, 1e-4, 10.0))
+    else:
+        swt = np.where(invalid_mask, 1.0, np.clip(swt, 0.0, float(clip_upper)))
     return swt
 
 
@@ -425,6 +460,7 @@ def run_log_uncertainty(
     rw_rel_uncertainty: Optional[Union[np.ndarray, float]] = None,
     seed: Optional[int] = 42,
     return_realizations: bool = False,
+    anchor_to_interpreted: bool = True,
 ) -> Union[pd.DataFrame, Tuple[pd.DataFrame, Dict[str, np.ndarray]]]:
     """Run Latin Hypercube petrophysical uncertainty propagation across well log intervals.
 
@@ -510,11 +546,14 @@ def run_log_uncertainty(
                 n_corr = _get_col(n_corr_key)
                 nphi = np.where(badhole_mask & np.isfinite(n_corr), n_corr, nphi)
                 break
-    tvd = _get_col("TVDSS", default_val=np.nan)
+    # Prefer positive TVD, then abs(TVDSS), then DEPTH so negative subsea TVDSS never resets temp to 1500m
+    tvd = _get_col("TVD", default_val=np.nan)
     if np.all(np.isnan(tvd)):
-        tvd = _get_col("TVD", default_val=np.nan)
+        tvdss_raw = _get_col("TVDSS", default_val=np.nan)
+        if not np.all(np.isnan(tvdss_raw)):
+            tvd = np.abs(tvdss_raw)
     if np.all(np.isnan(tvd)):
-        tvd = depth
+        tvd = np.abs(depth)
 
     # Merge user parameter bounds with defaults
     merged_bounds: Dict[str, Union[Tuple[float, ...], List[float], float]] = dict(
@@ -568,16 +607,43 @@ def run_log_uncertainty(
     drysilt_nphi = 1.0 - 1.68 * np.tan((silt_angle - 90.0) * np.pi / 180.0)
     fluid_pt = (1.0, 1.0)
 
-    # Temperature profile for Waxman-Smits B parameter
+    # Temperature profile for Waxman-Smits B, Dual Water Rwb, and salinity-derived Rw
     if temp_grad is not None:
         temp_arr = np.asarray(temp_grad, dtype=float)
     else:
+        temp_col = _get_col("TEMP_C", default_val=np.nan)
+        if np.all(np.isnan(temp_col)):
+            temp_col = _get_col("ENV_TEMP_C", default_val=np.nan)
         safe_tvd = np.where(np.isfinite(tvd) & (tvd > 0), tvd, 1500.0)
-        temp_arr = np.asarray(
+        temp_fallback = np.asarray(
             estimate_temperature_gradient(safe_tvd, "metric"), dtype=float
         )
+        temp_arr = np.where(np.isfinite(temp_col), temp_col, temp_fallback)
 
     existing_phit = _get_col("PHIT")
+    existing_phie = _get_col("PHIE")
+    existing_swt = _get_col("SWT")
+    if np.all(np.isnan(existing_swt)):
+        existing_swt = _get_col("SW")
+    existing_rhom = _get_col("RHOM")
+    if np.all(np.isnan(existing_rhom)):
+        existing_rhom = _get_col("RHO_MA")
+    existing_rho_fl = _get_col("RHO_FL")
+    existing_rw = _get_col("RW")
+    existing_rwb = _get_col("RWB")
+    existing_m_calc = _get_col("M_CALC")
+
+    # Nominal centers of parameter bounds (used for zero-drift base-anchored perturbation)
+    a_center = _bound_center(merged_bounds["a"])
+    m_center = _bound_center(merged_bounds["m"])
+    n_center = _bound_center(merged_bounds["n"])
+    rw_center = _bound_center(merged_bounds["rw"])
+    rho_ma_center = _bound_center(merged_bounds["rho_ma"])
+    rho_sh_center = _bound_center(merged_bounds["rho_sh"])
+    rw_scale_center = (
+        _bound_center(merged_bounds["rw_scale"]) if "rw_scale" in merged_bounds else 1.0
+    )
+
     phit_reals = np.zeros((n_samples, n_rows), dtype=float)
     phie_reals = np.zeros((n_samples, n_rows), dtype=float)
     vclay_reals = np.zeros((n_samples, n_rows), dtype=float)
@@ -586,10 +652,14 @@ def run_log_uncertainty(
     model_key = model.lower().strip()
     sat_key = saturation_method.lower().strip()
 
-    # Precompute baseline per-row Rw profile when rw_baseline or water_salinity is supplied
-    use_rw_profile_base = (rw_baseline is not None or water_salinity is not None) and (
-        param_bounds is None or "rw" not in param_bounds
+    # Precompute baseline per-row Rw profile (preferring rw_baseline -> saved Step 4 RW -> salinity)
+    has_saved_rw = bool(
+        anchor_to_interpreted
+        and np.any(np.isfinite(existing_rw) & (existing_rw > 1e-4))
     )
+    use_rw_profile_base = (
+        rw_baseline is not None or water_salinity is not None or has_saved_rw
+    ) and (param_bounds is None or "rw" not in param_bounds)
     rw_base_arr: Optional[np.ndarray] = None
     rw_rel_unc_arr: Optional[np.ndarray] = None
     if use_rw_profile_base:
@@ -597,7 +667,7 @@ def run_log_uncertainty(
             rw_base_arr = np.broadcast_to(
                 np.asarray(rw_baseline, dtype=float), (n_rows,)
             ).copy()
-        else:
+        elif water_salinity is not None:
             sal_in = np.asarray(water_salinity, dtype=float)
             rw_base_arr = np.broadcast_to(
                 np.asarray(
@@ -605,6 +675,18 @@ def run_log_uncertainty(
                 ),
                 (n_rows,),
             ).copy()
+            if has_saved_rw:
+                rw_base_arr = np.where(
+                    np.isfinite(existing_rw) & (existing_rw > 1e-4),
+                    existing_rw,
+                    rw_base_arr,
+                )
+        else:
+            rw_base_arr = np.where(
+                np.isfinite(existing_rw) & (existing_rw > 1e-4),
+                existing_rw,
+                rw_center,
+            )
         if rw_rel_uncertainty is not None:
             rw_rel_unc_arr = np.broadcast_to(
                 np.clip(np.asarray(rw_rel_uncertainty, dtype=float), 0.0, 0.9),
@@ -615,6 +697,205 @@ def run_log_uncertainty(
     rw_mean_default = float(rw_spec_default[2])
     rw_std_default = float(rw_spec_default[3]) if len(rw_spec_default) >= 4 else 0.02
 
+    # Base-anchored porosity setup when evaluated Step 3 PHIT exists on the well.
+    # Guarantees P50 straddles the interpreter's PHIT/PHIE (honoring multi-mineral, neu_den,
+    # core-calibrated RHOM, continuous RHO_FL, and zone-specific endpoints) with exact physical
+    # density-porosity sensitivity d(phi)/d(rho_ma) = (1 - phi)/(rho_ma - rho_fl).
+    valid_interp_phi = (
+        np.isfinite(existing_phit)
+        if anchor_to_interpreted
+        else np.zeros(n_rows, dtype=bool)
+    )
+    use_anchored_phi = bool(np.any(valid_interp_phi))
+    if use_anchored_phi:
+        phit_base_anc = np.where(
+            valid_interp_phi, np.clip(existing_phit, 0.0, 0.60), 0.0
+        )
+        vclay_base_raw = np.where(
+            np.isfinite(existing_vclay), existing_vclay, vsh_gr_base
+        )
+        vclay_base_anc = np.clip(
+            vclay_base_raw, 0.0, np.maximum(0.0, 1.0 - phit_base_anc)
+        )
+        phie_base_anc = np.where(
+            np.isfinite(existing_phie),
+            np.clip(existing_phie, 0.0, phit_base_anc),
+            np.clip(phit_base_anc * (1.0 - vclay_base_anc), 0.0, phit_base_anc),
+        )
+        if np.any(coal_mask):
+            phit_base_anc = np.where(coal_mask, 0.0, phit_base_anc)
+            phie_base_anc = np.where(coal_mask, 0.0, phie_base_anc)
+            vclay_base_anc = np.where(coal_mask, 0.0, vclay_base_anc)
+        cbw_base_anc = np.clip(phit_base_anc - phie_base_anc, 0.0, phit_base_anc)
+        rho_fl_base_anc = np.where(
+            np.isfinite(existing_rho_fl)
+            & (existing_rho_fl > 0.1)
+            & (existing_rho_fl < 1.5),
+            existing_rho_fl,
+            1.0,
+        )
+        rho_ma_fallback = (
+            1.0 - vclay_base_anc
+        ) * rho_ma_center + vclay_base_anc * rho_sh_center
+        rho_ma_base_anc = np.where(
+            np.isfinite(existing_rhom) & (existing_rhom > 2.2) & (existing_rhom < 3.3),
+            existing_rhom,
+            rho_ma_fallback,
+        )
+        rhob_eff_base_anc = (
+            1.0 - phit_base_anc
+        ) * rho_ma_base_anc + phit_base_anc * rho_fl_base_anc
+
+    # Continuous m base (if Step 4 saved M_CALC)
+    has_m_calc = bool(
+        anchor_to_interpreted
+        and np.any(np.isfinite(existing_m_calc) & (existing_m_calc > 0.5))
+    )
+    m_base_arr = (
+        np.where(
+            np.isfinite(existing_m_calc) & (existing_m_calc > 0.5),
+            existing_m_calc,
+            m_center,
+        )
+        if has_m_calc
+        else np.full(n_rows, m_center, dtype=float)
+    )
+
+    # Saved RWB base (if Step 4 saved RWB)
+    has_saved_rwb = bool(
+        anchor_to_interpreted
+        and np.any(np.isfinite(existing_rwb) & (existing_rwb > 1e-4))
+    )
+
+    def _eval_sat_unclipped(
+        phit_in: np.ndarray,
+        phie_in: np.ndarray,
+        vclay_in: np.ndarray,
+        phit_sh_in: np.ndarray,
+        rw_in: np.ndarray,
+        a_in: float,
+        m_in: Union[np.ndarray, float],
+        n_in: float,
+        rho_sh_in: float,
+        rwb_override: Optional[float] = None,
+        rsh_override: Optional[float] = None,
+    ) -> np.ndarray:
+        """Evaluate the configured saturation equation without [0, 1] upper clipping."""
+        safe_phi = np.where((phit_in > 1e-4) & np.isfinite(phit_in), phit_in, 1e-4)
+        invalid = ~(
+            (rt > 0) & np.isfinite(rt) & (phit_in > 1e-3) & np.isfinite(phit_in)
+        )
+        if sat_key == "archie":
+            sw_raw = archie_saturation(
+                rt=rt, rw=rw_in, phit=safe_phi, a=a_in, m=m_in, n=n_in
+            )
+            return np.where(invalid, 1.0, np.clip(sw_raw, 1e-4, 10.0))
+        if sat_key == "dual_water":
+            swb_in = np.clip(1.0 - phie_in / np.maximum(safe_phi, 1e-4), 0.0, 1.0)
+            if rwb_override is not None:
+                rwb_in = np.full(n_rows, max(float(rwb_override), 1e-4), dtype=float)
+            elif rsh_override is not None:
+                rwb_in = np.asarray(
+                    estimate_rwb(
+                        method="shale",
+                        phit_sh=phit_sh_in,
+                        rsh=max(float(rsh_override), 1e-4),
+                        a=a_in,
+                        m=m_in,
+                    ),
+                    dtype=float,
+                )
+            elif has_saved_rwb:
+                rwb_clavier = np.asarray(
+                    estimate_rwb(method="clavier_temp", temp_c=temp_arr), dtype=float
+                )
+                rwb_in = np.where(
+                    np.isfinite(existing_rwb) & (existing_rwb > 1e-4),
+                    existing_rwb,
+                    rwb_clavier,
+                )
+            else:
+                rwb_in = np.asarray(
+                    estimate_rwb(method="clavier_temp", temp_c=temp_arr),
+                    dtype=float,
+                )
+            sw_raw = dual_water_saturation(
+                rt=rt,
+                rw=rw_in,
+                phit=safe_phi,
+                a=a_in,
+                m=m_in,
+                n=n_in,
+                swb=swb_in,
+                rwb=rwb_in,
+            )
+            return np.where(invalid, 1.0, np.clip(sw_raw, 1e-4, 10.0))
+        B_in = estimate_b_waxman_smits(temp_arr, rw_in)
+        qv_in = estimate_qv(
+            vcld=vclay_in,
+            phit=safe_phi,
+            rho_clay=rho_sh_in,
+            cec_clay=0.10,
+        )
+        return _vectorized_waxman_smits_saturation(
+            rt=rt,
+            rw=rw_in,
+            phit=safe_phi,
+            Qv=qv_in,
+            B=B_in,
+            a=a_in,
+            m=m_in,
+            n=n_in,
+            clip_upper=None,
+        )
+
+    # Precompute base unclipped saturation for ratio anchoring around Step 4 SWT
+    valid_interp_sw = (
+        np.isfinite(existing_swt)
+        if anchor_to_interpreted
+        else np.zeros(n_rows, dtype=bool)
+    )
+    use_anchored_sw = bool(np.any(valid_interp_sw))
+    sw_model_base: Optional[np.ndarray] = None
+    if use_anchored_sw:
+        rw_center_profile = (
+            np.clip(rw_base_arr * rw_scale_center, 1e-4, 5.0)
+            if rw_base_arr is not None
+            else np.full(n_rows, max(rw_center, 1e-4), dtype=float)
+        )
+        phi_for_sw_base = (
+            phit_base_anc
+            if use_anchored_phi
+            else np.where(
+                np.isfinite(existing_phit), np.clip(existing_phit, 0.0, 0.60), 0.15
+            )
+        )
+        phie_for_sw_base = (
+            phie_base_anc
+            if use_anchored_phi
+            else np.where(
+                np.isfinite(existing_phie),
+                np.clip(existing_phie, 0.0, phi_for_sw_base),
+                phi_for_sw_base * (1.0 - vsh_gr_base),
+            )
+        )
+        vclay_for_sw_base = vclay_base_anc if use_anchored_phi else vsh_gr_base
+        rwb_c = _bound_center(merged_bounds["rwb"]) if "rwb" in merged_bounds else None
+        rsh_c = _bound_center(merged_bounds["rsh"]) if "rsh" in merged_bounds else None
+        sw_model_base = _eval_sat_unclipped(
+            phit_in=phi_for_sw_base,
+            phie_in=phie_for_sw_base,
+            vclay_in=vclay_for_sw_base,
+            phit_sh_in=np.full(n_rows, 0.15, dtype=float),
+            rw_in=rw_center_profile,
+            a_in=a_center,
+            m_in=m_base_arr,
+            n_in=n_center,
+            rho_sh_in=rho_sh_center,
+            rwb_override=rwb_c,
+            rsh_override=rsh_c,
+        )
+
     for i in range(n_samples):
         row_p = lhs_df.iloc[i]
         a_i = float(row_p["a"])
@@ -623,6 +904,9 @@ def run_log_uncertainty(
         rw_i = float(row_p["rw"])
         rho_ma_i = float(row_p["rho_ma"])
         rho_sh_i = float(row_p["rho_sh"])
+        m_i_eff = (
+            np.clip(m_base_arr + (m_i - m_center), 1.0, 4.0) if has_m_calc else m_i
+        )
 
         if rw_base_arr is not None:
             if "rw_scale" in lhs_df.columns:
@@ -639,11 +923,42 @@ def run_log_uncertainty(
                 )
             else:
                 # Perturb around salinity-derived Rw using the relative LHS factor
-                rw_profile = np.clip(rw_base_arr * (rw_i / rw_mean_default), 1e-4, 5.0)
+                rw_profile = np.clip(
+                    rw_base_arr * (rw_i / max(rw_center, 1e-6)), 1e-4, 5.0
+                )
         else:
             rw_profile = np.full(n_rows, rw_i, dtype=float)
 
-        if has_nphi_rhob:
+        if use_anchored_phi and np.all(valid_interp_phi):
+            d_rho_ma = rho_ma_i - rho_ma_center
+            d_rho_sh = rho_sh_i - rho_sh_center
+            rho_ma_i_arr = (
+                rho_ma_base_anc
+                + (1.0 - vclay_base_anc) * d_rho_ma
+                + vclay_base_anc * d_rho_sh
+            )
+            denom_phi = np.maximum(rho_ma_i_arr - rho_fl_base_anc, 0.2)
+            phit_i = np.where(
+                phit_base_anc > 1e-4,
+                np.clip((rho_ma_i_arr - rhob_eff_base_anc) / denom_phi, 1e-4, 0.60),
+                0.0,
+            )
+            sh_denom = np.maximum(rho_sh_center - rho_fl_base_anc, 0.5)
+            cbw_scale_i = np.clip(1.0 + d_rho_sh / sh_denom, 0.5, 1.5)
+            phie_i = np.clip(phit_i - cbw_base_anc * cbw_scale_i, 0.0, phit_i)
+            vclay_i = np.clip(
+                vclay_base_anc * np.clip(1.0 - 0.5 * d_rho_sh / sh_denom, 0.5, 1.5),
+                0.0,
+                np.maximum(0.0, 1.0 - phit_i),
+            )
+            phit_sh_i = np.where(
+                vclay_i > 1e-3,
+                np.clip(
+                    cbw_base_anc * cbw_scale_i / np.maximum(vclay_i, 1e-3), 0.01, 0.5
+                ),
+                0.15,
+            )
+        elif has_nphi_rhob:
             if model_key in ("carbonate", "carb"):
                 calc_pt = (Config.CARB_NEU_DEN_ENDPOINTS["DRY_CALC_POINT"][0], rho_ma_i)
                 dolo_delta = (
@@ -726,11 +1041,37 @@ def run_log_uncertainty(
             phie_i = np.clip(
                 effective_porosity(phit_i, phit_sh_i, vclay_i), 0.0, phit_i
             )
+            # Blend anchored rows if PHIT was only partially populated
+            if use_anchored_phi:
+                d_rho_ma = rho_ma_i - rho_ma_center
+                d_rho_sh = rho_sh_i - rho_sh_center
+                rho_ma_i_arr = (
+                    rho_ma_base_anc
+                    + (1.0 - vclay_base_anc) * d_rho_ma
+                    + vclay_base_anc * d_rho_sh
+                )
+                denom_phi = np.maximum(rho_ma_i_arr - rho_fl_base_anc, 0.2)
+                phit_anc = np.where(
+                    phit_base_anc > 1e-4,
+                    np.clip((rho_ma_i_arr - rhob_eff_base_anc) / denom_phi, 1e-4, 0.60),
+                    0.0,
+                )
+                sh_denom = np.maximum(rho_sh_center - rho_fl_base_anc, 0.5)
+                cbw_scale_i = np.clip(1.0 + d_rho_sh / sh_denom, 0.5, 1.5)
+                phie_anc = np.clip(phit_anc - cbw_base_anc * cbw_scale_i, 0.0, phit_anc)
+                vclay_anc = np.clip(
+                    vclay_base_anc * np.clip(1.0 - 0.5 * d_rho_sh / sh_denom, 0.5, 1.5),
+                    0.0,
+                    np.maximum(0.0, 1.0 - phit_anc),
+                )
+                phit_i = np.where(valid_interp_phi, phit_anc, phit_i)
+                phie_i = np.where(valid_interp_phi, phie_anc, phie_i)
+                vclay_i = np.where(valid_interp_phi, vclay_anc, vclay_i)
         else:
             # Fallback if NPHI/RHOB are missing: perturb existing PHIT via matrix/shale density sensitivity
             base_phi = np.where(np.isfinite(existing_phit), existing_phit, 0.15)
             vclay_i = vsh_gr_base
-            rho_eff_base = (1.0 - vclay_i) * 2.68 + vclay_i * 2.68
+            rho_eff_base = (1.0 - vclay_i) * rho_ma_center + vclay_i * rho_sh_center
             rho_eff_i = (1.0 - vclay_i) * rho_ma_i + vclay_i * rho_sh_i
             rhob_syn = (1.0 - base_phi) * rho_eff_base + base_phi * 1.0
             phit_i = np.clip(
@@ -739,66 +1080,39 @@ def run_log_uncertainty(
             phit_sh_i = np.full(n_rows, 0.15, dtype=float)
             phie_i = np.clip(phit_i * (1.0 - vclay_i), 0.0, phit_i)
 
-        if sat_key == "archie":
-            sw_i = archie_saturation(
-                rt=rt, rw=rw_profile, phit=phit_i, a=a_i, m=m_i, n=n_i
+        rwb_i_ovr = float(row_p["rwb"]) if "rwb" in lhs_df.columns else None
+        rsh_i_ovr = float(row_p["rsh"]) if "rsh" in lhs_df.columns else None
+        sw_model_i = _eval_sat_unclipped(
+            phit_in=phit_i,
+            phie_in=phie_i,
+            vclay_in=vclay_i,
+            phit_sh_in=phit_sh_i,
+            rw_in=rw_profile,
+            a_in=a_i,
+            m_in=m_i_eff,
+            n_in=n_i,
+            rho_sh_in=rho_sh_i,
+            rwb_override=rwb_i_ovr,
+            rsh_override=rsh_i_ovr,
+        )
+        if use_anchored_sw and sw_model_base is not None:
+            ratio_sw = sw_model_i / np.maximum(sw_model_base, 1e-4)
+            sw_base_clip = np.clip(np.nan_to_num(existing_swt, nan=1.0), 0.0, 1.0)
+            sw_anchor = np.where(
+                sw_base_clip >= 0.999,
+                np.maximum(sw_base_clip, sw_model_base),
+                sw_base_clip,
             )
-            invalid_mask = ~(
-                (rt > 0) & np.isfinite(rt) & (phit_i > 1e-3) & np.isfinite(phit_i)
+            sw_anchored_i = np.where(
+                phit_i > 1e-3,
+                np.clip(sw_anchor * ratio_sw, 0.0, 1.0),
+                1.0,
             )
-            sw_i = np.where(invalid_mask, 1.0, np.clip(sw_i, 0.0, 1.0))
-        elif sat_key == "dual_water":
-            swb_i = np.clip(1.0 - phie_i / np.maximum(phit_i, 1e-4), 0.0, 1.0)
-            if "rwb" in lhs_df.columns:
-                rwb_i = np.full(n_rows, max(float(row_p["rwb"]), 1e-4), dtype=float)
-            elif "rsh" in lhs_df.columns:
-                rwb_i = np.asarray(
-                    estimate_rwb(
-                        method="shale",
-                        phit_sh=phit_sh_i,
-                        rsh=max(float(row_p["rsh"]), 1e-4),
-                        a=a_i,
-                        m=m_i,
-                    ),
-                    dtype=float,
-                )
-            else:
-                rwb_i = np.asarray(
-                    estimate_rwb(method="clavier_temp", temp_c=temp_arr),
-                    dtype=float,
-                )
-            sw_i = dual_water_saturation(
-                rt=rt,
-                rw=rw_profile,
-                phit=phit_i,
-                a=a_i,
-                m=m_i,
-                n=n_i,
-                swb=swb_i,
-                rwb=rwb_i,
+            sw_i = np.where(
+                valid_interp_sw, sw_anchored_i, np.clip(sw_model_i, 0.0, 1.0)
             )
-            invalid_mask = ~(
-                (rt > 0) & np.isfinite(rt) & (phit_i > 1e-3) & np.isfinite(phit_i)
-            )
-            sw_i = np.where(invalid_mask, 1.0, np.clip(sw_i, 0.0, 1.0))
         else:
-            B_i = estimate_b_waxman_smits(temp_arr, rw_profile)
-            qv_i = estimate_qv(
-                vcld=vclay_i,
-                phit=phit_i,
-                rho_clay=rho_sh_i,
-                cec_clay=0.10,
-            )
-            sw_i = _vectorized_waxman_smits_saturation(
-                rt=rt,
-                rw=rw_profile,
-                phit=phit_i,
-                Qv=qv_i,
-                B=B_i,
-                a=a_i,
-                m=m_i,
-                n=n_i,
-            )
+            sw_i = np.clip(sw_model_i, 0.0, 1.0)
 
         if np.any(coal_mask):
             phit_i = np.where(coal_mask, 0.0, phit_i)

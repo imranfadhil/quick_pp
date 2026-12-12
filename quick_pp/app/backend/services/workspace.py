@@ -16678,41 +16678,37 @@ def workspace_reservoir_summary(
             unc_rw_rel_unc: Optional[np.ndarray] = None
             unc_temp_arr: Optional[np.ndarray] = None
             try:
-                unc_fs_rows = load_fluid_system_rows(project_id, df)
-                if unc_fs_rows.systems:
-                    tvd_u_col = next(
-                        (c for c in ("TVDSS", "TVD", "DEPTH") if c in df.columns),
-                        "DEPTH",
-                    )
-                    tvd_u = (
-                        pd.to_numeric(df[tvd_u_col], errors="coerce")
-                        .fillna(1500.0)
+                tvd_u_col = next(
+                    (c for c in ("TVD", "TVDSS", "DEPTH") if c in df.columns),
+                    "DEPTH",
+                )
+                tvd_u = np.abs(
+                    pd.to_numeric(df[tvd_u_col], errors="coerce")
+                    .fillna(1500.0)
+                    .to_numpy(dtype=float)
+                )
+                if (
+                    "TEMP_C" in df.columns
+                    and pd.to_numeric(df["TEMP_C"], errors="coerce").notna().any()
+                ):
+                    unc_temp_arr = (
+                        pd.to_numeric(df["TEMP_C"], errors="coerce")
+                        .fillna(25.0 + 30.0 * tvd_u / 1000.0)
                         .to_numpy(dtype=float)
                     )
-                    if (
-                        "TEMP_C" in df.columns
-                        and pd.to_numeric(df["TEMP_C"], errors="coerce").notna().any()
-                    ):
-                        unc_temp_arr = (
-                            pd.to_numeric(df["TEMP_C"], errors="coerce")
-                            .fillna(25.0 + 30.0 * tvd_u / 1000.0)
-                            .to_numpy(dtype=float)
-                        )
-                    elif (
-                        "ENV_TEMP_C" in df.columns
-                        and pd.to_numeric(df["ENV_TEMP_C"], errors="coerce")
-                        .notna()
-                        .any()
-                    ):
-                        unc_temp_arr = (
-                            pd.to_numeric(df["ENV_TEMP_C"], errors="coerce")
-                            .fillna(25.0 + 30.0 * tvd_u / 1000.0)
-                            .to_numpy(dtype=float)
-                        )
-                    else:
-                        unc_temp_arr = np.clip(
-                            25.0 + 30.0 * np.maximum(tvd_u, 0.0) / 1000.0, 5.0, 250.0
-                        )
+                elif (
+                    "ENV_TEMP_C" in df.columns
+                    and pd.to_numeric(df["ENV_TEMP_C"], errors="coerce").notna().any()
+                ):
+                    unc_temp_arr = (
+                        pd.to_numeric(df["ENV_TEMP_C"], errors="coerce")
+                        .fillna(25.0 + 30.0 * tvd_u / 1000.0)
+                        .to_numpy(dtype=float)
+                    )
+                else:
+                    unc_temp_arr = np.clip(25.0 + 30.0 * tvd_u / 1000.0, 5.0, 250.0)
+                unc_fs_rows = load_fluid_system_rows(project_id, df)
+                if unc_fs_rows.systems:
                     _, unc_rw_base, unc_rw_rel_unc, unc_fs_meta = (
                         resolve_water_salinity_and_rw(
                             unc_fs_rows,
