@@ -141,11 +141,13 @@ export interface BadholeRhobReconstructParams {
 export interface BadholeFlaggingParams {
 	useCali: boolean;
 	caliThreshold: number;
+	undergaugeThold: number;
 	useHoleSections: boolean;
 	autoBitsize: boolean;
 	bitsizeDefault: number;
 	useDrho: boolean;
 	drhoThreshold: number;
+	drhoNegThreshold: number;
 	useRhobNphi: boolean;
 	rhobMin: number;
 	rhobMax: number;
@@ -156,6 +158,14 @@ export interface BadholeFlaggingParams {
 	rhobTrendFactor: number;
 	caliSpikeThreshold: number;
 	caliDerivThreshold: number;
+	useRhobDtc: boolean;
+	rhobDtcThreshold: number;
+	rhobDtcGasGuard: boolean;
+	rhobDtcSaltGuard: boolean;
+	rhobDtcMinRun: number;
+	useOvality: boolean;
+	ovalityThreshold: number;
+	useCorroborated: boolean;
 	bufferPts: number;
 	bridgeGap: number;
 }
@@ -1686,7 +1696,7 @@ class WorkbenchState {
 		badholeTreatment: 'reconstruct',
 		badholeRhobMethod: 'auto',
 		badholeRhobIncludeNphi: false,
-		badholeRhobUseQaqc: false,
+		badholeRhobUseQaqc: true,
 		badholeNphiScope: 'severe_only',
 		badholeNphiMethod: null,
 		badholeNphiDcaliThreshold: 3.5,
@@ -1757,14 +1767,19 @@ class WorkbenchState {
 		noiseCapMult: 3.0
 	});
 
+	/** Optional hint to auto-expand a specific Step-2 QAQC panel when jumping from another step. */
+	qaqcFocusSection = $state<'badhole-recon' | 'badhole-flag' | null>(null);
+
 	badholeParams = $state<BadholeFlaggingParams>({
 		useCali: true,
 		caliThreshold: 2.0,
+		undergaugeThold: 0.0,
 		useHoleSections: true,
 		autoBitsize: true,
 		bitsizeDefault: 8.5,
 		useDrho: true,
 		drhoThreshold: 0.15,
+		drhoNegThreshold: 0.10,
 		useRhobNphi: false,
 		rhobMin: 1.95,
 		rhobMax: 2.95,
@@ -1775,6 +1790,14 @@ class WorkbenchState {
 		rhobTrendFactor: 0.05,
 		caliSpikeThreshold: 0.5,
 		caliDerivThreshold: 0.0,
+		useRhobDtc: false,
+		rhobDtcThreshold: 0.15,
+		rhobDtcGasGuard: true,
+		rhobDtcSaltGuard: true,
+		rhobDtcMinRun: 2,
+		useOvality: false,
+		ovalityThreshold: 1.5,
+		useCorroborated: false,
 		bufferPts: 0,
 		bridgeGap: 0
 	});

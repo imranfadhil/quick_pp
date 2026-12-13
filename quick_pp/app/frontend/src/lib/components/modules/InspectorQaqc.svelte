@@ -1034,28 +1034,91 @@
 		total_samples: number;
 		flagged_count: number;
 		flagged_pct: number;
+		mild_count?: number;
+		severe_count?: number;
 		cali_flagged: number;
 		drho_flagged: number;
 		rhob_nphi_flagged: number;
 		rugosity_flagged: number;
+		rhob_dtc_flagged?: number;
+		ovality_flagged?: number;
+		corroborated_flagged?: number;
+		rhob_dtc_meta?: {
+			evaluated?: boolean;
+			sonic_col?: string | null;
+			calibrated?: boolean;
+			used_gr?: boolean;
+			train_count?: number;
+			cycle_skip_count?: number;
+			gas_protected?: number;
+			salt_protected?: number;
+		};
+		warnings?: string[];
 	} | null>(null);
+
+	const DUAL_CALIPER_PAIRS: [string, string][] = [
+		['CAL1', 'CAL2'],
+		['C1', 'C2'],
+		['CALX', 'CALY'],
+		['C13', 'C24'],
+		['CALI1', 'CALI2'],
+		['HCAL1', 'HCAL2']
+	];
+
+	let dualCaliperPair = $derived.by(() => {
+		for (const pair of DUAL_CALIPER_PAIRS) {
+			if (curveList.includes(pair[0]) && curveList.includes(pair[1])) {
+				return pair;
+			}
+		}
+		return null;
+	});
+
+	let hasSonicForBadhole = $derived(
+		['DTC', 'DT', 'DTCO', 'AC'].some((c) => curveList.includes(c))
+	);
 
 	let activeBadholeStats = $derived.by(() => {
 		const bh =
 			wellData.curves['BADHOLE'] ??
 			wellData.curves['BAD_HOLE'] ??
 			wellData.curves['BAD_HOLE_FLAG'];
+		const sev = wellData.curves['BADHOLE_SEV'];
+		const base = wellData.curves['BADHOLE_BASE'];
 		const indices = wellData.visibleIndices;
 		if (!bh || indices.length === 0) {
-			return { present: false, count: 0, total: indices.length, pct: 0 };
+			return {
+				present: false,
+				count: 0,
+				mild: 0,
+				severe: 0,
+				manualDiffs: 0,
+				total: indices.length,
+				pct: 0
+			};
 		}
 		let count = 0;
+		let mild = 0;
+		let severe = 0;
+		let manualDiffs = 0;
 		for (const idx of indices) {
-			if (Number.isFinite(bh[idx]) && bh[idx] >= 0.5) count++;
+			const isBh = Number.isFinite(bh[idx]) && bh[idx] >= 0.5;
+			if (isBh) {
+				count++;
+				if (sev && Number.isFinite(sev[idx]) && sev[idx] >= 1.5) severe++;
+				else mild++;
+			}
+			if (base && Number.isFinite(base[idx])) {
+				const isBase = base[idx] >= 0.5;
+				if (isBh !== isBase) manualDiffs++;
+			}
 		}
 		return {
 			present: true,
 			count,
+			mild,
+			severe,
+			manualDiffs,
 			total: indices.length,
 			pct: indices.length > 0 ? (count / indices.length) * 100 : 0
 		};
@@ -1078,11 +1141,13 @@
 				{
 					use_cali: bp.useCali,
 					cali_threshold: bp.caliThreshold,
+					undergauge_thold: bp.undergaugeThold > 0 ? bp.undergaugeThold : 0,
 					use_hole_sections: bp.useHoleSections && wellData.holeSections.length > 0,
 					auto_bitsize: bp.autoBitsize,
 					bitsize_default: bp.bitsizeDefault,
 					use_drho: bp.useDrho,
 					drho_threshold: bp.drhoThreshold,
+					drho_neg_threshold: bp.drhoNegThreshold > 0 ? bp.drhoNegThreshold : bp.drhoThreshold,
 					use_rhob_nphi: bp.useRhobNphi,
 					rhob_min: bp.rhobMin,
 					rhob_max: bp.rhobMax,
@@ -1093,6 +1158,15 @@
 					rhob_trend_factor: bp.rhobTrendFactor,
 					cali_spike_threshold: bp.caliSpikeThreshold,
 					cali_deriv_threshold: bp.caliDerivThreshold > 0 ? bp.caliDerivThreshold : 0,
+					use_rhob_dtc: bp.useRhobDtc,
+					rhob_dtc_threshold: bp.rhobDtcThreshold,
+					rhob_dtc_gas_guard: bp.rhobDtcGasGuard,
+					rhob_dtc_salt_guard: bp.rhobDtcSaltGuard,
+					rhob_dtc_min_run: Math.round(bp.rhobDtcMinRun ?? 2),
+					use_ovality: bp.useOvality && Boolean(dualCaliperPair),
+					ovality_threshold: bp.ovalityThreshold,
+					use_corroborated: bp.useCorroborated,
+					depth_unit: 'm',
 					buffer_pts: Math.round(bp.bufferPts ?? 0),
 					bridge_gap: Math.round(bp.bridgeGap ?? 0),
 					min_depth: workbench.depthFilter?.min ?? null,
@@ -1122,6 +1196,42 @@
 		}
 	}
 
+	async function applyBadholeBrushOverride(action: 'mark' | 'clear' | 'reset_to_base') {
+		if (!workbench.projectId || !workbench.wellId) return;
+		const dept = wellData.curves['DEPTH'] ?? wellData.curves['DEPT'] ?? [];
+		const depths: number[] = [];
+		if (action !== 'reset_to_base') {
+			for (const idx of workbench.brushedDepthIndices) {
+				const d = dept[idx];
+				if (Number.isFinite(d)) depths.push(d);
+			}
+			if (depths.length === 0) {
+				wellData.lastError = 'Brush an interval on the log track or crossplot first.';
+				return;
+			}
+		}
+		wellData.isCalculating = true;
+		wellData.lastError = null;
+		try {
+			const res = await postJson<any>(
+				`/quick_pp/workspace/projects/${encodeURIComponent(workbench.projectId)}/wells/${encodeURIComponent(workbench.wellId)}/badhole_brush`,
+				{
+					action,
+					depths,
+					save: false
+				}
+			);
+			if (res.data) {
+				wellData.mergeComputedCurves(res.data, res.stats);
+				wellData.markModuleComputed('qaqc-badhole', res.data);
+			}
+		} catch (e: any) {
+			wellData.lastError = e?.message || 'Failed to update badhole override';
+		} finally {
+			wellData.isCalculating = false;
+		}
+	}
+
 	async function saveBadholeFlagging() {
 		await wellData.saveModuleComputed('qaqc-badhole', 'Badhole Flags Saved ✓');
 	}
@@ -1129,13 +1239,21 @@
 	const BADHOLE_CURVES = [
 		'BADHOLE',
 		'BADHOLE_BASE',
+		'BADHOLE_SEV',
+		'BADHOLE_REASON',
 		'BAD_HOLE',
 		'BAD_HOLE_FLAG',
 		'BS',
 		'DCALI',
+		'CALI_OVALITY',
+		'RHOB_DTC_PRED',
+		'RHOB_DTC_RESID',
 		'CALI_FLAG',
 		'DRHO_FLAG',
-		'RUGOSITY_FLAG'
+		'BOUNDS_FLAG',
+		'RUGOSITY_FLAG',
+		'RHOB_DTC_FLAG',
+		'OVALITY_FLAG'
 	];
 
 	async function revertBadholeFlagging() {
@@ -1722,7 +1840,7 @@
 
 <div class="flex h-full flex-col overflow-hidden bg-[var(--bg-surface)]">
 	<div class="flex-1 overflow-y-auto">
-		<SavedParamsIndicator modules={['qaqc-badhole', 'qaqc-imputation', 'qaqc-env', 'qaqc-enhance']} />
+		<SavedParamsIndicator modules={['qaqc-badhole', 'qaqc-imputation', 'qaqc-rhob-recon', 'qaqc-env', 'qaqc-enhance']} />
 		<InputConditioningBar />
 		<ParameterSection
 			title="Working Depth Interval (Well Focus)"
@@ -3171,44 +3289,97 @@
 			title="Badhole Flagging"
 			badge={activeBadholeStats.present
 				? `${activeBadholeStats.count} pts (${fmtNum(activeBadholeStats.pct, 1)}%)`
-				: 'CALI / DRHO / RHOB'}
+				: 'CALI / DRHO / DTC'}
 		>
 			<!-- Status Banner & Quick Actions -->
 			<div
-				class="mb-2 flex items-center justify-between rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-app)] px-2 py-1.5 text-[10.5px]"
+				class="mb-2 space-y-1.5 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-app)] px-2 py-1.5 text-[10.5px]"
 			>
-				<div class="flex items-center gap-1.5">
-					<span
-						class="inline-block h-2 w-2 rounded-full {activeBadholeStats.count > 0
-							? 'bg-red-600'
-							: activeBadholeStats.present
-								? 'bg-emerald-500'
-								: 'bg-slate-300'}"
-					></span>
-					{#if activeBadholeStats.present}
-						<span class="font-medium text-[var(--text-primary)]">
-							Flagged: <strong class="mono-num text-red-700"
-								>{activeBadholeStats.count}</strong
-							>
-							/ {activeBadholeStats.total} ({fmtNum(activeBadholeStats.pct, 1)}%)
-						</span>
-					{:else}
-						<span class="text-[var(--text-muted)]">No BADHOLE curve computed yet</span>
+				<div class="flex items-center justify-between gap-1.5">
+					<div class="flex flex-wrap items-center gap-1.5">
+						<span
+							class="inline-block h-2 w-2 rounded-full {activeBadholeStats.count > 0
+								? 'bg-red-600'
+								: activeBadholeStats.present
+									? 'bg-emerald-500'
+									: 'bg-slate-300'}"
+						></span>
+						{#if activeBadholeStats.present}
+							<span class="font-medium text-[var(--text-primary)]">
+								Flagged: <strong class="mono-num text-red-700"
+									>{activeBadholeStats.count}</strong
+								>
+								/ {activeBadholeStats.total} ({fmtNum(activeBadholeStats.pct, 1)}%)
+							</span>
+							{#if activeBadholeStats.count > 0 && wellData.curves['BADHOLE_SEV']}
+								<span class="mono-num rounded-xs bg-amber-50 px-1 py-0.2 text-[9px] font-semibold text-amber-800 border border-amber-200">
+									{activeBadholeStats.mild} mild
+								</span>
+								<span class="mono-num rounded-xs bg-red-50 px-1 py-0.2 text-[9px] font-semibold text-red-800 border border-red-200">
+									{activeBadholeStats.severe} severe
+								</span>
+							{/if}
+							{#if activeBadholeStats.manualDiffs > 0}
+								<span class="mono-num rounded-xs bg-indigo-50 px-1 py-0.2 text-[9px] font-semibold text-indigo-800 border border-indigo-200">
+									{activeBadholeStats.manualDiffs} manual
+								</span>
+							{/if}
+						{:else}
+							<span class="text-[var(--text-muted)]">No BADHOLE curve computed yet</span>
+						{/if}
+					</div>
+					{#if activeBadholeStats.count > 0}
+						<button
+							type="button"
+							onclick={selectFlaggedBadholeInLasso}
+							class="shrink-0 rounded-xs border border-red-200 bg-red-50 px-1.5 py-0.5 text-[9.5px] font-semibold text-red-800 hover:bg-red-100"
+							title="Highlight all flagged badhole depths across log tracks and crossplot"
+						>
+							Brush Flagged ({activeBadholeStats.count})
+						</button>
 					{/if}
 				</div>
-				{#if activeBadholeStats.count > 0}
-					<button
-						type="button"
-						onclick={selectFlaggedBadholeInLasso}
-						class="rounded-xs border border-red-200 bg-red-50 px-1.5 py-0.5 text-[9.5px] font-semibold text-red-800 hover:bg-red-100"
-						title="Highlight all flagged badhole depths across log tracks and crossplot"
-					>
-						Brush Flagged ({activeBadholeStats.count})
-					</button>
+
+				<!-- Manual Brush Override Controls -->
+				{#if workbench.brushedDepthIndices.size > 0 || activeBadholeStats.manualDiffs > 0}
+					<div class="flex flex-wrap items-center gap-1 border-t border-[var(--border-hairline)] pt-1 text-[9.5px]">
+						<span class="font-semibold text-[var(--text-secondary)]">Manual Brush:</span>
+						{#if workbench.brushedDepthIndices.size > 0}
+							<button
+								type="button"
+								disabled={wellData.isCalculating || wellData.isSaving}
+								onclick={() => applyBadholeBrushOverride('mark')}
+								title="Manually mark brushed depths as BADHOLE=1 (preserves BADHOLE_BASE)"
+								class="rounded-xs border border-red-300 bg-red-50 px-1.5 py-0.5 font-semibold text-red-800 hover:bg-red-100 disabled:opacity-50"
+							>
+								+ Mark ({workbench.brushedDepthIndices.size})
+							</button>
+							<button
+								type="button"
+								disabled={wellData.isCalculating || wellData.isSaving}
+								onclick={() => applyBadholeBrushOverride('clear')}
+								title="Manually clear brushed depths to BADHOLE=0 (preserves BADHOLE_BASE)"
+								class="rounded-xs border border-emerald-300 bg-emerald-50 px-1.5 py-0.5 font-semibold text-emerald-800 hover:bg-emerald-100 disabled:opacity-50"
+							>
+								− Clear ({workbench.brushedDepthIndices.size})
+							</button>
+						{/if}
+						{#if activeBadholeStats.manualDiffs > 0}
+							<button
+								type="button"
+								disabled={wellData.isCalculating || wellData.isSaving}
+								onclick={() => applyBadholeBrushOverride('reset_to_base')}
+								title="Restore BADHOLE back to auto-computed BADHOLE_BASE"
+								class="rounded-xs border border-slate-300 bg-white px-1.5 py-0.5 font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50"
+							>
+								↺ Reset to Auto
+							</button>
+						{/if}
+					</div>
 				{/if}
 			</div>
 
-			<!-- 1. Differential Caliper Criterion -->
+			<!-- 1. Differential Caliper Criterion (Asymmetric + Ovality) -->
 			<div
 				class="mb-1.5 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-app)] p-1.5"
 			>
@@ -3221,14 +3392,18 @@
 							bind:checked={workbench.badholeParams.useCali}
 							class="h-3.5 w-3.5 rounded-xs border-[var(--border-hairline)] text-[var(--accent-primary)]"
 						/>
-						<span>1. Differential Caliper (|CALI − BS|)</span>
+						<span>1. Differential Caliper (CALI − BS)</span>
 					</label>
 					<span
-						class="mono-num text-[9.5px] {curveList.includes('CALI')
+						class="mono-num text-[9.5px] {curveList.includes('CALI') || dualCaliperPair
 							? 'font-semibold text-emerald-700'
 							: 'text-slate-400'}"
 					>
-						{curveList.includes('CALI') ? 'CALI ✓' : 'No CALI'}
+						{dualCaliperPair
+							? `${dualCaliperPair[0]}/${dualCaliperPair[1]} ✓`
+							: curveList.includes('CALI')
+								? 'CALI ✓'
+								: 'No CALI'}
 					</span>
 				</div>
 
@@ -3282,7 +3457,7 @@
 							</div>
 							<div class="grid grid-cols-2 gap-x-2">
 								<NumericScrubber
-									label="Washout ΔCALI"
+									label="Washout (+ΔCALI)"
 									bind:value={workbench.badholeParams.caliThreshold}
 									unit="in"
 									min={0.5}
@@ -3292,16 +3467,26 @@
 									onrun={() => runBadholeFlagging(false)}
 								/>
 								<NumericScrubber
-									label="Uncovered BS"
-									bind:value={workbench.badholeParams.bitsizeDefault}
+									label="Undergauge (0=off)"
+									bind:value={workbench.badholeParams.undergaugeThold}
 									unit="in"
-									min={4.5}
-									max={26.0}
+									min={0.0}
+									max={4.0}
 									step={0.25}
 									decimals={2}
 									onrun={() => runBadholeFlagging(false)}
 								/>
 							</div>
+							<NumericScrubber
+								label="Uncovered BS"
+								bind:value={workbench.badholeParams.bitsizeDefault}
+								unit="in"
+								min={4.5}
+								max={26.0}
+								step={0.25}
+								decimals={2}
+								onrun={() => runBadholeFlagging(false)}
+							/>
 						{:else}
 							<label
 								class="flex cursor-pointer items-center gap-1.5 text-[11px] text-[var(--text-secondary)]"
@@ -3315,7 +3500,7 @@
 							</label>
 							<div class="grid grid-cols-2 gap-x-2">
 								<NumericScrubber
-									label="Washout ΔCALI"
+									label="Washout (+ΔCALI)"
 									bind:value={workbench.badholeParams.caliThreshold}
 									unit="in"
 									min={0.5}
@@ -3325,24 +3510,59 @@
 									onrun={() => runBadholeFlagging(false)}
 								/>
 								<NumericScrubber
-									label={workbench.badholeParams.autoBitsize
-										? 'Fallback BS'
-										: 'Bit Size (BS)'}
-									bind:value={workbench.badholeParams.bitsizeDefault}
+									label="Undergauge (0=off)"
+									bind:value={workbench.badholeParams.undergaugeThold}
 									unit="in"
-									min={4.5}
-									max={26.0}
+									min={0.0}
+									max={4.0}
 									step={0.25}
 									decimals={2}
 									onrun={() => runBadholeFlagging(false)}
 								/>
+							</div>
+							<NumericScrubber
+								label={workbench.badholeParams.autoBitsize
+									? 'Fallback BS'
+									: 'Bit Size (BS)'}
+								bind:value={workbench.badholeParams.bitsizeDefault}
+								unit="in"
+								min={4.5}
+								max={26.0}
+								step={0.25}
+								decimals={2}
+								onrun={() => runBadholeFlagging(false)}
+							/>
+						{/if}
+
+						{#if dualCaliperPair}
+							<div class="border-t border-[var(--border-hairline)] pt-1 space-y-1">
+								<label class="flex cursor-pointer items-center gap-1.5 text-[11px] font-medium text-[var(--text-primary)]">
+									<input
+										type="checkbox"
+										bind:checked={workbench.badholeParams.useOvality}
+										class="h-3 w-3 rounded-xs border-[var(--border-hairline)] text-[var(--accent-primary)]"
+									/>
+									<span>Dual-Caliper Breakout (|{dualCaliperPair[0]} − {dualCaliperPair[1]}|)</span>
+								</label>
+								{#if workbench.badholeParams.useOvality}
+									<NumericScrubber
+										label="Ovality Cutoff"
+										bind:value={workbench.badholeParams.ovalityThreshold}
+										unit="in"
+										min={0.5}
+										max={6.0}
+										step={0.25}
+										decimals={2}
+										onrun={() => runBadholeFlagging(false)}
+									/>
+								{/if}
 							</div>
 						{/if}
 					</div>
 				{/if}
 			</div>
 
-			<!-- 2. Density Correction (DRHO) Criterion -->
+			<!-- 2. Density Correction (DRHO) Criterion (Asymmetric) -->
 			<div
 				class="mb-1.5 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-app)] p-1.5"
 			>
@@ -3355,7 +3575,7 @@
 							bind:checked={workbench.badholeParams.useDrho}
 							class="h-3.5 w-3.5 rounded-xs border-[var(--border-hairline)] text-[var(--accent-primary)]"
 						/>
-						<span>2. Density Correction (|DRHO|)</span>
+						<span>2. Density Correction (DRHO)</span>
 					</label>
 					<span
 						class="mono-num text-[9.5px] {curveList.includes('DRHO') ||
@@ -3373,12 +3593,22 @@
 				</div>
 
 				{#if workbench.badholeParams.useDrho}
-					<div class="mt-1 pl-1">
+					<div class="mt-1 grid grid-cols-2 gap-x-2 pl-1">
 						<NumericScrubber
-							label="Max |DRHO| Cutoff"
+							label="+DRHO Max"
 							bind:value={workbench.badholeParams.drhoThreshold}
 							unit="g/cc"
 							min={0.05}
+							max={0.5}
+							step={0.01}
+							decimals={2}
+							onrun={() => runBadholeFlagging(false)}
+						/>
+						<NumericScrubber
+							label="−DRHO Max"
+							bind:value={workbench.badholeParams.drhoNegThreshold}
+							unit="g/cc"
+							min={0.03}
 							max={0.5}
 							step={0.01}
 							decimals={2}
@@ -3407,49 +3637,37 @@
 				</div>
 
 				{#if workbench.badholeParams.useRhobNphi}
-					<div class="mt-1 space-y-1 pl-1">
-						<div class="grid grid-cols-3 gap-x-1.5">
-							<NumericScrubber
-								label="Min RHOB"
-								bind:value={workbench.badholeParams.rhobMin}
-								unit="g/cc"
-								min={1.2}
-								max={2.4}
-								step={0.05}
-								decimals={2}
-								onrun={() => runBadholeFlagging(false)}
-							/>
-							<NumericScrubber
-								label="Max RHOB"
-								bind:value={workbench.badholeParams.rhobMax}
-								unit="g/cc"
-								min={2.6}
-								max={3.2}
-								step={0.05}
-								decimals={2}
-								onrun={() => runBadholeFlagging(false)}
-							/>
-							<NumericScrubber
-								label="Max NPHI"
-								bind:value={workbench.badholeParams.nphiMax}
-								unit="v/v"
-								min={0.3}
-								max={0.8}
-								step={0.02}
-								decimals={2}
-								onrun={() => runBadholeFlagging(false)}
-							/>
-						</div>
-						<label
-							class="flex cursor-pointer items-center gap-1.5 text-[11px] text-[var(--text-secondary)]"
-						>
-							<input
-								type="checkbox"
-								bind:checked={workbench.badholeParams.excludeCoal}
-								class="h-3 w-3 rounded-xs border-[var(--border-hairline)] text-[var(--accent-primary)]"
-							/>
-							<span>Protect Coal Beds from Low-RHOB Badhole Flag</span>
-						</label>
+					<div class="mt-1 grid grid-cols-3 gap-x-1.5 pl-1">
+						<NumericScrubber
+							label="Min RHOB"
+							bind:value={workbench.badholeParams.rhobMin}
+							unit="g/cc"
+							min={1.2}
+							max={2.4}
+							step={0.05}
+							decimals={2}
+							onrun={() => runBadholeFlagging(false)}
+						/>
+						<NumericScrubber
+							label="Max RHOB"
+							bind:value={workbench.badholeParams.rhobMax}
+							unit="g/cc"
+							min={2.6}
+							max={3.2}
+							step={0.05}
+							decimals={2}
+							onrun={() => runBadholeFlagging(false)}
+						/>
+						<NumericScrubber
+							label="Max NPHI"
+							bind:value={workbench.badholeParams.nphiMax}
+							unit="v/v"
+							min={0.3}
+							max={0.8}
+							step={0.02}
+							decimals={2}
+							onrun={() => runBadholeFlagging(false)}
+						/>
 					</div>
 				{/if}
 			</div>
@@ -3467,7 +3685,7 @@
 							bind:checked={workbench.badholeParams.useRugosity}
 							class="h-3.5 w-3.5 rounded-xs border-[var(--border-hairline)] text-[var(--accent-primary)]"
 						/>
-						<span>4. Rolling Rugosity & RHOB Drop</span>
+						<span>4. Rolling Rugosity &amp; RHOB Drop</span>
 					</label>
 					<span class="mono-num text-[9.5px] text-[var(--text-muted)]">Spike Filter</span>
 				</div>
@@ -3517,6 +3735,113 @@
 				{/if}
 			</div>
 
+			<!-- 5. Sonic–Density Consistency (RHOB vs DTC) -->
+			<div
+				class="mb-1.5 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-app)] p-1.5"
+			>
+				<div class="flex items-center justify-between">
+					<label
+						class="flex cursor-pointer items-center gap-1.5 text-xs font-semibold text-[var(--text-primary)]"
+					>
+						<input
+							type="checkbox"
+							disabled={!hasSonicForBadhole}
+							bind:checked={workbench.badholeParams.useRhobDtc}
+							class="h-3.5 w-3.5 rounded-xs border-[var(--border-hairline)] text-[var(--accent-primary)] disabled:opacity-40"
+						/>
+						<span>5. Sonic–Density Trend (RHOB vs DTC)</span>
+					</label>
+					<span
+						class="mono-num text-[9.5px] {hasSonicForBadhole
+							? 'font-semibold text-emerald-700'
+							: 'text-slate-400'}"
+					>
+						{hasSonicForBadhole ? 'DTC ✓' : 'No DTC'}
+					</span>
+				</div>
+
+				{#if workbench.badholeParams.useRhobDtc && hasSonicForBadhole}
+					<div class="mt-1 space-y-1 pl-1">
+						<div class="grid grid-cols-2 gap-x-2">
+							<NumericScrubber
+								label="Min Δρb Drop"
+								bind:value={workbench.badholeParams.rhobDtcThreshold}
+								unit="g/cc"
+								min={0.05}
+								max={0.40}
+								step={0.01}
+								decimals={2}
+								onrun={() => runBadholeFlagging(false)}
+							/>
+							<NumericScrubber
+								label="Min Run"
+								bind:value={workbench.badholeParams.rhobDtcMinRun}
+								unit="pts"
+								min={1}
+								max={6}
+								step={1}
+								decimals={0}
+								onrun={() => runBadholeFlagging(false)}
+							/>
+						</div>
+						<div class="flex flex-wrap gap-x-3 gap-y-0.5 text-[10.5px] text-[var(--text-secondary)]">
+							<label class="flex cursor-pointer items-center gap-1">
+								<input
+									type="checkbox"
+									bind:checked={workbench.badholeParams.rhobDtcGasGuard}
+									class="h-3 w-3 rounded-xs border-[var(--border-hairline)] text-[var(--accent-primary)]"
+								/>
+								<span>Gas-Crossover Guard</span>
+							</label>
+							<label class="flex cursor-pointer items-center gap-1">
+								<input
+									type="checkbox"
+									bind:checked={workbench.badholeParams.rhobDtcSaltGuard}
+									class="h-3 w-3 rounded-xs border-[var(--border-hairline)] text-[var(--accent-primary)]"
+								/>
+								<span>Halite/Salt Guard</span>
+							</label>
+						</div>
+						{#if badholeSummary?.rhob_dtc_meta?.evaluated}
+							<div class="text-[9.5px] text-[var(--text-muted)] mono-num">
+								{badholeSummary.rhob_dtc_meta.calibrated
+									? `Local Huber fit (${badholeSummary.rhob_dtc_meta.used_gr ? 'DTC+GR' : 'DTC'}, n=${badholeSummary.rhob_dtc_meta.train_count})`
+									: 'Default Gardner fallback'}
+								{#if (badholeSummary.rhob_dtc_meta.gas_protected ?? 0) > 0}
+									· {badholeSummary.rhob_dtc_meta.gas_protected} gas protected
+								{/if}
+								{#if (badholeSummary.rhob_dtc_meta.salt_protected ?? 0) > 0}
+									· {badholeSummary.rhob_dtc_meta.salt_protected} salt protected
+								{/if}
+							</div>
+						{/if}
+					</div>
+				{/if}
+			</div>
+
+			<!-- Global Guards, Corroboration & Morphology -->
+			<div class="mb-1.5 space-y-1 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] px-2 py-1.5 text-[10.5px]">
+				<label class="flex cursor-pointer items-center gap-1.5 font-medium text-[var(--text-primary)]">
+					<input
+						type="checkbox"
+						bind:checked={workbench.badholeParams.excludeCoal}
+						class="h-3.5 w-3.5 rounded-xs border-[var(--border-hairline)] text-[var(--accent-primary)]"
+					/>
+					<span>Protect Coal Beds from Low-RHOB / Trend Flags</span>
+				</label>
+				<label
+					class="flex cursor-pointer items-center gap-1.5 font-medium text-[var(--text-secondary)]"
+					title="Also flag intervals where >= 2 mild washout indicators agree (0.5× DCALI, 0.65× DRHO, 0.6× RHOB-DTC, or CALI rugosity)"
+				>
+					<input
+						type="checkbox"
+						bind:checked={workbench.badholeParams.useCorroborated}
+						class="h-3.5 w-3.5 rounded-xs border-[var(--border-hairline)] text-[var(--accent-primary)]"
+					/>
+					<span>Corroborated 2-of-N Soft Rule (mild multi-sensor)</span>
+				</label>
+			</div>
+
 			<details class="mb-1.5 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] px-2 py-1 text-[10px]">
 				<summary class="cursor-pointer font-medium text-[var(--text-secondary)] select-none">
 					Edge Dilation &amp; Gap Bridging (Buf {workbench.badholeParams.bufferPts} · Gap {workbench.badholeParams.bridgeGap} pts)
@@ -3546,33 +3871,48 @@
 			</details>
 
 			{#if badholeSummary}
-				<div
-					class="mb-1.5 grid grid-cols-4 gap-1 rounded-sm border border-red-200/80 bg-red-50/40 p-1 text-center text-[9.5px]"
-				>
-					<div>
-						<div class="text-[var(--text-muted)]">CALI</div>
-						<div class="mono-num font-bold text-slate-800">
-							{badholeSummary.cali_flagged}
+				<div class="mb-1.5 space-y-1 rounded-sm border border-red-200/80 bg-red-50/40 p-1 text-center text-[9.5px]">
+					<div class="grid grid-cols-5 gap-1">
+						<div>
+							<div class="text-[var(--text-muted)]">CALI</div>
+							<div class="mono-num font-bold text-slate-800">{badholeSummary.cali_flagged}</div>
+						</div>
+						<div>
+							<div class="text-[var(--text-muted)]">DRHO</div>
+							<div class="mono-num font-bold text-slate-800">{badholeSummary.drho_flagged}</div>
+						</div>
+						<div>
+							<div class="text-[var(--text-muted)]">Bounds</div>
+							<div class="mono-num font-bold text-slate-800">{badholeSummary.rhob_nphi_flagged}</div>
+						</div>
+						<div>
+							<div class="text-[var(--text-muted)]">Rugos.</div>
+							<div class="mono-num font-bold text-slate-800">{badholeSummary.rugosity_flagged}</div>
+						</div>
+						<div>
+							<div class="text-[var(--text-muted)]">ρb–DTC</div>
+							<div class="mono-num font-bold text-slate-800">{badholeSummary.rhob_dtc_flagged ?? 0}</div>
 						</div>
 					</div>
-					<div>
-						<div class="text-[var(--text-muted)]">DRHO</div>
-						<div class="mono-num font-bold text-slate-800">
-							{badholeSummary.drho_flagged}
+					{#if (badholeSummary.ovality_flagged ?? 0) > 0 || (badholeSummary.corroborated_flagged ?? 0) > 0}
+						<div class="flex justify-center gap-3 border-t border-red-200/60 pt-0.5 text-[9px] text-[var(--text-secondary)] mono-num">
+							{#if (badholeSummary.ovality_flagged ?? 0) > 0}
+								<span>Ovality: <strong>{badholeSummary.ovality_flagged}</strong></span>
+							{/if}
+							{#if (badholeSummary.corroborated_flagged ?? 0) > 0}
+								<span>2-of-N Soft: <strong>{badholeSummary.corroborated_flagged}</strong></span>
+							{/if}
 						</div>
-					</div>
-					<div>
-						<div class="text-[var(--text-muted)]">RHOB/NPHI</div>
-						<div class="mono-num font-bold text-slate-800">
-							{badholeSummary.rhob_nphi_flagged}
+					{/if}
+					{#if badholeSummary.warnings && badholeSummary.warnings.length > 0}
+						<div class="space-y-0.5 text-left">
+							{#each badholeSummary.warnings as warn}
+								<div class="rounded-xs border border-amber-300 bg-amber-50 px-1.5 py-0.5 text-[9.5px] leading-snug text-amber-950">
+									⚠️ {warn}
+								</div>
+							{/each}
 						</div>
-					</div>
-					<div>
-						<div class="text-[var(--text-muted)]">Rugosity</div>
-						<div class="mono-num font-bold text-slate-800">
-							{badholeSummary.rugosity_flagged}
-						</div>
-					</div>
+					{/if}
 				</div>
 			{/if}
 
@@ -3594,7 +3934,7 @@
 					title={wellData.hasPendingComputed('qaqc-badhole')
 						? wellData.getPendingSaveTooltip(
 								'qaqc-badhole',
-								'Save BADHOLE, BS, and DCALI curves directly to the well'
+								'Save BADHOLE, severity, reason bitmask, BS, and DCALI curves to the well'
 							)
 						: 'Click Flag Badhole first to preview flags before saving'}
 					class="h-7 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3 text-xs font-semibold text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] disabled:cursor-not-allowed disabled:opacity-45"
@@ -3606,7 +3946,7 @@
 						type="button"
 						disabled={wellData.isCalculating || wellData.isSaving}
 						onclick={revertBadholeFlagging}
-						title="Clear BADHOLE, BS, and DCALI curves from this well"
+						title="Clear BADHOLE, diagnostic flags, BS, and DCALI curves from this well"
 						class="h-7 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 text-xs font-medium text-[var(--text-secondary)] hover:bg-slate-100 disabled:opacity-50"
 					>
 						Reset
@@ -3618,13 +3958,13 @@
 		<ImputationControls />
 
 		<ParameterSection
-			title="Badhole RHOB & NPHI Reconstruction"
+			title="Badhole Log Reconstruction"
 			badge={activeRhobReconStats.present && activeRhobReconStats.count > 0
 				? `${activeRhobReconStats.count} pts (${fmtNum(activeRhobReconStats.pct, 1)}%)`
 				: rhobReconSummary
 					? `${rhobReconSummary.method_used} · ${rhobReconSummary.reconstructed_count} pts`
-					: 'RHOB / NPHI Repair'}
-			defaultOpen={false}
+					: 'Log Repair'}
+			defaultOpen={workbench.focusedSectionTitle === 'Badhole Log Reconstruction'}
 		>
 			<div
 				class="mb-1.5 rounded-xs bg-[var(--bg-subtle)] px-2 py-1 text-[10px] leading-snug text-[var(--text-secondary)]"

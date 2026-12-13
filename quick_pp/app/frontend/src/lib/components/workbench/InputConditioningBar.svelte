@@ -29,11 +29,7 @@
 	];
 	const NORM_CURVES = ['GR_NORM', 'NPHI_NORM', 'RHOB_NORM', 'DTC_NORM', 'DT_NORM', 'RT_NORM'];
 	const ENH_CURVES = ['GR_ENH', 'NPHI_ENH', 'RHOB_ENH'];
-
-	let impCurvesPresent = $derived(
-		Array.from(curvePool).filter((c) => c.endsWith('_IMP') && !c.endsWith('_IMP_FLAG'))
-	);
-	let hasImp = $derived(impCurvesPresent.length > 0);
+	const BH_RECON_CURVES = ['RHOB_DEN_CORR', 'NPHI_NEU_CORR', 'DTC_CORR', 'DTS_CORR'];
 
 	let curvePool = $derived.by(() => {
 		if (scope === 'multi-well') {
@@ -41,6 +37,13 @@
 		}
 		return new Set(Object.keys(wellData.curves).map((c) => c.toUpperCase()));
 	});
+
+	let impCurvesPresent = $derived(
+		Array.from(curvePool).filter((c) => c.endsWith('_IMP') && !c.endsWith('_IMP_FLAG'))
+	);
+	let hasImp = $derived(impCurvesPresent.length > 0);
+	let bhReconCurvesPresent = $derived(BH_RECON_CURVES.filter((c) => curvePool.has(c)));
+	let hasBhRecon = $derived(bhReconCurvesPresent.length > 0);
 
 	let oriCount = $derived.by(() => {
 		if (scope === 'multi-well') {
@@ -60,12 +63,20 @@
 	let hasCoreRhoMa = $derived(showCoreRhoMa && workbench.scalParams.gd_calibrated);
 
 	let hasAnyLayer = $derived(
-		oriCount > 0 || hasImp || hasEnvCorr || hasQcConf || hasNorm || hasEnh || hasCoreRhoMa
+		oriCount > 0 ||
+			hasImp ||
+			hasBhRecon ||
+			hasEnvCorr ||
+			hasQcConf ||
+			hasNorm ||
+			hasEnh ||
+			hasCoreRhoMa
 	);
 
 	let anyActive = $derived(
 		(oriCount > 0 && workbench.lithoParams.useEditedLogs) ||
 			(hasImp && workbench.lithoParams.useImputedLogs) ||
+			(hasBhRecon && workbench.lithoParams.badholeRhobUseQaqc) ||
 			(hasEnvCorr && workbench.envCorrParams.useEnvCorrected) ||
 			(hasQcConf && workbench.envCorrParams.confidenceWeighting) ||
 			(hasNorm && workbench.lithoParams.useNormalizedLogs) ||
@@ -80,6 +91,7 @@
 	function bypassAll() {
 		if (oriCount > 0) workbench.lithoParams.useEditedLogs = false;
 		if (hasImp) workbench.lithoParams.useImputedLogs = false;
+		if (hasBhRecon) workbench.lithoParams.badholeRhobUseQaqc = false;
 		if (hasEnvCorr) workbench.envCorrParams.useEnvCorrected = false;
 		if (hasQcConf) workbench.envCorrParams.confidenceWeighting = false;
 		if (hasNorm) workbench.lithoParams.useNormalizedLogs = false;
@@ -91,6 +103,7 @@
 	function enableDefaults() {
 		if (oriCount > 0) workbench.lithoParams.useEditedLogs = true;
 		if (hasImp) workbench.lithoParams.useImputedLogs = true;
+		if (hasBhRecon) workbench.lithoParams.badholeRhobUseQaqc = true;
 		if (hasEnvCorr) workbench.envCorrParams.useEnvCorrected = true;
 		if (hasQcConf) workbench.envCorrParams.confidenceWeighting = true;
 		notifyChange();
@@ -164,6 +177,26 @@
 						: 'border-slate-300 bg-white text-[var(--text-muted)]'}"
 				>
 					{on ? '✓' : '○'} *_IMP ({impCurvesPresent.length})
+				</button>
+			{/if}
+
+			{#if hasBhRecon}
+				{@const on = workbench.lithoParams.badholeRhobUseQaqc}
+				<button
+					type="button"
+					aria-pressed={on}
+					onclick={() => {
+						workbench.lithoParams.badholeRhobUseQaqc = !on;
+						notifyChange();
+					}}
+					title={on
+						? `Reusing Step-2 badhole reconstructed curves (${bhReconCurvesPresent.join(', ')}). Click to recompute on the fly or bypass.`
+						: `Step-2 badhole reconstructed curves (${bhReconCurvesPresent.join(', ')}) present but bypassed. Click to reuse them.`}
+					class="mono-num rounded-xs border px-1.5 py-0.5 text-[9.5px] font-semibold transition-colors {on
+						? 'border-amber-600 bg-amber-50 text-amber-800'
+						: 'border-slate-300 bg-white text-[var(--text-muted)]'}"
+				>
+					{on ? '✓' : '○'} BH Recon ({bhReconCurvesPresent.length})
 				</button>
 			{/if}
 

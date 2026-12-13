@@ -54,6 +54,290 @@ def handle_outer_limit(data, fill=False):
     return data
 
 
+BADHOLE_REASON_BITS = {
+    "CALI": 1,
+    "DRHO": 2,
+    "BOUNDS": 4,
+    "RUGOSITY": 8,
+    "RHOB_DTC": 16,
+    "OVALITY": 32,
+    "CORROBORATED": 64,
+    "DILATED": 128,
+}
+
+_STANDARD_BIT_SIZES = (
+    4.75,
+    5.875,
+    6.0,
+    6.125,
+    6.5,
+    6.75,
+    7.875,
+    8.5,
+    8.75,
+    9.5,
+    9.875,
+    10.625,
+    12.25,
+    14.75,
+    16.0,
+    17.5,
+    20.0,
+    26.0,
+)
+
+_DUAL_CALIPER_PAIRS = (
+    ("CAL1", "CAL2"),
+    ("C1", "C2"),
+    ("CALX", "CALY"),
+    ("C13", "C24"),
+    ("CALI1", "CALI2"),
+    ("HCAL1", "HCAL2"),
+)
+
+
+def _find_dual_caliper_pair(df: pd.DataFrame) -> tuple[str, str] | None:
+    """Return the first present dual-axis caliper column pair, or None."""
+    cols = set(df.columns)
+    for c1, c2 in _DUAL_CALIPER_PAIRS:
+        if c1 in cols and c2 in cols:
+            return c1, c2
+    return None
+
+
+def _suppress_short_runs(mask: np.ndarray, min_run: int) -> np.ndarray:
+    """Zero out contiguous True runs shorter than ``min_run`` samples."""
+    m = np.asarray(mask, dtype=bool).copy()
+    k = max(1, int(min_run))
+    if k <= 1 or m.size == 0 or not np.any(m):
+        return m
+    n = m.size
+    i = 0
+    while i < n:
+        if m[i]:
+            j = i
+            while j + 1 < n and m[j + 1]:
+                j += 1
+            if (j - i + 1) < k:
+                m[i : j + 1] = False
+            i = j + 1
+        else:
+            i += 1
+    return m
+
+
+def _compute_rhob_dtc_consistency(
+    well_df: pd.DataFrame,
+    prelim_badhole: np.ndarray,
+    coal_mask: np.ndarray,
+    *,
+    rhob_dtc_threshold: float = 0.15,
+    gas_guard: bool = True,
+    salt_guard: bool = True,
+    min_run: int = 2,
+    cali_dcali: np.ndarray | None = None,
+    drho_arr: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, dict]:
+    """Evaluate Sonic-Density (RHOB vs DTC) washout consistency on a single well.
+
+    Fits a robust Huber-IRLS relationship between ``RHOB`` and compressional slowness
+    ``DTC`` (plus ``GR`` when available) on preliminary in-gauge samples, falling back
+    to standard Gardner (``0.23 * Vp^0.25``) when fewer than 15 calibration points exist.
+    Only one-sided density drops (``RHOB_DTC_PRED - RHOB_smooth > rhob_dtc_threshold``)
+    are flagged so dense carbonates/evaporites/tight streaks are never falsely flagged.
+
+    Returns:
+        ``(flag, soft_flag, rhob_pred, rhob_resid, meta)``
+    """
+    n = len(well_df)
+    flag = np.zeros(n, dtype=bool)
+    soft_flag = np.zeros(n, dtype=bool)
+    pred_out = np.full(n, np.nan, dtype=float)
+    resid_out = np.full(n, np.nan, dtype=float)
+    meta: dict = {
+        "evaluated": False,
+        "sonic_col": None,
+        "calibrated": False,
+        "used_gr": False,
+        "train_count": 0,
+        "cycle_skip_count": 0,
+        "gas_protected": 0,
+        "salt_protected": 0,
+    }
+
+    if n == 0 or "RHOB" not in well_df.columns:
+        return flag, soft_flag, pred_out, resid_out, meta
+
+    dtc_col = next(
+        (c for c in ("DTC", "DT", "DTCO", "AC") if c in well_df.columns), None
+    )
+    if dtc_col is None:
+        return flag, soft_flag, pred_out, resid_out, meta
+
+    rhob = pd.to_numeric(well_df["RHOB"], errors="coerce").to_numpy(dtype=float)
+    dtc_raw = pd.to_numeric(well_df[dtc_col], errors="coerce").to_numpy(dtype=float)
+    dtc_usft, _, _ = _normalize_sonic_usft(dtc_raw, is_shear=False, dt_unit="auto")
+    if dtc_usft is None:
+        return flag, soft_flag, pred_out, resid_out, meta
+
+    dtc_bounds = np.isfinite(dtc_usft) & (dtc_usft >= 40.0) & (dtc_usft <= 180.0)
+    if not np.any(dtc_bounds):
+        return flag, soft_flag, pred_out, resid_out, meta
+
+    meta["sonic_col"] = dtc_col
+    cs_mask = _detect_dtc_cycle_skip_usft(dtc_usft, rhob=rhob, washout=prelim_badhole)
+    meta["cycle_skip_count"] = int(np.sum(cs_mask & dtc_bounds))
+    dtc_valid = dtc_bounds & (~cs_mask)
+    if not np.any(dtc_valid):
+        return flag, soft_flag, pred_out, resid_out, meta
+
+    vp_ft_s = np.where(dtc_valid, 1e6 / np.clip(dtc_usft, 40.0, 180.0), np.nan)
+    log_vp = np.where(dtc_valid, np.log(vp_ft_s), np.nan)
+
+    # Lightly resolution-match RHOB (~1-1.5 ft) toward DTC (~2-3 ft) for residual comparison
+    rhob_s = pd.Series(rhob)
+    rhob_smooth = (
+        rhob_s.rolling(window=3, center=True, min_periods=1)
+        .mean()
+        .to_numpy(dtype=float)
+    )
+    rhob_cmp = np.where(np.isfinite(rhob), rhob_smooth, np.nan)
+
+    gr_arr = (
+        pd.to_numeric(well_df["GR"], errors="coerce").to_numpy(dtype=float)
+        if "GR" in well_df.columns
+        else None
+    )
+
+    # Pre-identify halite/salt and clean gas-crossover masks so they neither bias
+    # calibration nor trigger false washout flags.
+    salt_mask = np.zeros(n, dtype=bool)
+    if salt_guard:
+        salt_mask = (
+            np.isfinite(rhob)
+            & (rhob >= 1.98)
+            & (rhob <= 2.12)
+            & np.isfinite(dtc_usft)
+            & (dtc_usft >= 63.0)
+            & (dtc_usft <= 72.0)
+        )
+        if "NPHI" in well_df.columns:
+            nphi_s_arr = pd.to_numeric(well_df["NPHI"], errors="coerce").to_numpy(
+                dtype=float
+            )
+            salt_mask &= (~np.isfinite(nphi_s_arr)) | (nphi_s_arr <= 0.05)
+        if gr_arr is not None:
+            salt_mask &= (~np.isfinite(gr_arr)) | (gr_arr <= 30.0)
+
+    gas_crossover = np.zeros(n, dtype=bool)
+    if gas_guard and "NPHI" in well_df.columns:
+        nphi_arr = pd.to_numeric(well_df["NPHI"], errors="coerce").to_numpy(dtype=float)
+        phid_ss = np.where(np.isfinite(rhob), (2.65 - rhob) / 1.65, np.nan)
+        strong_hole_evidence = np.zeros(n, dtype=bool)
+        if cali_dcali is not None and cali_dcali.size == n:
+            strong_hole_evidence |= np.isfinite(cali_dcali) & (cali_dcali >= 1.5)
+        if drho_arr is not None and drho_arr.size == n:
+            strong_hole_evidence |= np.isfinite(drho_arr) & (np.abs(drho_arr) >= 0.12)
+        gas_crossover = (
+            np.isfinite(nphi_arr)
+            & np.isfinite(phid_ss)
+            & (nphi_arr < 0.25)
+            & ((phid_ss - nphi_arr) >= 0.06)
+            & (~strong_hole_evidence)
+        )
+
+    # Preliminary good-hole calibration mask (exclude known washout, coal, salt, gas, extremes)
+    rhob_valid = np.isfinite(rhob) & (rhob >= 1.90) & (rhob <= 3.05)
+    train_mask = (
+        (~prelim_badhole)
+        & (~coal_mask)
+        & (~salt_mask)
+        & (~gas_crossover)
+        & dtc_valid
+        & rhob_valid
+    )
+
+    train_idx = np.flatnonzero(train_mask)
+    eval_idx = np.flatnonzero(dtc_valid)
+
+    # Physically constrained Huber-IRLS Gardner fit: log(RHOB) = log_a + b * log(Vp), b in [0.10, 0.45]
+    if train_idx.size >= 15 and np.nanstd(log_vp[train_idx]) > 1e-4:
+        x_tr = log_vp[train_idx]
+        y_tr = np.log(rhob[train_idx])
+        w = np.ones(train_idx.size, dtype=float)
+        b_fit = 0.25
+        log_a_fit = float(np.median(y_tr - b_fit * x_tr))
+        for _ in range(8):
+            w_sum = float(np.sum(w))
+            if w_sum <= 1e-12:
+                break
+            xm = float(np.sum(w * x_tr) / w_sum)
+            ym = float(np.sum(w * y_tr) / w_sum)
+            denom = float(np.sum(w * (x_tr - xm) ** 2))
+            if denom > 1e-8:
+                b_fit = float(
+                    np.clip(
+                        np.sum(w * (x_tr - xm) * (y_tr - ym)) / denom,
+                        0.10,
+                        0.45,
+                    )
+                )
+            log_a_fit = ym - b_fit * xm
+            resid = y_tr - (log_a_fit + b_fit * x_tr)
+            mad = 1.4826 * float(np.median(np.abs(resid - np.median(resid))))
+            sigma = max(mad, 0.015)
+            delta = 1.5 * sigma
+            w_new = np.where(
+                np.abs(resid) <= delta, 1.0, delta / np.maximum(np.abs(resid), 1e-12)
+            )
+            if float(np.max(np.abs(w_new - w))) < 1e-3:
+                w = w_new
+                break
+            w = w_new
+        pred_out[eval_idx] = np.clip(
+            np.exp(log_a_fit + b_fit * log_vp[eval_idx]), 1.75, 3.05
+        )
+        meta["calibrated"] = True
+        meta["train_count"] = int(train_idx.size)
+        meta["gardner_a"] = round(float(np.exp(log_a_fit)), 5)
+        meta["gardner_b"] = round(float(b_fit), 4)
+    else:
+        # Standard Gardner in ft/s: RHOB = 0.23 * Vp(ft/s)^0.25
+        pred_out[eval_idx] = np.clip(0.23 * (vp_ft_s[eval_idx] ** 0.25), 1.75, 3.05)
+        meta["calibrated"] = False
+        meta["train_count"] = int(train_idx.size)
+
+    meta["evaluated"] = True
+    valid_cmp = np.isfinite(rhob_cmp) & np.isfinite(pred_out)
+    resid_out[valid_cmp] = rhob_cmp[valid_cmp] - pred_out[valid_cmp]
+
+    thr = max(0.03, float(rhob_dtc_threshold))
+    # One-sided density drop: RHOB significantly lower than DTC-predicted density
+    raw_drop = valid_cmp & ((pred_out - rhob_cmp) > thr)
+    soft_drop = valid_cmp & ((pred_out - rhob_cmp) > (0.60 * thr))
+
+    # Guard 1: Coal beds
+    raw_drop &= ~coal_mask
+    soft_drop &= ~coal_mask
+
+    # Guard 2: Halite / salt bed signature
+    if salt_guard:
+        meta["salt_protected"] = int(np.sum(raw_drop & salt_mask))
+        raw_drop &= ~salt_mask
+        soft_drop &= ~salt_mask
+
+    # Guard 3: Gas-crossover guard (RHOB drops AND NPHI drops -> gas pay, not borehole fluid washout)
+    if gas_guard:
+        meta["gas_protected"] = int(np.sum(raw_drop & gas_crossover))
+        raw_drop &= ~gas_crossover
+        soft_drop &= ~gas_crossover
+
+    # Suppress isolated 1-sample vertical-resolution edge spikes
+    flag = _suppress_short_runs(raw_drop, min_run=min_run)
+    soft_flag = soft_drop
+    return flag, soft_flag, pred_out, resid_out, meta
+
+
 def badhole_flagging(
     data: pd.DataFrame,
     thold: float = 4.0,
@@ -74,48 +358,51 @@ def badhole_flagging(
     cali_deriv_threshold: float = 0.0,
     buffer_pts: int = 0,
     bridge_gap: int = 0,
+    undergauge_thold: float = 0.0,
+    drho_neg_threshold: float | None = None,
+    use_rhob_dtc: bool = False,
+    rhob_dtc_threshold: float = 0.15,
+    rhob_dtc_gas_guard: bool = True,
+    rhob_dtc_salt_guard: bool = True,
+    rhob_dtc_min_run: int = 2,
+    use_ovality: bool = False,
+    ovality_threshold: float = 1.5,
+    use_corroborated: bool = False,
+    depth_unit: str = "auto",
 ) -> pd.DataFrame:
-    """Generate a BADHOLE flag based on caliper, DRHO, density/neutron pad standoff bounds, and rugosity spikes.
+    """Generate BADHOLE flags, severity tiers, and diagnostic reason curves.
 
-    Supports four complementary petrophysical badhole detection criteria:
-    1. **Differential Caliper (`use_cali=True`)**: Estimates bit size (`BS`) from `CALI`
-       change-point detection (when `auto_bitsize=True` and `BS` is absent) or uses
-       `bitsize_default`, and flags intervals where `|CALI - BS| >= thold`.
-    2. **Density Correction (`use_drho=True`)**: Flags intervals where `|DRHO| > drho_threshold`
-       (e.g., excessive mudcake or washout pad standoff > 0.15 g/cc).
-    3. **Bulk Density / Neutron Pad Standoff Bounds (`use_rhob_nphi=True`)**: Flags extreme washout
-       readings where `RHOB < rhob_min`, `RHOB > rhob_max`, or `NPHI > nphi_max` (optionally
-       excluding flagged coal seams when `exclude_coal=True`).
-    4. **Rolling Trend / Rugosity Spike Detection (`use_rugosity=True`)**: Flags sharp borehole
-       rugosity washout spikes where `RHOB` drops below its local rolling mean by more than
-       `rhob_trend_factor` or where `|CALI - rolling_median(CALI)| > cali_spike_threshold`.
+    Supports complementary industry-standard petrophysical badhole criteria:
+    1. **Asymmetric Differential Caliper (`use_cali=True`)**: Estimates bit size (`BS`)
+       from `CALI` change-point detection (when `auto_bitsize=True` and `BS` is absent)
+       or uses `bitsize_default`, flagging washouts (`CALI - BS >= thold`) and optional
+       undergauge/tight-hole intervals (`CALI - BS <= -undergauge_thold`).
+    2. **Asymmetric Density Correction (`use_drho=True`)**: Flags intervals where
+       `DRHO > drho_threshold` or `DRHO < -drho_neg_threshold` (defaults to symmetric
+       `drho_threshold` when `drho_neg_threshold` is None).
+    3. **Bulk Density / Neutron Pad Standoff Bounds (`use_rhob_nphi=True`)**: Flags
+       extreme washout readings (`RHOB < rhob_min`, `RHOB > rhob_max`, or `NPHI > nphi_max`),
+       protecting coal seams when `exclude_coal=True`.
+    4. **Per-Well Rolling Trend & Rugosity Spikes (`use_rugosity=True`)**: Flags sharp
+       local RHOB drops, CALI spikes, and depth-unit-normalized `|dCALI/dz|` (in/m).
+    5. **Sonic-Density Consistency (`use_rhob_dtc=True`)**: Locally calibrated robust
+       `RHOB` vs `DTC` (+ `GR`) washout drop detector with sonic cycle-skip, coal,
+       gas-crossover, and halite/salt guards.
+    6. **Dual-Caliper Breakout / Ovality (`use_ovality=True`)**: Flags borehole
+       ellipticity `|CAL1 - CAL2| >= ovality_threshold` when dual-axis calipers exist.
+    7. **Corroborated 2-of-N Soft Rule (`use_corroborated=True`)**: Flags intervals where
+       at least 2 mild washout indicators agree.
 
-    Args:
-        data (pd.DataFrame): Input DataFrame containing well log curves.
-        thold (float, optional): Differential caliper threshold `|CALI - BS|` (inches). Defaults to 4.0.
-        use_cali (bool, optional): Flag badhole using caliper vs bit size. Defaults to True.
-        auto_bitsize (bool, optional): Automatically estimate bit size per hole section from `CALI`
-            when `BS` is not provided. Defaults to True.
-        bitsize_default (float, optional): Nominal/fallback bit size (inches). Defaults to 8.5.
-        use_drho (bool, optional): Flag badhole where `|DRHO| > drho_threshold`. Defaults to False.
-        drho_threshold (float, optional): Maximum allowable `|DRHO|` (g/cc). Defaults to 0.15.
-        use_rhob_nphi (bool, optional): Flag badhole using RHOB/NPHI washout bounds. Defaults to False.
-        rhob_min (float, optional): Minimum valid bulk density before washout flag (g/cc). Defaults to 1.95.
-        rhob_max (float, optional): Maximum valid bulk density before flag (g/cc). Defaults to 2.95.
-        nphi_max (float, optional): Maximum valid neutron porosity before washout flag (v/v). Defaults to 0.45.
-        exclude_coal (bool, optional): Exclude coal intervals from RHOB/NPHI bound & rugosity flags. Defaults to True.
-        use_rugosity (bool, optional): Flag local rugosity spikes from rolling RHOB/CALI trends. Defaults to False.
-        rugosity_window (int, optional): Rolling window size (samples) for rugosity trend. Defaults to 21.
-        rhob_trend_factor (float, optional): Fractional drop below rolling RHOB mean to flag spike. Defaults to 0.05.
-        cali_spike_threshold (float, optional): Local caliper deviation from rolling median (inches). Defaults to 0.5.
-        cali_deriv_threshold (float, optional): Minimum absolute caliper depth derivative to flag rugose washout edges
-            (0.0 disables derivative flagging). Defaults to 0.0.
-
-    Returns:
-        pd.DataFrame: DataFrame with added `'BADHOLE'` (0 or 1), `'BS'`, and `'DCALI'` columns.
+    Emits `BADHOLE` (0/1), `BADHOLE_SEV` (0=Good, 1=Mild/Pad-only, 2=Severe),
+    `BADHOLE_REASON` (bitmask), `BS`, `DCALI`, per-criterion flags (`CALI_FLAG`,
+    `DRHO_FLAG`, `BOUNDS_FLAG`, `RUGOSITY_FLAG`, `RHOB_DTC_FLAG`, `OVALITY_FLAG`),
+    plus `RHOB_DTC_PRED` / `RHOB_DTC_RESID` when Criterion 5 runs and `CALI_OVALITY`
+    when dual calipers exist.
     """
     import scipy.stats
     from scipy.signal import find_peaks
+
+    from quick_pp.borehole_corrections import detect_flatline
 
     try:
         import ruptures as rpt
@@ -125,6 +412,8 @@ def badhole_flagging(
     df = data.copy()
     if df.empty:
         df["BADHOLE"] = pd.Series(dtype=int)
+        df["BADHOLE_SEV"] = pd.Series(dtype=int)
+        df["BADHOLE_REASON"] = pd.Series(dtype=int)
         return df
 
     has_well_col = "WELL_NAME" in df.columns
@@ -136,7 +425,7 @@ def badhole_flagging(
         df["DEPTH"] = df["DEPT"]
 
     def reject_outliers(series: pd.Series, m: float = 3.0) -> pd.Series:
-        s_clean = series.where((series > 4.5) & (series < 24.0))
+        s_clean = series.where((series > 4.5) & (series < 26.5))
         med = s_clean.median()
         d = np.abs(s_clean - med)
         mdev = np.nanmedian(d)
@@ -147,7 +436,9 @@ def badhole_flagging(
         )
         return s_clean.where(s < m, med)
 
-    bit_sizes = {6.0: 6.0, 8.5: 8.5, 12.25: 12.25, 17.5: 17.5}
+    def _snap_bitsize(val: float) -> float:
+        return float(min(_STANDARD_BIT_SIZES, key=lambda k: abs(k - val)))
+
     default_bs = (
         float(bitsize_default) if bitsize_default and bitsize_default > 0 else 8.5
     )
@@ -157,7 +448,19 @@ def badhole_flagging(
     else:
         df["BS"] = pd.to_numeric(df["BS"], errors="coerce")
 
+    drho_pos_thr = max(0.01, float(drho_threshold))
+    drho_neg_thr = (
+        max(0.01, float(drho_neg_threshold))
+        if drho_neg_threshold is not None and float(drho_neg_threshold) > 0
+        else drho_pos_thr
+    )
+    under_thr = max(0.0, float(undergauge_thold))
+    wash_thr = max(0.01, float(thold))
+
     processed_wells = []
+    warnings_list: list[str] = []
+    rhob_dtc_meta_summary: dict = {}
+
     for well, well_data in df.groupby("WELL_NAME", sort=False):
         if "DEPTH" in well_data.columns:
             well_data = well_data.sort_values(by="DEPTH").copy()
@@ -165,11 +468,26 @@ def badhole_flagging(
             well_data = well_data.copy()
 
         well_data["ESTIMATED_BITSIZE"] = default_bs
+        dual_pair = _find_dual_caliper_pair(well_data)
         cali_s = (
             pd.to_numeric(well_data["CALI"], errors="coerce")
             if "CALI" in well_data.columns
             else pd.Series(np.nan, index=well_data.index, dtype=float)
         )
+        if dual_pair is not None:
+            c1_s = pd.to_numeric(well_data[dual_pair[0]], errors="coerce")
+            c2_s = pd.to_numeric(well_data[dual_pair[1]], errors="coerce")
+            ovality_s = (c1_s - c2_s).abs()
+            well_data["CALI_OVALITY"] = ovality_s
+            if not cali_s.notna().any():
+                cali_s = np.maximum(c1_s, c2_s)
+            elif use_ovality:
+                # Use worst-axis caliper for breakout washout sensitivity when ovality enabled
+                max_dual = np.fmax(
+                    c1_s.to_numpy(dtype=float), c2_s.to_numpy(dtype=float)
+                )
+                cali_eff = np.fmax(cali_s.to_numpy(dtype=float), max_dual)
+                cali_s = pd.Series(cali_eff, index=well_data.index, dtype=float)
 
         if auto_bitsize and cali_s.notna().any():
             logger.info(f"[feature_transformer `badhole_flag`] Processing {well}.")
@@ -218,10 +536,7 @@ def badhole_flagging(
                             if len(valid_seg) > 0
                             else fallback_q05
                         )
-                        bit_ = bit_sizes[
-                            min(bit_sizes.keys(), key=lambda k: abs(k - val))
-                        ]
-                        estimated_bits.append(bit_)
+                        estimated_bits.append(_snap_bitsize(val))
 
                     if len(estimated_bits) >= 2:
                         bits_diff_1 = np.array(
@@ -252,174 +567,275 @@ def badhole_flagging(
                     )
 
             if not estimated_ok and not clean_signal.empty:
-                # Fallback for short intervals or when ruptures breakpoints are not applicable:
-                # snap 5th percentile of caliper to nearest standard bit size
                 p05 = float(np.nanpercentile(clean_signal, 5))
-                nearest_bs = bit_sizes[
-                    min(bit_sizes.keys(), key=lambda k: abs(k - p05))
-                ]
-                well_data["ESTIMATED_BITSIZE"] = float(nearest_bs)
+                well_data["ESTIMATED_BITSIZE"] = _snap_bitsize(p05)
 
-        processed_wells.append(well_data)
-
-    return_df = (
-        pd.concat(processed_wells, ignore_index=True) if processed_wells else df.copy()
-    )
-
-    if auto_bitsize:
-        bitsize_arr = np.where(
-            return_df["BS"].notna() & (return_df["BS"] > 0),
-            return_df["BS"],
-            return_df["ESTIMATED_BITSIZE"],
-        )
-    else:
-        bitsize_arr = np.where(
-            return_df["BS"].notna() & (return_df["BS"] > 0),
-            return_df["BS"],
-            default_bs,
-        )
-    return_df["BS"] = pd.Series(bitsize_arr, index=return_df.index, dtype=float)
-    return_df.drop(columns=["ESTIMATED_BITSIZE"], errors="ignore", inplace=True)
-
-    n_rows = len(return_df)
-    cali_flag = np.zeros(n_rows, dtype=bool)
-    drho_flag = np.zeros(n_rows, dtype=bool)
-    bounds_flag = np.zeros(n_rows, dtype=bool)
-    rugosity_flag = np.zeros(n_rows, dtype=bool)
-
-    # 1. Differential Caliper criterion
-    if "CALI" in return_df.columns:
-        cali_num = pd.to_numeric(return_df["CALI"], errors="coerce")
-        dcali = cali_num - return_df["BS"]
-        return_df["DCALI"] = dcali
-        if use_cali:
-            absdiff = np.where(cali_num.notna(), np.abs(dcali), 0.0)
-            cali_flag = absdiff >= float(thold)
-
-    # Identify coal mask if exclude_coal is enabled so coal seams aren't falsely flagged by low RHOB / high NPHI
-    coal_mask = np.zeros(n_rows, dtype=bool)
-    if exclude_coal:
-        if "COAL_FLAG" in return_df.columns:
-            coal_mask |= (
-                pd.to_numeric(return_df["COAL_FLAG"], errors="coerce")
-                .fillna(0.0)
-                .to_numpy()
-                >= 0.5
+        # Resolve per-well bit size
+        if auto_bitsize:
+            bs_arr = np.where(
+                well_data["BS"].notna() & (well_data["BS"] > 0),
+                well_data["BS"],
+                well_data["ESTIMATED_BITSIZE"],
             )
-        if "VCOAL" in return_df.columns:
-            coal_mask |= (
-                pd.to_numeric(return_df["VCOAL"], errors="coerce")
-                .fillna(0.0)
-                .to_numpy()
-                >= 0.5
+        else:
+            bs_arr = np.where(
+                well_data["BS"].notna() & (well_data["BS"] > 0),
+                well_data["BS"],
+                default_bs,
             )
-        if (
-            not np.any(coal_mask)
-            and "RHOB" in return_df.columns
-            and "NPHI" in return_df.columns
-        ):
-            from quick_pp.machine_learning.feature_engineering import (
-                coal_flagging_from_df,
-            )
+        well_data["BS"] = pd.Series(bs_arr, index=well_data.index, dtype=float)
+        well_data.drop(columns=["ESTIMATED_BITSIZE"], errors="ignore", inplace=True)
 
-            coal_s, _ = coal_flagging_from_df(
-                return_df,
-                rhob_threshold=1.95,
-                nphi_threshold=0.35,
-                window_size=41,
-                trend_factor=0.05,
-                gr_max=85.0,
-                rt_min=5.0,
-                rt_contrast_min=1.5,
-                washout_dcali=1.5,
-                drho_max=0.15,
-                exclude_washout=True,
-                buffer_pts=0,
-                bridge_gap=0,
-                adaptive_shoulder=False,
-            )
-            coal_mask = coal_s.to_numpy(dtype=bool)
+        m = len(well_data)
+        cali_flag_w = np.zeros(m, dtype=bool)
+        drho_flag_w = np.zeros(m, dtype=bool)
+        bounds_flag_w = np.zeros(m, dtype=bool)
+        rugosity_flag_w = np.zeros(m, dtype=bool)
+        rhob_dtc_flag_w = np.zeros(m, dtype=bool)
+        ovality_flag_w = np.zeros(m, dtype=bool)
+        corrob_flag_w = np.zeros(m, dtype=bool)
 
-    # 2. Density Correction (DRHO) criterion
-    if use_drho:
+        dcali_np: np.ndarray | None = None
+        drho_np: np.ndarray | None = None
+
+        # 1. Differential Caliper (asymmetric washout + optional undergauge) & stuck-caliper check
+        if cali_s.notna().any():
+            dcali_s = cali_s - well_data["BS"]
+            well_data["DCALI"] = dcali_s
+            dcali_np = dcali_s.to_numpy(dtype=float)
+
+            # Stuck-caliper flatline diagnostic
+            valid_cali_n = int(cali_s.notna().sum())
+            if valid_cali_n >= 25:
+                flat_mask = detect_flatline(cali_s.to_numpy(dtype=float), window=20)
+                flat_n = int(np.sum(flat_mask))
+                if flat_n >= 25 and (flat_n / max(valid_cali_n, 1)) >= 0.25:
+                    warnings_list.append(
+                        f"Stuck caliper suspected on {well}: {flat_n}/{valid_cali_n} samples "
+                        f"({flat_n / valid_cali_n * 100:.0f}%) flatlined — enable DRHO and RHOB–DTC checks."
+                    )
+
+            if use_cali:
+                wash_hit = np.isfinite(dcali_np) & (dcali_np >= wash_thr)
+                under_hit = (
+                    np.isfinite(dcali_np) & (dcali_np <= -under_thr)
+                    if under_thr > 0
+                    else np.zeros(m, dtype=bool)
+                )
+                cali_flag_w = wash_hit | under_hit
+
+        # Dual-caliper ovality / breakout criterion
+        if use_ovality and "CALI_OVALITY" in well_data.columns:
+            ov_np = pd.to_numeric(well_data["CALI_OVALITY"], errors="coerce").to_numpy(
+                dtype=float
+            )
+            ovality_flag_w = np.isfinite(ov_np) & (ov_np >= float(ovality_threshold))
+
+        # Identify coal mask per well if exclude_coal is enabled
+        coal_mask_w = np.zeros(m, dtype=bool)
+        if exclude_coal:
+            if "COAL_FLAG" in well_data.columns:
+                coal_mask_w |= (
+                    pd.to_numeric(well_data["COAL_FLAG"], errors="coerce")
+                    .fillna(0.0)
+                    .to_numpy()
+                    >= 0.5
+                )
+            if "VCOAL" in well_data.columns:
+                coal_mask_w |= (
+                    pd.to_numeric(well_data["VCOAL"], errors="coerce")
+                    .fillna(0.0)
+                    .to_numpy()
+                    >= 0.5
+                )
+            if (
+                not np.any(coal_mask_w)
+                and "RHOB" in well_data.columns
+                and "NPHI" in well_data.columns
+            ):
+                from quick_pp.machine_learning.feature_engineering import (
+                    coal_flagging_from_df,
+                )
+
+                coal_s, _ = coal_flagging_from_df(
+                    well_data,
+                    rhob_threshold=1.95,
+                    nphi_threshold=0.35,
+                    window_size=41,
+                    trend_factor=0.05,
+                    gr_max=85.0,
+                    rt_min=5.0,
+                    rt_contrast_min=1.5,
+                    washout_dcali=1.5,
+                    drho_max=0.15,
+                    exclude_washout=True,
+                    buffer_pts=0,
+                    bridge_gap=0,
+                    adaptive_shoulder=False,
+                )
+                coal_mask_w = coal_s.to_numpy(dtype=bool)
+
+        # 2. Density Correction (DRHO) criterion (asymmetric positive/negative)
         drho_col = next(
-            (c for c in ("DRHO", "HDRA", "DCOR") if c in return_df.columns), None
+            (c for c in ("DRHO", "HDRA", "DCOR") if c in well_data.columns), None
         )
         if drho_col is not None:
-            drho_num = pd.to_numeric(return_df[drho_col], errors="coerce").to_numpy()
-            drho_flag = np.isfinite(drho_num) & (
-                np.abs(drho_num) > float(drho_threshold)
+            drho_np = pd.to_numeric(well_data[drho_col], errors="coerce").to_numpy(
+                dtype=float
             )
+            if use_drho:
+                drho_flag_w = np.isfinite(drho_np) & (
+                    (drho_np > drho_pos_thr) | (drho_np < -drho_neg_thr)
+                )
 
-    # 3. Bulk Density / Neutron Pad Standoff Bounds criterion
-    if use_rhob_nphi:
-        if "RHOB" in return_df.columns:
-            rhob_num = pd.to_numeric(return_df["RHOB"], errors="coerce").to_numpy()
-            bounds_flag |= np.isfinite(rhob_num) & (
-                (rhob_num < float(rhob_min)) | (rhob_num > float(rhob_max))
-            )
-        if "NPHI" in return_df.columns:
-            nphi_num = pd.to_numeric(return_df["NPHI"], errors="coerce").to_numpy()
-            bounds_flag |= np.isfinite(nphi_num) & (nphi_num > float(nphi_max))
-        if exclude_coal:
-            bounds_flag &= ~coal_mask
-
-    # 4. Rolling Trend / Rugosity Spike criterion
-    if use_rugosity:
-        win = max(3, int(rugosity_window))
-        if "RHOB" in return_df.columns and float(rhob_trend_factor) > 0:
-            rhob_s = pd.to_numeric(return_df["RHOB"], errors="coerce")
-            rhob_trend = rhob_s.rolling(window=win, center=True, min_periods=1).median()
-            rhob_drop = (
-                rhob_s.notna()
-                & rhob_trend.notna()
-                & (rhob_s < rhob_trend * (1.0 - float(rhob_trend_factor)))
-            ).to_numpy()
+        # 3. Bulk Density / Neutron Pad Standoff Bounds criterion
+        rhob_np = (
+            pd.to_numeric(well_data["RHOB"], errors="coerce").to_numpy(dtype=float)
+            if "RHOB" in well_data.columns
+            else None
+        )
+        nphi_np = (
+            pd.to_numeric(well_data["NPHI"], errors="coerce").to_numpy(dtype=float)
+            if "NPHI" in well_data.columns
+            else None
+        )
+        if use_rhob_nphi:
+            if rhob_np is not None:
+                bounds_flag_w |= np.isfinite(rhob_np) & (
+                    (rhob_np < float(rhob_min)) | (rhob_np > float(rhob_max))
+                )
+            if nphi_np is not None:
+                bounds_flag_w |= np.isfinite(nphi_np) & (nphi_np > float(nphi_max))
             if exclude_coal:
-                rhob_drop = rhob_drop & ~coal_mask
-            rugosity_flag |= rhob_drop
-        if "CALI" in return_df.columns and float(cali_spike_threshold) > 0:
-            cali_s = pd.to_numeric(return_df["CALI"], errors="coerce")
-            cali_trend = cali_s.rolling(window=win, center=True, min_periods=1).median()
-            cali_spike = (
-                cali_s.notna()
-                & cali_trend.notna()
-                & (np.abs(cali_s - cali_trend) > float(cali_spike_threshold))
-            ).to_numpy()
-            rugosity_flag |= cali_spike
-        if (
-            "CALI" in return_df.columns
-            and "DEPTH" in return_df.columns
-            and float(cali_deriv_threshold) > 0
-            and n_rows >= 3
-        ):
-            cali_arr = pd.to_numeric(return_df["CALI"], errors="coerce").to_numpy(
-                dtype=float
-            )
-            dept_arr = pd.to_numeric(return_df["DEPTH"], errors="coerce").to_numpy(
-                dtype=float
-            )
-            with np.errstate(divide="ignore", invalid="ignore"):
-                d_cali = np.abs(np.gradient(cali_arr))
-                d_dept = np.abs(np.gradient(dept_arr))
-                cali_deriv = np.where(d_dept > 1e-6, d_cali / d_dept, 0.0)
-            deriv_spike = np.isfinite(cali_deriv) & (
-                cali_deriv > float(cali_deriv_threshold)
-            )
-            rugosity_flag |= deriv_spike
+                bounds_flag_w &= ~coal_mask_w
 
-    combined_flag = cali_flag | drho_flag | bounds_flag | rugosity_flag
+        # 4. Per-Well Rolling Trend / Rugosity Spike criterion
+        soft_rugosity_w = np.zeros(m, dtype=bool)
+        if use_rugosity or use_corroborated:
+            win = max(3, int(rugosity_window))
+            if use_rugosity and rhob_np is not None and float(rhob_trend_factor) > 0:
+                rhob_s = pd.Series(rhob_np, index=well_data.index)
+                rhob_trend = rhob_s.rolling(
+                    window=win, center=True, min_periods=1
+                ).median()
+                rhob_drop = (
+                    rhob_s.notna()
+                    & rhob_trend.notna()
+                    & (rhob_s < rhob_trend * (1.0 - float(rhob_trend_factor)))
+                ).to_numpy()
+                if exclude_coal:
+                    rhob_drop = rhob_drop & ~coal_mask_w
+                rugosity_flag_w |= rhob_drop
+            if cali_s.notna().any() and float(cali_spike_threshold) > 0:
+                cali_trend = cali_s.rolling(
+                    window=win, center=True, min_periods=1
+                ).median()
+                cali_spike = (
+                    cali_s.notna()
+                    & cali_trend.notna()
+                    & (np.abs(cali_s - cali_trend) > float(cali_spike_threshold))
+                ).to_numpy()
+                soft_rugosity_w |= cali_spike
+                if use_rugosity:
+                    rugosity_flag_w |= cali_spike
+            if (
+                use_rugosity
+                and cali_s.notna().any()
+                and "DEPTH" in well_data.columns
+                and float(cali_deriv_threshold) > 0
+                and m >= 3
+            ):
+                cali_arr = cali_s.to_numpy(dtype=float)
+                dept_arr = pd.to_numeric(well_data["DEPTH"], errors="coerce").to_numpy(
+                    dtype=float
+                )
+                du = str(depth_unit or "auto").strip().lower()
+                fin_d = dept_arr[np.isfinite(dept_arr)]
+                is_ft = (du == "ft") or (
+                    du == "auto"
+                    and fin_d.size > 0
+                    and float(np.nanmax(fin_d)) >= 6000.0
+                )
+                dept_m = dept_arr * 0.3048 if is_ft else dept_arr
+                with np.errstate(divide="ignore", invalid="ignore"):
+                    d_cali = np.abs(np.gradient(cali_arr))
+                    d_dept = np.abs(np.gradient(dept_m))
+                    cali_deriv = np.where(d_dept > 1e-6, d_cali / d_dept, 0.0)
+                deriv_spike = np.isfinite(cali_deriv) & (
+                    cali_deriv > float(cali_deriv_threshold)
+                )
+                rugosity_flag_w |= deriv_spike
 
-    # Optional morphological gap-bridging and shoulder dilation (per well)
-    buf_n = max(0, int(buffer_pts))
-    gap_n = max(0, int(bridge_gap))
-    if (buf_n > 0 or gap_n > 0) and n_rows > 0:
-        orig_flag = combined_flag.copy()
-        refined_flag = combined_flag.copy()
-        for _, grp_idx in return_df.groupby("WELL_NAME", sort=False).groups.items():
-            pos = return_df.index.get_indexer(grp_idx)
-            sub = refined_flag[pos].copy()
-            m = sub.size
+        # 5. Sonic-Density Consistency (RHOB vs DTC)
+        soft_rhob_dtc_w = np.zeros(m, dtype=bool)
+        if use_rhob_dtc or use_corroborated:
+            prelim_bh_w = cali_flag_w | drho_flag_w | bounds_flag_w | ovality_flag_w
+            rd_flag, rd_soft, rd_pred, rd_resid, rd_meta = (
+                _compute_rhob_dtc_consistency(
+                    well_data,
+                    prelim_bh_w,
+                    coal_mask_w if exclude_coal else np.zeros(m, dtype=bool),
+                    rhob_dtc_threshold=float(rhob_dtc_threshold),
+                    gas_guard=bool(rhob_dtc_gas_guard),
+                    salt_guard=bool(rhob_dtc_salt_guard),
+                    min_run=int(rhob_dtc_min_run),
+                    cali_dcali=dcali_np,
+                    drho_arr=drho_np,
+                )
+            )
+            soft_rhob_dtc_w = rd_soft
+            if use_rhob_dtc:
+                rhob_dtc_flag_w = rd_flag
+                if rd_meta.get("evaluated"):
+                    well_data["RHOB_DTC_PRED"] = rd_pred
+                    well_data["RHOB_DTC_RESID"] = rd_resid
+                rhob_dtc_meta_summary = rd_meta
+
+        # 6. Corroborated (2-of-N) Soft Criteria Rule
+        if use_corroborated:
+            soft_votes = np.zeros(m, dtype=int)
+            if dcali_np is not None:
+                soft_votes += (
+                    np.isfinite(dcali_np) & (dcali_np >= 0.5 * wash_thr)
+                ).astype(int)
+            if drho_np is not None:
+                soft_votes += (
+                    np.isfinite(drho_np)
+                    & (
+                        (drho_np > 0.65 * drho_pos_thr)
+                        | (drho_np < -0.65 * drho_neg_thr)
+                    )
+                ).astype(int)
+            soft_votes += soft_rhob_dtc_w.astype(int)
+            soft_votes += soft_rugosity_w.astype(int)
+            if "CALI_OVALITY" in well_data.columns:
+                ov_np = pd.to_numeric(
+                    well_data["CALI_OVALITY"], errors="coerce"
+                ).to_numpy(dtype=float)
+                soft_votes += (
+                    np.isfinite(ov_np) & (ov_np >= 0.65 * float(ovality_threshold))
+                ).astype(int)
+            corrob_flag_w = soft_votes >= 2
+            if exclude_coal:
+                corrob_flag_w &= ~coal_mask_w
+
+        combined_w = (
+            cali_flag_w
+            | drho_flag_w
+            | bounds_flag_w
+            | rugosity_flag_w
+            | rhob_dtc_flag_w
+            | ovality_flag_w
+            | corrob_flag_w
+        )
+
+        # Optional per-well morphological gap-bridging and shoulder dilation
+        buf_n = max(0, int(buffer_pts))
+        gap_n = max(0, int(bridge_gap))
+        dilated_only_w = np.zeros(m, dtype=bool)
+        if (buf_n > 0 or gap_n > 0) and m > 0:
+            orig_w = combined_w.copy()
+            sub = combined_w.copy()
             if gap_n > 0 and m >= 3:
                 true_pos = np.flatnonzero(sub)
                 if true_pos.size >= 2:
@@ -433,16 +849,92 @@ def badhole_flagging(
                     dilated[shift:] |= sub[:-shift]
                     dilated[:-shift] |= sub[shift:]
                 sub = dilated
-            refined_flag[pos] = sub
-        if exclude_coal:
-            # Never dilate/bridge into protected coal seams unless already flagged
-            refined_flag = np.where(coal_mask & (~orig_flag), False, refined_flag)
-        combined_flag = refined_flag
+            if exclude_coal:
+                sub = np.where(coal_mask_w & (~orig_w), False, sub)
+            dilated_only_w = sub & (~orig_w)
+            combined_w = sub
 
-    return_df["BADHOLE"] = np.where(combined_flag, 1, 0)
+        # Bitmask reason code
+        reason_w = (
+            (cali_flag_w.astype(int) * BADHOLE_REASON_BITS["CALI"])
+            | (drho_flag_w.astype(int) * BADHOLE_REASON_BITS["DRHO"])
+            | (bounds_flag_w.astype(int) * BADHOLE_REASON_BITS["BOUNDS"])
+            | (rugosity_flag_w.astype(int) * BADHOLE_REASON_BITS["RUGOSITY"])
+            | (rhob_dtc_flag_w.astype(int) * BADHOLE_REASON_BITS["RHOB_DTC"])
+            | (ovality_flag_w.astype(int) * BADHOLE_REASON_BITS["OVALITY"])
+            | (corrob_flag_w.astype(int) * BADHOLE_REASON_BITS["CORROBORATED"])
+            | (dilated_only_w.astype(int) * BADHOLE_REASON_BITS["DILATED"])
+        )
+
+        # 2-tier severity: 0=Good, 1=Mild/Pad-only (RHOB/PEF), 2=Severe (All nuclear)
+        hard_count_w = (
+            cali_flag_w.astype(int)
+            + drho_flag_w.astype(int)
+            + bounds_flag_w.astype(int)
+            + rhob_dtc_flag_w.astype(int)
+            + ovality_flag_w.astype(int)
+        )
+        severe_w = np.zeros(m, dtype=bool)
+        if dcali_np is not None:
+            severe_w |= np.isfinite(dcali_np) & (dcali_np >= max(3.5, 1.5 * wash_thr))
+        if drho_np is not None:
+            severe_w |= np.isfinite(drho_np) & (
+                (drho_np >= max(0.25, 1.5 * drho_pos_thr))
+                | (drho_np <= -max(0.20, 1.5 * drho_neg_thr))
+            )
+        if rhob_np is not None:
+            severe_w |= (
+                bounds_flag_w & np.isfinite(rhob_np) & (rhob_np < float(rhob_min))
+            )
+        if nphi_np is not None:
+            severe_w |= (
+                bounds_flag_w & np.isfinite(nphi_np) & (nphi_np > float(nphi_max))
+            )
+        severe_w |= hard_count_w >= 2
+        sev_w = np.where(~combined_w, 0, np.where(severe_w, 2, 1))
+
+        well_data["BADHOLE"] = np.where(combined_w, 1, 0)
+        well_data["BADHOLE_SEV"] = sev_w
+        well_data["BADHOLE_REASON"] = reason_w
+        well_data["CALI_FLAG"] = np.where(cali_flag_w, 1, 0)
+        well_data["DRHO_FLAG"] = np.where(drho_flag_w, 1, 0)
+        well_data["BOUNDS_FLAG"] = np.where(bounds_flag_w, 1, 0)
+        well_data["RUGOSITY_FLAG"] = np.where(rugosity_flag_w, 1, 0)
+        well_data["RHOB_DTC_FLAG"] = np.where(rhob_dtc_flag_w, 1, 0)
+        if "CALI_OVALITY" in well_data.columns:
+            well_data["OVALITY_FLAG"] = np.where(ovality_flag_w, 1, 0)
+
+        processed_wells.append(well_data)
+
+    return_df = (
+        pd.concat(processed_wells, ignore_index=True) if processed_wells else df.copy()
+    )
 
     if not has_well_col:
         return_df.drop(columns=["WELL_NAME"], errors="ignore", inplace=True)
+
+    n_rows = len(return_df)
+    combined_flag = return_df["BADHOLE"].to_numpy(dtype=int) >= 1
+    sev_arr = return_df["BADHOLE_SEV"].to_numpy(dtype=int)
+    cali_n = int(return_df["CALI_FLAG"].sum())
+    drho_n = int(return_df["DRHO_FLAG"].sum())
+    bounds_n = int(return_df["BOUNDS_FLAG"].sum())
+    rugosity_n = int(return_df["RUGOSITY_FLAG"].sum())
+    rhob_dtc_n = int(return_df["RHOB_DTC_FLAG"].sum())
+    ovality_n = (
+        int(return_df["OVALITY_FLAG"].sum())
+        if "OVALITY_FLAG" in return_df.columns
+        else 0
+    )
+    corrob_n = int(
+        np.sum(
+            (
+                return_df["BADHOLE_REASON"].to_numpy(dtype=int)
+                & BADHOLE_REASON_BITS["CORROBORATED"]
+            )
+            > 0
+        )
+    )
 
     return_df.attrs["badhole_summary"] = {
         "total_rows": int(n_rows),
@@ -451,14 +943,24 @@ def badhole_flagging(
         "flagged_pct": round(float(np.mean(combined_flag) * 100.0), 2)
         if n_rows > 0
         else 0.0,
-        "cali_count": int(np.sum(cali_flag)),
-        "cali_flagged": int(np.sum(cali_flag)),
-        "drho_count": int(np.sum(drho_flag)),
-        "drho_flagged": int(np.sum(drho_flag)),
-        "bounds_count": int(np.sum(bounds_flag)),
-        "rhob_nphi_flagged": int(np.sum(bounds_flag)),
-        "rugosity_count": int(np.sum(rugosity_flag)),
-        "rugosity_flagged": int(np.sum(rugosity_flag)),
+        "mild_count": int(np.sum(sev_arr == 1)),
+        "severe_count": int(np.sum(sev_arr == 2)),
+        "cali_count": cali_n,
+        "cali_flagged": cali_n,
+        "drho_count": drho_n,
+        "drho_flagged": drho_n,
+        "bounds_count": bounds_n,
+        "rhob_nphi_flagged": bounds_n,
+        "rugosity_count": rugosity_n,
+        "rugosity_flagged": rugosity_n,
+        "rhob_dtc_count": rhob_dtc_n,
+        "rhob_dtc_flagged": rhob_dtc_n,
+        "ovality_count": ovality_n,
+        "ovality_flagged": ovality_n,
+        "corroborated_count": corrob_n,
+        "corroborated_flagged": corrob_n,
+        "rhob_dtc_meta": rhob_dtc_meta_summary,
+        "warnings": warnings_list,
     }
     return return_df
 

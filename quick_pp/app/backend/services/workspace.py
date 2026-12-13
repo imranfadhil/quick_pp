@@ -3423,10 +3423,16 @@ class WorkspaceBadholeRequest(WorkspaceFilterBase):
         description="Use nominal bit sizes per depth interval from Hole Sections table when available (False = manual/auto override)",
     )
     use_cali: bool = Field(
-        True, description="Flag badhole using Differential Caliper |CALI - BS|"
+        True, description="Flag badhole using Differential Caliper (CALI - BS)"
     )
     cali_threshold: float = Field(
-        2.0, description="Max allowable |CALI - BS| before flagging badhole (inches)"
+        2.0,
+        description="Max allowable washout (CALI - BS) before flagging badhole (inches)",
+    )
+    undergauge_thold: float = Field(
+        0.0,
+        ge=0.0,
+        description="Optional undergauge/tight-hole threshold (BS - CALI >= undergauge_thold, inches; 0 disables)",
     )
     auto_bitsize: bool = Field(
         True,
@@ -3436,10 +3442,15 @@ class WorkspaceBadholeRequest(WorkspaceFilterBase):
         8.5, description="Nominal/fallback bit size (inches)"
     )
     use_drho: bool = Field(
-        True, description="Flag badhole using Density Correction |DRHO|"
+        True, description="Flag badhole using Density Correction (DRHO)"
     )
     drho_threshold: float = Field(
-        0.15, description="Max allowable |DRHO| before flagging badhole (g/cc)"
+        0.15, description="Max allowable positive DRHO before flagging badhole (g/cc)"
+    )
+    drho_neg_threshold: Optional[float] = Field(
+        None,
+        ge=0.0,
+        description="Max allowable negative |DRHO| before flagging (DRHO < -drho_neg_threshold, g/cc; None = symmetric drho_threshold)",
     )
     use_rhob_nphi: bool = Field(
         False, description="Flag badhole using RHOB/NPHI pad standoff bounds"
@@ -3448,7 +3459,8 @@ class WorkspaceBadholeRequest(WorkspaceFilterBase):
     rhob_max: float = Field(2.95, description="Max valid bulk density (g/cc)")
     nphi_max: float = Field(0.45, description="Max valid neutron porosity (v/v)")
     exclude_coal: bool = Field(
-        True, description="Exclude coal seams from RHOB/NPHI bound and rugosity flags"
+        True,
+        description="Exclude coal seams from RHOB/NPHI, rugosity, and RHOB-DTC badhole flags",
     )
     use_rugosity: bool = Field(
         False,
@@ -3467,7 +3479,47 @@ class WorkspaceBadholeRequest(WorkspaceFilterBase):
     cali_deriv_threshold: float = Field(
         0.0,
         ge=0.0,
-        description="Depth-normalized |d(CALI)/d(DEPTH)| rugosity threshold (in/depth-unit); 0 disables",
+        description="Depth-normalized |d(CALI)/d(DEPTH)| rugosity threshold (in/m); 0 disables",
+    )
+    use_rhob_dtc: bool = Field(
+        False,
+        description="Flag washout where RHOB drops significantly below locally calibrated DTC-predicted density",
+    )
+    rhob_dtc_threshold: float = Field(
+        0.15,
+        gt=0.0,
+        description="Minimum negative RHOB drop below DTC trend (RHOB_pred - RHOB > threshold, g/cc)",
+    )
+    rhob_dtc_gas_guard: bool = Field(
+        True,
+        description="Protect clean gas-crossover intervals (RHOB↓ + NPHI↓) from false RHOB-DTC washout flagging",
+    )
+    rhob_dtc_salt_guard: bool = Field(
+        True,
+        description="Protect halite/salt beds from false RHOB-DTC washout flagging",
+    )
+    rhob_dtc_min_run: int = Field(
+        2,
+        ge=1,
+        le=10,
+        description="Minimum consecutive samples required for RHOB-DTC flagging (suppresses bed-boundary spikes)",
+    )
+    use_ovality: bool = Field(
+        False,
+        description="Flag borehole breakout/ovality where dual-axis calipers diverge (|CAL1 - CAL2| >= ovality_threshold)",
+    )
+    ovality_threshold: float = Field(
+        1.5,
+        gt=0.0,
+        description="Dual-axis caliper divergence threshold for breakout flagging (inches)",
+    )
+    use_corroborated: bool = Field(
+        False,
+        description="Flag intervals where >= 2 mild washout indicators corroborate (soft 2-of-N rule)",
+    )
+    depth_unit: Literal["auto", "m", "ft"] = Field(
+        "auto",
+        description="Depth unit of DEPTH column for caliper derivative normalization",
     )
     buffer_pts: int = Field(
         0,
@@ -3487,6 +3539,20 @@ class WorkspaceBadholeRequest(WorkspaceFilterBase):
     def _none_deriv_threshold_disables(cls, value: Any) -> Any:
         # Clients send null when the derivative check is off; treat as disabled.
         return 0.0 if value is None else value
+
+
+class WorkspaceBadholeBrushRequest(BaseModel):
+    action: Literal["mark", "clear", "reset_to_base"] = Field(
+        ...,
+        description="Manual override action on BADHOLE: 'mark' (set=1), 'clear' (set=0), or 'reset_to_base' (restore BADHOLE_BASE)",
+    )
+    depths: List[float] = Field(
+        default_factory=list,
+        description="Target DEPTH values (meters) for 'mark' or 'clear' actions",
+    )
+    save: bool = Field(
+        False, description="Persist updated BADHOLE directly to the database"
+    )
 
 
 class VshBaselineInterval(BaseModel):
@@ -9266,11 +9332,13 @@ def workspace_badhole_flagging(
         bh_df = badhole_flagging(
             df_bh_input,
             thold=float(req.cali_threshold),
+            undergauge_thold=float(req.undergauge_thold),
             use_cali=bool(req.use_cali),
             auto_bitsize=bool(req.auto_bitsize),
             bitsize_default=float(req.bitsize_default),
             use_drho=bool(req.use_drho),
             drho_threshold=float(req.drho_threshold),
+            drho_neg_threshold=req.drho_neg_threshold,
             use_rhob_nphi=bool(req.use_rhob_nphi),
             rhob_min=float(req.rhob_min),
             rhob_max=float(req.rhob_max),
@@ -9281,14 +9349,35 @@ def workspace_badhole_flagging(
             rhob_trend_factor=float(req.rhob_trend_factor),
             cali_spike_threshold=float(req.cali_spike_threshold),
             cali_deriv_threshold=float(req.cali_deriv_threshold),
+            use_rhob_dtc=bool(req.use_rhob_dtc),
+            rhob_dtc_threshold=float(req.rhob_dtc_threshold),
+            rhob_dtc_gas_guard=bool(req.rhob_dtc_gas_guard),
+            rhob_dtc_salt_guard=bool(req.rhob_dtc_salt_guard),
+            rhob_dtc_min_run=int(req.rhob_dtc_min_run),
+            use_ovality=bool(req.use_ovality),
+            ovality_threshold=float(req.ovality_threshold),
+            use_corroborated=bool(req.use_corroborated),
+            depth_unit=str(req.depth_unit or "auto"),
             buffer_pts=int(req.buffer_pts),
             bridge_gap=int(req.bridge_gap),
         )
-        out_cols = ["DEPTH", "BADHOLE", "BADHOLE_BASE"]
-        if "BS" in bh_df.columns and bh_df["BS"].notna().any():
-            out_cols.append("BS")
-        if "DCALI" in bh_df.columns and bh_df["DCALI"].notna().any():
-            out_cols.append("DCALI")
+        out_cols = ["DEPTH", "BADHOLE", "BADHOLE_BASE", "BADHOLE_SEV", "BADHOLE_REASON"]
+        optional_cols = (
+            "BS",
+            "DCALI",
+            "CALI_FLAG",
+            "DRHO_FLAG",
+            "BOUNDS_FLAG",
+            "RUGOSITY_FLAG",
+            "RHOB_DTC_FLAG",
+            "OVALITY_FLAG",
+            "CALI_OVALITY",
+            "RHOB_DTC_PRED",
+            "RHOB_DTC_RESID",
+        )
+        for oc in optional_cols:
+            if oc in bh_df.columns and bh_df[oc].notna().any():
+                out_cols.append(oc)
 
         out_df = bh_df[
             [c for c in out_cols if c in bh_df.columns or c in ("DEPTH", "BADHOLE")]
@@ -9305,7 +9394,7 @@ def workspace_badhole_flagging(
             _update_in_memory_well_cache(project_id, well_name, out_df)
 
         summary = dict(bh_df.attrs.get("badhole_summary") or {})
-        save_stat_cols = [c for c in out_cols if c != "DEPTH"]
+        save_stat_cols = [c for c in out_cols if c != "DEPTH" and c in out_df.columns]
         stats = {col: _curve_summary_stats(out_df[col]) for col in save_stat_cols}
         return {
             "well_name": well_name,
@@ -9321,6 +9410,114 @@ def workspace_badhole_flagging(
     except Exception as e:
         raise HTTPException(
             status_code=500, detail=f"Badhole flagging failed: {e}"
+        ) from e
+
+
+@router.post(
+    "/wells/{well_name}/badhole_brush",
+    summary="Apply manual brush override (mark/clear/reset) to BADHOLE while preserving BADHOLE_BASE",
+)
+def workspace_badhole_brush(
+    project_id: int, well_name: str, req: WorkspaceBadholeBrushRequest
+) -> Dict[str, Any]:
+    """Manually mark or clear BADHOLE on brushed depths, or restore BADHOLE from BADHOLE_BASE."""
+    try:
+        df = _get_filtered_well_df(project_id, well_name, None, None, None)
+        if df.empty or "DEPTH" not in df.columns:
+            raise ValueError("Well has no depth samples.")
+        depth_arr = pd.to_numeric(df["DEPTH"], errors="coerce").to_numpy(dtype=float)
+        cur_bh = (
+            pd.to_numeric(df["BADHOLE"], errors="coerce")
+            .fillna(0.0)
+            .to_numpy(dtype=float)
+            if "BADHOLE" in df.columns
+            else np.zeros(len(df), dtype=float)
+        )
+        base_bh = (
+            pd.to_numeric(df["BADHOLE_BASE"], errors="coerce")
+            .fillna(0.0)
+            .to_numpy(dtype=float)
+            if "BADHOLE_BASE" in df.columns
+            else cur_bh.copy()
+        )
+        sev_arr = (
+            pd.to_numeric(df["BADHOLE_SEV"], errors="coerce")
+            .fillna(0.0)
+            .to_numpy(dtype=float)
+            if "BADHOLE_SEV" in df.columns
+            else np.where(cur_bh >= 0.5, 1.0, 0.0)
+        )
+
+        updated = cur_bh.copy()
+        updated_sev = sev_arr.copy()
+        modified_count = 0
+
+        if req.action == "reset_to_base":
+            updated = base_bh.copy()
+            updated_sev = np.where(updated >= 0.5, np.maximum(updated_sev, 1.0), 0.0)
+            modified_count = int(np.sum((updated >= 0.5) != (cur_bh >= 0.5)))
+        else:
+            if not req.depths:
+                raise ValueError("No brushed depths provided.")
+            target_depths = np.asarray(req.depths, dtype=float)
+            target_depths = target_depths[np.isfinite(target_depths)]
+            if target_depths.size == 0:
+                raise ValueError("No finite brushed depths provided.")
+            # Match within half a sample step (tolerance 0.02 m)
+            tol = 0.02
+            sorted_targets = np.sort(target_depths)
+            idx_pos = np.searchsorted(sorted_targets, depth_arr)
+            left_idx = np.clip(idx_pos - 1, 0, sorted_targets.size - 1)
+            right_idx = np.clip(idx_pos, 0, sorted_targets.size - 1)
+            dist = np.minimum(
+                np.abs(depth_arr - sorted_targets[left_idx]),
+                np.abs(depth_arr - sorted_targets[right_idx]),
+            )
+            hit = np.isfinite(depth_arr) & (dist <= tol)
+            if req.action == "mark":
+                modified_count = int(np.sum(hit & (updated < 0.5)))
+                updated[hit] = 1.0
+                updated_sev[hit] = np.maximum(updated_sev[hit], 1.0)
+            else:
+                modified_count = int(np.sum(hit & (updated >= 0.5)))
+                updated[hit] = 0.0
+                updated_sev[hit] = 0.0
+
+        out_df = pd.DataFrame(
+            {
+                "DEPTH": df["DEPTH"].to_numpy(),
+                "BADHOLE": updated,
+                "BADHOLE_BASE": base_bh,
+                "BADHOLE_SEV": updated_sev,
+            }
+        )
+        saved_rows = 0
+        if req.save:
+            saved_rows = _save_curves_to_well(project_id, well_name, out_df)
+        else:
+            _update_in_memory_well_cache(project_id, well_name, out_df)
+
+        stats = {
+            col: _curve_summary_stats(out_df[col])
+            for col in ("BADHOLE", "BADHOLE_BASE", "BADHOLE_SEV")
+        }
+        flagged_n = int(np.sum(updated >= 0.5))
+        return {
+            "well_name": well_name,
+            "action": req.action,
+            "modified_count": modified_count,
+            "flagged_count": flagged_n,
+            "total_samples": int(len(out_df)),
+            "saved": req.save,
+            "saved_rows": saved_rows,
+            "stats": stats,
+            **dataframe_to_columnar(out_df),
+        }
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    except Exception as e:
+        raise HTTPException(
+            status_code=500, detail=f"Badhole brush override failed: {e}"
         ) from e
 
 
@@ -29678,11 +29875,13 @@ def workspace_multi_well_badhole_flagging(
             bh_df = badhole_flagging(
                 wdf_bh,
                 thold=req.cali_threshold,
+                undergauge_thold=float(req.undergauge_thold),
                 use_cali=req.use_cali,
                 auto_bitsize=req.auto_bitsize,
                 bitsize_default=req.bitsize_default,
                 use_drho=req.use_drho,
                 drho_threshold=req.drho_threshold,
+                drho_neg_threshold=req.drho_neg_threshold,
                 use_rhob_nphi=req.use_rhob_nphi,
                 rhob_min=req.rhob_min,
                 rhob_max=req.rhob_max,
@@ -29693,12 +29892,39 @@ def workspace_multi_well_badhole_flagging(
                 rhob_trend_factor=req.rhob_trend_factor,
                 cali_spike_threshold=req.cali_spike_threshold,
                 cali_deriv_threshold=req.cali_deriv_threshold,
+                use_rhob_dtc=bool(req.use_rhob_dtc),
+                rhob_dtc_threshold=float(req.rhob_dtc_threshold),
+                rhob_dtc_gas_guard=bool(req.rhob_dtc_gas_guard),
+                rhob_dtc_salt_guard=bool(req.rhob_dtc_salt_guard),
+                rhob_dtc_min_run=int(req.rhob_dtc_min_run),
+                use_ovality=bool(req.use_ovality),
+                ovality_threshold=float(req.ovality_threshold),
+                use_corroborated=bool(req.use_corroborated),
+                depth_unit=str(req.depth_unit or "auto"),
+                buffer_pts=int(req.buffer_pts),
+                bridge_gap=int(req.bridge_gap),
             )
             summary = dict(bh_df.attrs.get("badhole_summary", {}))
             out_cols = [
                 c
-                for c in ("BADHOLE", "BADHOLE_BASE", "BS", "DCALI")
-                if c in bh_df.columns
+                for c in (
+                    "BADHOLE",
+                    "BADHOLE_BASE",
+                    "BADHOLE_SEV",
+                    "BADHOLE_REASON",
+                    "BS",
+                    "DCALI",
+                    "CALI_FLAG",
+                    "DRHO_FLAG",
+                    "BOUNDS_FLAG",
+                    "RUGOSITY_FLAG",
+                    "RHOB_DTC_FLAG",
+                    "OVALITY_FLAG",
+                    "CALI_OVALITY",
+                    "RHOB_DTC_PRED",
+                    "RHOB_DTC_RESID",
+                )
+                if c in bh_df.columns and bh_df[c].notna().any()
             ]
             if out_cols and "DEPTH" in bh_df.columns:
                 sub_df = bh_df[["DEPTH"] + out_cols].copy()
@@ -29720,10 +29946,15 @@ def workspace_multi_well_badhole_flagging(
                     "TOTAL": n_s,
                     "FLAGGED": n_f,
                     "FLAGGED_PCT": summary.get("flagged_pct", 0.0),
+                    "MILD": summary.get("mild_count", 0),
+                    "SEVERE": summary.get("severe_count", 0),
                     "CALI": summary.get("cali_flagged", 0),
                     "DRHO": summary.get("drho_flagged", 0),
                     "RHOB_NPHI": summary.get("rhob_nphi_flagged", 0),
                     "RUGOSITY": summary.get("rugosity_flagged", 0),
+                    "RHOB_DTC": summary.get("rhob_dtc_flagged", 0),
+                    "OVALITY": summary.get("ovality_flagged", 0),
+                    "WARNINGS": summary.get("warnings", []),
                 }
             )
 
@@ -33000,10 +33231,15 @@ CALCULATED_CURVES_BY_GROUP: Dict[str, Tuple[str, ...]] = {
     "qaqc": (
         "BADHOLE",
         "BADHOLE_BASE",
+        "BADHOLE_SEV",
+        "BADHOLE_REASON",
         "BAD_HOLE",
         "BAD_HOLE_FLAG",
         "BS",
         "DCALI",
+        "CALI_OVALITY",
+        "RHOB_DTC_PRED",
+        "RHOB_DTC_RESID",
         "GR_ENV_CORR",
         "NPHI_ENV_CORR",
         "RHOB_ENV_CORR",
@@ -33051,7 +33287,10 @@ CALCULATED_CURVES_BY_GROUP: Dict[str, Tuple[str, ...]] = {
         "DTS_CORR_FLAG",
         "CALI_FLAG",
         "DRHO_FLAG",
+        "BOUNDS_FLAG",
         "RUGOSITY_FLAG",
+        "RHOB_DTC_FLAG",
+        "OVALITY_FLAG",
         "GR_ENH",
         "NPHI_ENH",
         "RHOB_ENH",

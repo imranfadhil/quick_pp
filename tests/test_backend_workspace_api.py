@@ -4056,3 +4056,81 @@ def test_perm_transform_apply_fits_nullifies_newly_defined_non_reservoir(
             assert pd.isna(pt_v), f"Global Apply Fits left DB PERM_TRANS={pt_v} at {dk}"
         elif dk in res_depths:
             assert pd.notna(pt_v) and float(pt_v) > 0
+
+
+def test_badhole_phase1_to_3_and_brush_override_api(client_and_project):
+    """Verify /badhole_flagging Phase 1-3 curves and /badhole_brush manual mark/clear/reset preserving BADHOLE_BASE."""
+    client, pid = client_and_project
+    depths = list(np.linspace(1000.0, 1009.0, 10))
+    r_put = client.put(
+        f"/quick_pp/database/projects/{pid}/wells/Well-A/data",
+        json={
+            "data": {
+                "DEPTH": depths,
+                "CALI": [8.5, 8.5, 12.5, 8.5, 8.5, 8.5, 8.5, 8.5, 8.5, 8.5],
+                "DRHO": [0.01, 0.01, 0.25, 0.01, -0.12, 0.01, 0.01, 0.01, 0.01, 0.01],
+                "RHOB": [2.35, 2.36, 1.75, 2.37, 2.35, 2.38, 2.39, 2.40, 2.41, 2.42],
+                "DTC": [82.0, 81.5, 82.0, 81.0, 81.5, 80.5, 80.0, 79.5, 79.0, 78.5],
+            }
+        },
+    )
+    assert r_put.status_code == 200
+
+    # 1. Run /badhole_flagging with asymmetric DRHO (-0.10) + RHOB-DTC
+    r_bh = client.post(
+        f"/quick_pp/workspace/projects/{pid}/wells/Well-A/badhole_flagging",
+        json={
+            "use_cali": True,
+            "cali_threshold": 2.0,
+            "undergauge_thold": 0.0,
+            "auto_bitsize": False,
+            "bitsize_default": 8.5,
+            "use_drho": True,
+            "drho_threshold": 0.15,
+            "drho_neg_threshold": 0.10,
+            "use_rhob_dtc": True,
+            "rhob_dtc_threshold": 0.15,
+            "rhob_dtc_min_run": 1,
+            "save": True,
+        },
+    )
+    assert r_bh.status_code == 200, r_bh.text
+    body = r_bh.json()
+    assert body["data"]["BADHOLE"][2] == 1.0
+    assert body["data"]["BADHOLE"][4] == 1.0  # negative DRHO -0.12 < -0.10
+    assert body["data"]["BADHOLE_SEV"][2] == 2.0
+    assert "BADHOLE_REASON" in body["data"]
+    assert "RHOB_DTC_PRED" in body["data"]
+    assert "RHOB_DTC_RESID" in body["data"]
+
+    # 2. Manual brush mark on index 6 (1006.0 m)
+    r_mark = client.post(
+        f"/quick_pp/workspace/projects/{pid}/wells/Well-A/badhole_brush",
+        json={"action": "mark", "depths": [1006.0], "save": True},
+    )
+    assert r_mark.status_code == 200, r_mark.text
+    mark_body = r_mark.json()
+    assert mark_body["modified_count"] == 1
+    assert mark_body["data"]["BADHOLE"][6] == 1.0
+    assert mark_body["data"]["BADHOLE_BASE"][6] == 0.0  # base preserved!
+
+    # 3. Manual brush clear on index 4 (1004.0 m)
+    r_clear = client.post(
+        f"/quick_pp/workspace/projects/{pid}/wells/Well-A/badhole_brush",
+        json={"action": "clear", "depths": [1004.0], "save": True},
+    )
+    assert r_clear.status_code == 200, r_clear.text
+    clear_body = r_clear.json()
+    assert clear_body["data"]["BADHOLE"][4] == 0.0
+    assert clear_body["data"]["BADHOLE_BASE"][4] == 1.0
+
+    # 4. Reset back to auto BADHOLE_BASE
+    r_reset = client.post(
+        f"/quick_pp/workspace/projects/{pid}/wells/Well-A/badhole_brush",
+        json={"action": "reset_to_base", "depths": [], "save": True},
+    )
+    assert r_reset.status_code == 200, r_reset.text
+    reset_body = r_reset.json()
+    assert reset_body["data"]["BADHOLE"][6] == 0.0
+    assert reset_body["data"]["BADHOLE"][4] == 1.0
+    assert reset_body["data"]["BADHOLE"][2] == 1.0

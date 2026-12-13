@@ -14,13 +14,57 @@ export const SINGLE_WELL_REGIONAL_DEFAULTS: Record<ParamModuleKey, Record<string
 	'qaqc-badhole': {
 		useCali: true,
 		caliThreshold: 2.0,
+		undergaugeThold: 0.0,
 		useHoleSections: true,
 		autoBitsize: true,
-		useDrift: true,
-		driftWindowM: 50.0,
-		driftThresholdSigma: 2.5,
-		useDensityWashout: false,
-		caliSpikeThreshold: 0.5
+		bitsizeDefault: 8.5,
+		useDrho: true,
+		drhoThreshold: 0.15,
+		drhoNegThreshold: 0.10,
+		useRhobNphi: false,
+		rhobMin: 1.95,
+		rhobMax: 2.95,
+		nphiMax: 0.45,
+		excludeCoal: true,
+		useRugosity: false,
+		rugosityWindow: 21,
+		rhobTrendFactor: 0.05,
+		caliSpikeThreshold: 0.5,
+		caliDerivThreshold: 0.0,
+		useRhobDtc: false,
+		rhobDtcThreshold: 0.15,
+		rhobDtcGasGuard: true,
+		rhobDtcSaltGuard: true,
+		rhobDtcMinRun: 2,
+		useOvality: false,
+		ovalityThreshold: 1.5,
+		useCorroborated: false,
+		bufferPts: 0,
+		bridgeGap: 0
+	},
+	'qaqc-rhob-recon': {
+		method: 'auto',
+		includeNphi: false,
+		ridgeAlpha: 1.0,
+		syncEndpoints: true,
+		excludeCoal: true,
+		nphiScope: 'severe_only',
+		nphiDcaliThreshold: 3.5,
+		nphiMaxThreshold: 0.45,
+		useEnvCorrInMild: true,
+		dtcScope: 'off',
+		dtcMethod: 'auto',
+		dtcDcaliThreshold: 4.5,
+		dtsScope: 'off',
+		dtsMethod: 'auto',
+		dtsDcaliThreshold: 2.5,
+		spliceMode: 'anchored_taper',
+		taperDepthFt: 3.0,
+		infillMissingNd: true,
+		nphiCoupling: 'physics_prior',
+		excludeHcFromCalibration: false,
+		excludeRtInHc: 'auto',
+		fitByZone: false
 	},
 	'qaqc-imputation': {
 		method: 'extra_trees',
@@ -220,6 +264,7 @@ export const SINGLE_WELL_REGIONAL_DEFAULTS: Record<ParamModuleKey, Record<string
 
 export type ParamModuleKey =
 	| 'qaqc-badhole'
+	| 'qaqc-rhob-recon'
 	| 'qaqc-imputation'
 	| 'qaqc-env'
 	| 'qaqc-enhance'
@@ -232,6 +277,7 @@ export type ParamModuleKey =
 
 export const PARAM_MODULE_KEYS: ParamModuleKey[] = [
 	'qaqc-badhole',
+	'qaqc-rhob-recon',
 	'qaqc-imputation',
 	'qaqc-env',
 	'qaqc-enhance',
@@ -244,7 +290,8 @@ export const PARAM_MODULE_KEYS: ParamModuleKey[] = [
 ];
 
 export const PARAM_MODULE_LABELS: Record<ParamModuleKey, string> = {
-	'qaqc-badhole': 'Badhole',
+	'qaqc-badhole': 'Badhole Flagging',
+	'qaqc-rhob-recon': 'Badhole Log Recon',
 	'qaqc-imputation': 'Imputation',
 	'qaqc-env': 'Env. Corrections',
 	'qaqc-enhance': 'Resolution Enhancement',
@@ -475,6 +522,10 @@ const REGISTRY: Record<ParamModuleKey, ParamAccessor> = {
 	'qaqc-badhole': {
 		get: () => clone(workbench.badholeParams),
 		set: (p) => assignKnown(workbench.badholeParams, p)
+	},
+	'qaqc-rhob-recon': {
+		get: () => clone(workbench.badholeRhobParams),
+		set: (p) => assignKnown(workbench.badholeRhobParams, p)
 	},
 	'qaqc-imputation': {
 		get: () => clone(workbench.imputationParams),

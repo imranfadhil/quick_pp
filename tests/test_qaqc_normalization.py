@@ -521,3 +521,188 @@ def test_badhole_flagging_depth_normalized_caliper_derivative():
     assert res_off["BADHOLE"].sum() == 0
     assert res_on.loc[9, "BADHOLE"] == 1 or res_on.loc[10, "BADHOLE"] == 1
     assert res_on.loc[0, "BADHOLE"] == 0 and res_on.loc[19, "BADHOLE"] == 0
+
+
+def test_badhole_flagging_rhob_dtc_consistency_and_guards():
+    """Phase 1: RHOB vs DTC detects silent sustained washout while protecting gas, salt, coal, and tight beds."""
+    from quick_pp.qaqc import BADHOLE_REASON_BITS
+
+    rng = np.random.default_rng(42)
+    n = 120
+    depth = np.linspace(2000.0, 2000.0 + 0.15 * (n - 1), n)
+    vsh = np.clip(0.45 + 0.35 * np.sin(np.linspace(0, 4 * np.pi, n)), 0.05, 0.90)
+    gr = 20.0 + 95.0 * vsh + rng.normal(0, 1.5, n)
+    phi = np.clip(0.24 * (1.0 - vsh) + 0.06 * vsh, 0.04, 0.28)
+    rhob = (
+        (2.65 * (1.0 - vsh) + 2.70 * vsh) * (1.0 - phi)
+        + 1.0 * phi
+        + rng.normal(0, 0.01, n)
+    )
+    nphi = np.clip(phi + 0.28 * vsh, 0.03, 0.44)
+    dtc = 55.5 * (1.0 - phi) + 189.0 * phi + 12.0 * vsh + rng.normal(0, 0.8, n)
+    cali = np.full(n, 8.5)
+    drho = np.full(n, 0.02)
+    coal_flag = np.zeros(n, dtype=int)
+
+    # 1. Sustained "silent" pad-loss washout (rows 30..44): CALI & DRHO stay calm, RHOB drops -0.35 g/cc, NPHI rises
+    rhob[30:45] -= 0.35
+    nphi[30:45] = 0.42
+
+    # 2. Clean gas sand crossover (rows 60..66): RHOB drops sharply (~1.96 g/cc) AND NPHI drops to 0.08 -> must be protected
+    gr[60:67] = 22.0
+    rhob[60:67] = 1.96
+    dtc[60:67] = 75.0
+    nphi[60:67] = 0.08
+
+    # 3. Halite / salt bed (rows 78..83): RHOB ~ 2.04, DTC ~ 67, NPHI ~ 0.01, GR ~ 12 -> must be protected
+    gr[78:84] = 12.0
+    rhob[78:84] = 2.04
+    dtc[78:84] = 67.0
+    nphi[78:84] = 0.01
+
+    # 4. Dense tight carbonate streak (rows 95..99): positive RHOB residual -> never flagged
+    rhob[95:100] = 2.76
+    nphi[95:100] = 0.02
+
+    # 5. Coal bed (rows 105..107)
+    rhob[105:108] = 1.45
+    nphi[105:108] = 0.50
+    coal_flag[105:108] = 1
+
+    df = pd.DataFrame(
+        {
+            "DEPTH": depth,
+            "CALI": cali,
+            "BS": np.full(n, 8.5),
+            "DRHO": drho,
+            "GR": gr,
+            "RHOB": rhob,
+            "NPHI": nphi,
+            "DTC": dtc,
+            "COAL_FLAG": coal_flag,
+        }
+    )
+
+    res = badhole_flagging(
+        df,
+        use_cali=True,
+        thold=2.0,
+        use_drho=True,
+        drho_threshold=0.15,
+        use_rhob_dtc=True,
+        rhob_dtc_threshold=0.15,
+        rhob_dtc_gas_guard=True,
+        rhob_dtc_salt_guard=True,
+        rhob_dtc_min_run=2,
+        exclude_coal=True,
+    )
+
+    assert "RHOB_DTC_PRED" in res.columns
+    assert "RHOB_DTC_RESID" in res.columns
+    assert "RHOB_DTC_FLAG" in res.columns
+    assert "BADHOLE_REASON" in res.columns
+    assert "BADHOLE_SEV" in res.columns
+
+    # Silent washout caught cleanly by RHOB-DTC
+    assert res.loc[32:42, "BADHOLE"].all()
+    assert res.loc[32:42, "RHOB_DTC_FLAG"].all()
+    assert (
+        res.loc[32:42, "BADHOLE_REASON"].to_numpy() & BADHOLE_REASON_BITS["RHOB_DTC"]
+        > 0
+    ).all()
+
+    # Gas sand, halite salt bed, dense tight streak, and coal bed are all protected
+    assert res.loc[61:65, "BADHOLE"].sum() == 0
+    assert res.loc[79:82, "BADHOLE"].sum() == 0
+    assert res.loc[95:99, "BADHOLE"].sum() == 0
+    assert res.loc[105:107, "BADHOLE"].sum() == 0
+
+    summary = res.attrs["badhole_summary"]
+    assert summary["rhob_dtc_flagged"] >= 11
+    assert summary["rhob_dtc_meta"]["calibrated"] is True
+    assert summary["rhob_dtc_meta"]["gas_protected"] > 0
+    assert summary["rhob_dtc_meta"]["salt_protected"] > 0
+
+
+def test_badhole_flagging_phase2_and_phase3_features():
+    """Phases 2-3: asymmetric CALI/DRHO, expanded BS table, dual-caliper ovality, 2-of-N soft rule, severity, stuck CALI, and multi-well isolation."""
+    n = 40
+    df = pd.DataFrame(
+        {
+            "DEPTH": np.linspace(1500.0, 1500.0 + 0.5 * (n - 1), n),
+            "CALI": np.full(n, 9.875),
+            "CAL1": np.full(n, 9.875),
+            "CAL2": np.full(n, 9.875),
+            "DRHO": np.full(n, 0.01),
+            "RHOB": np.full(n, 2.40),
+            "NPHI": np.full(n, 0.18),
+        }
+    )
+    # Mudcake undergauge (-0.6 in) at row 5 -> NOT flagged when undergauge_thold=0.0
+    df.loc[5, ["CALI", "CAL1", "CAL2"]] = 9.275
+    # Severe tight-hole (-1.2 in) at row 8 -> flagged when undergauge_thold=1.0
+    df.loc[8, ["CALI", "CAL1", "CAL2"]] = 8.675
+    # Asymmetric negative DRHO (-0.12) at row 12 -> flagged when drho_neg_threshold=0.10
+    df.loc[12, "DRHO"] = -0.12
+    # Positive DRHO (+0.12) at row 14 -> NOT flagged when drho_threshold=0.15
+    df.loc[14, "DRHO"] = 0.12
+    # Dual-caliper breakout/ovality (|11.875 - 9.875| = 2.0 in >= 1.5 in) at row 20
+    df.loc[20, "CAL1"] = 11.875
+    df.loc[20, "CAL2"] = 9.875
+    # Corroborated 2-of-N soft washout at row 26 (mild DCALI +1.1 in + mild DRHO +0.11 g/cc)
+    df.loc[26, ["CALI", "CAL1", "CAL2"]] = 10.975
+    df.loc[26, "DRHO"] = 0.11
+    # Severe multi-sensor washout at row 32 (DCALI +4.0 in + DRHO +0.30)
+    df.loc[32, ["CALI", "CAL1", "CAL2"]] = 13.875
+    df.loc[32, "DRHO"] = 0.30
+
+    res = badhole_flagging(
+        df,
+        use_cali=True,
+        thold=2.0,
+        undergauge_thold=1.0,
+        auto_bitsize=True,
+        use_drho=True,
+        drho_threshold=0.15,
+        drho_neg_threshold=0.10,
+        use_ovality=True,
+        ovality_threshold=1.5,
+        use_corroborated=True,
+    )
+
+    # Expanded bit-size table snaps 9.875" accurately (previously snapped to 8.5"!)
+    assert np.isclose(res.loc[0, "BS"], 9.875)
+    assert res.loc[5, "BADHOLE"] == 0
+    assert res.loc[8, "BADHOLE"] == 1 and res.loc[8, "CALI_FLAG"] == 1
+    assert res.loc[12, "BADHOLE"] == 1 and res.loc[12, "DRHO_FLAG"] == 1
+    assert res.loc[14, "BADHOLE"] == 0
+    assert res.loc[20, "BADHOLE"] == 1 and res.loc[20, "OVALITY_FLAG"] == 1
+    assert np.isclose(res.loc[20, "CALI_OVALITY"], 2.0)
+    assert res.loc[26, "BADHOLE"] == 1 and res.loc[26, "BADHOLE_SEV"] == 1
+    assert res.loc[32, "BADHOLE"] == 1 and res.loc[32, "BADHOLE_SEV"] == 2
+
+    # Stuck caliper flatline warning (35 constant samples out of 35)
+    stuck_df = pd.DataFrame(
+        {"DEPTH": np.linspace(1000.0, 1034.0, 35), "CALI": np.full(35, 8.5)}
+    )
+    res_stuck = badhole_flagging(stuck_df, use_cali=True, thold=2.0, auto_bitsize=False)
+    assert any(
+        "Stuck caliper" in w for w in res_stuck.attrs["badhole_summary"]["warnings"]
+    )
+
+    # Multi-well rolling isolation: Well-2 low RHOB must not bleed into Well-1 last row
+    mw = pd.DataFrame(
+        {
+            "WELL_NAME": ["W1"] * 10 + ["W2"] * 10,
+            "DEPTH": np.concatenate(
+                [np.arange(10, dtype=float), np.arange(10, dtype=float)]
+            ),
+            "RHOB": np.concatenate([np.full(10, 2.50), np.full(10, 2.00)]),
+            "CALI": np.full(20, 8.5),
+            "BS": np.full(20, 8.5),
+        }
+    )
+    res_mw = badhole_flagging(
+        mw, use_cali=False, use_rugosity=True, rugosity_window=9, rhob_trend_factor=0.05
+    )
+    assert res_mw["BADHOLE"].sum() == 0
