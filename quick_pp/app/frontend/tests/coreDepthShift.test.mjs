@@ -2,12 +2,16 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
 	analyzeTiePointSegments,
+	clampTieLogDepthForMonotonicDrag,
 	computeLagCorrelogram,
 	detectCoreRuns,
 	evaluateCoreDepthShift,
 	invertCoreDepthShift,
 	normalizeTiePoints,
-	summarizeCoreShift
+	previewTiePointInsertion,
+	selectCorePlugSnapCandidate,
+	summarizeCoreShift,
+	upsertCoreTiePoint
 } from '../src/lib/utils/coreDepthShift.ts';
 
 test('evaluateCoreDepthShift and invertCoreDepthShift are exact inverses for affine and piecewise tie-points', () => {
@@ -163,4 +167,183 @@ test('computeLagCorrelogram identifies the true shift minimum accurately', () =>
 	const best = profile.reduce((a, b) => (b.score < a.score ? b : a));
 	assert.ok(Math.abs(best.lagM - trueShift) <= 0.21, `Expected lag near ${trueShift}, got ${best.lagM}`);
 	assert.ok((best.rmsePoro ?? 1) < 0.005);
+});
+
+test('selectCorePlugSnapCandidate defaults strictly to shifted plugs and never lets a closer ghost hijack a pick', () => {
+	// Reproduce +3.33m (~+11ft) shift across dense plugs:
+	// - Plug A (raw 3386.20m) is currently shifted to 3389.55m (0.6px away from cursor at 3389.53m)
+	// - Plug B (raw 3389.53m, shifted to 3392.88m) has its UNSHIFTED ghost sitting right under the cursor (0.0px away)
+	const plugs = [
+		{
+			rawDepth: 3386.2,
+			displayedDepth: 3389.55,
+			label: 'B20042',
+			xPoroPct: 45,
+			xPermPct: 62,
+			hasVisibleMarker: true
+		},
+		{
+			rawDepth: 3389.53,
+			displayedDepth: 3392.88,
+			label: 'B20053',
+			xPoroPct: 48,
+			xPermPct: 65,
+			hasVisibleMarker: true
+		},
+		{
+			// Invisible plug (no porosity/perm) sitting directly on cursor must be ignored
+			rawDepth: 3386.18,
+			displayedDepth: 3389.53,
+			label: 'B20086',
+			xPoroPct: null,
+			xPermPct: null,
+			hasVisibleMarker: false
+		}
+	];
+
+	const plotTop = 100;
+	const plotHeight = 600;
+	const viewMin = 3350;
+	const viewMax = 3430;
+	const cursorY = plotTop + ((3389.53 - viewMin) / (viewMax - viewMin)) * plotHeight;
+
+	// Default mode (allowGhostSnap = false): MUST pick shifted Plug A (B20042), never Ghost B20053 or invisible B20086
+	const shiftedPick = selectCorePlugSnapCandidate({
+		plugs,
+		cursorY,
+		plotTop,
+		plotHeight,
+		viewMin,
+		viewMax,
+		allowGhostSnap: false
+	});
+	assert.ok(shiftedPick);
+	assert.equal(shiftedPick.label, 'B20042');
+	assert.equal(shiftedPick.source, 'shifted');
+	assert.equal(shiftedPick.rawDepth, 3386.2);
+	assert.equal(shiftedPick.displayedDepth, 3389.55);
+
+	// Explicit Alt+Ghost mode (allowGhostSnap = true): picks raw Ghost B20053
+	const ghostPick = selectCorePlugSnapCandidate({
+		plugs,
+		cursorY,
+		plotTop,
+		plotHeight,
+		viewMin,
+		viewMax,
+		allowGhostSnap: true
+	});
+	assert.ok(ghostPick);
+	assert.equal(ghostPick.label, 'B20053');
+	assert.equal(ghostPick.source, 'ghost');
+	assert.equal(ghostPick.rawDepth, 3389.53);
+	assert.equal(ghostPick.displayedDepth, 3389.53);
+});
+
+test('selectCorePlugSnapCandidate uses 2D track-aware proximity to disambiguate nearby plugs', () => {
+	const plugs = [
+		{
+			rawDepth: 3380.0,
+			displayedDepth: 3390.0,
+			label: 'LeftDot',
+			xPoroPct: 40,
+			xPermPct: null,
+			hasVisibleMarker: true
+		},
+		{
+			rawDepth: 3380.1,
+			displayedDepth: 3390.1,
+			label: 'RightDot',
+			xPoroPct: 52,
+			xPermPct: null,
+			hasVisibleMarker: true
+		},
+		{
+			rawDepth: 3380.05,
+			displayedDepth: 3390.05,
+			label: 'PermOnly',
+			xPoroPct: null,
+			xPermPct: 68,
+			hasVisibleMarker: true
+		}
+	];
+	const plotTop = 0;
+	const plotHeight = 500;
+	const plotLeft = 100;
+	const plotWidth = 1000;
+	const viewMin = 3350;
+	const viewMax = 3450;
+	const cursorY = ((3390.05 - viewMin) / (viewMax - viewMin)) * plotHeight;
+
+	// Hovering over Track 5 near x = 52% should pick RightDot over PermOnly (wrong track) and LeftDot (farther in X)
+	const picked = selectCorePlugSnapCandidate({
+		plugs,
+		cursorY,
+		cursorX: plotLeft + 0.52 * plotWidth,
+		plotTop,
+		plotHeight,
+		plotLeft,
+		plotWidth,
+		viewMin,
+		viewMax,
+		preferTrack: 'porosity'
+	});
+	assert.ok(picked);
+	assert.equal(picked.label, 'RightDot');
+	assert.equal(picked.dotXPct, 52);
+	assert.equal(picked.track, 'porosity');
+});
+
+test('upsertCoreTiePoint updates near-duplicate coreDepth anchors instead of creating DUP rows', () => {
+	const initial = [
+		{ coreDepth: 3350.5, logDepth: 3353.5 },
+		{ coreDepth: 3416.6, logDepth: 3420.3 }
+	];
+	const inserted = upsertCoreTiePoint(initial, 3386.2, 3388.4);
+	assert.equal(inserted.replaced, false);
+	assert.equal(inserted.tiePoints.length, 3);
+	assert.equal(inserted.index, 1);
+
+	// Re-picking the same plug (within 0.05m) updates it in place rather than duplicating
+	const updated = upsertCoreTiePoint(inserted.tiePoints, 3386.22, 3389.0);
+	assert.equal(updated.replaced, true);
+	assert.equal(updated.tiePoints.length, 3);
+	assert.equal(updated.index, 1);
+	assert.equal(updated.tiePoints[1].logDepth, 3389.0);
+});
+
+test('previewTiePointInsertion flags stretch warnings and depth inversions before commit', () => {
+	const ties = [
+		{ coreDepth: 3350.51, logDepth: 3353.47 }, // ~10992.5ft -> 11002.21ft (+9.71ft)
+		{ coreDepth: 3416.66, logDepth: 3420.3 } // ~11209.5ft -> 11221.47ft (+11.97ft)
+	];
+
+	// Clean shifted pick (raw 3386.2m -> log 3388.35m)
+	const clean = previewTiePointInsertion(ties, { coreDepth: 3386.2, logDepth: 3388.35 });
+	assert.equal(clean.worstSeverity, 'ok');
+	assert.match(clean.summary ?? '', /Stretch/);
+
+	// Bad ghost-hijacked pick (raw 3389.53m -> log 3388.35m, shift -3.85ft)
+	const badStretch = previewTiePointInsertion(ties, { coreDepth: 3389.53, logDepth: 3388.35 });
+	assert.equal(badStretch.worstSeverity, 'bad');
+	assert.match(badStretch.summary ?? '', /Stretch/);
+
+	// Inverted log depth
+	const inverted = previewTiePointInsertion(ties, { coreDepth: 3386.2, logDepth: 3350.0 });
+	assert.equal(inverted.worstSeverity, 'bad');
+	assert.equal(inverted.summary, 'Depth Inversion!');
+});
+
+test('clampTieLogDepthForMonotonicDrag keeps dragged handle strictly between neighboring log depths', () => {
+	const ties = [
+		{ coreDepth: 3350, logDepth: 3355 },
+		{ coreDepth: 3380, logDepth: 3386 },
+		{ coreDepth: 3410, logDepth: 3418 }
+	];
+	assert.equal(clampTieLogDepthForMonotonicDrag(ties, 1, 3350, 0.05), 3355.05);
+	assert.equal(clampTieLogDepthForMonotonicDrag(ties, 1, 3425, 0.05), 3417.95);
+	assert.equal(clampTieLogDepthForMonotonicDrag(ties, 1, 3390, 0.05), 3390);
+	// Endpoint ties are unbounded on their outer side
+	assert.equal(clampTieLogDepthForMonotonicDrag(ties, 0, 3340, 0.05), 3340);
+	assert.equal(clampTieLogDepthForMonotonicDrag(ties, 2, 3450, 0.05), 3450);
 });

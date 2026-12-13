@@ -33,6 +33,7 @@ import {
 	evaluateCoreDepthShift,
 	invertCoreDepthShift,
 	normalizeTiePoints,
+	upsertCoreTiePoint,
 	type CoreShiftMode,
 	type CoreShiftScope,
 	type CoreTiePoint,
@@ -4836,20 +4837,15 @@ class WellDataState {
 	addCoreTiePoint(coreDepthM: number, logDepthM: number, recordHistory: boolean = true): number {
 		if (!Number.isFinite(coreDepthM) || !Number.isFinite(logDepthM)) return -1;
 		if (recordHistory) this.pushCoreShiftUndoSnapshot();
-		const targetCore = Number(coreDepthM.toFixed(4));
-		const targetLog = Number(logDepthM.toFixed(4));
-		const sorted = normalizeTiePoints([
-			...this.coreTiePoints,
-			{ coreDepth: targetCore, logDepth: targetLog }
-		]);
+		const { tiePoints: sorted, index } = upsertCoreTiePoint(
+			this.coreTiePoints,
+			coreDepthM,
+			logDepthM
+		);
 		this.coreTiePoints = sorted;
 		this.coreShiftMode = 'tie-points';
 		this.applyCoreDepthTransform();
-		return sorted.findIndex(
-			(tp) =>
-				Math.abs(tp.coreDepth - targetCore) < 1e-3 &&
-				Math.abs(tp.logDepth - targetLog) < 1e-3
-		);
+		return index;
 	}
 
 	updateCoreTiePoint(

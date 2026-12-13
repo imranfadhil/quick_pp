@@ -1112,6 +1112,8 @@ class WorkbenchState {
 		pendingCoreRawDepth: number | null;
 		pendingCoreDisplayDepth: number | null;
 		pendingPlugLabel: string | null;
+		pendingPlugSource: 'shifted' | 'ghost' | null;
+		pendingDotXPct: number | null;
 		editingIdx: number | null;
 		editingField: 'coreDepth' | 'logDepth' | null;
 		hoveredIdx: number | null;
@@ -1123,6 +1125,8 @@ class WorkbenchState {
 		pendingCoreRawDepth: null,
 		pendingCoreDisplayDepth: null,
 		pendingPlugLabel: null,
+		pendingPlugSource: null,
+		pendingDotXPct: null,
 		editingIdx: null,
 		editingField: null,
 		hoveredIdx: null,
@@ -2296,6 +2300,8 @@ class WorkbenchState {
 			pendingCoreRawDepth: null,
 			pendingCoreDisplayDepth: null,
 			pendingPlugLabel: null,
+			pendingPlugSource: null,
+			pendingDotXPct: null,
 			editingIdx: null,
 			editingField: null,
 			showTieOverlay: true
@@ -2310,6 +2316,8 @@ class WorkbenchState {
 			pendingCoreRawDepth: null,
 			pendingCoreDisplayDepth: null,
 			pendingPlugLabel: null,
+			pendingPlugSource: null,
+			pendingDotXPct: null,
 			editingIdx: idx,
 			editingField: field,
 			showTieOverlay: true
@@ -2331,6 +2339,8 @@ class WorkbenchState {
 			pendingCoreRawDepth: null,
 			pendingCoreDisplayDepth: null,
 			pendingPlugLabel: null,
+			pendingPlugSource: null,
+			pendingDotXPct: null,
 			editingIdx: null,
 			editingField: null
 		};

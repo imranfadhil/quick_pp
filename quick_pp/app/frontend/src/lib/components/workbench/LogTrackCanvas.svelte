@@ -21,7 +21,15 @@
 	import { fmtNum, fmtPerm } from '$lib/utils/formatters';
 	import { classifyIntervalOverlay } from '$lib/utils/dataGrid';
 	import { depthAxisTicks, depthFromMeters, depthToMeters } from '$lib/utils/depthUnits';
-	import { analyzeTiePointSegments, type TieSegmentSeverity } from '$lib/utils/coreDepthShift';
+	import {
+		analyzeTiePointSegments,
+		clampTieLogDepthForMonotonicDrag,
+		previewTiePointInsertion,
+		selectCorePlugSnapCandidate,
+		type CorePlugSnapInput,
+		type CorePlugSnapMatch,
+		type TieSegmentSeverity
+	} from '$lib/utils/coreDepthShift';
 	import {
 		TIGHT_CEMENT_CURVES,
 		evaluateLithologyClosureQc,
@@ -1012,14 +1020,13 @@
 	}
 
 	let hasCoreGhostData = $derived(
-		workbench.coreTiePick.active ||
-			wellData.getBaseCorePlugs().some(
-				(p) =>
-					Number.isFinite(p.raw_depth) &&
-					wellData.isDepthInActiveFilter(p.raw_depth) &&
-					((p.porosity !== null && Number.isFinite(p.porosity) && p.porosity > 0) ||
-						(p.permeability !== null && Number.isFinite(p.permeability) && p.permeability > 0))
-			)
+		wellData.getBaseCorePlugs().some(
+			(p) =>
+				Number.isFinite(p.raw_depth) &&
+				wellData.isDepthInActiveFilter(p.raw_depth) &&
+				((p.porosity !== null && Number.isFinite(p.porosity) && p.porosity > 0) ||
+					(p.permeability !== null && Number.isFinite(p.permeability) && p.permeability > 0))
+		)
 	);
 
 	let layerAvailable = $derived<Record<WellPlotLayerId, boolean>>({
@@ -1067,7 +1074,7 @@
 		contacts: workbench.logShowContacts,
 		fptContacts: showFptContacts,
 		coreTies: workbench.coreTiePick.showTieOverlay || workbench.coreTiePick.active,
-		coreGhost: workbench.coreTiePick.showUnshiftedGhost || workbench.coreTiePick.active
+		coreGhost: workbench.coreTiePick.showUnshiftedGhost
 	});
 
 	let contextLayerIds = $derived(
@@ -1143,9 +1150,6 @@
 				};
 				break;
 			case 'coreGhost':
-				if (!next && workbench.coreTiePick.active) {
-					workbench.cancelCoreTiePick();
-				}
 				workbench.coreTiePick = {
 					...workbench.coreTiePick,
 					showUnshiftedGhost: next
@@ -1190,9 +1194,7 @@
 	let selectingInterval = $state<{ startDepth: number; currentDepth: number } | null>(null);
 
 	// Interactive Core Depth-Matching tie-point picking, dragging & unshifted ghost state
-	let showCoreUnshiftedGhost = $derived(
-		workbench.coreTiePick.showUnshiftedGhost || workbench.coreTiePick.active
-	);
+	let showCoreUnshiftedGhost = $derived(workbench.coreTiePick.showUnshiftedGhost);
 	let showCoreTieOverlay = $derived(
 		workbench.coreTiePick.active ||
 			(workbench.coreTiePick.showTieOverlay && wellData.coreTiePoints.length > 0)
@@ -1202,13 +1204,16 @@
 		plotDepth: number;
 		mdDepth: number;
 		pct: number;
-		snappedPlug: { rawDepth: number; displayedDepth: number; label: string } | null;
+		snappedPlug: CorePlugSnapMatch | null;
+		altKey: boolean;
 	} | null>(null);
 	let pickDragState = $state<{
 		startClientY: number;
 		coreRawDepth: number;
 		coreDisplayDepth: number;
 		plugLabel: string | null;
+		plugSource: 'shifted' | 'ghost' | null;
+		dotXPct: number | null;
 		currentLogMd: number;
 		moved: boolean;
 	} | null>(null);
@@ -5360,77 +5365,115 @@
 		return worst;
 	}
 
+	function poroValueToPlotXPct(poro: number): number | null {
+		if (!Number.isFinite(poro) || poro <= 0) return null;
+		const normP = poro > 1 ? poro / 100 : poro;
+		const r0 = Number(POROSITY_TRACK_RANGE[0]);
+		const r1 = Number(POROSITY_TRACK_RANGE[1]);
+		const span = r1 - r0;
+		if (span === 0) return null;
+		const frac = Math.min(1, Math.max(0, (normP - r0) / span));
+		const [d0, d1] = trackLayout.porosity.domain;
+		return (d0 + frac * (d1 - d0)) * 100;
+	}
+
+	function permValueToPlotXPct(perm: number): number | null {
+		if (!Number.isFinite(perm) || perm <= 0) return null;
+		const log0 = Math.log10(PERMEABILITY_TRACK_RANGE[0]);
+		const log1 = Math.log10(PERMEABILITY_TRACK_RANGE[1]);
+		if (log1 === log0) return null;
+		const frac = Math.min(1, Math.max(0, (Math.log10(perm) - log0) / (log1 - log0)));
+		const [d0, d1] = trackLayout.perm.domain;
+		return (d0 + frac * (d1 - d0)) * 100;
+	}
+
 	function findNearestVisibleCorePlug(
 		clientY: number,
+		clientX: number,
 		plotTop: number,
 		plotHeight: number,
+		plotLeft: number,
+		plotWidth: number,
 		viewMin: number,
 		viewMax: number,
-		maxPx: number = 16
-	): { rawDepth: number; displayedDepth: number; label: string } | null {
+		maxPx: number = 14,
+		allowGhostSnap: boolean = false
+	): CorePlugSnapMatch | null {
 		const span = viewMax - viewMin;
 		if (!Number.isFinite(span) || span <= 0 || plotHeight <= 0) return null;
-		const pxPerM = plotHeight / span;
+
+		const xRel = plotWidth > 0 ? (clientX - plotLeft) / plotWidth : -1;
+		const preferTrack: 'porosity' | 'perm' | null =
+			xRel >= trackLayout.porosity.domain[0] && xRel <= trackLayout.porosity.domain[1]
+				? 'porosity'
+				: xRel >= trackLayout.perm.domain[0] && xRel <= trackLayout.perm.domain[1]
+					? 'perm'
+					: null;
+
 		const basePlugs = wellData.getBaseCorePlugs();
 		const samples = wellData.coreSamples;
-		type SnapCandidate = {
-			rawDepth: number;
-			displayedDepth: number;
-			label: string;
-			distPx: number;
-		};
-		let best: SnapCandidate | null = null;
-
-		const consider = (cand: SnapCandidate) => {
-			if (cand.distPx <= maxPx && (!best || cand.distPx < best.distPx)) {
-				best = cand;
-			}
-		};
-
-		const checkCandidate = (rawD: number, dispD: number, label: string) => {
-			if (!Number.isFinite(rawD) || !Number.isFinite(dispD)) return;
-			const plotD = mdToPlotDepth(dispD);
-			if (plotD < viewMin || plotD > viewMax) return;
-			const yPx = plotTop + ((plotD - viewMin) / span) * plotHeight;
-			consider({ rawDepth: rawD, displayedDepth: dispD, label, distPx: Math.abs(clientY - yPx) });
-			// Also allow snapping directly to the unshifted ghost marker when visible
-			if (showCoreUnshiftedGhost && Math.abs(rawD - dispD) > 0.05) {
-				const rawPlotD = mdToPlotDepth(rawD);
-				if (rawPlotD >= viewMin && rawPlotD <= viewMax) {
-					const rawYPx = plotTop + ((rawPlotD - viewMin) / span) * plotHeight;
-					consider({
-						rawDepth: rawD,
-						displayedDepth: rawD,
-						label: `${label} (raw)`,
-						distPx: Math.abs(clientY - rawYPx)
-					});
-				}
-			}
-		};
+		const inputs: CorePlugSnapInput[] = [];
 
 		if (samples.length > 0) {
 			for (let i = 0; i < samples.length; i++) {
 				const s = samples[i];
 				const dispD = Number(s.depth ?? s.DEPTH);
 				const rawD = Number(s.raw_depth ?? basePlugs[i]?.raw_depth ?? dispD);
+				const filterD = allowGhostSnap ? rawD : dispD;
+				if (!Number.isFinite(filterD) || !wellData.isDepthInActiveFilter(filterD)) continue;
+				const pVal = Number(s.porosity ?? s.CPORE ?? s.poro);
+				const kVal = Number(s.permeability ?? s.CPERM ?? s.perm);
+				const xPoroPct = Number.isFinite(pVal) && pVal > 0 ? poroValueToPlotXPct(pVal) : null;
+				const xPermPct = Number.isFinite(kVal) && kVal > 0 ? permValueToPlotXPct(kVal) : null;
 				const lbl = String(s.sample_name ?? s.Sample ?? `Plug-${i + 1}`).trim();
-				checkCandidate(rawD, dispD, lbl);
+				inputs.push({
+					rawDepth: rawD,
+					displayedDepth: dispD,
+					label: lbl,
+					xPoroPct,
+					xPermPct,
+					hasVisibleMarker: xPoroPct !== null || xPermPct !== null
+				});
 			}
 		} else if (basePlugs.length > 0) {
 			for (const p of basePlugs) {
 				const dispD = wellData.computeShiftedCoreDepth(p.raw_depth);
-				checkCandidate(p.raw_depth, dispD, p.sample_name);
+				const filterD = allowGhostSnap ? p.raw_depth : dispD;
+				if (!Number.isFinite(filterD) || !wellData.isDepthInActiveFilter(filterD)) continue;
+				const xPoroPct =
+					p.porosity !== null && Number.isFinite(p.porosity) && p.porosity > 0
+						? poroValueToPlotXPct(p.porosity)
+						: null;
+				const xPermPct =
+					p.permeability !== null && Number.isFinite(p.permeability) && p.permeability > 0
+						? permValueToPlotXPct(p.permeability)
+						: null;
+				inputs.push({
+					rawDepth: p.raw_depth,
+					displayedDepth: dispD,
+					label: p.sample_name,
+					xPoroPct,
+					xPermPct,
+					hasVisibleMarker: xPoroPct !== null || xPermPct !== null
+				});
 			}
 		}
 
-		const picked = best as SnapCandidate | null;
-		return picked
-			? {
-					rawDepth: picked.rawDepth,
-					displayedDepth: picked.displayedDepth,
-					label: picked.label
-				}
-			: null;
+		return selectCorePlugSnapCandidate({
+			plugs: inputs,
+			cursorY: clientY,
+			cursorX: clientX,
+			plotTop,
+			plotHeight,
+			plotLeft,
+			plotWidth,
+			viewMin,
+			viewMax,
+			mdToPlotDepth,
+			maxPx,
+			allowGhostSnap,
+			preferTrack
+		});
 	}
 
 	function startTiePointDrag(e: PointerEvent, idx: number) {
@@ -5455,9 +5498,11 @@
 		const onMove = (moveEvent: PointerEvent) => {
 			const relY = Math.min(1, Math.max(0, (moveEvent.clientY - plotTop) / plotHeight));
 			const plotD = viewMin + relY * (viewMax - viewMin);
-			const nextMd = Number(
-				(effectiveDepthIndex === 'TVDSS' ? tvdssToMd(plotD) : plotD).toFixed(3)
-			);
+			const rawNextMd = effectiveDepthIndex === 'TVDSS' ? tvdssToMd(plotD) : plotD;
+			const clampedMd = moveEvent.shiftKey
+				? rawNextMd
+				: clampTieLogDepthForMonotonicDrag(wellData.coreTiePoints, idx, rawNextMd);
+			const nextMd = Number(clampedMd.toFixed(3));
 			tieDragState = { idx, depthMd: nextMd };
 			workbench.cursorDepth = nextMd;
 			if (dragRaf) cancelAnimationFrame(dragRaf);
@@ -5471,11 +5516,18 @@
 			});
 		};
 
-		const onUp = () => {
+		const cleanup = () => {
 			if (dragRaf) {
 				cancelAnimationFrame(dragRaf);
 				dragRaf = 0;
 			}
+			window.removeEventListener('pointermove', onMove);
+			window.removeEventListener('pointerup', onUp);
+			window.removeEventListener('pointercancel', onCancel);
+		};
+
+		const onUp = () => {
+			cleanup();
 			if (tieDragState) {
 				wellData.updateCoreTiePoint(
 					idx,
@@ -5484,12 +5536,16 @@
 				);
 			}
 			tieDragState = null;
-			window.removeEventListener('pointermove', onMove);
-			window.removeEventListener('pointerup', onUp);
+		};
+
+		const onCancel = () => {
+			cleanup();
+			tieDragState = null;
 		};
 
 		window.addEventListener('pointermove', onMove);
 		window.addEventListener('pointerup', onUp);
+		window.addEventListener('pointercancel', onCancel);
 	}
 
 	interface GutterTick {
@@ -5985,10 +6041,14 @@
 		if (targetEl?.closest('[data-overlay-interactive="true"], .modebar')) return;
 
 		if (workbench.coreTiePick.active) {
+			const rect = plotContainer.getBoundingClientRect();
+			const plotLeft = rect.left + plotAreaLeft;
+			const plotWidth = Math.max(1, rect.width - plotAreaLeft - plotAreaRight);
+			if (e.clientX < plotLeft) return;
+
 			e.preventDefault();
 			e.stopPropagation();
 
-			const rect = plotContainer.getBoundingClientRect();
 			const plotTop = rect.top + 6;
 			const plotHeight = Math.max(1, rect.height - 14);
 			const [maxD, minD] = yRange;
@@ -6004,18 +6064,28 @@
 
 			const clickedMd = clientYToMd(e.clientY);
 			const pick = workbench.coreTiePick;
+			const allowGhostSnap = showCoreUnshiftedGhost && e.altKey;
 
 			// Case 1: Re-picking a single field of an existing tie-point row
 			if (pick.editingIdx !== null && pick.editingField !== null) {
 				if (pick.editingField === 'coreDepth') {
 					const snap = findNearestVisibleCorePlug(
 						e.clientY,
+						e.clientX,
 						plotTop,
 						plotHeight,
+						plotLeft,
+						plotWidth,
 						viewMin,
-						viewMax
+						viewMax,
+						14,
+						allowGhostSnap
 					);
-					const rawD = snap ? snap.rawDepth : wellData.invertShiftedCoreDepth(clickedMd);
+					const rawD = snap
+						? snap.rawDepth
+						: allowGhostSnap
+							? clickedMd
+							: wellData.invertShiftedCoreDepth(clickedMd);
 					wellData.updateCoreTiePoint(
 						pick.editingIdx,
 						{ coreDepth: rawD },
@@ -6040,7 +6110,9 @@
 					step: 'core',
 					pendingCoreRawDepth: null,
 					pendingCoreDisplayDepth: null,
-					pendingPlugLabel: null
+					pendingPlugLabel: null,
+					pendingPlugSource: null,
+					pendingDotXPct: null
 				};
 				return;
 			}
@@ -6048,24 +6120,42 @@
 			// Case 3: Step 1 (core feature pick) — supports BOTH Click->Click and Press->Drag->Release
 			const snap = findNearestVisibleCorePlug(
 				e.clientY,
+				e.clientX,
 				plotTop,
 				plotHeight,
+				plotLeft,
+				plotWidth,
 				viewMin,
-				viewMax
+				viewMax,
+				14,
+				allowGhostSnap
 			);
-			const coreRawDepth = snap ? snap.rawDepth : wellData.invertShiftedCoreDepth(clickedMd);
+			const coreRawDepth = snap
+				? snap.rawDepth
+				: allowGhostSnap
+					? clickedMd
+					: wellData.invertShiftedCoreDepth(clickedMd);
 			const coreDisplayDepth = snap ? snap.displayedDepth : clickedMd;
 			const plugLabel = snap ? snap.label : null;
+			const plugSource: 'shifted' | 'ghost' = snap
+				? snap.source
+				: allowGhostSnap
+					? 'ghost'
+					: 'shifted';
+			const dotXPct = snap ? snap.dotXPct : null;
 
 			pickDragState = {
 				startClientY: e.clientY,
 				coreRawDepth,
 				coreDisplayDepth,
 				plugLabel,
+				plugSource,
+				dotXPct,
 				currentLogMd: clickedMd,
 				moved: false
 			};
 
+			const DRAG_THRESHOLD_PX = 8;
 			const onMove = (moveEvent: PointerEvent) => {
 				if (!pickDragState) return;
 				const dy = Math.abs(moveEvent.clientY - pickDragState.startClientY);
@@ -6073,19 +6163,25 @@
 				pickDragState = {
 					...pickDragState,
 					currentLogMd: curMd,
-					moved: pickDragState.moved || dy >= 6
+					moved: dy >= DRAG_THRESHOLD_PX
 				};
 				workbench.cursorDepth = curMd;
+			};
+
+			const cleanup = () => {
+				window.removeEventListener('pointermove', onMove);
+				window.removeEventListener('pointerup', onUp);
+				window.removeEventListener('pointercancel', onCancel);
 			};
 
 			const onUp = (upEvent: PointerEvent) => {
 				const st = pickDragState;
 				pickDragState = null;
-				window.removeEventListener('pointermove', onMove);
-				window.removeEventListener('pointerup', onUp);
+				cleanup();
 				if (!st) return;
 
-				if (st.moved) {
+				const didDrag = Math.abs(upEvent.clientY - st.startClientY) >= DRAG_THRESHOLD_PX;
+				if (didDrag) {
 					const endLogMd = clientYToMd(upEvent.clientY);
 					wellData.addCoreTiePoint(st.coreRawDepth, endLogMd, true);
 					workbench.coreTiePick = {
@@ -6093,7 +6189,9 @@
 						step: 'core',
 						pendingCoreRawDepth: null,
 						pendingCoreDisplayDepth: null,
-						pendingPlugLabel: null
+						pendingPlugLabel: null,
+						pendingPlugSource: null,
+						pendingDotXPct: null
 					};
 				} else {
 					workbench.coreTiePick = {
@@ -6101,13 +6199,21 @@
 						step: 'log',
 						pendingCoreRawDepth: st.coreRawDepth,
 						pendingCoreDisplayDepth: st.coreDisplayDepth,
-						pendingPlugLabel: st.plugLabel
+						pendingPlugLabel: st.plugLabel,
+						pendingPlugSource: st.plugSource,
+						pendingDotXPct: st.dotXPct
 					};
 				}
 			};
 
+			const onCancel = () => {
+				pickDragState = null;
+				cleanup();
+			};
+
 			window.addEventListener('pointermove', onMove);
 			window.addEventListener('pointerup', onUp);
+			window.addEventListener('pointercancel', onCancel);
 			return;
 		}
 
@@ -6332,6 +6438,12 @@
 		if (!plotContainer) return;
 		if (workbench.coreTiePick.active && !pickDragState && !tieDragState) {
 			const rect = plotContainer.getBoundingClientRect();
+			const plotLeft = rect.left + plotAreaLeft;
+			const plotWidth = Math.max(1, rect.width - plotAreaLeft - plotAreaRight);
+			if (e.clientX < plotLeft) {
+				pickHoverState = null;
+				return;
+			}
 			const plotTop = rect.top + 6;
 			const plotHeight = Math.max(1, rect.height - 14);
 			const [maxD, minD] = yRange;
@@ -6343,14 +6455,26 @@
 				const mdDepth = Number(
 					(effectiveDepthIndex === 'TVDSS' ? tvdssToMd(plotDepth) : plotDepth).toFixed(3)
 				);
+				const allowGhostSnap = showCoreUnshiftedGhost && e.altKey;
 				const snappedPlug =
 					workbench.coreTiePick.step === 'core'
-						? findNearestVisibleCorePlug(e.clientY, plotTop, plotHeight, viewMin, viewMax)
+						? findNearestVisibleCorePlug(
+								e.clientY,
+								e.clientX,
+								plotTop,
+								plotHeight,
+								plotLeft,
+								plotWidth,
+								viewMin,
+								viewMax,
+								14,
+								allowGhostSnap
+							)
 						: null;
 				const pct = snappedPlug
 					? (depthToPercent(mdToPlotDepth(snappedPlug.displayedDepth)) ?? relY * 100)
 					: relY * 100;
-				pickHoverState = { plotDepth, mdDepth, pct, snappedPlug };
+				pickHoverState = { plotDepth, mdDepth, pct, snappedPlug, altKey: allowGhostSnap };
 				workbench.cursorDepth = mdDepth;
 			}
 			return;
@@ -8480,7 +8604,9 @@
 						</span>
 					{:else}
 						<span>
-							Step 1/2: Click a <strong>Core Plug / Feature</strong> (or press &amp; drag directly to target log depth)
+							Step 1/2: Click a <strong>Shifted Core Plug</strong> (or press &amp; drag directly to target log depth){#if showCoreUnshiftedGhost}
+								<span class="ml-1 text-amber-200">(Hold Alt to snap raw ghost)</span>
+							{/if}
 						</span>
 					{/if}
 					<button
@@ -8501,6 +8627,12 @@
 						pickDragState?.coreDisplayDepth ??
 						workbench.coreTiePick.pendingCoreDisplayDepth ??
 						anchorCoreRaw}
+					{@const anchorLabel =
+						pickDragState?.plugLabel ?? workbench.coreTiePick.pendingPlugLabel}
+					{@const anchorSource =
+						pickDragState?.plugSource ?? workbench.coreTiePick.pendingPlugSource ?? 'shifted'}
+					{@const anchorDotXPct =
+						pickDragState?.dotXPct ?? workbench.coreTiePick.pendingDotXPct}
 					{@const targetLogMd =
 						pickDragState?.currentLogMd ??
 						pickHoverState?.mdDepth ??
@@ -8512,65 +8644,140 @@
 					{@const anchorPct = depthToPercent(mdToPlotDepth(anchorDispMd))}
 					{@const targetPct = depthToPercent(mdToPlotDepth(targetLogMd))}
 					{@const liveShiftM = targetLogMd - anchorCoreRaw}
+					{@const livePreview = previewTiePointInsertion(wellData.coreTiePoints, {
+						coreDepth: anchorCoreRaw,
+						logDepth: targetLogMd
+					})}
+					{@const isShiftedAnchor =
+						anchorSource !== 'ghost' && Math.abs(anchorDispMd - anchorCoreRaw) > 0.05}
 					{#if band !== null}
 						<div
 							style="top: {band.topPct}%; height: {band.heightPct}%;"
-							class="pointer-events-none absolute right-0 left-0 z-25 bg-blue-500/16"
+							class="pointer-events-none absolute right-0 left-0 z-25 {livePreview.worstSeverity ===
+							'bad'
+								? 'bg-red-500/18'
+								: livePreview.worstSeverity === 'warn'
+									? 'bg-amber-500/16'
+									: 'bg-blue-500/16'}"
 						></div>
 					{/if}
 					{#if anchorPct !== null}
 						<div
 							style="top: {anchorPct}%;"
-							class="pointer-events-none absolute right-0 left-0 z-25 -translate-y-1/2 border-t-2 border-dashed border-amber-500"
+							class="pointer-events-none absolute right-0 left-0 z-25 -translate-y-1/2 border-t-2 border-dashed {anchorSource ===
+							'ghost'
+								? 'border-amber-500'
+								: 'border-sky-500'}"
 						>
+							{#if anchorDotXPct !== null}
+								<span
+									style="left: {anchorDotXPct}%;"
+									class="absolute top-0 h-3.5 w-3.5 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 shadow-xs {anchorSource ===
+									'ghost'
+										? 'border-amber-500 bg-amber-400/25'
+										: 'border-sky-500 bg-sky-400/25'}"
+								></span>
+							{/if}
 							<span
-								class="mono-num absolute -top-2.5 left-2 rounded-2xs border border-amber-300 bg-amber-950/90 px-1.5 py-0 text-[9px] font-semibold text-amber-200"
+								class="mono-num absolute -top-2.5 left-2 rounded-2xs border px-1.5 py-0 text-[9px] font-semibold {anchorSource ===
+								'ghost'
+									? 'border-amber-300 bg-amber-950/90 text-amber-200'
+									: 'border-sky-300 bg-slate-900/92 text-sky-100'}"
 							>
-								Core Raw: {formatLogDepth(mdToPlotDepth(anchorCoreRaw), 2)}
+								{#if anchorSource === 'ghost'}
+									Ghost {anchorLabel ?? 'Core'} · Raw {formatLogDepth(
+										mdToPlotDepth(anchorCoreRaw),
+										2
+									)}
+								{:else if isShiftedAnchor}
+									{anchorLabel ? `${anchorLabel} · ` : ''}@ {formatLogDepth(
+										mdToPlotDepth(anchorDispMd),
+										2
+									)} (Raw {formatLogDepth(mdToPlotDepth(anchorCoreRaw), 2)})
+								{:else}
+									{anchorLabel ? `${anchorLabel} · ` : ''}Core {formatLogDepth(
+										mdToPlotDepth(anchorCoreRaw),
+										2
+									)}
+								{/if}
 							</span>
 						</div>
 					{/if}
 					{#if targetPct !== null}
 						<div
 							style="top: {targetPct}%;"
-							class="pointer-events-none absolute right-0 left-0 z-25 -translate-y-1/2 border-t-2 border-blue-600"
+							class="pointer-events-none absolute right-0 left-0 z-25 -translate-y-1/2 border-t-2 {livePreview.worstSeverity ===
+							'bad'
+								? 'border-red-600'
+								: livePreview.worstSeverity === 'warn'
+									? 'border-amber-600'
+									: 'border-blue-600'}"
 						>
 							<span
-								class="mono-num absolute -top-2.5 right-2 rounded-2xs border border-blue-300 bg-blue-950/92 px-1.5 py-0 text-[9px] font-bold text-white shadow-xs"
+								class="mono-num absolute -top-2.5 right-2 rounded-2xs border px-1.5 py-0 text-[9px] font-bold text-white shadow-xs {livePreview.worstSeverity ===
+								'bad'
+									? 'border-red-300 bg-red-950/95'
+									: livePreview.worstSeverity === 'warn'
+										? 'border-amber-300 bg-amber-950/95 text-amber-100'
+										: 'border-blue-300 bg-blue-950/92'}"
 							>
 								→ Log {formatLogDepth(mdToPlotDepth(targetLogMd), 2)} (Δ {formatDeltaDisplay(
 									liveShiftM
-								)})
+								)}){#if livePreview.summary}
+									{' · '}{livePreview.summary}
+								{/if}{#if livePreview.replaced}
+									{' · Updates tie'}
+								{/if}
 							</span>
 						</div>
 					{/if}
 				{:else if pickHoverState}
 					<!-- Step 1 Hover Crosshair + Core Plug Snap Indicator -->
+					{@const snap = pickHoverState.snappedPlug}
+					{@const isGhostHover = snap?.source === 'ghost' || pickHoverState.altKey}
 					<div
 						style="top: {pickHoverState.pct}%;"
-						class="pointer-events-none absolute right-0 left-0 z-25 -translate-y-1/2 border-t-[1.5px] {pickHoverState.snappedPlug
-							? 'border-amber-500 shadow-[0_0_6px_rgba(245,158,11,0.5)]'
-							: 'border-dashed border-amber-500/80'}"
+						class="pointer-events-none absolute right-0 left-0 z-25 -translate-y-1/2 border-t-[1.5px] {snap
+							? isGhostHover
+								? 'border-amber-500 shadow-[0_0_6px_rgba(245,158,11,0.5)]'
+								: 'border-sky-500 shadow-[0_0_6px_rgba(14,165,233,0.5)]'
+							: 'border-dashed border-sky-500/75'}"
 					>
+						{#if snap && snap.dotXPct !== null}
+							<span
+								style="left: {snap.dotXPct}%;"
+								class="absolute top-0 h-3.5 w-3.5 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 shadow-xs {isGhostHover
+									? 'border-amber-500 bg-amber-400/25'
+									: 'border-sky-500 bg-sky-400/25'}"
+							></span>
+						{/if}
 						<span
-							class="mono-num absolute -top-2.5 right-2 rounded-2xs border px-1.5 py-0 text-[9px] font-semibold shadow-xs {pickHoverState.snappedPlug
-								? 'border-amber-300 bg-amber-950/92 text-amber-200'
+							class="mono-num absolute -top-2.5 right-2 rounded-2xs border px-1.5 py-0 text-[9px] font-semibold shadow-xs {snap
+								? isGhostHover
+									? 'border-amber-300 bg-amber-950/92 text-amber-200'
+									: 'border-sky-300 bg-slate-900/92 text-sky-100'
 								: 'border-slate-300 bg-slate-900/88 text-white'}"
 						>
 							{#if workbench.coreTiePick.editingField === 'logDepth'}
 								Target Log {formatLogDepth(pickHoverState.plotDepth, 2)}
-							{:else if pickHoverState.snappedPlug}
-								◎ Snap {pickHoverState.snappedPlug.label} · Raw {formatLogDepth(
-									mdToPlotDepth(pickHoverState.snappedPlug.rawDepth),
-									2
-								)}
+							{:else if snap}
+								{#if snap.source === 'ghost'}
+									◎ Ghost {snap.label} · Raw {formatLogDepth(mdToPlotDepth(snap.rawDepth), 2)}
+								{:else if Math.abs(snap.displayedDepth - snap.rawDepth) > 0.05}
+									◎ Snap {snap.label} @ {formatLogDepth(
+										mdToPlotDepth(snap.displayedDepth),
+										2
+									)} (Raw {formatLogDepth(mdToPlotDepth(snap.rawDepth), 2)})
+								{:else}
+									◎ Snap {snap.label} · Raw {formatLogDepth(mdToPlotDepth(snap.rawDepth), 2)}
+								{/if}
+							{:else if pickHoverState.altKey}
+								Raw Core {formatLogDepth(pickHoverState.plotDepth, 2)}
 							{:else}
-								Core Raw {formatLogDepth(
-									mdToPlotDepth(
-										wellData.invertShiftedCoreDepth(pickHoverState.mdDepth)
-									),
+								Core @ {formatLogDepth(pickHoverState.plotDepth, 2)} (Raw {formatLogDepth(
+									mdToPlotDepth(wellData.invertShiftedCoreDepth(pickHoverState.mdDepth)),
 									2
-								)}
+								)})
 							{/if}
 						</span>
 					</div>
