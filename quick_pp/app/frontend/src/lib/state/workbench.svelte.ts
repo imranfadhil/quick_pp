@@ -129,8 +129,12 @@ export interface BadholeRhobReconstructParams {
 	dtsMethod: BadholeDtsReconstructMethod;
 	dtsDcaliThreshold: number;
 	featherPts: number;
+	spliceMode: 'anchored_taper' | 'hard_splice';
+	taperDepthFt: number;
+	infillMissingNd: boolean;
+	nphiCoupling: 'physics_prior' | 'independent';
 	excludeHcFromCalibration: boolean;
-	excludeRtInHc: boolean;
+	excludeRtInHc: boolean | 'auto';
 	fitByZone: boolean;
 }
 
@@ -299,6 +303,14 @@ export interface LithoEndpointParams {
 	badholeNphiDcaliThreshold: number;
 	badholeNphiMaxThreshold: number;
 	badholeUseEnvCorrInMild: boolean;
+	badholeSpliceMode: 'anchored_taper' | 'hard_splice';
+	badholeTaperDepthFt: number;
+	badholeInfillMissingNd: boolean;
+	badholeNphiCoupling: 'physics_prior' | 'independent';
+	badholeExcludeHcFromCalibration: boolean;
+	badholeExcludeRtInHc: boolean | 'auto';
+	badholeFitByZone: boolean;
+	useImputedLogs: boolean;
 	/** Account for solid kerogen (VKERO from TOC) in matrix density and porosity in organic shales. */
 	applyKerogenCorrection: boolean;
 	/** Continuous apparent fluid density (RHO_FL) engine mode. */
@@ -1555,6 +1567,14 @@ class WorkbenchState {
 		badholeNphiDcaliThreshold: 3.5,
 		badholeNphiMaxThreshold: 0.45,
 		badholeUseEnvCorrInMild: true,
+		badholeSpliceMode: 'anchored_taper',
+		badholeTaperDepthFt: 3.0,
+		badholeInfillMissingNd: true,
+		badholeNphiCoupling: 'physics_prior',
+		badholeExcludeHcFromCalibration: false,
+		badholeExcludeRtInHc: 'auto',
+		badholeFitByZone: false,
+		useImputedLogs: false,
 		applyKerogenCorrection: true,
 		fluidDensityMode: 'static',
 		fluidDensityUseHoleSections: true,
@@ -1641,8 +1661,12 @@ class WorkbenchState {
 		dtsMethod: 'auto',
 		dtsDcaliThreshold: 2.5,
 		featherPts: 0,
+		spliceMode: 'anchored_taper',
+		taperDepthFt: 3.0,
+		infillMissingNd: true,
+		nphiCoupling: 'physics_prior',
 		excludeHcFromCalibration: false,
-		excludeRtInHc: false,
+		excludeRtInHc: 'auto',
 		fitByZone: false
 	});
 

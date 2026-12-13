@@ -143,6 +143,7 @@ from quick_pp.porosity import (  # noqa: E402
     sonic_porosity_wyllie,
 )
 from quick_pp.qaqc import (  # noqa: E402
+    anchor_and_splice_curve,
     apply_environmental_corrections,
     assess_sp_qc,
     badhole_flagging,
@@ -402,6 +403,7 @@ __all__ = [
     "predict_sw_shm",
     "predict_with_saved_rt_classifier",
     "qaqc",
+    "anchor_and_splice_curve",
     "reconstruct_badhole_dtc",
     "reconstruct_badhole_dts",
     "reconstruct_badhole_nd",

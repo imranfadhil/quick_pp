@@ -685,6 +685,62 @@ export function computeRhobReconQcSummary(
 		});
 	}
 	if (hasReconstructed) {
+		// Compute unexplained boundary-step continuity & unresolved badhole/missing coverage
+		const edgeStepsRhob: number[] = [];
+		let unresolvedBhCount = 0;
+		for (let k = 0; k < indices.length; k++) {
+			const idx = indices[k];
+			const isBh = isNum(badhole[idx]) && badhole[idx]! >= 0.5;
+			const isCoal = isNum(coal[idx]) && coal[idx]! >= 0.5;
+			const isRep = isNum(denFlag?.[idx]) && denFlag![idx]! >= 0.5 && isNum(rhobCorr?.[idx]);
+			if (isBh && !isCoal && !isRep) unresolvedBhCount++;
+			if (!isRep) continue;
+			const prevRep = k > 0 && isNum(denFlag?.[indices[k - 1]]) && denFlag![indices[k - 1]]! >= 0.5;
+			const nextRep =
+				k + 1 < indices.length &&
+				isNum(denFlag?.[indices[k + 1]]) &&
+				denFlag![indices[k + 1]]! >= 0.5;
+			if (!prevRep && k > 0) {
+				const pi = indices[k - 1];
+				if (isNum(rhobRaw[pi]) && isNum(rhobCorr?.[idx])) {
+					const rawStep = rhobCorr![idx]! - rhobRaw[pi]!;
+					const synStep =
+						isNum(rhobSyn?.[pi]) && isNum(rhobSyn?.[idx])
+							? rhobSyn![idx]! - rhobSyn![pi]!
+							: 0;
+					edgeStepsRhob.push(Math.abs(rawStep - synStep));
+				}
+			}
+			if (!nextRep && k + 1 < indices.length) {
+				const ni = indices[k + 1];
+				if (isNum(rhobRaw[ni]) && isNum(rhobCorr?.[idx])) {
+					const rawStep = rhobRaw[ni]! - rhobCorr![idx]!;
+					const synStep =
+						isNum(rhobSyn?.[ni]) && isNum(rhobSyn?.[idx])
+							? rhobSyn![ni]! - rhobSyn![idx]!
+							: 0;
+					edgeStepsRhob.push(Math.abs(rawStep - synStep));
+				}
+			}
+		}
+		if (edgeStepsRhob.length > 0) {
+			const maxEdge = Math.max(...edgeStepsRhob);
+			assertions.push({
+				id: 'boundary_continuity',
+				label: 'Boundary Continuity',
+				status: maxEdge <= 0.04 ? 'pass' : maxEdge <= 0.08 ? 'warn' : 'fail',
+				detail: `Max splice-edge step = ${maxEdge.toFixed(3)} g/cc across ${edgeStepsRhob.length} boundary transition(s) (target ≤ 0.04 g/cc).`
+			});
+		}
+		assertions.push({
+			id: 'gap_coverage',
+			label: 'Badhole Coverage',
+			status: unresolvedBhCount === 0 ? 'pass' : 'warn',
+			detail:
+				unresolvedBhCount === 0
+					? `All flagged non-coal badhole samples covered (${reconstructedCount} pts repaired).`
+					: `${unresolvedBhCount} non-coal badhole sample(s) could not be reconstructed (missing predictors).`
+		});
 		assertions.push({
 			id: 'gauge_preserved',
 			label: 'Gauge-Hole Preservation',
@@ -2362,9 +2418,32 @@ export function buildRhobReconQcPlot(args: BuildRhobReconQcPlotArgs): {
 		});
 	}
 	if (rhobCorr && rhobCorr.some((v) => isNum(v))) {
-		const corrOnlyBh = indices.map((i, k) =>
-			isReconArr[k] && isNum(rhobCorr[i]) ? rhobCorr[i]! : null
-		);
+		// Include k-1 / k+1 good-hole anchor vertices so the reconstructed trace visibly connects
+		// to the raw curve at both shoulders, while drawing markers only on repaired interior points.
+		const corrOnlyBh: (number | null)[] = [];
+		const corrMarkerSizes: number[] = [];
+		const corrMarkerSymbols: string[] = [];
+		for (let k = 0; k < indices.length; k++) {
+			const i = indices[k];
+			if (isReconArr[k] && isNum(rhobCorr[i])) {
+				corrOnlyBh.push(rhobCorr[i]!);
+				corrMarkerSizes.push(4);
+				const fVal = denFlag?.[i];
+				corrMarkerSymbols.push(isNum(fVal) && fVal >= 1.5 && fVal < 2.5 ? 'diamond' : 'circle');
+			} else {
+				const adjRep =
+					(k > 0 && isReconArr[k - 1]) || (k + 1 < indices.length && isReconArr[k + 1]);
+				if (adjRep && isNum(rhobRaw[i])) {
+					corrOnlyBh.push(rhobRaw[i]!);
+					corrMarkerSizes.push(0);
+					corrMarkerSymbols.push('circle');
+				} else {
+					corrOnlyBh.push(null);
+					corrMarkerSizes.push(0);
+					corrMarkerSymbols.push('circle');
+				}
+			}
+		}
 		traces.push({
 			type: 'scatter',
 			mode: 'lines+markers',
@@ -2374,7 +2453,7 @@ export function buildRhobReconQcPlot(args: BuildRhobReconQcPlotArgs): {
 			xaxis: 'x3',
 			yaxis: 'y',
 			line: { color: '#D97706', width: 2.0 },
-			marker: { size: 4, color: '#D97706' },
+			marker: { size: corrMarkerSizes, symbol: corrMarkerSymbols, color: '#D97706' },
 			connectgaps: false,
 			hovertemplate: `RHOB_DEN_CORR: %{x:.3f} g/cc<extra></extra>`
 		});
@@ -2409,9 +2488,31 @@ export function buildRhobReconQcPlot(args: BuildRhobReconQcPlotArgs): {
 			});
 		}
 		if (nphiCorr && nphiCorr.some((v) => isNum(v))) {
-			const nphiOnlyBh = indices.map((i, k) =>
-				isNphiReconArr[k] && isNum(nphiCorr[i]) ? nphiCorr[i]! : null
-			);
+			const nphiOnlyBh: (number | null)[] = [];
+			const nphiMarkerSizes: number[] = [];
+			const nphiMarkerSymbols: string[] = [];
+			for (let k = 0; k < indices.length; k++) {
+				const i = indices[k];
+				if (isNphiReconArr[k] && isNum(nphiCorr[i])) {
+					nphiOnlyBh.push(nphiCorr[i]!);
+					nphiMarkerSizes.push(4);
+					const fVal = neuFlag?.[i];
+					nphiMarkerSymbols.push(isNum(fVal) && fVal >= 1.5 && fVal < 2.5 ? 'diamond' : 'circle');
+				} else {
+					const adjRep =
+						(k > 0 && isNphiReconArr[k - 1]) ||
+						(k + 1 < indices.length && isNphiReconArr[k + 1]);
+					if (adjRep && isNum(nphiRaw[i])) {
+						nphiOnlyBh.push(nphiRaw[i]!);
+						nphiMarkerSizes.push(0);
+						nphiMarkerSymbols.push('circle');
+					} else {
+						nphiOnlyBh.push(null);
+						nphiMarkerSizes.push(0);
+						nphiMarkerSymbols.push('circle');
+					}
+				}
+			}
 			traces.push({
 				type: 'scatter',
 				mode: 'lines+markers',
@@ -2421,7 +2522,7 @@ export function buildRhobReconQcPlot(args: BuildRhobReconQcPlotArgs): {
 				xaxis: 'x4',
 				yaxis: 'y',
 				line: { color: '#0284C7', width: 2.0 },
-				marker: { size: 4, color: '#0284C7' },
+				marker: { size: nphiMarkerSizes, symbol: nphiMarkerSymbols, color: '#0284C7' },
 				connectgaps: false,
 				hovertemplate: `NPHI_NEU_CORR: %{x:.3f} v/v<extra></extra>`
 			});

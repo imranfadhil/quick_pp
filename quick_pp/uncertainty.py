@@ -535,17 +535,38 @@ def run_log_uncertainty(
     if "NPHI_HC" in col_lookup:
         nphi_hc = _get_col("NPHI_HC")
         nphi = np.where(np.isfinite(nphi_hc), nphi_hc, nphi)
-    if np.any(badhole_mask):
+    den_corr_flag = _get_col("DEN_CORR_FLAG", default_val=0.0)
+    neu_corr_flag = _get_col("NEU_CORR_FLAG", default_val=0.0)
+    recon_r_mask = badhole_mask | (np.isfinite(den_corr_flag) & (den_corr_flag >= 0.5))
+    recon_n_mask = badhole_mask | (np.isfinite(neu_corr_flag) & (neu_corr_flag >= 0.5))
+    if np.any(recon_r_mask):
         for r_corr_key in ("RHOB_DEN_CORR", "RHOB_SYN"):
             if r_corr_key in col_lookup:
                 r_corr = _get_col(r_corr_key)
-                rhob = np.where(badhole_mask & np.isfinite(r_corr), r_corr, rhob)
+                rhob = np.where(recon_r_mask & np.isfinite(r_corr), r_corr, rhob)
                 break
+    if np.any(recon_n_mask):
         for n_corr_key in ("NPHI_NEU_CORR", "NPHI_SYN"):
             if n_corr_key in col_lookup:
                 n_corr = _get_col(n_corr_key)
-                nphi = np.where(badhole_mask & np.isfinite(n_corr), n_corr, nphi)
+                nphi = np.where(recon_n_mask & np.isfinite(n_corr), n_corr, nphi)
                 break
+    rhob_recon_sigma = _get_col("RHOB_RECON_SIGMA", default_val=0.0)
+    rhob_recon_sigma = np.where(
+        np.isfinite(rhob_recon_sigma) & (rhob_recon_sigma > 0.0),
+        np.clip(rhob_recon_sigma, 0.0, 0.35),
+        0.0,
+    )
+    nphi_recon_sigma = _get_col("NPHI_RECON_SIGMA", default_val=0.0)
+    nphi_recon_sigma = np.where(
+        np.isfinite(nphi_recon_sigma) & (nphi_recon_sigma > 0.0),
+        np.clip(nphi_recon_sigma, 0.0, 0.25),
+        0.0,
+    )
+    has_recon_sigma = bool(
+        np.any(rhob_recon_sigma > 0.0) or np.any(nphi_recon_sigma > 0.0)
+    )
+    rng_recon = np.random.default_rng(seed + 7919) if has_recon_sigma else None
     # Prefer positive TVD, then abs(TVDSS), then DEPTH so negative subsea TVDSS never resets temp to 1500m
     tvd = _get_col("TVD", default_val=np.nan)
     if np.all(np.isnan(tvd)):
@@ -963,6 +984,9 @@ def run_log_uncertainty(
         else:
             rw_profile = np.full(n_rows, rw_i, dtype=float)
 
+        z_recon_r = float(rng_recon.normal(0.0, 1.0)) if rng_recon is not None else 0.0
+        z_recon_n = float(rng_recon.normal(0.0, 1.0)) if rng_recon is not None else 0.0
+
         if use_anchored_phi and np.all(valid_interp_phi):
             d_rho_ma = rho_ma_i - rho_ma_center
             d_rho_sh = rho_sh_i - rho_sh_center
@@ -972,9 +996,14 @@ def run_log_uncertainty(
                 + vclay_base_anc * d_rho_sh
             )
             denom_phi = np.maximum(rho_ma_i_arr - rho_fl_base_anc, 0.2)
+            rhob_eff_i = (
+                rhob_eff_base_anc + z_recon_r * rhob_recon_sigma
+                if has_recon_sigma
+                else rhob_eff_base_anc
+            )
             phit_i = np.where(
                 phit_base_anc > 1e-4,
-                np.clip((rho_ma_i_arr - rhob_eff_base_anc) / denom_phi, 1e-4, 0.60),
+                np.clip((rho_ma_i_arr - rhob_eff_i) / denom_phi, 1e-4, 0.60),
                 0.0,
             )
             sh_denom = np.maximum(rho_sh_center - rho_fl_base_anc, 0.5)
@@ -993,6 +1022,16 @@ def run_log_uncertainty(
                 0.15,
             )
         elif has_nphi_rhob:
+            rhob_mc = (
+                np.clip(rhob + z_recon_r * rhob_recon_sigma, 1.5, 3.1)
+                if has_recon_sigma
+                else rhob
+            )
+            nphi_mc = (
+                np.clip(nphi + z_recon_n * nphi_recon_sigma, -0.05, 0.65)
+                if has_recon_sigma
+                else nphi
+            )
             if model_key in ("carbonate", "carb"):
                 calc_pt = (Config.CARB_NEU_DEN_ENDPOINTS["DRY_CALC_POINT"][0], rho_ma_i)
                 dolo_delta = (
@@ -1006,8 +1045,8 @@ def run_log_uncertainty(
                 clay_pt = (Config.CARB_NEU_DEN_ENDPOINTS["DRY_CLAY_POINT"][0], rho_sh_i)
 
                 vcld_u, vcalc_u, vdolo_u = _vectorized_carbonate_neu_den(
-                    nphi,
-                    rhob,
+                    nphi_mc,
+                    rhob_mc,
                     vsh_gr_base,
                     dry_calc_point=calc_pt,
                     dry_dolo_point=dolo_pt,
@@ -1022,7 +1061,7 @@ def run_log_uncertainty(
                     + vdolo_u * (rho_ma_i + dolo_delta)
                 )
                 phit_i = np.clip(
-                    density_porosity(rhob, rho_ma_log, rho_fluid=fluid_pt[1]),
+                    density_porosity(rhob_mc, rho_ma_log, rho_fluid=fluid_pt[1]),
                     1e-4,
                     0.60,
                 )
@@ -1044,8 +1083,8 @@ def run_log_uncertainty(
                 clay_pt = (float(np.clip(dryclay_nphi, 0.15, 0.75)), rho_sh_i)
 
                 vsand_u, vsilt_u, vcld_u = _vectorized_ssc_neu_den(
-                    nphi,
-                    rhob,
+                    nphi_mc,
+                    rhob_mc,
                     dry_sand_point=sand_pt,
                     dry_silt_point=silt_pt,
                     dry_clay_point=clay_pt,
@@ -1055,7 +1094,7 @@ def run_log_uncertainty(
                     vsand_u * rho_ma_i + vsilt_u * silt_pt[1] + vcld_u * rho_sh_i
                 )
                 phit_i = np.clip(
-                    density_porosity(rhob, rho_ma_log, rho_fluid=fluid_pt[1]),
+                    density_porosity(rhob_mc, rho_ma_log, rho_fluid=fluid_pt[1]),
                     1e-4,
                     0.60,
                 )

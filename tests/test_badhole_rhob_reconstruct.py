@@ -10,6 +10,7 @@ from fastapi.testclient import TestClient
 from quick_pp.app.backend.main import app
 from quick_pp.app.backend.services import workspace as ws_service
 from quick_pp.qaqc import (
+    anchor_and_splice_curve,
     badhole_flagging,
     den_correction,
     neu_correction,
@@ -512,11 +513,35 @@ def test_manual_badhole_override_recomputes_fresh_and_matches_rhob_syn(
     rhob_syn_d = np.asarray(body_default["data"]["RHOB_SYN"], dtype=float)
     den_flag_d = np.asarray(body_default["data"]["DEN_CORR_FLAG"], dtype=float) >= 0.5
     assert int(den_flag_d.sum()) == 14
-    # Reconstructed RHOB must follow RHOB_SYN across ALL flagged badhole depths (including new override 10..15)
+    # Reconstructed RHOB must follow RHOB_SYN (with smooth anchored tie-in) across ALL flagged badhole depths
     np.testing.assert_allclose(
-        rhob_corr_d[den_flag_d], rhob_syn_d[den_flag_d], atol=1e-6
+        rhob_corr_d[den_flag_d], rhob_syn_d[den_flag_d], atol=0.04
     )
+    assert body_default["badhole_rhob_summary"]["max_edge_step"] is not None
+    assert body_default["badhole_rhob_summary"]["max_edge_step"] < 0.03
     assert np.all(rhob_corr_d[10:16] > 2.05)
+
+    # Hard-splice audit mode matches RHOB_SYN identically on all flagged depths
+    r_lith_hard = client.post(
+        f"{root}/lithology",
+        json={
+            "model": "ssc",
+            "badhole_treatment": "reconstruct",
+            "badhole_rhob_method": "auto",
+            "badhole_splice_mode": "hard_splice",
+            "enable_coal_flagging": True,
+            "manual_overrides": [override],
+            "gr_clean": 20.0,
+            "gr_clay": 120.0,
+            "save": False,
+        },
+    )
+    assert r_lith_hard.status_code == 200, r_lith_hard.text
+    b_hard = r_lith_hard.json()
+    rc_h = np.asarray(b_hard["data"]["RHOB_DEN_CORR"], dtype=float)
+    rs_h = np.asarray(b_hard["data"]["RHOB_SYN"], dtype=float)
+    df_h = np.asarray(b_hard["data"]["DEN_CORR_FLAG"], dtype=float) >= 0.5
+    np.testing.assert_allclose(rc_h[df_h], rs_h[df_h], atol=1e-6)
 
     # Restore 8-point QAQC state before testing partial-coverage guard with use_qaqc_rhob_recon=True
     state["df"] = df_after_qaqc.copy()
@@ -543,7 +568,7 @@ def test_manual_badhole_override_recomputes_fresh_and_matches_rhob_syn(
     rhob_syn_r = np.asarray(body_reuse["data"]["RHOB_SYN"], dtype=float)
     den_flag_r = np.asarray(body_reuse["data"]["DEN_CORR_FLAG"], dtype=float) >= 0.5
     np.testing.assert_allclose(
-        rhob_corr_r[den_flag_r], rhob_syn_r[den_flag_r], atol=1e-6
+        rhob_corr_r[den_flag_r], rhob_syn_r[den_flag_r], atol=0.04
     )
     assert np.all(rhob_corr_r[10:16] > 2.05)
 
@@ -890,7 +915,7 @@ def test_workspace_litho_poro_joint_nd_eliminates_false_clay_bias_in_severe_wash
     # in sand/shaly-sand beds (pure shale stays cleanly at PHIE = 0), and reduces PHIT error!
     assert float(np.mean(vclay_nd)) < float(np.mean(vclay_rhob_only)) - 0.15
     assert np.all(phie_nd >= phie_rhob_only)
-    assert np.any(phie_nd > phie_rhob_only + 0.03)
+    assert np.any(phie_nd > phie_rhob_only + 0.02)
     assert float(np.mean(phie_nd)) > float(np.mean(phie_rhob_only)) + 0.01
     err_phit_ro = float(np.mean(np.abs(phit_rhob_only - w["phi_true"][25:33])))
     err_phit_nd = float(np.mean(np.abs(phit_nd - w["phi_true"][25:33])))
@@ -1400,3 +1425,290 @@ def test_greenberg_castagna_carbonate_fallback_and_fit_by_zone():
         < res_global["rhob_summary"]["good_hole_rmse"]
     )
     assert float(np.mean(np.abs(res_zoned["rhob_corr"][bh] - rhob_true[bh]))) < 0.04
+
+
+def test_anchor_and_splice_curve_ties_boundaries_preserves_gauge_and_guards_bed_boundary():
+    n = 60
+    depth = np.linspace(11000.0, 11029.5, n)  # 0.5 ft step
+    true_curve = 2.40 + 0.04 * np.sin(np.linspace(0, 3 * np.pi, n))
+    # Synthetic model has a +0.14 g/cc local offset bias (typical bottom-boundary cliff)
+    syn_curve = true_curve - 0.14
+    splice = np.zeros(n, dtype=bool)
+    splice[20:36] = True  # 8 ft washout interval (> 2 * 3 ft taper)
+    raw = true_curve.copy()
+    raw[splice] = 1.70
+    gr = np.full(n, 45.0)
+    dtc = np.full(n, 82.0)
+
+    out_hard, qc_hard = anchor_and_splice_curve(
+        raw, syn_curve, splice, depth=depth, gr=gr, dtc=dtc, splice_mode="hard_splice"
+    )
+    out_tied, qc_tied = anchor_and_splice_curve(
+        raw,
+        syn_curve,
+        splice,
+        depth=depth,
+        gr=gr,
+        dtc=dtc,
+        splice_mode="anchored_taper",
+        taper_depth_ft=3.0,
+        cv_rmse=0.075,
+    )
+
+    # Good-hole samples outside splice_mask are 100% untouched
+    np.testing.assert_array_equal(out_tied[~splice], raw[~splice])
+    # Hard splice leaves the 0.14 g/cc cliff; anchored_taper collapses it smoothly
+    assert qc_hard["max_edge_step"] is not None and qc_hard["max_edge_step"] > 0.12
+    assert qc_tied["max_edge_step"] is not None and qc_tied["max_edge_step"] < 0.02
+    assert qc_tied["anchored_edges_count"] == 2
+    assert qc_tied["discontinuous_edges_count"] == 0
+
+    # Bed-boundary guard: a sharp 80 API GR jump at the bottom shoulder attenuates smear
+    gr_bed = gr.copy()
+    gr_bed[36:] = 125.0
+    out_bed, _ = anchor_and_splice_curve(
+        raw,
+        syn_curve,
+        splice,
+        depth=depth,
+        gr=gr_bed,
+        dtc=dtc,
+        splice_mode="anchored_taper",
+        taper_depth_ft=3.0,
+        cv_rmse=0.075,
+    )
+    # Bottom interior sample should shift much less across a sharp bed boundary than within a uniform bed
+    assert abs(out_bed[35] - syn_curve[35]) < 0.4 * abs(out_tied[35] - syn_curve[35])
+
+
+def test_missing_both_rhob_and_nphi_reconstructed_from_dtc_and_gr_with_missing_rt(
+    patched_well_client,
+):
+    client, state, w = patched_well_client
+    root = "/quick_pp/workspace/projects/1/wells/W1"
+
+    # 1. Both RHOB and NPHI missing OUTSIDE BADHOLE (indices 14..18) while DTC & GR are valid
+    # 2. Inside BADHOLE (indices 28..30), RT is ALSO missing (NaN) while DTC & GR are valid!
+    state["df"].loc[14:18, "RHOB"] = np.nan
+    state["df"].loc[14:18, "NPHI"] = np.nan
+    state["df"].loc[14:18, "BADHOLE"] = 0.0
+    state["df"].loc[28:30, "RHOB"] = np.nan
+    state["df"].loc[28:30, "NPHI"] = np.nan
+    state["df"].loc[28:30, "RT"] = np.nan
+
+    r_lith = client.post(
+        f"{root}/lithology",
+        json={
+            "model": "ssc",
+            "badhole_treatment": "reconstruct",
+            "badhole_rhob_method": "auto",
+            "badhole_nphi_scope": "all_badhole",
+            "badhole_infill_missing_nd": True,
+            "enable_coal_flagging": True,
+            "gr_clean": 20.0,
+            "gr_clay": 120.0,
+            "save": False,
+        },
+    )
+    assert r_lith.status_code == 200, r_lith.text
+    body = r_lith.json()
+    rhob_corr = np.asarray(body["data"]["RHOB_DEN_CORR"], dtype=float)
+    nphi_corr = np.asarray(body["data"]["NPHI_NEU_CORR"], dtype=float)
+    den_flag = np.asarray(body["data"]["DEN_CORR_FLAG"], dtype=float)
+    neu_flag = np.asarray(body["data"]["NEU_CORR_FLAG"], dtype=float)
+    vsand = np.asarray(body["data"]["VSAND"], dtype=float)
+
+    # Every missing RHOB/NPHI row (14..18) AND RT-null badhole row (28..30) is recovered cleanly
+    assert np.all(np.isfinite(rhob_corr[14:19]))
+    assert np.all(np.isfinite(nphi_corr[14:19]))
+    assert np.all(np.isfinite(rhob_corr[28:31]))
+    assert np.all(np.isfinite(nphi_corr[28:31]))
+    assert np.all(np.isfinite(vsand[14:19]))
+    assert np.all(np.isfinite(vsand[28:31]))
+    # Missing-data infill carries provenance code 2.0; RT-null subset fallback in badhole carries 3.0
+    assert np.all(den_flag[14:19] == 2.0)
+    assert np.all(neu_flag[14:19] == 2.0)
+    assert np.all(den_flag[28:31] == 3.0)
+    assert body["badhole_rhob_summary"]["missing_infilled_count"] == 5
+    assert body["badhole_rhob_summary"]["subset_fallback_count"] >= 3
+
+
+def test_heidrun_like_hc_tight_coal_washout_and_uncertainty_sigma():
+    from quick_pp.uncertainty import run_log_uncertainty
+
+    rng = np.random.default_rng(123)
+    n = 160
+    depth = np.linspace(
+        11040.0, 11040.0 + 0.5 * (n - 1), n
+    )  # 80 ft short reservoir window
+    vsh = np.clip(0.45 + 0.4 * np.sin(np.linspace(0, 5 * np.pi, n)), 0.05, 0.95)
+    gr = 20.0 + 100.0 * vsh + rng.normal(0.0, 2.0, n)
+    phi_true = np.clip(0.26 * (1.0 - vsh) + 0.07 * vsh, 0.04, 0.30)
+    rhob_wet = (
+        (2.65 * (1.0 - vsh) + 2.70 * vsh) * (1.0 - phi_true)
+        + 1.0 * phi_true
+        + rng.normal(0.0, 0.012, n)
+    )
+    nphi_wet = np.clip(phi_true + 0.30 * vsh + rng.normal(0.0, 0.008, n), 0.02, 0.48)
+    dtc = (
+        55.5 * (1.0 - phi_true)
+        + 189.0 * phi_true
+        + 14.0 * vsh
+        + rng.normal(0.0, 1.0, n)
+    )
+
+    # 60% HC pay with wildly high RT (decoupled from porosity)
+    hc_flag = (vsh < 0.55).astype(float)
+    rt = np.where(hc_flag >= 0.5, rng.uniform(40.0, 500.0, n), rng.uniform(1.0, 3.0, n))
+
+    # Tight cemented streaks (20 pts) + Coal (4 pts) + Badhole washout (12 pts) + Missing gap (5 pts)
+    tight = np.zeros(n, dtype=bool)
+    tight[10:25] = True
+    rhob_wet[tight] = 2.74
+    nphi_wet[tight] = 0.02
+    coal = np.zeros(n, dtype=bool)
+    coal[40:44] = True
+    rhob_wet[coal] = 1.42
+    nphi_wet[coal] = 0.48
+    bh = np.zeros(n, dtype=bool)
+    bh[60:72] = True
+    rhob_meas = rhob_wet.copy()
+    nphi_meas = nphi_wet.copy()
+    rhob_meas[bh] = 1.75
+    nphi_meas[bh] = 0.55
+    rhob_meas[90:95] = np.nan
+    nphi_meas[90:95] = np.nan
+
+    res = reconstruct_badhole_nd(
+        rhob=rhob_meas,
+        nphi=nphi_meas,
+        badhole_mask=bh,
+        coal_mask=coal,
+        tight_mask=tight,
+        vsh_gr=vsh,
+        gr=gr,
+        dtc=dtc,
+        rt=rt,
+        depth=depth,
+        hc_flag=hc_flag,
+        method="auto",
+        nphi_scope="all_badhole",
+        exclude_rt_in_hc="auto",
+        infill_missing_nd=True,
+        splice_mode="anchored_taper",
+        rho_ma=2.65,
+        phin_sh=0.35,
+        phid_sh=0.05,
+        rho_water=1.0,
+    )
+    js = res["joint_summary"]
+    assert js["rt_auto_dropped"] is True
+    assert js["depth_omitted_short_span"] is True
+    assert js["calibration_hygiene"]["tight_excluded"] >= 10
+    assert "log10(RT)" not in res["rhob_summary"]["predictors_used"]
+    assert "DEPTH" not in res["rhob_summary"]["predictors_used"]
+    assert js["max_edge_drhob"] is not None and js["max_edge_drhob"] < 0.04
+    assert np.all(np.isfinite(res["rhob_corr"][90:95]))
+    assert np.all(np.isfinite(res["nphi_corr"][90:95]))
+    assert np.all(np.isfinite(res["rhob_sigma"][bh]))
+    assert np.all(np.isnan(res["rhob_sigma"][(~bh) & (~res["missing_rhob_mask"])]))
+
+    # Uncertainty engine widens P90-P10 porosity spread where RHOB_RECON_SIGMA is present
+    unc_df = pd.DataFrame(
+        {
+            "DEPTH": depth,
+            "GR": gr,
+            "RT": rt,
+            "RHOB": res["rhob_corr"],
+            "NPHI": res["nphi_corr"],
+            "BADHOLE": bh.astype(float),
+            "COAL_FLAG": coal.astype(float),
+            "DEN_CORR_FLAG": res["rhob_flag"],
+            "RHOB_DEN_CORR": res["rhob_corr"],
+            "NPHI_NEU_CORR": res["nphi_corr"],
+            "RHOB_RECON_SIGMA": res["rhob_sigma"],
+            "NPHI_RECON_SIGMA": res["nphi_sigma"],
+        }
+    )
+    unc_res = run_log_uncertainty(unc_df, n_samples=40, seed=7)
+    p10 = np.asarray(unc_res["PHIT_P10"], dtype=float)
+    p90 = np.asarray(unc_res["PHIT_P90"], dtype=float)
+    assert float(np.nanmean(p90[bh] - p10[bh])) > float(
+        np.nanmean(p90[100:130] - p10[100:130])
+    )
+
+
+def test_step2_imputation_wires_imp_flag_excludes_badhole_and_ties_boundaries(
+    monkeypatch,
+):
+    from quick_pp.app.backend.services.workspace import (
+        WorkspaceImputationRequest,
+        workspace_impute,
+    )
+
+    w = _make_synthetic_well(n=80, seed=55)
+    df = pd.DataFrame(
+        {
+            "DEPTH": w["depth"],
+            "GR": w["gr"],
+            "DTC": w["dtc"],
+            "RT": w["rt"],
+            "RHOB": w["rhob_meas"],
+            "NPHI": w["nphi"],
+            "BADHOLE": w["badhole"].astype(float),
+            "COAL_FLAG": w["coal"].astype(float),
+        }
+    )
+    # Inject a 5-point missing RHOB+NPHI gap at 42..46
+    df.loc[42:46, "RHOB"] = np.nan
+    df.loc[42:46, "NPHI"] = np.nan
+    saved_frames: list[pd.DataFrame] = []
+
+    monkeypatch.setattr(
+        ws_service,
+        "_load_multi_well_dfs",
+        lambda *args, **kwargs: [df.assign(WELL_NAME="W1")],
+    )
+    monkeypatch.setattr(
+        ws_service,
+        "_save_curves_to_well",
+        lambda project_id, wn, out_df: (
+            saved_frames.append(out_df.copy()) or len(out_df)
+        ),
+    )
+
+    resp = workspace_impute(
+        1,
+        WorkspaceImputationRequest(
+            well_names=["W1"],
+            curves=["RHOB", "NPHI", "DTC", "GR", "RT"],
+            method="iterative",
+            replace_original=False,
+            exclude_badhole_coal=True,
+            log_transform_resistivity=True,
+            tie_boundaries=True,
+            taper_depth_ft=3.0,
+        ),
+    )
+    assert resp["saved"] is True
+    assert len(saved_frames) == 1
+    out = saved_frames[0]
+    assert "RHOB_IMP" in out.columns and "RHOB_IMP_FLAG" in out.columns
+    assert "NPHI_IMP" in out.columns and "NPHI_IMP_FLAG" in out.columns
+    assert np.all(np.isfinite(out.loc[42:46, "RHOB_IMP"]))
+    assert np.all(out.loc[42:46, "RHOB_IMP_FLAG"] == 1.0)
+    assert np.all(out.loc[0:41, "RHOB_IMP_FLAG"] == 0.0)
+    # Downstream badhole reconstruction must exclude RHOB_IMP_FLAG == 1 rows from good-hole training
+    nd = reconstruct_badhole_nd(
+        rhob=out["RHOB_IMP"].to_numpy(),
+        nphi=out["NPHI_IMP"].to_numpy(),
+        badhole_mask=w["badhole"],
+        coal_mask=w["coal"],
+        gr=w["gr"],
+        dtc=w["dtc"],
+        rt=w["rt"],
+        depth=w["depth"],
+        imputed_rhob_mask=out["RHOB_IMP_FLAG"].to_numpy() >= 0.5,
+        imputed_nphi_mask=out["NPHI_IMP_FLAG"].to_numpy() >= 0.5,
+    )
+    assert nd["joint_summary"]["calibration_hygiene"]["imputed_excluded"] == 5

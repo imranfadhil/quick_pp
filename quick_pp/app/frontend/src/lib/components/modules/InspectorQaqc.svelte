@@ -1315,9 +1315,14 @@
 					dts_method: rp.dtsMethod,
 					dts_dcali_threshold: rp.dtsDcaliThreshold,
 					feather_pts: Math.round(rp.featherPts ?? 0),
+					splice_mode: rp.spliceMode ?? 'anchored_taper',
+					taper_depth_ft: Number(rp.taperDepthFt ?? 3.0),
+					infill_missing_nd: Boolean(rp.infillMissingNd ?? true),
+					nphi_coupling: rp.nphiCoupling ?? 'physics_prior',
 					exclude_hc_from_calibration: Boolean(rp.excludeHcFromCalibration),
-					exclude_rt_in_hc: Boolean(rp.excludeRtInHc),
+					exclude_rt_in_hc: rp.excludeRtInHc ?? 'auto',
 					fit_by_zone: Boolean(rp.fitByZone),
+					use_imputed_logs: Boolean(lp.useImputedLogs),
 					use_enhanced_logs: workbench.enhanceParams.useEnhancedLogs,
 					dry_sand_point: [lp.drySandNphi, lp.drySandRhob],
 					dry_clay_point: [lp.dryClayNphi, lp.dryClayRhob],
@@ -3922,18 +3927,64 @@
 
 			<details class="my-1 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] px-2 py-1 text-[10px]">
 				<summary class="cursor-pointer font-medium text-[var(--text-secondary)] select-none">
-					Splice &amp; Calibration Guardrails (Feather {workbench.badholeRhobParams.featherPts} pts{workbench.badholeRhobParams.fitByZone ? ' · Per-Zone' : ''}{workbench.badholeRhobParams.excludeHcFromCalibration ? ' · Wet Fit' : ''}{workbench.badholeRhobParams.excludeRtInHc ? ' · No RT' : ''})
+					Splice &amp; Calibration Guardrails ({workbench.badholeRhobParams.spliceMode === 'hard_splice' ? 'Hard Splice' : `Tie-in ${fmtNum(workbench.badholeRhobParams.taperDepthFt, 1)} ft`}{workbench.badholeRhobParams.infillMissingNd ? ' · Infill NaN' : ''}{workbench.badholeRhobParams.fitByZone ? ' · Per-Zone' : ''}{workbench.badholeRhobParams.excludeHcFromCalibration ? ' · Wet Fit' : ''}{workbench.badholeRhobParams.excludeRtInHc === true ? ' · No RT' : workbench.badholeRhobParams.excludeRtInHc === 'auto' ? ' · Auto RT' : ''})
 				</summary>
-				<div class="mt-1 space-y-1">
-					<NumericScrubber
-						label="Edge Feathering"
-						bind:value={workbench.badholeRhobParams.featherPts}
-						unit="pts"
-						min={0}
-						max={3}
-						step={1}
-						decimals={0}
-					/>
+				<div class="mt-1 space-y-1.5">
+					<div class="grid grid-cols-[1fr_132px] items-center gap-x-2">
+						<span class="text-[10.5px] font-medium text-[var(--text-primary)]">Boundary Splice</span>
+						<select
+							bind:value={workbench.badholeRhobParams.spliceMode}
+							class="h-6 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1 text-[10.5px] font-medium text-[var(--text-primary)]"
+						>
+							<option value="anchored_taper">Anchored Tie-In</option>
+							<option value="hard_splice">Hard Splice (Audit)</option>
+						</select>
+					</div>
+					{#if workbench.badholeRhobParams.spliceMode === 'anchored_taper'}
+						<NumericScrubber
+							label="Tie-in Taper Length"
+							bind:value={workbench.badholeRhobParams.taperDepthFt}
+							unit="ft"
+							min={0.5}
+							max={12.0}
+							step={0.5}
+							decimals={1}
+						/>
+					{:else}
+						<NumericScrubber
+							label="Legacy Edge Feather"
+							bind:value={workbench.badholeRhobParams.featherPts}
+							unit="pts"
+							min={0}
+							max={3}
+							step={1}
+							decimals={0}
+						/>
+					{/if}
+					<label class="flex items-center gap-2 py-0.5 text-[10.5px] font-medium cursor-pointer">
+						<input
+							type="checkbox"
+							bind:checked={workbench.badholeRhobParams.infillMissingNd}
+							class="h-3.5 w-3.5 rounded-xs border-[var(--border-hairline)] text-[var(--accent-primary)]"
+						/>
+						<span>Infill missing (NaN) RHOB/NPHI gaps when DTC/GR exist</span>
+					</label>
+					<div class="grid grid-cols-[1fr_132px] items-center gap-x-2">
+						<span class="text-[10.5px] font-medium text-[var(--text-primary)]">RT in HC Guard</span>
+						<select
+							value={String(workbench.badholeRhobParams.excludeRtInHc)}
+							onchange={(e) => {
+								const v = (e.currentTarget as HTMLSelectElement).value;
+								workbench.badholeRhobParams.excludeRtInHc =
+									v === 'auto' ? 'auto' : v === 'true';
+							}}
+							class="h-6 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1 text-[10.5px] font-medium text-[var(--text-primary)]"
+						>
+							<option value="auto">Auto (drop if HC &gt;15%)</option>
+							<option value="true">Always Drop RT</option>
+							<option value="false">Always Keep RT</option>
+						</select>
+					</div>
 					<label class="flex items-center gap-2 py-0.5 text-[10.5px] font-medium cursor-pointer">
 						<input
 							type="checkbox"
@@ -3949,14 +4000,6 @@
 							class="h-3.5 w-3.5 rounded-xs border-[var(--border-hairline)] text-[var(--accent-primary)]"
 						/>
 						<span>Exclude HC_FLAG pay from good-hole calibration</span>
-					</label>
-					<label class="flex items-center gap-2 py-0.5 text-[10.5px] font-medium cursor-pointer">
-						<input
-							type="checkbox"
-							bind:checked={workbench.badholeRhobParams.excludeRtInHc}
-							class="h-3.5 w-3.5 rounded-xs border-[var(--border-hairline)] text-[var(--accent-primary)]"
-						/>
-						<span>Drop log10(RT) predictor (prevents HC resistivity bias)</span>
 					</label>
 				</div>
 			</details>

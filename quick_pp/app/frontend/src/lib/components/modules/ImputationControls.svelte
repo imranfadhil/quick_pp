@@ -18,13 +18,19 @@
 		well_name: string;
 		curve: string;
 		target_curve: string;
+		flag_curve?: string;
 		filled: number;
 		remaining: number;
+		max_edge_step?: number | null;
 	};
 	let method = $state<Method>('median');
 	let output = $state<'new' | 'replace'>('new');
 	let selected = $state<string[]>([]);
 	let neighbors = $state(5);
+	let excludeBadholeCoal = $state(true);
+	let logTransformResistivity = $state(true);
+	let tieBoundaries = $state(true);
+	let taperDepthFt = $state(3.0);
 	let busy = $state(false);
 	let error = $state('');
 	let result = $state<Summary[]>([]);
@@ -34,6 +40,7 @@
 				(c) =>
 					!['DEPTH', 'DEPT', 'WELL_NAME', 'ZONES'].includes(c) &&
 					!c.endsWith('_IMP') &&
+					!c.endsWith('_IMP_FLAG') &&
 					(output !== 'replace' || !c.endsWith('_ORI'))
 			)
 			.sort()
@@ -61,11 +68,15 @@
 		error = '';
 		try {
 			const targetImp =
-				selected.length > 0 ? selected.map((c) => `${c}_IMP`) : undefined;
+				selected.length > 0
+					? selected.flatMap((c) => [`${c}_IMP`, `${c}_IMP_FLAG`])
+					: undefined;
 			if (workbench.scope === 'single-well' && workbench.wellId) {
 				const toClear =
 					targetImp ??
-					wellData.availableCurves.filter((c) => c.toUpperCase().endsWith('_IMP'));
+					wellData.availableCurves.filter(
+						(c) => c.toUpperCase().endsWith('_IMP') || c.toUpperCase().endsWith('_IMP_FLAG')
+					);
 				await wellData.clearCalculatedCurves({
 					scope: 'full',
 					curves: toClear,
@@ -78,7 +89,7 @@
 						? projectData.selectedWellNames
 						: null,
 					curves: targetImp,
-					suffixes: targetImp ? undefined : ['_IMP'],
+					suffixes: targetImp ? undefined : ['_IMP', '_IMP_FLAG'],
 					save: true
 				});
 			}
@@ -156,7 +167,11 @@
 					curves: selected,
 					method,
 					neighbors,
-					replace_original: output === 'replace'
+					replace_original: output === 'replace',
+					exclude_badhole_coal: excludeBadholeCoal,
+					log_transform_resistivity: logTransformResistivity,
+					tie_boundaries: tieBoundaries,
+					taper_depth_ft: taperDepthFt
 				}
 			);
 			result = response.summaries;
@@ -214,6 +229,23 @@
 			bind:value={neighbors}
 			class="w-full rounded border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-1 text-xs"
 		/>
+	{/if}
+	{#if method === 'knn' || method === 'iterative'}
+		<div class="my-1 space-y-1 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] px-2 py-1 text-[10px]">
+			<div class="font-semibold text-[var(--text-secondary)]">Petrophysical Conditioning</div>
+			<label class="flex cursor-pointer items-center gap-1.5 text-[10px] text-[var(--text-primary)]">
+				<input type="checkbox" bind:checked={excludeBadholeCoal} class="h-3 w-3 rounded-xs" />
+				<span>Exclude BADHOLE &amp; COAL rows from fit</span>
+			</label>
+			<label class="flex cursor-pointer items-center gap-1.5 text-[10px] text-[var(--text-primary)]">
+				<input type="checkbox" bind:checked={tieBoundaries} class="h-3 w-3 rounded-xs" />
+				<span>Smooth boundary residual tie-in ({taperDepthFt.toFixed(0)} ft)</span>
+			</label>
+			<label class="flex cursor-pointer items-center gap-1.5 text-[10px] text-[var(--text-primary)]">
+				<input type="checkbox" bind:checked={logTransformResistivity} class="h-3 w-3 rounded-xs" />
+				<span>Log10 scale resistivity curves (RT, RXO, RM)</span>
+			</label>
+		</div>
 	{/if}
 	<label class="block pt-1 text-[10px] font-semibold" for="imputation-output">Output</label>
 	<select
@@ -290,9 +322,22 @@
 		<div class="max-h-32 overflow-y-auto text-[10px]" role="status">
 			{#each result as row}
 				<div>
-					{row.well_name} · {row.target_curve}: {row.filled} filled, {row.remaining} still missing
+					{row.well_name} · {row.target_curve}: {row.filled} filled, {row.remaining} still missing{#if row.max_edge_step != null} · edge Δ {row.max_edge_step.toFixed(3)}{/if}
 				</div>
 			{/each}
+		</div>
+	{/if}
+	{#if hasImpCurves}
+		<div class="mt-1 flex items-center justify-between rounded-xs border border-blue-200 bg-blue-50/70 px-1.5 py-1 text-[9.5px] text-blue-900">
+			<span>*_IMP curves saved (with *_IMP_FLAG provenance).</span>
+			<label class="flex cursor-pointer items-center gap-1 font-semibold">
+				<input
+					type="checkbox"
+					bind:checked={workbench.lithoParams.useImputedLogs}
+					class="h-3 w-3 rounded-xs"
+				/>
+				<span>Use in Litho/Poro</span>
+			</label>
 		</div>
 	{/if}
 </ParameterSection>

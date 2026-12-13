@@ -773,6 +773,27 @@ def detect_sonic_cycle_skip(
         trust_gardner = np.isfinite(dt_gardner) & (~wash_arr) & (rho >= 1.90)
         cs = cs & (~trust_gardner | ((dt_usft - dt_gardner) > 25.0))
 
+        # When RHOB is missing (NaN) outside confirmed mud arrivals, avoid falsely masking
+        # multi-sample porous beds / lithology shifts as cycle skips: require short impulsive
+        # spikes (<= 4 samples) unless washout mud-arrival threshold is reached.
+        cs_np = cs.fillna(False).to_numpy(dtype=bool)
+        missing_rho = ~np.isfinite(rho)
+        if np.any(cs_np & missing_rho):
+            n_dt = cs_np.size
+            idx = 0
+            while idx < n_dt:
+                if cs_np[idx]:
+                    end = idx
+                    while end + 1 < n_dt and cs_np[end + 1]:
+                        end += 1
+                    run_len = end - idx + 1
+                    if run_len > 4 and np.all(missing_rho[idx : end + 1]):
+                        cs_np[idx : end + 1] = False
+                    idx = end + 1
+                else:
+                    idx += 1
+            cs = pd.Series(cs_np, index=s.index)
+
     mud_arrival = np.isfinite(dt_usft) & (
         (wash_arr & (dt_usft >= float(mud_dt_threshold))) | (dt_usft >= 188.0)
     )

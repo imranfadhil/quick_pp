@@ -2232,6 +2232,23 @@
 		// while preserving exact segment boundaries and inserting dual gap-sentinel rows at
 		// [prevEndDepth, nextStartDepth] so lines break (null) and fills pinch horizontally to 0.
 		const svgStride = depth.length > 2500 ? Math.ceil(depth.length / 2500) : 1;
+		// Preserve badhole/infill splice transition indices and their immediate good-hole anchors
+		// even when svgStride > 1 so Track 3 overlays always connect cleanly at washout shoulders.
+		const pinVisIndices = new Set<number>();
+		if (svgStride > 1) {
+			const denFlagPin = pick('DEN_CORR_FLAG');
+			const neuFlagPin = pick('NEU_CORR_FLAG');
+			for (const flgArr of [denFlagPin, neuFlagPin]) {
+				for (let k = 0; k < flgArr.length; k++) {
+					const curOn = flgArr[k] !== null && (flgArr[k] as number) >= 0.5;
+					const prevOn = k > 0 && flgArr[k - 1] !== null && (flgArr[k - 1] as number) >= 0.5;
+					if (curOn !== prevOn) {
+						pinVisIndices.add(k);
+						if (k > 0) pinVisIndices.add(k - 1);
+					}
+				}
+			}
+		}
 		const sampleGrid: Array<{ depth: number; visIdx: number; visEndIdx: number }> = [];
 		for (let s = 0; s < segments.length; s++) {
 			const seg = segments[s];
@@ -2244,6 +2261,13 @@
 			for (let i = seg.start; i <= seg.end; i += svgStride) {
 				const endIdx = Math.min(seg.end + 1, i + svgStride);
 				sampleGrid.push({ depth: depth[i], visIdx: i, visEndIdx: endIdx });
+				if (pinVisIndices.size > 0 && svgStride > 1) {
+					for (let j = i + 1; j < endIdx; j++) {
+						if (pinVisIndices.has(j)) {
+							sampleGrid.push({ depth: depth[j], visIdx: j, visEndIdx: j + 1 });
+						}
+					}
+				}
 			}
 			if (sampleGrid[sampleGrid.length - 1].visIdx !== seg.end) {
 				sampleGrid.push({ depth: depth[seg.end], visIdx: seg.end, visEndIdx: seg.end + 1 });
@@ -3166,6 +3190,22 @@
 				});
 			}
 		}
+		// Helper: mask reconstructed curve strictly to repaired intervals + 1 anchor vertex on each
+		// shoulder so Track 3 stays uncluttered in good hole while connecting cleanly at boundaries.
+		const maskReconWithAnchors = (
+			corrVals: (number | null)[],
+			baseVals: (number | null)[],
+			flagVals: (number | null)[]
+		): (number | null)[] => {
+			const nV = corrVals.length;
+			const isRep = flagVals.map((f) => f !== null && f >= 0.5);
+			return corrVals.map((val, k) => {
+				if (isRep[k]) return val;
+				const adjRep = (k > 0 && isRep[k - 1]) || (k + 1 < nV && isRep[k + 1]);
+				if (adjRep) return baseVals[k] !== null ? baseVals[k] : val;
+				return null;
+			});
+		};
 		// Overlay badhole-reconstructed RHOB_DEN_CORR and continuous RHOB_SYN QC curve on Track 3 when present
 		const rhobDenCorr = pick('RHOB_DEN_CORR');
 		const denCorrFlag = pick('DEN_CORR_FLAG');
@@ -3189,7 +3229,9 @@
 					hovertemplate: 'RHOB_SYN (QC): %{customdata:.3f} g/cc<extra></extra>'
 				});
 			}
-			const rhobDenDec = decimateSvg(rhobDenCorr);
+			const rhobAnchorSrc = hcCorrectionActive && pick('RHOB_HC').some((v) => v !== null) ? pick('RHOB_HC') : rhob;
+			const rhobDenAnchored = maskReconWithAnchors(rhobDenCorr, rhobAnchorSrc, denCorrFlag);
+			const rhobDenDec = decimateSvg(rhobDenAnchored);
 			traces.push({
 				type: 'scatter',
 				mode: 'lines',
@@ -3199,7 +3241,8 @@
 				y: svgDepth,
 				xaxis: 'x3',
 				yaxis: 'y',
-				line: { color: '#D97706', width: 1.35, dash: '4px,2px' },
+				connectgaps: false,
+				line: { color: '#D97706', width: 1.5, dash: '4px,2px' },
 				hovertemplate: 'RHOB_DEN_CORR: %{customdata:.3f} g/cc<extra></extra>'
 			});
 		}
@@ -3224,15 +3267,18 @@
 					hovertemplate: 'NPHI_SYN (QC): %{x:.3f} v/v<extra></extra>'
 				});
 			}
+			const nphiAnchorSrc = hcCorrectionActive && pick('NPHI_HC').some((v) => v !== null) ? pick('NPHI_HC') : nphi;
+			const nphiNeuAnchored = maskReconWithAnchors(nphiNeuCorr, nphiAnchorSrc, neuCorrFlag);
 			traces.push({
 				type: 'scatter',
 				mode: 'lines',
 				name: 'NPHI_NEU_CORR',
-				x: decimateSvg(nphiNeuCorr),
+				x: decimateSvg(nphiNeuAnchored),
 				y: svgDepth,
 				xaxis: 'x3',
 				yaxis: 'y',
-				line: { color: '#0284C7', width: 1.35, dash: '4px,2px' },
+				connectgaps: false,
+				line: { color: '#0284C7', width: 1.5, dash: '4px,2px' },
 				hovertemplate: 'NPHI_NEU_CORR: %{x:.3f} v/v<extra></extra>'
 			});
 		}

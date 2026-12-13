@@ -1205,7 +1205,15 @@
 			badhole_nphi_dcali_threshold: lp.badholeNphiDcaliThreshold ?? 3.5,
 			badhole_nphi_max_threshold: lp.badholeNphiMaxThreshold ?? 0.45,
 			badhole_use_env_corr_in_mild: lp.badholeUseEnvCorrInMild ?? true,
-			use_qaqc_rhob_recon: false,
+			badhole_splice_mode: lp.badholeSpliceMode ?? 'anchored_taper',
+			badhole_taper_depth_ft: Number(lp.badholeTaperDepthFt ?? 3.0),
+			badhole_infill_missing_nd: Boolean(lp.badholeInfillMissingNd ?? true),
+			badhole_nphi_coupling: lp.badholeNphiCoupling ?? 'physics_prior',
+			badhole_exclude_hc_from_calibration: Boolean(lp.badholeExcludeHcFromCalibration ?? false),
+			badhole_exclude_rt_in_hc: lp.badholeExcludeRtInHc ?? 'auto',
+			badhole_fit_by_zone: Boolean(lp.badholeFitByZone ?? false),
+			use_imputed_logs: Boolean(lp.useImputedLogs ?? false),
+			use_qaqc_rhob_recon: Boolean(lp.badholeRhobUseQaqc ?? false),
 			manual_overrides: activeOverrides
 		};
 		const gammaArgs = gammaParameters(lp);
@@ -4302,6 +4310,92 @@
 						</details>
 					{/if}
 
+					<details class="rounded-xs border border-amber-200/70 bg-white/70 px-1.5 py-1 text-[10px]">
+						<summary class="cursor-pointer font-medium text-[var(--text-secondary)] select-none">
+							Splice &amp; Calibration Guardrails ({workbench.lithoParams.badholeSpliceMode === 'hard_splice' ? 'Hard Splice' : `Tie-in ${fmtNum(workbench.lithoParams.badholeTaperDepthFt, 1)} ft`}{workbench.lithoParams.badholeInfillMissingNd ? ' · Infill NaN' : ''}{workbench.lithoParams.badholeFitByZone ? ' · Per-Zone' : ''})
+						</summary>
+						<div class="mt-1 space-y-1">
+							<div class="grid grid-cols-[1fr_126px] items-center gap-x-2">
+								<span class="text-[10px] font-medium text-[var(--text-primary)]">Boundary Splice</span>
+								<select
+									bind:value={workbench.lithoParams.badholeSpliceMode}
+									onchange={() => executeLithoPoro(false)}
+									class="h-6 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1 text-[10px] font-medium text-[var(--text-primary)]"
+								>
+									<option value="anchored_taper">Anchored Tie-In</option>
+									<option value="hard_splice">Hard Splice (Audit)</option>
+								</select>
+							</div>
+							{#if workbench.lithoParams.badholeSpliceMode === 'anchored_taper'}
+								<NumericScrubber
+									label="Tie-in Taper Length"
+									bind:value={workbench.lithoParams.badholeTaperDepthFt}
+									unit="ft"
+									min={0.5}
+									max={12.0}
+									step={0.5}
+									decimals={1}
+									onchange={() => executeLithoPoro(false)}
+								/>
+							{/if}
+							<label class="flex items-center gap-1.5 cursor-pointer text-[10px] text-[var(--text-secondary)]">
+								<input
+									type="checkbox"
+									bind:checked={workbench.lithoParams.badholeInfillMissingNd}
+									onchange={() => executeLithoPoro(false)}
+									class="h-3 w-3 rounded-xs border-[var(--border-hairline)] text-amber-600"
+								/>
+								<span>Infill missing (NaN) RHOB/NPHI gaps</span>
+							</label>
+							<div class="grid grid-cols-[1fr_126px] items-center gap-x-2">
+								<span class="text-[10px] font-medium text-[var(--text-primary)]">RT in HC Guard</span>
+								<select
+									value={String(workbench.lithoParams.badholeExcludeRtInHc)}
+									onchange={(e) => {
+										const v = (e.currentTarget as HTMLSelectElement).value;
+										workbench.lithoParams.badholeExcludeRtInHc =
+											v === 'auto' ? 'auto' : v === 'true';
+										executeLithoPoro(false);
+									}}
+									class="h-6 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1 text-[10px] font-medium text-[var(--text-primary)]"
+								>
+									<option value="auto">Auto (drop if HC &gt;15%)</option>
+									<option value="true">Always Drop RT</option>
+									<option value="false">Always Keep RT</option>
+								</select>
+							</div>
+							<label class="flex items-center gap-1.5 cursor-pointer text-[10px] text-[var(--text-secondary)]">
+								<input
+									type="checkbox"
+									bind:checked={workbench.lithoParams.badholeFitByZone}
+									onchange={() => executeLithoPoro(false)}
+									class="h-3 w-3 rounded-xs border-[var(--border-hairline)] text-amber-600"
+								/>
+								<span>Calibrate per formation zone (ZONES)</span>
+							</label>
+							<label class="flex items-center gap-1.5 cursor-pointer text-[10px] text-[var(--text-secondary)]">
+								<input
+									type="checkbox"
+									bind:checked={workbench.lithoParams.badholeExcludeHcFromCalibration}
+									onchange={() => executeLithoPoro(false)}
+									class="h-3 w-3 rounded-xs border-[var(--border-hairline)] text-amber-600"
+								/>
+								<span>Exclude HC_FLAG pay from calibration</span>
+							</label>
+							{#if wellData.curves['RHOB_DEN_CORR'] && wellData.curves['DEN_CORR_FLAG']}
+								<label class="flex items-center gap-1.5 cursor-pointer text-[10px] text-[var(--text-secondary)]">
+									<input
+										type="checkbox"
+										bind:checked={workbench.lithoParams.badholeRhobUseQaqc}
+										onchange={() => executeLithoPoro(false)}
+										class="h-3 w-3 rounded-xs border-[var(--border-hairline)] text-amber-600"
+									/>
+									<span>Reuse saved Step-2 QAQC curves when covering</span>
+								</label>
+							{/if}
+						</div>
+					</details>
+
 					{#if badholeRhobSummary}
 						{@const rmseVal = badholeRhobSummary.good_hole_rmse}
 						{@const r2Val = badholeRhobSummary.good_hole_r2}
@@ -4315,7 +4409,7 @@
 									{/if}
 								</span>
 								<span class="mono-num font-semibold text-amber-800">
-									{badholeRhobSummary.reconstructed_count} pts
+									{badholeRhobSummary.reconstructed_count} pts{#if ((badholeRhobSummary as any).missing_infilled_count ?? 0) > 0} ({(badholeRhobSummary as any).missing_infilled_count} NaN){/if}
 								</span>
 							</div>
 							<div class="grid grid-cols-3 gap-1 text-center">
@@ -4389,6 +4483,32 @@
 									<span class="mono-num font-bold {badholeNdSummary.vsh_dn_vs_gr_median_abs <= 0.12 ? 'text-emerald-700' : badholeNdSummary.vsh_dn_vs_gr_median_abs <= 0.2 ? 'text-amber-700' : 'text-red-700'}">
 										{fmtNum(badholeNdSummary.vsh_dn_vs_gr_median_abs, 2)}
 									</span>
+								</div>
+							{/if}
+
+							{#if (badholeRhobSummary as any).max_edge_step != null}
+								{@const edgeDrhob = (badholeRhobSummary as any).max_edge_step as number}
+								<div class="flex items-center justify-between border-t border-amber-100 pt-0.5 text-[9px] text-[var(--text-secondary)]">
+									<span>Boundary Continuity (max edge Δρb)</span>
+									<span class="mono-num font-bold {edgeDrhob <= 0.04 ? 'text-emerald-700' : edgeDrhob <= 0.08 ? 'text-amber-700' : 'text-red-700'}">
+										{fmtNum(edgeDrhob, 3)} g/cc
+									</span>
+								</div>
+							{/if}
+
+							{#if (badholeNdSummary as any)?.hc_frame_aligned || (badholeNdSummary as any)?.rt_auto_dropped || ((badholeNdSummary as any)?.calibration_hygiene?.tight_excluded ?? 0) > 0}
+								<div class="flex flex-wrap gap-1 border-t border-amber-100 pt-0.5 text-[8.5px]">
+									{#if (badholeNdSummary as any)?.hc_frame_aligned}
+										<span class="rounded-xs bg-emerald-50 px-1 py-0.2 text-emerald-800 border border-emerald-200">HC-aligned fit</span>
+									{/if}
+									{#if (badholeNdSummary as any)?.rt_auto_dropped}
+										<span class="rounded-xs bg-sky-50 px-1 py-0.2 text-sky-800 border border-sky-200">RT auto-dropped</span>
+									{/if}
+									{#if ((badholeNdSummary as any)?.calibration_hygiene?.tight_excluded ?? 0) > 0}
+										<span class="rounded-xs bg-slate-100 px-1 py-0.2 text-slate-700 border border-slate-200">
+											{(badholeNdSummary as any).calibration_hygiene.tight_excluded} tight excl.
+										</span>
+									{/if}
 								</div>
 							{/if}
 
