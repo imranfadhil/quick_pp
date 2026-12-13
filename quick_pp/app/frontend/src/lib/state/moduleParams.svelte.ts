@@ -22,6 +22,20 @@ export const SINGLE_WELL_REGIONAL_DEFAULTS: Record<ParamModuleKey, Record<string
 		useDensityWashout: false,
 		caliSpikeThreshold: 0.5
 	},
+	'qaqc-imputation': {
+		method: 'extra_trees',
+		neighbors: 5,
+		gapScope: 'internal_only',
+		maxGapM: 25.0,
+		fitScope: 'by_zone',
+		excludeBadholeCoal: true,
+		excludeRtInHc: 'auto',
+		logTransformResistivity: true,
+		includeDepthTrend: false,
+		tieBoundaries: true,
+		taperDepthFt: 3.0,
+		includeConditionalTargets: false
+	},
 	'qaqc-env': {
 		useEnvCorrected: true,
 		confidenceWeighting: true,
@@ -206,6 +220,7 @@ export const SINGLE_WELL_REGIONAL_DEFAULTS: Record<ParamModuleKey, Record<string
 
 export type ParamModuleKey =
 	| 'qaqc-badhole'
+	| 'qaqc-imputation'
 	| 'qaqc-env'
 	| 'qaqc-enhance'
 	| 'source_rock'
@@ -217,6 +232,7 @@ export type ParamModuleKey =
 
 export const PARAM_MODULE_KEYS: ParamModuleKey[] = [
 	'qaqc-badhole',
+	'qaqc-imputation',
 	'qaqc-env',
 	'qaqc-enhance',
 	'source_rock',
@@ -229,6 +245,7 @@ export const PARAM_MODULE_KEYS: ParamModuleKey[] = [
 
 export const PARAM_MODULE_LABELS: Record<ParamModuleKey, string> = {
 	'qaqc-badhole': 'Badhole',
+	'qaqc-imputation': 'Imputation',
 	'qaqc-env': 'Env. Corrections',
 	'qaqc-enhance': 'Resolution Enhancement',
 	source_rock: 'Source Rock (TOC)',
@@ -458,6 +475,10 @@ const REGISTRY: Record<ParamModuleKey, ParamAccessor> = {
 	'qaqc-badhole': {
 		get: () => clone(workbench.badholeParams),
 		set: (p) => assignKnown(workbench.badholeParams, p)
+	},
+	'qaqc-imputation': {
+		get: () => clone(workbench.imputationParams),
+		set: (p) => assignKnown(workbench.imputationParams, p)
 	},
 	'qaqc-env': {
 		get: () => clone(workbench.envCorrParams),

@@ -92,6 +92,12 @@
 		type RhobReconQcParamsInput
 	} from '$lib/utils/rhobReconQc';
 	import {
+		buildImputationQcPlot,
+		summarizeImputationQc,
+		type ImputationGapWindow
+	} from '$lib/utils/imputationQc';
+	import MissingDataMatrix from './MissingDataMatrix.svelte';
+	import {
 		buildBulkVolumesQcPlot,
 		type BulkVolQcColorBy,
 		type BulkVolQcSummary,
@@ -371,6 +377,8 @@
 				return traces.length > 0
 					? null
 					: 'No RHOB log curve available in the current depth and zone selection.';
+			case 'imputation-qc':
+				return null;
 			case 'hc-corr-qc':
 				return traces.length > 0
 					? null
@@ -1302,6 +1310,42 @@
 				traces: reconPlot.traces,
 				layout: reconPlot.layout,
 				swCompHeaderTracks: reconPlot.headerTracks
+			};
+		}
+
+		if (effectiveMode === 'imputation-qc') {
+			const impSummary = summarizeImputationQc(
+				wellData.curves,
+				deptAll,
+				indices,
+				workbench.imputationSummaries,
+				workbench.wellId
+			);
+			const activeGap: ImputationGapWindow | null =
+				workbench.imputationQcActiveGapIdx > 0 &&
+				workbench.imputationQcActiveGapIdx <= impSummary.allGaps.length
+					? impSummary.allGaps[workbench.imputationQcActiveGapIdx - 1]
+					: null;
+			const impPlot = buildImputationQcPlot({
+				curves: wellData.curves,
+				depthsMeters: deptAll,
+				indices,
+				depthUnit: depthDisplay.unit,
+				viewMode:
+					workbench.imputationQcViewMode === 'matrix'
+						? 'depth'
+						: workbench.imputationQcViewMode,
+				selectedTarget: workbench.imputationQcTargetCurve,
+				showSyn: workbench.imputationQcShowSyn,
+				focusGap: activeGap,
+				summaries: workbench.imputationSummaries,
+				activeWellId: workbench.wellId
+			});
+			impPlot.layout.uirevision = `imputation-qc-${workbench.projectId}-${workbench.wellId}-${depthDisplay.unit}-${workbench.imputationQcViewMode}-${workbench.imputationQcTargetCurve}-${workbench.imputationQcShowSyn}-${workbench.imputationQcActiveGapIdx}-${workbench.selectedZones.join(',')}-${workbench.depthFilter?.min ?? ''}_${workbench.depthFilter?.max ?? ''}`;
+			return {
+				traces: impPlot.traces,
+				layout: impPlot.layout,
+				swCompHeaderTracks: []
 			};
 		}
 
@@ -13219,6 +13263,18 @@
 			void workbench.projectId;
 			void workbench.wellId;
 			void wellData.wellLoadGeneration;
+		} else if (mode === 'imputation-qc') {
+			void wellData.curves;
+			void depthDisplay.unit;
+			void workbench.imputationQcViewMode;
+			void workbench.imputationQcTargetCurve;
+			void workbench.imputationQcShowSyn;
+			void workbench.imputationQcActiveGapIdx;
+			void workbench.imputationSummaries;
+			void workbench.imputationPreviewActive;
+			void workbench.projectId;
+			void workbench.wellId;
+			void wellData.wellLoadGeneration;
 		} else if (mode === 'hc-corr-qc') {
 			void wellData.curves;
 			void wellData.coreSamples;
@@ -13790,6 +13846,7 @@
 				(mode === 'rhob-recon-qc' &&
 					workbench.rhobReconQcViewMode !== 'parity' &&
 					workbench.rhobReconQcViewMode !== 'xplot') ||
+				(mode === 'imputation-qc' && workbench.imputationQcViewMode === 'depth') ||
 				mode === 'enhanced-vs-raw' ||
 				mode === 'temp-pressure' ||
 				mode === 'curve-depth' ||
@@ -13845,6 +13902,7 @@
 				mode !== 'env-corr-qc' &&
 				mode !== 'hc-corr-qc' &&
 				mode !== 'rhob-recon-qc' &&
+				mode !== 'imputation-qc' &&
 				mode !== 'temp-pressure'
 			) {
 				layout.legend = {
@@ -14182,6 +14240,18 @@
 					wellData.visibleIndices,
 					buildRhobReconQcParams(),
 					wellData.coreSamples
+				)
+			: null
+	);
+
+	let imputationQcSummary = $derived.by(() =>
+		effectiveMode === 'imputation-qc'
+			? summarizeImputationQc(
+					wellData.curves,
+					wellData.curves['DEPT'] ?? wellData.curves['DEPTH'] ?? [],
+					wellData.visibleIndices,
+					workbench.imputationSummaries,
+					workbench.wellId
 				)
 			: null
 	);
@@ -14612,6 +14682,107 @@
 					>
 						Rw · Rmf · Rm
 					</button>
+				{/if}
+			</div>
+		{/if}
+
+		{#if effectiveMode === 'imputation-qc'}
+			<div class="flex flex-wrap items-center gap-1">
+				<div
+					class="inline-flex rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)]"
+				>
+					{#each [
+						['depth', 'Depth QC', 'Multi-track depth plot: raw curve vs. imputed segments with gap shading & OOF synthetic QC'],
+						['parity', 'Blind Holdout', 'Contiguous-block holdout CV predicted vs. observed parity plot'],
+						['distributions', 'Distributions', 'Observed vs. imputed value histogram and NPHI–RHOB trend overlay'],
+						['matrix', 'Missing Matrix', 'Top-down depth missingness matrix (internal gaps vs. unlogged tails vs. imputed)']
+					] as [mKey, mLbl, mTip]}
+						<button
+							type="button"
+							title={mTip}
+							onclick={() =>
+								(workbench.imputationQcViewMode = mKey as
+									| 'depth'
+									| 'parity'
+									| 'distributions'
+									| 'matrix')}
+							class="h-5 border-r border-[var(--border-hairline)] px-1.5 text-[10px] font-medium whitespace-nowrap transition-colors last:border-r-0 {workbench.imputationQcViewMode ===
+							mKey
+								? 'bg-sky-600 font-semibold text-white'
+								: 'text-[var(--text-secondary)] hover:bg-slate-100'}"
+						>
+							{mLbl}
+						</button>
+					{/each}
+				</div>
+				{#if imputationQcSummary && imputationQcSummary.curves.length > 0 && workbench.imputationQcViewMode !== 'matrix'}
+					<div
+						class="inline-flex rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)]"
+					>
+						{#each imputationQcSummary.curves as cInfo}
+							{@const activeCurve =
+								(workbench.imputationQcTargetCurve || imputationQcSummary.curves[0]?.curve) ===
+								cInfo.curve}
+							<button
+								type="button"
+								onclick={() => {
+									workbench.imputationQcTargetCurve = cInfo.curve;
+									workbench.imputationQcActiveGapIdx = 0;
+								}}
+								class="mono-num h-5 border-r border-[var(--border-hairline)] px-1.5 text-[10px] font-medium whitespace-nowrap transition-colors last:border-r-0 {activeCurve
+									? 'bg-cyan-700 font-semibold text-white'
+									: 'text-[var(--text-secondary)] hover:bg-slate-100'}"
+							>
+								{cInfo.curve} ({cInfo.filledCount})
+							</button>
+						{/each}
+					</div>
+				{/if}
+				{#if workbench.imputationQcViewMode === 'depth' && imputationQcSummary && imputationQcSummary.curves.some((c) => c.hasSyn)}
+					<button
+						type="button"
+						onclick={() => (workbench.imputationQcShowSyn = !workbench.imputationQcShowSyn)}
+						title="Toggle continuous out-of-fold synthetic prediction (*_IMP_SYN) in good hole"
+						class="h-5 rounded-xs border px-1.5 text-[10px] font-medium whitespace-nowrap {workbench.imputationQcShowSyn
+							? 'border-teal-600 bg-teal-50 text-teal-800'
+							: 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)]'}"
+					>
+						{workbench.imputationQcShowSyn ? '✓' : '○'} OOF Syn
+					</button>
+				{/if}
+				{#if workbench.imputationQcViewMode === 'depth' && imputationQcSummary && imputationQcSummary.allGaps.length > 0}
+					{@const nGaps = imputationQcSummary.allGaps.length}
+					{@const idx = workbench.imputationQcActiveGapIdx}
+					<div
+						class="inline-flex items-center rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[10px]"
+					>
+						<button
+							type="button"
+							title="Previous imputed gap"
+							onclick={() =>
+								(workbench.imputationQcActiveGapIdx = idx <= 1 ? nGaps : idx - 1)}
+							class="h-5 border-r border-[var(--border-hairline)] px-1.5 text-[var(--text-secondary)] hover:bg-slate-100"
+						>
+							‹
+						</button>
+						<button
+							type="button"
+							title="Click to reset zoom to full active interval"
+							onclick={() => (workbench.imputationQcActiveGapIdx = 0)}
+							class="mono-num h-5 border-r border-[var(--border-hairline)] px-1.5 font-medium text-sky-800 hover:bg-sky-50"
+						>
+							{idx === 0 ? `All (${nGaps} gaps)` : `Gap ${idx}/${nGaps}`}
+						</button>
+						<button
+							type="button"
+							title="Next imputed gap"
+							onclick={() =>
+								(workbench.imputationQcActiveGapIdx = idx >= nGaps ? 1 : idx + 1)}
+							class="h-5 px-1.5 text-[var(--text-secondary)] hover:bg-slate-100"
+						>
+							›
+						</button>
+					</div>
 				{/if}
 			</div>
 		{/if}
@@ -15573,6 +15744,74 @@
 						{/each}
 					</div>
 				{/if}
+			{/if}
+		</div>
+	{/if}
+
+	{#if effectiveMode === 'imputation-qc' && imputationQcSummary && imputationQcSummary.curves.length > 0 && workbench.imputationQcViewMode !== 'matrix'}
+		{@const activeCurveInfo =
+			imputationQcSummary.curves.find((c) => c.curve === workbench.imputationQcTargetCurve) ??
+			imputationQcSummary.curves[0]}
+		{@const cv = activeCurveInfo?.summary?.cv_metrics}
+		{@const edgeStatus = activeCurveInfo?.summary?.edge_qc_status ?? 'ok'}
+		<div
+			class="mono-num flex shrink-0 flex-wrap items-center justify-between gap-x-2.5 gap-y-1 border-b border-[var(--border-hairline)] bg-slate-50/90 px-2.5 py-1 text-[10px]"
+		>
+			<div class="flex flex-wrap items-center gap-x-2.5 text-slate-700">
+				<span
+					class="rounded-xs border px-1.5 py-0 font-sans text-[9.5px] font-semibold {workbench.imputationPreviewActive
+						? 'border-amber-300 bg-amber-50 text-amber-900'
+						: 'border-cyan-200 bg-cyan-50 text-cyan-900'}"
+				>
+					{workbench.imputationPreviewActive ? 'Preview (Unsaved)' : 'Saved *_IMP'} · {activeCurveInfo.curve}
+				</span>
+				<span>
+					Filled: <strong class="text-sky-800">{activeCurveInfo.filledCount}</strong> pts
+					({activeCurveInfo.gaps.length} gap{activeCurveInfo.gaps.length === 1 ? '' : 's'})
+				</span>
+				{#if cv && cv.rmse != null}
+					<span>
+						Holdout RMSE: <strong>{cv.rmse.toFixed(4)}</strong>
+					</span>
+				{/if}
+				{#if cv && cv.r2 != null}
+					<span>
+						R²:
+						<strong
+							class={cv.r2 >= 0.75
+								? 'text-emerald-700'
+								: cv.r2 >= 0.5
+									? 'text-amber-700'
+									: 'text-red-700'}
+						>
+							{cv.r2.toFixed(2)}
+						</strong>
+					</span>
+				{/if}
+				{#if cv && cv.ccc != null}
+					<span>
+						CCC: <strong>{cv.ccc.toFixed(2)}</strong>
+					</span>
+				{/if}
+				{#if activeCurveInfo?.summary?.max_edge_step != null}
+					<span>
+						Max Edge Δ:
+						<strong
+							class={edgeStatus === 'fail'
+								? 'text-red-700'
+								: edgeStatus === 'warn'
+									? 'text-amber-700'
+									: 'text-emerald-700'}
+						>
+							{activeCurveInfo.summary.max_edge_step.toFixed(3)}
+						</strong>
+					</span>
+				{/if}
+			</div>
+			{#if activeCurveInfo?.summary?.predictors_used?.length}
+				<span class="font-sans text-[9.5px] text-slate-500">
+					Predictors: {activeCurveInfo.summary.predictors_used.join(', ')}
+				</span>
 			{/if}
 		</div>
 	{/if}
@@ -16767,6 +17006,7 @@
 		style:display={effectiveMode === 'porosity-comparison' ||
 		effectiveMode === 'permeability-comparison' ||
 		effectiveMode === 'perm-buckles' ||
+		(effectiveMode === 'imputation-qc' && workbench.imputationQcViewMode === 'matrix') ||
 		isRtExplainView
 			? 'none'
 			: undefined}
@@ -16797,6 +17037,11 @@
 			</div>
 		{/if}
 	</div>
+	{#if effectiveMode === 'imputation-qc' && workbench.imputationQcViewMode === 'matrix'}
+		<div class="min-h-0 flex-1 overflow-hidden">
+			<MissingDataMatrix />
+		</div>
+	{/if}
 	{#if effectiveMode === 'porosity-comparison'}
 		<div class="min-h-0 flex-1"><PorosityComparisonCanvas /></div>
 	{:else if effectiveMode === 'permeability-comparison'}

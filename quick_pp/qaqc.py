@@ -6963,3 +6963,15 @@ from quick_pp.depth_alignment import (  # noqa: E402, F401
     apply_depth_alignment,
     evaluate_depth_alignment,
 )
+from quick_pp.imputation import (  # noqa: E402, F401
+    ALL_ELIGIBLE_IMPUTATION_TARGETS,
+    CONDITIONAL_IMPUTATION_TARGETS,
+    CORE_IMPUTATION_TARGETS,
+    IMPUTATION_EDGE_THRESHOLDS,
+    IMPUTATION_PHYSICAL_BOUNDS,
+    IMPUTATION_PREDICTOR_POOL,
+    classify_curve_gaps,
+    get_physical_bounds,
+    grade_edge_step,
+    run_petrophysical_imputation,
+)

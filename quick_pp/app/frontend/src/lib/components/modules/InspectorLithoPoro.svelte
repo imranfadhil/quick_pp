@@ -4345,7 +4345,14 @@
 									onchange={() => executeLithoPoro(false)}
 									class="h-3 w-3 rounded-xs border-[var(--border-hairline)] text-amber-600"
 								/>
-								<span>Infill missing (NaN) RHOB/NPHI gaps</span>
+								<span>
+									Infill residual NaN RHOB/NPHI gaps
+									{#if workbench.lithoParams.useImputedLogs && (wellData.curves['RHOB_IMP'] || wellData.curves['NPHI_IMP'])}
+										<span class="ml-1 rounded-xs bg-cyan-50 px-1 py-0.5 text-[9px] font-semibold text-cyan-800">
+											QA/QC *_IMP active
+										</span>
+									{/if}
+								</span>
 							</label>
 							<div class="grid grid-cols-[1fr_126px] items-center gap-x-2">
 								<span class="text-[10px] font-medium text-[var(--text-primary)]">RT in HC Guard</span>

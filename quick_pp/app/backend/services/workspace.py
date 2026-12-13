@@ -25393,17 +25393,22 @@ class WorkspaceMultiWellConditioningRequest(BaseModel):
 
 
 class WorkspaceImputationRequest(BaseModel):
-    """Choose curve imputation, optional well/zone/depth filters, and save mode.
+    """Choose curve imputation, optional well/zone/depth filters, and preview/save mode.
 
-    Statistical and multivariate methods use pooled selected samples; directional
-    fills and linear interpolation are applied independently within each well.
+    Supports both the petrophysical target/predictor workflow (``target_curves`` +
+    ``predictor_curves``, non-destructive ``*_IMP`` + ``*_IMP_FLAG`` lineage,
+    preview-before-save, gap-scope & max-gap guardrails, RT-in-HC guard, and
+    contiguous-block holdout CV) and legacy ``curves`` callers for backward
+    compatibility.
     """
 
     well_names: Optional[List[str]] = None
     zones: Optional[List[str]] = None
     min_depth: Optional[float] = None
     max_depth: Optional[float] = None
-    curves: List[str] = Field(..., min_length=1)
+    curves: Optional[List[str]] = None
+    target_curves: Optional[List[str]] = None
+    predictor_curves: Optional[List[str]] = None
     method: Literal[
         "mean",
         "median",
@@ -25411,14 +25416,51 @@ class WorkspaceImputationRequest(BaseModel):
         "ffill",
         "bfill",
         "linear",
+        "pchip",
         "knn",
         "iterative",
-    ]
+        "extra_trees",
+    ] = "extra_trees"
     neighbors: int = Field(5, ge=1, le=100)
     replace_original: bool = Field(False)
+    save: bool = Field(
+        True,
+        description="Persist imputed *_IMP and *_IMP_FLAG curves to DB (False = preview & QC only)",
+    )
+    overwrite_existing: bool = Field(
+        False,
+        description="Allow overwriting existing *_IMP curves on iterative re-runs",
+    )
+    return_preview_data: bool = Field(
+        False,
+        description="Return columnar preview curves (*_IMP, *_IMP_FLAG, *_IMP_SYN) for the first/active well",
+    )
+    gap_scope: Literal["all", "internal_only", "include_tails", "full_synthesis"] = (
+        Field(
+            "all",
+            description="Restrict imputation to internal gaps only, include unlogged tails, or allow full-well synthesis from offset wells",
+        )
+    )
+    max_gap_m: Optional[float] = Field(
+        None,
+        gt=0.0,
+        description="Optional maximum physical gap length (meters) eligible to fill",
+    )
+    fit_scope: Literal["pooled", "whole_well", "by_zone", "per_well"] = Field(
+        "pooled",
+        description="Stratification scope for multivariate model fitting",
+    )
     exclude_badhole_coal: bool = Field(
         True,
-        description="Exclude BADHOLE and COAL_FLAG rows when fitting multivariate KNN/Iterative imputers",
+        description="Exclude BADHOLE and COAL_FLAG rows when fitting multivariate imputers",
+    )
+    exclude_rt_in_hc: Literal["auto", "true", "false"] = Field(
+        "auto",
+        description="Exclude RT from predictors of non-RT targets in hydrocarbon-bearing intervals",
+    )
+    include_depth_trend: bool = Field(
+        False,
+        description="Include TVDSS/DEPTH as a compaction-trend predictor when span >= 50 m",
     )
     log_transform_resistivity: bool = Field(
         True,
@@ -25426,7 +25468,7 @@ class WorkspaceImputationRequest(BaseModel):
     )
     tie_boundaries: bool = Field(
         True,
-        description="Smoothly anchor KNN/Iterative imputed segments to clean shoulders via inside-interval residual tie-in",
+        description="Smoothly anchor multivariate imputed segments to clean shoulders via inside-interval residual tie-in",
     )
     taper_depth_ft: float = Field(
         3.0,
@@ -25443,6 +25485,27 @@ class WorkspaceMissingMatrixRequest(BaseModel):
     zones: Optional[List[str]] = None
     min_depth: Optional[float] = None
     max_depth: Optional[float] = None
+    depth_order: Literal["descending", "ascending"] = Field(
+        "descending",
+        description="'ascending' puts shallower depths at top (standard petrophysical well-log view); 'descending' is legacy order",
+    )
+    raw_only: bool = Field(
+        False,
+        description="When True, restrict matrix columns to raw petrophysical input curves",
+    )
+
+
+class WorkspaceMissingSummaryRequest(BaseModel):
+    """Request gap inventory for eligible raw petrophysical imputation curves."""
+
+    well_names: Optional[List[str]] = None
+    zones: Optional[List[str]] = None
+    min_depth: Optional[float] = None
+    max_depth: Optional[float] = None
+    gap_scope: Literal["internal_only", "include_tails", "full_synthesis"] = (
+        "internal_only"
+    )
+    max_gap_m: Optional[float] = None
 
 
 STANDARD_ALIAS_MAP: Dict[str, List[str]] = {
@@ -25563,6 +25626,11 @@ def workspace_missing_matrix(
     project_id: int, req: WorkspaceMissingMatrixRequest
 ) -> Dict[str, Any]:
     """Return numeric-curve missing fractions in up to 300 depth bins."""
+    from quick_pp.imputation import (
+        ALL_ELIGIBLE_IMPUTATION_TARGETS,
+        IMPUTATION_PREDICTOR_POOL,
+    )
+
     try:
         dfs = _load_multi_well_dfs(
             project_id, [req.well_name], req.min_depth, req.max_depth, req.zones
@@ -25576,44 +25644,248 @@ def workspace_missing_matrix(
             raise ValueError("The selected well has no valid depths.")
         df = df.loc[valid]
         depth = depth.loc[valid]
-        columns = [
+        all_numeric = [
             c
             for c in df.columns
             if c not in {"DEPTH", "DEPT", "WELL_NAME", "ZONES"}
             and pd.to_numeric(df[c], errors="coerce")[df[c].notna()].notna().all()
         ]
+        if req.raw_only:
+            priority = list(
+                dict.fromkeys(
+                    list(ALL_ELIGIBLE_IMPUTATION_TARGETS)
+                    + list(IMPUTATION_PREDICTOR_POOL)
+                    + ["CALI", "DRHO", "SP", "RM", "RS", "RXO"]
+                )
+            )
+            columns = [c for c in priority if c in all_numeric]
+            if not columns:
+                columns = all_numeric
+        else:
+            columns = all_numeric
         if not columns:
             raise ValueError("No numeric curves are available for this well.")
         low, high = float(depth.min()), float(depth.max())
         count = min(300, len(df))
+        d_np = depth.to_numpy(dtype=float)
         if low == high:
             bins = np.zeros(len(df), dtype=int)
             count = 1
+        elif req.depth_order == "ascending":
+            bins = np.minimum(
+                ((d_np - low) / (high - low) * count).astype(int),
+                count - 1,
+            )
         else:
             bins = np.minimum(
-                ((high - depth.to_numpy()) / (high - low) * count).astype(int),
+                ((high - d_np) / (high - low) * count).astype(int),
                 count - 1,
             )
         samples = np.bincount(bins, minlength=count)
         matrix = []
+        tail_matrix = []
+        imputed_matrix = []
         for column in columns:
             values = pd.to_numeric(df[column], errors="coerce").to_numpy(dtype=float)
-            missing = np.bincount(
-                bins, weights=(~np.isfinite(values)).astype(int), minlength=count
-            )
+            obs = np.isfinite(values)
+            missing = np.bincount(bins, weights=(~obs).astype(int), minlength=count)
             matrix.append(
                 [
                     float(missing[i] / samples[i]) if samples[i] else None
                     for i in range(count)
                 ]
             )
+            # Mark unlogged top/bottom tail samples vs internal gaps
+            if obs.any():
+                d_obs_min = float(np.min(d_np[obs]))
+                d_obs_max = float(np.max(d_np[obs]))
+                is_tail = (~obs) & ((d_np < d_obs_min) | (d_np > d_obs_max))
+            else:
+                is_tail = ~obs
+            tail_cnt = np.bincount(bins, weights=is_tail.astype(int), minlength=count)
+            tail_matrix.append(
+                [
+                    float(tail_cnt[i] / samples[i]) if samples[i] else None
+                    for i in range(count)
+                ]
+            )
+            flag_col = f"{column}_IMP_FLAG"
+            if flag_col in df.columns:
+                fv = (
+                    pd.to_numeric(df[flag_col], errors="coerce").fillna(0.0).to_numpy()
+                    >= 0.5
+                )
+                imp_cnt = np.bincount(bins, weights=fv.astype(int), minlength=count)
+                imputed_matrix.append(
+                    [
+                        float(imp_cnt[i] / samples[i]) if samples[i] else None
+                        for i in range(count)
+                    ]
+                )
+            else:
+                imputed_matrix.append(
+                    [0.0 if samples[i] else None for i in range(count)]
+                )
+
         return {
             "well_name": req.well_name,
             "curves": columns,
             "matrix": matrix,
+            "tail_matrix": tail_matrix,
+            "imputed_matrix": imputed_matrix,
+            "depth_order": req.depth_order,
             "min_depth": low,
             "max_depth": high,
             "samples": samples.tolist(),
+        }
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+
+
+@router.post("/qaqc/missing_summary")
+def workspace_missing_summary(
+    project_id: int, req: WorkspaceMissingSummaryRequest
+) -> Dict[str, Any]:
+    """Summarize missingness & gap inventory for eligible raw petrophysical curves."""
+    from quick_pp.imputation import (
+        ALL_ELIGIBLE_IMPUTATION_TARGETS,
+        CONDITIONAL_IMPUTATION_TARGETS,
+        CORE_IMPUTATION_TARGETS,
+        IMPUTATION_PREDICTOR_POOL,
+        classify_curve_gaps,
+    )
+
+    try:
+        dfs = _load_multi_well_dfs(
+            project_id, req.well_names, req.min_depth, req.max_depth, req.zones
+        )
+        if not dfs:
+            return {
+                "wells": [],
+                "total_rows": 0,
+                "has_zones": False,
+                "zones_present": [],
+                "targets": [],
+                "predictors": [],
+            }
+
+        total_rows = int(sum(len(df) for df in dfs))
+        well_names = [str(df["WELL_NAME"].iloc[0]) for df in dfs]
+        zones_set: List[str] = []
+        for df in dfs:
+            if "ZONES" in df.columns:
+                for z in pd.unique(df["ZONES"].dropna().astype(str)):
+                    if z and z != "ALL" and z not in zones_set:
+                        zones_set.append(z)
+
+        targets_out: List[Dict[str, Any]] = []
+        for mnem in ALL_ELIGIBLE_IMPUTATION_TARGETS:
+            present_any = any(mnem in df.columns for df in dfs)
+            if not present_any:
+                continue
+            total_miss = 0
+            internal_miss = 0
+            tail_miss = 0
+            fillable_miss = 0
+            gap_count = 0
+            max_gap_seen = 0.0
+            has_imp = False
+            imp_filled_existing = 0
+            wells_missing: List[Dict[str, Any]] = []
+            for df, wn in zip(dfs, well_names, strict=True):
+                depths_w = pd.to_numeric(df["DEPTH"], errors="coerce").to_numpy(
+                    dtype=float
+                )
+                vals_w = (
+                    pd.to_numeric(df[mnem], errors="coerce").to_numpy(dtype=float)
+                    if mnem in df.columns
+                    else np.full(len(df), np.nan, dtype=float)
+                )
+                ginfo = classify_curve_gaps(
+                    vals_w,
+                    depths_w,
+                    gap_scope=req.gap_scope,
+                    max_gap_m=req.max_gap_m,
+                )
+                total_miss += ginfo["total_missing"]
+                internal_miss += ginfo["internal_missing"]
+                tail_miss += ginfo["tail_missing"]
+                f_cnt = int(ginfo["fillable_mask"].sum())
+                fillable_miss += f_cnt
+                gap_count += len(ginfo["gap_intervals"])
+                for gi in ginfo["gap_intervals"]:
+                    if gi["kind"] == "internal":
+                        max_gap_seen = max(max_gap_seen, float(gi["length_m"]))
+                if f"{mnem}_IMP" in df.columns:
+                    has_imp = True
+                if f"{mnem}_IMP_FLAG" in df.columns:
+                    imp_filled_existing += int(
+                        (
+                            pd.to_numeric(df[f"{mnem}_IMP_FLAG"], errors="coerce")
+                            .fillna(0.0)
+                            .to_numpy()
+                            >= 0.5
+                        ).sum()
+                    )
+                if ginfo["total_missing"] > 0:
+                    wells_missing.append(
+                        {
+                            "well_name": wn,
+                            "total_missing": ginfo["total_missing"],
+                            "internal_missing": ginfo["internal_missing"],
+                            "tail_missing": ginfo["tail_missing"],
+                            "fillable": f_cnt,
+                            "all_missing": ginfo["all_missing"],
+                        }
+                    )
+
+            targets_out.append(
+                {
+                    "curve": mnem,
+                    "tier": "conditional"
+                    if mnem in CONDITIONAL_IMPUTATION_TARGETS
+                    else "core",
+                    "total_missing": int(total_miss),
+                    "internal_missing": int(internal_miss),
+                    "tail_missing": int(tail_miss),
+                    "fillable_missing": int(fillable_miss),
+                    "missing_pct": round(100.0 * total_miss / max(total_rows, 1), 2),
+                    "gap_count": int(gap_count),
+                    "max_internal_gap_m": round(max_gap_seen, 2),
+                    "has_imp": has_imp,
+                    "existing_imp_count": int(imp_filled_existing),
+                    "wells_with_gaps": wells_missing,
+                }
+            )
+
+        predictors_out: List[Dict[str, Any]] = []
+        for pred in IMPUTATION_PREDICTOR_POOL:
+            obs_cnt = 0
+            has_norm = False
+            for df in dfs:
+                if pred in df.columns:
+                    v = pd.to_numeric(df[pred], errors="coerce").to_numpy(dtype=float)
+                    obs_cnt += int(np.isfinite(v).sum())
+                if f"{pred}_NORM" in df.columns:
+                    has_norm = True
+            if obs_cnt > 0:
+                predictors_out.append(
+                    {
+                        "curve": pred,
+                        "coverage_pct": round(100.0 * obs_cnt / max(total_rows, 1), 1),
+                        "has_norm": has_norm,
+                    }
+                )
+
+        return {
+            "wells": well_names,
+            "total_rows": total_rows,
+            "has_zones": len(zones_set) > 1,
+            "zones_present": zones_set,
+            "core_targets": list(CORE_IMPUTATION_TARGETS),
+            "conditional_targets": list(CONDITIONAL_IMPUTATION_TARGETS),
+            "targets": targets_out,
+            "predictors": predictors_out,
         }
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
@@ -25623,13 +25895,136 @@ def workspace_missing_matrix(
 def workspace_impute(
     project_id: int, req: WorkspaceImputationRequest
 ) -> Dict[str, Any]:
-    """Impute selected curves and save new outputs or replace originals.
+    """Impute selected curves with preview-before-save QC or legacy batch mode.
 
-    By default, imputed values are stored in ``*_IMP`` curves. Replacement preserves
-    each source curve as a full-well ``*_ORI`` backup; fills and interpolations are
-    restricted to the selected depths, while statistical methods fit pooled samples.
+    When ``target_curves`` is supplied (or ``method`` is ``'pchip'`` /
+    ``'extra_trees'``), runs the petrophysical imputation engine with strict
+    target/predictor separation, gap-scope & max-gap guardrails, RT-in-HC guard,
+    contiguous-block holdout CV, and non-destructive ``*_IMP`` + ``*_IMP_FLAG``
+    data lineage.
     """
+    from quick_pp.imputation import run_petrophysical_imputation
+
     try:
+        use_petro_engine = bool(req.target_curves) or req.method in {
+            "pchip",
+            "extra_trees",
+        }
+        if use_petro_engine:
+            targets = [
+                c.strip().upper()
+                for c in (req.target_curves or req.curves or [])
+                if c and c.strip()
+            ]
+            if not targets:
+                raise ValueError("Select at least one target curve to impute.")
+            if any(c in {"DEPTH", "DEPT", "WELL_NAME", "ZONES"} for c in targets):
+                raise ValueError(
+                    "Select valid numeric log curves, not depth or metadata."
+                )
+            if len(set(targets)) != len(targets):
+                raise ValueError("Each target curve may only be selected once.")
+            predictors = [
+                c.strip().upper()
+                for c in (req.predictor_curves or [])
+                if c and c.strip()
+            ]
+            if req.method not in {"linear", "pchip"} and not predictors:
+                # Auto-fill predictors from other curves if caller omitted predictor_curves
+                predictors = [
+                    c for c in (req.curves or []) if c.strip().upper() not in targets
+                ]
+                if not predictors:
+                    raise ValueError(
+                        "Multivariate imputation requires at least one predictor curve."
+                    )
+
+            dfs = _load_multi_well_dfs(
+                project_id, req.well_names, req.min_depth, req.max_depth, req.zones
+            )
+            if not dfs:
+                raise ValueError("No samples in the selected wells and filters.")
+            for df in dfs:
+                wn = str(df["WELL_NAME"].iloc[0])
+                if (
+                    "DEPTH" not in df
+                    or not np.isfinite(
+                        pd.to_numeric(df["DEPTH"], errors="coerce")
+                    ).all()
+                ):
+                    raise ValueError(f"Invalid depth values in {wn}.")
+                if req.save and not req.overwrite_existing:
+                    for curve in targets:
+                        if f"{curve}_IMP" in df.columns:
+                            raise ValueError(
+                                f"{curve}_IMP already exists in {wn}; enable overwrite or delete it before saving."
+                            )
+
+            gap_scope_eff = "internal_only" if req.gap_scope == "all" else req.gap_scope
+            engine_res = run_petrophysical_imputation(
+                dfs,
+                target_curves=targets,
+                predictor_curves=predictors,
+                method=req.method,
+                neighbors=req.neighbors,
+                gap_scope=gap_scope_eff,
+                max_gap_m=req.max_gap_m,
+                fit_scope=req.fit_scope,
+                exclude_badhole_coal=req.exclude_badhole_coal,
+                exclude_rt_in_hc=req.exclude_rt_in_hc,
+                log_transform_resistivity=req.log_transform_resistivity,
+                include_depth_trend=req.include_depth_trend,
+                tie_boundaries=req.tie_boundaries,
+                taper_depth_ft=req.taper_depth_ft,
+            )
+
+            per_well_outputs = engine_res["per_well_outputs"]
+            preview_data: Optional[Dict[str, Any]] = None
+            preview_stats: Dict[str, Any] = {}
+            preview_well: Optional[str] = None
+
+            for df in dfs:
+                wn = str(df["WELL_NAME"].iloc[0])
+                w_out = per_well_outputs.get(wn, {})
+                if not w_out:
+                    continue
+                save_df = pd.DataFrame({"DEPTH": df["DEPTH"].to_numpy()})
+                preview_df = pd.DataFrame({"DEPTH": df["DEPTH"].to_numpy()})
+                for target in targets:
+                    imp_col = f"{target}_IMP"
+                    flag_col = f"{target}_IMP_FLAG"
+                    syn_col = f"{target}_IMP_SYN"
+                    if imp_col in w_out:
+                        save_df[imp_col] = w_out[imp_col]
+                        preview_df[imp_col] = w_out[imp_col]
+                    if flag_col in w_out:
+                        save_df[flag_col] = w_out[flag_col]
+                        preview_df[flag_col] = w_out[flag_col]
+                    if syn_col in w_out:
+                        preview_df[syn_col] = w_out[syn_col]
+
+                if req.save and len(save_df.columns) > 1:
+                    _save_curves_to_well(project_id, wn, save_df)
+
+                if req.return_preview_data and preview_data is None:
+                    preview_well = wn
+                    preview_data = dataframe_to_columnar(preview_df).get("data", {})
+                    for col in preview_df.columns:
+                        if col != "DEPTH":
+                            preview_stats[col] = _curve_summary_stats(preview_df[col])
+
+            resp: Dict[str, Any] = {
+                "saved": bool(req.save),
+                "summaries": engine_res["summaries"],
+            }
+            if preview_data is not None:
+                resp["preview_well"] = preview_well
+                resp["data"] = preview_data
+                resp["stats"] = preview_stats
+            return resp
+
+        if not req.curves:
+            raise ValueError("Select at least one curve to impute.")
         curves = [c.strip().upper() for c in req.curves]
         if any(not c or c in {"DEPTH", "DEPT", "WELL_NAME", "ZONES"} for c in curves):
             raise ValueError("Select valid numeric log curves, not depth or metadata.")
@@ -25649,7 +26044,11 @@ def workspace_impute(
             ):
                 raise ValueError(f"Invalid depth values in {df['WELL_NAME'].iloc[0]}.")
             for curve in curves:
-                if not req.replace_original and f"{curve}_IMP" in df.columns:
+                if (
+                    not req.replace_original
+                    and not req.overwrite_existing
+                    and f"{curve}_IMP" in df.columns
+                ):
                     raise ValueError(
                         f"{curve}_IMP already exists in {df['WELL_NAME'].iloc[0]}; rename or delete it before running."
                     )

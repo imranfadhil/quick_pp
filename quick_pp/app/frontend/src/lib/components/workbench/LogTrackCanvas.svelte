@@ -936,6 +936,23 @@
 	let showEnhancedOverlay = $state(true);
 	let enhancedOverlayActive = $derived(hasEnhancedLogs && showEnhancedOverlay);
 
+	const IMPUTED_CURVES = [
+		'GR_IMP',
+		'RHOB_IMP',
+		'NPHI_IMP',
+		'DTC_IMP',
+		'DTS_IMP',
+		'RT_IMP',
+		'PEF_IMP'
+	] as const;
+	let hasImputedLogs = $derived(hasCurveData(IMPUTED_CURVES));
+	let imputedOverlayActive = $derived(
+		hasImputedLogs &&
+			(workbench.imputationPreviewActive ||
+				workbench.lithoParams.useImputedLogs ||
+				workbench.singleWellStep === 'qaqc')
+	);
+
 	let hasHcCorrection = $derived(
 		workbench.lithoParams.enableHcCorrection && hasCurveData(['NPHI_HC', 'RHOB_HC'])
 	);
@@ -2443,6 +2460,33 @@
 					hovertemplate: 'GR_ENH: %{x:.1f} gAPI<extra></extra>'
 				});
 			}
+			if (imputedOverlayActive) {
+				const grImp = pick('GR_IMP');
+				const grImpFlag = pick('GR_IMP_FLAG');
+				if (grImp.some((v) => v !== null) && grImpFlag.some((v) => v !== null && v >= 0.5)) {
+					const grRawBase = pick('GR');
+					const grImpMasked = grImp.map((val, k) => {
+						const isF = grImpFlag[k] !== null && grImpFlag[k]! >= 0.5;
+						if (isF) return val;
+						const adj =
+							(k > 0 && grImpFlag[k - 1] !== null && grImpFlag[k - 1]! >= 0.5) ||
+							(k + 1 < grImp.length && grImpFlag[k + 1] !== null && grImpFlag[k + 1]! >= 0.5);
+						return adj ? (grRawBase[k] !== null ? grRawBase[k] : val) : null;
+					});
+					traces.push({
+						type: 'scatter',
+						mode: 'lines',
+						name: 'GR_IMP',
+						x: decimateSvg(grImpMasked),
+						y: svgDepth,
+						xaxis: 'x',
+						yaxis: 'y',
+						connectgaps: false,
+						line: { color: '#0284C7', width: 2.0, dash: '4px,2px' },
+						hovertemplate: 'GR_IMP (Imputed): %{x:.1f} gAPI<extra></extra>'
+					});
+				}
+			}
 			const showVshBaselines =
 				workbench.singleWellStep === 'litho-poro' ||
 				workbench.crossplotTemplateOverride === 'vsh-qc';
@@ -2878,6 +2922,38 @@
 				line: { color: PETRO_COLORS.rxoEst, width: 1.35, dash: '3px,2px' },
 				hovertemplate: 'RXO_EST: %{x:.2f} ohm.m<extra></extra>'
 			});
+		}
+
+		if (imputedOverlayActive) {
+			const rtImp = pick('RT_IMP');
+			const rtImpFlag = pick('RT_IMP_FLAG');
+			if (
+				rtImp.some((v) => v !== null && v > 0) &&
+				rtImpFlag.some((v) => v !== null && v >= 0.5)
+			) {
+				const rtBase = pick('RT');
+				const rtImpMasked = rtImp.map((val, k) => {
+					const isF = rtImpFlag[k] !== null && rtImpFlag[k]! >= 0.5;
+					if (isF) return val !== null && val > 0 ? val : null;
+					const adj =
+						(k > 0 && rtImpFlag[k - 1] !== null && rtImpFlag[k - 1]! >= 0.5) ||
+						(k + 1 < rtImp.length && rtImpFlag[k + 1] !== null && rtImpFlag[k + 1]! >= 0.5);
+					const b = rtBase[k];
+					return adj ? (b !== null && b > 0 ? b : val !== null && val > 0 ? val : null) : null;
+				});
+				traces.push({
+					type: 'scatter',
+					mode: 'lines',
+					name: 'RT_IMP',
+					x: decimateSvg(rtImpMasked),
+					y: svgDepth,
+					xaxis: 'x2',
+					yaxis: 'y',
+					connectgaps: false,
+					line: { color: '#0284C7', width: 2.0, dash: '4px,2px' },
+					hovertemplate: 'RT_IMP (Imputed): %{x:.2f} ohm.m<extra></extra>'
+				});
+			}
 		}
 
 		if (tsOverlayActive) {
@@ -3320,6 +3396,76 @@
 				hovertemplate: 'NPHI_NEU_CORR: %{x:.3f} v/v<extra></extra>'
 			});
 		}
+		// Overlay QA/QC Missing-Data Imputed segments (*_IMP masked to *_IMP_FLAG == 1) on Track 3
+		if (imputedOverlayActive) {
+			const rhobImp = pick('RHOB_IMP');
+			const rhobImpFlag = pick('RHOB_IMP_FLAG');
+			if (
+				rhobImp.some((v) => v !== null) &&
+				rhobImpFlag.some((v) => v !== null && v >= 0.5)
+			) {
+				const rhobImpAnchored = maskReconWithAnchors(rhobImp, rhob, rhobImpFlag);
+				const rhobImpDec = decimateSvg(rhobImpAnchored);
+				traces.push({
+					type: 'scatter',
+					mode: 'lines',
+					name: 'RHOB_IMP',
+					x: rhobImpDec.map((r) => rhobToTrack3X(r, rhobScale)),
+					customdata: rhobImpDec,
+					y: svgDepth,
+					xaxis: 'x3',
+					yaxis: 'y',
+					connectgaps: false,
+					line: { color: '#E11D48', width: 2.0, dash: '4px,2px' },
+					hovertemplate: 'RHOB_IMP (Imputed): %{customdata:.3f} g/cc<extra></extra>'
+				});
+			}
+			const nphiImp = pick('NPHI_IMP');
+			const nphiImpFlag = pick('NPHI_IMP_FLAG');
+			if (
+				nphiImp.some((v) => v !== null) &&
+				nphiImpFlag.some((v) => v !== null && v >= 0.5)
+			) {
+				const nphiImpAnchored = maskReconWithAnchors(nphiImp, nphi, nphiImpFlag);
+				traces.push({
+					type: 'scatter',
+					mode: 'lines',
+					name: 'NPHI_IMP',
+					x: decimateSvg(nphiImpAnchored),
+					y: svgDepth,
+					xaxis: 'x3',
+					yaxis: 'y',
+					connectgaps: false,
+					line: { color: '#0891B2', width: 2.0, dash: '4px,2px' },
+					hovertemplate: 'NPHI_IMP (Imputed): %{x:.3f} v/v<extra></extra>'
+				});
+			}
+			const dtcImp = pick('DTC_IMP');
+			const dtcImpFlag = pick('DTC_IMP_FLAG');
+			if (
+				showDtc &&
+				dtcImp.some((v) => v !== null && v > 0) &&
+				dtcImpFlag.some((v) => v !== null && v >= 0.5)
+			) {
+				const dtcImpAnchored = maskReconWithAnchors(dtcImp, dtc, dtcImpFlag);
+				const dtcImpDec = decimateSvg(dtcImpAnchored);
+				traces.push({
+					type: 'scatter',
+					mode: 'lines',
+					name: 'DTC_IMP',
+					x: dtcImpDec.map((d) =>
+						d !== null && d > 0 ? dtcToTrack3X(d, dtcScale) : null
+					),
+					customdata: dtcImpDec,
+					y: svgDepth,
+					xaxis: 'x3',
+					yaxis: 'y',
+					connectgaps: false,
+					line: { color: '#059669', width: 2.0, dash: '4px,2px' },
+					hovertemplate: 'DTC_IMP (Imputed): %{customdata:.1f} µs/ft<extra></extra>'
+				});
+			}
+		}
 		// Overlay badhole-reconstructed DTC_CORR on Track 3 when DTC is shown and repaired
 		const dtcCorr = pick('DTC_CORR');
 		const dtcCorrFlag = pick('DTC_CORR_FLAG');
@@ -3695,6 +3841,38 @@
 				line: { color: PETRO_COLORS.phie, width: 1.2, dash: '4px,3px' },
 				hovertemplate: 'PHIE: %{customdata:.3f} v/v<extra></extra>'
 			});
+		}
+
+		if (imputedOverlayActive) {
+			const rtImp = pick('RT_IMP');
+			const rtImpFlag = pick('RT_IMP_FLAG');
+			if (
+				rtImp.some((v) => v !== null && v > 0) &&
+				rtImpFlag.some((v) => v !== null && v >= 0.5)
+			) {
+				const rtBase = pick('RT');
+				const rtImpMasked = rtImp.map((val, k) => {
+					const isF = rtImpFlag[k] !== null && rtImpFlag[k]! >= 0.5;
+					if (isF) return val !== null && val > 0 ? val : null;
+					const adj =
+						(k > 0 && rtImpFlag[k - 1] !== null && rtImpFlag[k - 1]! >= 0.5) ||
+						(k + 1 < rtImp.length && rtImpFlag[k + 1] !== null && rtImpFlag[k + 1]! >= 0.5);
+					const b = rtBase[k];
+					return adj ? (b !== null && b > 0 ? b : val !== null && val > 0 ? val : null) : null;
+				});
+				traces.push({
+					type: 'scatter',
+					mode: 'lines',
+					name: 'RT_IMP',
+					x: decimateSvg(rtImpMasked),
+					y: svgDepth,
+					xaxis: 'x2',
+					yaxis: 'y',
+					connectgaps: false,
+					line: { color: '#0284C7', width: 2.0, dash: '4px,2px' },
+					hovertemplate: 'RT_IMP (Imputed): %{x:.2f} ohm.m<extra></extra>'
+				});
+			}
 		}
 
 		if (tsOverlayActive) {
@@ -5133,6 +5311,9 @@
 			showDualDepth,
 			tsOverlayActive,
 			enhancedOverlayActive,
+			imputedOverlayActive,
+			workbench.imputationPreviewActive,
+			workbench.lithoParams.useImputedLogs,
 			hcCorrectionActive,
 			logBlockingActive,
 			cpiUncertaintyActive,

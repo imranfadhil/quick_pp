@@ -92,7 +92,14 @@ export const FAMILIES: readonly FamilyDefinition[] = [
 		label: 'Correction QC',
 		scope: 'single-well',
 		group: 'Step 2 · Data & QAQC',
-		views: ['env-corr-qc', 'rhob-recon-qc', 'hc-corr-qc', 'enhanced-vs-raw', 'depth-alignment-qc']
+		views: [
+			'imputation-qc',
+			'env-corr-qc',
+			'rhob-recon-qc',
+			'hc-corr-qc',
+			'enhanced-vs-raw',
+			'depth-alignment-qc'
+		]
 	},
 	{
 		id: 'method-comparison',
@@ -244,6 +251,11 @@ export const VIEW_META: Readonly<Record<CrossplotId, ViewMeta>> = {
 	'rhob-recon-qc': {
 		shortLabel: 'Badhole',
 		description: 'Badhole RHOB, NPHI and sonic reconstruction QC.',
+		brush: 'none'
+	},
+	'imputation-qc': {
+		shortLabel: 'Imputation',
+		description: 'Missing-data imputation depth QC, blind holdout parity, and distributions.',
 		brush: 'none'
 	},
 	'hc-corr-qc': {

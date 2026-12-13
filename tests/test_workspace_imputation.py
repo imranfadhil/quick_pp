@@ -197,3 +197,184 @@ def test_replacement_rejects_backup_curve_as_input(wells):
                 curves=["GR_ORI"], method="mean", replace_original=True
             ),
         )
+
+
+def _make_petro_well_df(well_name: str = "W1", n: int = 80) -> pd.DataFrame:
+    depths = np.linspace(3000.0, 3000.0 + (n - 1) * 0.5, n)
+    zones = np.where(depths < 3020.0, "Tarbert", "Ness")
+    gr = 30.0 + 70.0 * (0.5 + 0.5 * np.sin((depths - 3000.0) / 5.0))
+    dtc = 62.0 + 0.35 * gr
+    rhob = 2.68 - 0.0028 * gr
+    nphi = 0.08 + 0.0024 * gr
+    rt = np.where(depths < 3015.0, 35.0, 2.5)
+    # Introduce a 3-pt internal gap in RHOB & NPHI, plus an unlogged top tail on RHOB
+    rhob_obs = rhob.copy()
+    rhob_obs[0:4] = np.nan  # unlogged top tail
+    rhob_obs[30:33] = np.nan  # 1.5 m internal gap
+    nphi_obs = nphi.copy()
+    nphi_obs[30:33] = np.nan
+    return pd.DataFrame(
+        {
+            "WELL_NAME": [well_name] * n,
+            "DEPTH": depths,
+            "ZONES": zones,
+            "GR": gr,
+            "DTC": dtc,
+            "RHOB": rhob_obs,
+            "NPHI": nphi_obs,
+            "RT": rt,
+            "CALI": np.full(n, 8.5),
+            "DRHO": np.zeros(n),
+            "POTA": np.full(n, 2.0),
+            "URAN": np.full(n, 1.5),
+            "HC_FLAG": np.where(depths < 3015.0, 1.0, 0.0),
+            "BADHOLE": np.zeros(n),
+        }
+    )
+
+
+def test_petro_imputation_separates_targets_predictors_and_previews_without_saving(
+    monkeypatch,
+):
+    df = _make_petro_well_df("W1")
+    saved = {}
+    monkeypatch.setattr(
+        workspace, "_load_multi_well_dfs", lambda *_args, **_kwargs: [df.copy()]
+    )
+    monkeypatch.setattr(
+        workspace,
+        "_save_curves_to_well",
+        lambda _pid, wn, out: saved.update({wn: out.copy()}) or len(out),
+    )
+
+    preview = workspace.workspace_impute(
+        1,
+        workspace.WorkspaceImputationRequest(
+            well_names=["W1"],
+            target_curves=["RHOB", "NPHI"],
+            predictor_curves=["GR", "DTC", "RT"],
+            method="extra_trees",
+            gap_scope="internal_only",
+            max_gap_m=10.0,
+            fit_scope="by_zone",
+            exclude_rt_in_hc="auto",
+            save=False,
+            return_preview_data=True,
+        ),
+    )
+    assert preview["saved"] is False
+    assert not saved, "Preview mode must not write to the database"
+    assert "data" in preview and "RHOB_IMP" in preview["data"]
+    assert "RHOB_IMP_SYN" in preview["data"]
+    # Predictors GR and DTC must NOT produce GR_IMP or DTC_IMP
+    assert "GR_IMP" not in preview["data"]
+    assert "DTC_IMP" not in preview["data"]
+
+    rhob_sum = next(s for s in preview["summaries"] if s["curve"] == "RHOB")
+    assert rhob_sum["filled"] == 3
+    assert rhob_sum["skipped_tail"] == 4
+    assert rhob_sum["remaining"] == 4
+    assert rhob_sum["rt_auto_dropped"] is True
+    assert "RT" not in rhob_sum["predictors_used"]
+    assert rhob_sum["cv_metrics"]["r2"] is not None
+    assert rhob_sum["cv_metrics"]["r2"] > 0.85
+
+    # Now save with overwrite_existing=True
+    saved_res = workspace.workspace_impute(
+        1,
+        workspace.WorkspaceImputationRequest(
+            well_names=["W1"],
+            target_curves=["RHOB"],
+            predictor_curves=["GR", "DTC"],
+            method="extra_trees",
+            gap_scope="internal_only",
+            save=True,
+            overwrite_existing=True,
+        ),
+    )
+    assert saved_res["saved"] is True
+    assert "RHOB_IMP" in saved["W1"].columns
+    assert "RHOB_IMP_FLAG" in saved["W1"].columns
+    assert "RHOB_IMP_SYN" not in saved["W1"].columns
+    assert "GR_IMP" not in saved["W1"].columns
+
+
+def test_pchip_micro_gap_respects_max_gap_limit(monkeypatch):
+    df = _make_petro_well_df("W1")
+    saved = {}
+    monkeypatch.setattr(
+        workspace, "_load_multi_well_dfs", lambda *_args, **_kwargs: [df.copy()]
+    )
+    monkeypatch.setattr(
+        workspace,
+        "_save_curves_to_well",
+        lambda _pid, wn, out: saved.update({wn: out.copy()}) or len(out),
+    )
+
+    # Gap is ~1.5 m (3 pts at 0.5 m spacing) -> max_gap_m=0.8 should skip it
+    res_skip = workspace.workspace_impute(
+        1,
+        workspace.WorkspaceImputationRequest(
+            well_names=["W1"],
+            target_curves=["NPHI"],
+            method="pchip",
+            gap_scope="internal_only",
+            max_gap_m=0.8,
+            save=False,
+        ),
+    )
+    assert res_skip["summaries"][0]["filled"] == 0
+    assert res_skip["summaries"][0]["skipped_max_gap"] == 3
+
+    # With max_gap_m=2.5, PCHIP fills all 3 internal samples smoothly
+    res_fill = workspace.workspace_impute(
+        1,
+        workspace.WorkspaceImputationRequest(
+            well_names=["W1"],
+            target_curves=["NPHI"],
+            method="pchip",
+            gap_scope="internal_only",
+            max_gap_m=2.5,
+            save=False,
+            return_preview_data=True,
+        ),
+    )
+    assert res_fill["summaries"][0]["filled"] == 3
+    assert res_fill["summaries"][0]["remaining"] == 0
+
+
+def test_missing_summary_excludes_qc_and_spectral_curves_and_matrix_ascending(
+    monkeypatch,
+):
+    df = _make_petro_well_df("W1")
+    monkeypatch.setattr(
+        workspace, "_load_multi_well_dfs", lambda *_args, **_kwargs: [df.copy()]
+    )
+
+    summary = workspace.workspace_missing_summary(
+        1,
+        workspace.WorkspaceMissingSummaryRequest(
+            well_names=["W1"], gap_scope="internal_only"
+        ),
+    )
+    target_names = [t["curve"] for t in summary["targets"]]
+    assert "RHOB" in target_names and "NPHI" in target_names
+    for forbidden in ("CALI", "DRHO", "POTA", "URAN"):
+        assert forbidden not in target_names
+
+    rhob_stat = next(t for t in summary["targets"] if t["curve"] == "RHOB")
+    assert rhob_stat["internal_missing"] == 3
+    assert rhob_stat["tail_missing"] == 4
+    assert rhob_stat["fillable_missing"] == 3
+
+    mat = workspace.workspace_missing_matrix(
+        1,
+        workspace.WorkspaceMissingMatrixRequest(
+            well_name="W1", depth_order="ascending", raw_only=True
+        ),
+    )
+    assert mat["depth_order"] == "ascending"
+    # In ascending depth order, top tail (indices 0..3) appears in bin 0
+    rhob_idx = mat["curves"].index("RHOB")
+    assert mat["matrix"][rhob_idx][0] == 1.0
+    assert mat["tail_matrix"][rhob_idx][0] == 1.0

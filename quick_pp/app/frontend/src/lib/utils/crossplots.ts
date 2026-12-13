@@ -22,6 +22,7 @@ export type CrossplotId =
 	| 'depth-alignment-qc'
 	| 'env-corr-qc'
 	| 'rhob-recon-qc'
+	| 'imputation-qc'
 	| 'hc-corr-qc'
 	| 'temp-pressure'
 	| 'enhanced-vs-raw'
@@ -87,6 +88,11 @@ export const CROSSPLOTS: readonly CrossplotDefinition[] = [
 	{
 		id: 'rhob-recon-qc',
 		label: 'Badhole RHOB / NPHI Reconstruction QC',
+		single: { group: 'Step 2 · Data & QAQC', steps: ['qaqc', 'litho-poro'] }
+	},
+	{
+		id: 'imputation-qc',
+		label: 'Missing Data Imputation QC',
 		single: { group: 'Step 2 · Data & QAQC', steps: ['qaqc', 'litho-poro'] }
 	},
 	{

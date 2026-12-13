@@ -1722,7 +1722,7 @@
 
 <div class="flex h-full flex-col overflow-hidden bg-[var(--bg-surface)]">
 	<div class="flex-1 overflow-y-auto">
-		<SavedParamsIndicator modules={['qaqc-badhole', 'qaqc-env', 'qaqc-enhance']} />
+		<SavedParamsIndicator modules={['qaqc-badhole', 'qaqc-imputation', 'qaqc-env', 'qaqc-enhance']} />
 		<InputConditioningBar />
 		<ParameterSection
 			title="Working Depth Interval (Well Focus)"
@@ -3167,8 +3167,6 @@
 			</div>
 		</ParameterSection>
 
-		<ImputationControls />
-
 		<ParameterSection
 			title="Badhole Flagging"
 			badge={activeBadholeStats.present
@@ -3616,6 +3614,8 @@
 				{/if}
 			</div>
 		</ParameterSection>
+
+		<ImputationControls />
 
 		<ParameterSection
 			title="Badhole RHOB & NPHI Reconstruction"

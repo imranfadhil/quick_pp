@@ -30,6 +30,11 @@
 	const NORM_CURVES = ['GR_NORM', 'NPHI_NORM', 'RHOB_NORM', 'DTC_NORM', 'DT_NORM', 'RT_NORM'];
 	const ENH_CURVES = ['GR_ENH', 'NPHI_ENH', 'RHOB_ENH'];
 
+	let impCurvesPresent = $derived(
+		Array.from(curvePool).filter((c) => c.endsWith('_IMP') && !c.endsWith('_IMP_FLAG'))
+	);
+	let hasImp = $derived(impCurvesPresent.length > 0);
+
 	let curvePool = $derived.by(() => {
 		if (scope === 'multi-well') {
 			return new Set((projectData.allCurves ?? []).map((c) => c.toUpperCase()));
@@ -55,11 +60,12 @@
 	let hasCoreRhoMa = $derived(showCoreRhoMa && workbench.scalParams.gd_calibrated);
 
 	let hasAnyLayer = $derived(
-		oriCount > 0 || hasEnvCorr || hasQcConf || hasNorm || hasEnh || hasCoreRhoMa
+		oriCount > 0 || hasImp || hasEnvCorr || hasQcConf || hasNorm || hasEnh || hasCoreRhoMa
 	);
 
 	let anyActive = $derived(
 		(oriCount > 0 && workbench.lithoParams.useEditedLogs) ||
+			(hasImp && workbench.lithoParams.useImputedLogs) ||
 			(hasEnvCorr && workbench.envCorrParams.useEnvCorrected) ||
 			(hasQcConf && workbench.envCorrParams.confidenceWeighting) ||
 			(hasNorm && workbench.lithoParams.useNormalizedLogs) ||
@@ -73,6 +79,7 @@
 
 	function bypassAll() {
 		if (oriCount > 0) workbench.lithoParams.useEditedLogs = false;
+		if (hasImp) workbench.lithoParams.useImputedLogs = false;
 		if (hasEnvCorr) workbench.envCorrParams.useEnvCorrected = false;
 		if (hasQcConf) workbench.envCorrParams.confidenceWeighting = false;
 		if (hasNorm) workbench.lithoParams.useNormalizedLogs = false;
@@ -83,6 +90,7 @@
 
 	function enableDefaults() {
 		if (oriCount > 0) workbench.lithoParams.useEditedLogs = true;
+		if (hasImp) workbench.lithoParams.useImputedLogs = true;
 		if (hasEnvCorr) workbench.envCorrParams.useEnvCorrected = true;
 		if (hasQcConf) workbench.envCorrParams.confidenceWeighting = true;
 		notifyChange();
@@ -136,6 +144,26 @@
 						: 'border-amber-300 bg-amber-50/70 text-amber-800 line-through opacity-80'}"
 				>
 					{on ? '✓' : '○'} Edits ({oriCount})
+				</button>
+			{/if}
+
+			{#if hasImp}
+				{@const on = workbench.lithoParams.useImputedLogs}
+				<button
+					type="button"
+					aria-pressed={on}
+					onclick={() => {
+						workbench.lithoParams.useImputedLogs = !on;
+						notifyChange();
+					}}
+					title={on
+						? `Using QA/QC imputed gap-filled logs (${impCurvesPresent.join(', ')}). Click to evaluate on raw logs with gaps.`
+						: `Imputed logs (${impCurvesPresent.join(', ')}) present on well but off. Click to feed *_IMP downstream.`}
+					class="mono-num rounded-xs border px-1.5 py-0.5 text-[9.5px] font-semibold transition-colors {on
+						? 'border-cyan-600 bg-cyan-50 text-cyan-800'
+						: 'border-slate-300 bg-white text-[var(--text-muted)]'}"
+				>
+					{on ? '✓' : '○'} *_IMP ({impCurvesPresent.length})
 				</button>
 			{/if}
 

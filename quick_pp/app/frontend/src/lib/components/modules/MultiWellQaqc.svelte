@@ -1064,7 +1064,6 @@
 		{:else}
 		<SavedParamsIndicator modules={['mw-qaqc']} />
 		<InputConditioningBar scope="multi-well" />
-		<ImputationControls />
 		<!-- 1. Multi-Well Curve Distributions & Grouping -->
 		<ParameterSection
 			title="Multi-Well Curve Distributions"
@@ -1862,6 +1861,8 @@
 				</div>
 			{/if}
 		</ParameterSection>
+
+		<ImputationControls />
 
 		<!-- 5. Batch Borehole Environmental Corrections -->
 		<ParameterSection

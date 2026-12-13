@@ -410,6 +410,76 @@ export interface ThomasStieberParams {
 	theta: number;
 }
 
+export type ImputationMethod = 'extra_trees' | 'iterative' | 'knn' | 'pchip' | 'linear';
+export type ImputationGapScope = 'internal_only' | 'include_tails' | 'full_synthesis';
+export type ImputationFitScope = 'by_zone' | 'whole_well' | 'pooled' | 'per_well';
+export type ImputationQcViewMode = 'depth' | 'parity' | 'distributions' | 'matrix';
+
+export interface ImputationGapInterval {
+	top: number;
+	bottom: number;
+	length_m: number;
+	count: number;
+	kind: 'internal' | 'tail' | 'all_missing';
+	fillable: boolean;
+	skip_reason: string | null;
+}
+
+export interface ImputationCvMetrics {
+	n_eval: number;
+	rmse: number | null;
+	mae: number | null;
+	bias: number | null;
+	r2: number | null;
+	ccc: number | null;
+	source?: string;
+}
+
+export interface ImputationRunSummary {
+	well_name: string;
+	curve: string;
+	target_curve: string;
+	flag_curve?: string;
+	syn_curve?: string;
+	filled: number;
+	remaining: number;
+	skipped_tail?: number;
+	skipped_max_gap?: number;
+	gap_count?: number;
+	gap_intervals?: ImputationGapInterval[];
+	max_edge_step?: number | null;
+	edge_qc_status?: 'ok' | 'warn' | 'fail';
+	anchored_edges_count?: number;
+	predictors_used?: string[];
+	rt_auto_dropped?: boolean;
+	fit_scope_used?: string;
+	cv_metrics?: ImputationCvMetrics | null;
+	distribution?: {
+		raw_p10: number | null;
+		raw_p50: number | null;
+		raw_p90: number | null;
+		imp_p10: number | null;
+		imp_p50: number | null;
+		imp_p90: number | null;
+	};
+	warnings?: string[];
+}
+
+export interface ImputationParams {
+	method: ImputationMethod;
+	neighbors: number;
+	gapScope: ImputationGapScope;
+	maxGapM: number | null;
+	fitScope: ImputationFitScope;
+	excludeBadholeCoal: boolean;
+	excludeRtInHc: 'auto' | 'true' | 'false';
+	logTransformResistivity: boolean;
+	includeDepthTrend: boolean;
+	tieBoundaries: boolean;
+	taperDepthFt: number;
+	includeConditionalTargets: boolean;
+}
+
 export interface ResolutionEnhancementParams {
 	/** Opt in to feeding <CURVE>_ENH into downstream non-linear transforms. */
 	useEnhancedLogs: boolean;
@@ -1249,6 +1319,14 @@ class WorkbenchState {
 		jointMultivariate?: boolean;
 	} | null>(null);
 
+	/** Controls for the 'imputation-qc' Missing Data Imputation QC view. */
+	imputationQcViewMode = $state<ImputationQcViewMode>('depth');
+	imputationQcTargetCurve = $state<string>('');
+	imputationQcShowSyn = $state<boolean>(true);
+	imputationQcActiveGapIdx = $state<number>(0);
+	imputationPreviewActive = $state<boolean>(false);
+	imputationSummaries = $state<ImputationRunSummary[]>([]);
+
 	/** Display units for the 'temp-pressure' Temperature & Pressure Profile plot. */
 	tempPlotUnit = $state<TempDisplayUnit>('degC');
 	presPlotUnit = $state<PressureDisplayUnit>('psi');
@@ -1649,6 +1727,21 @@ class WorkbenchState {
 		rvShale: 4.0,
 		rhShale: 1.5,
 		theta: 0.0
+	});
+
+	imputationParams = $state<ImputationParams>({
+		method: 'extra_trees',
+		neighbors: 5,
+		gapScope: 'internal_only',
+		maxGapM: 25.0,
+		fitScope: 'by_zone',
+		excludeBadholeCoal: true,
+		excludeRtInHc: 'auto',
+		logTransformResistivity: true,
+		includeDepthTrend: false,
+		tieBoundaries: true,
+		taperDepthFt: 3.0,
+		includeConditionalTargets: false
 	});
 
 	enhanceParams = $state<ResolutionEnhancementParams>({
