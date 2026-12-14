@@ -641,7 +641,9 @@ def run_petrophysical_imputation(
         parts = []
         for df in dfs:
             if col in df.columns:
-                arr = pd.to_numeric(df[col], errors="coerce").to_numpy(dtype=float)
+                arr = pd.to_numeric(df[col], errors="coerce").to_numpy(
+                    dtype=float, copy=True
+                )
             else:
                 arr = np.full(len(df), np.nan, dtype=float)
             arr[~np.isfinite(arr)] = np.nan

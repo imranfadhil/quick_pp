@@ -378,3 +378,42 @@ def test_missing_summary_excludes_qc_and_spectral_curves_and_matrix_ascending(
     rhob_idx = mat["curves"].index("RHOB")
     assert mat["matrix"][rhob_idx][0] == 1.0
     assert mat["tail_matrix"][rhob_idx][0] == 1.0
+
+
+def test_petro_imputation_handles_readonly_cow_buffers_and_nonfinite_without_mutation(
+    monkeypatch,
+):
+    df = _make_petro_well_df("W1")
+    df.loc[50, "RHOB"] = np.inf
+    df.loc[51, "NPHI"] = -np.inf
+    monkeypatch.setattr(
+        workspace, "_load_multi_well_dfs", lambda *_args, **_kwargs: [df]
+    )
+
+    preview = workspace.workspace_impute(
+        1,
+        workspace.WorkspaceImputationRequest(
+            well_names=["W1"],
+            target_curves=["NPHI", "RHOB"],
+            predictor_curves=["GR", "RHOB", "NPHI", "DTC", "RT"],
+            method="extra_trees",
+            gap_scope="internal_only",
+            max_gap_m=25.0,
+            fit_scope="by_zone",
+            exclude_badhole_coal=True,
+            exclude_rt_in_hc="auto",
+            log_transform_resistivity=True,
+            tie_boundaries=True,
+            taper_depth_ft=3.0,
+            save=False,
+            return_preview_data=True,
+        ),
+    )
+
+    assert preview["saved"] is False
+    assert np.isinf(df.loc[50, "RHOB"]) and np.isinf(df.loc[51, "NPHI"])
+    by_curve = {s["curve"]: s for s in preview["summaries"]}
+    assert by_curve["RHOB"]["filled"] == 4  # 3 NaNs + 1 inf internal point
+    assert by_curve["NPHI"]["filled"] == 4  # 3 NaNs + 1 -inf internal point
+    assert "RHOB" not in by_curve["RHOB"]["predictors_used"]
+    assert "NPHI" not in by_curve["NPHI"]["predictors_used"]

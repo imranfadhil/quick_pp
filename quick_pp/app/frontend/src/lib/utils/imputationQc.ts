@@ -11,10 +11,17 @@
  *                     NPHI–RHOB crossplot highlight when both curves are present.
  */
 
-import type { DepthUnit } from './depthUnits';
-import { depthFromMeters } from './depthUnits';
-import { PETRO_COLORS, getCurveUnit } from './petrophysicsColors';
-import type { ImputationQcViewMode, ImputationRunSummary } from '../state/workbench.svelte';
+import type { DepthUnit } from './depthUnits.ts';
+import { depthFromMeters } from './depthUnits.ts';
+import { PETRO_COLORS, getCurveUnit } from './petrophysicsColors.ts';
+import {
+	TRACK_HEADER_MARGIN_L,
+	TRACK_HEADER_MARGIN_R,
+	formatTrackLogTick,
+	type TrackHeaderItem,
+	type TrackHeaderSpec
+} from './trackHeader.ts';
+import type { ImputationQcViewMode, ImputationRunSummary } from '../state/workbench.svelte.ts';
 
 export interface ImputationGapWindow {
 	curve: string;
@@ -47,14 +54,62 @@ const CURVE_DISPLAY_META: Record<
 	string,
 	{ color: string; range?: [number, number]; log?: boolean; unit: string }
 > = {
-	GR: { color: PETRO_COLORS.gr, range: [0, 200], unit: 'gAPI' },
-	RHOB: { color: PETRO_COLORS.rhob, range: [1.95, 2.95], unit: 'g/cc' },
+	GR: { color: PETRO_COLORS.gr, range: [0, 150], unit: 'gAPI' },
+	RHOB: { color: PETRO_COLORS.rhob, range: [1.85, 2.95], unit: 'g/cc' },
 	NPHI: { color: PETRO_COLORS.nphi, range: [0.45, -0.15], unit: 'v/v' },
 	DTC: { color: PETRO_COLORS.dt, range: [140, 40], unit: 'µs/ft' },
 	DTS: { color: '#0284C7', range: [260, 70], unit: 'µs/ft' },
 	PEF: { color: '#7C3AED', range: [0, 10], unit: 'b/e' },
 	RT: { color: '#DC2626', range: [-0.7, 3.3], log: true, unit: 'Ω·m' }
 };
+
+function formatAxisBound(val: number, isLog?: boolean): string {
+	if (isLog) return formatTrackLogTick(val);
+	if (Math.abs(val) >= 100) return String(Math.round(val));
+	if (Math.abs(val) >= 10) return String(Number(val.toFixed(1)));
+	return String(Number(val.toFixed(2)));
+}
+
+function resolveFixedCurveScale(
+	curveName: string,
+	meta: { color: string; range?: [number, number]; log?: boolean; unit: string },
+	sampleValues: (number | null)[]
+): { range: [number, number]; unit: string; log: boolean } {
+	const finite = sampleValues.filter((v): v is number => v !== null && Number.isFinite(v));
+	if (curveName === 'GR' || curveName === 'CGR') {
+		const maxV = finite.length ? Math.max(...finite) : 0;
+		return { range: [0, maxV > 155 ? 200 : 150], unit: meta.unit || 'gAPI', log: false };
+	}
+	if (curveName === 'DTC' || curveName === 'DTS') {
+		const pos = finite.filter((v) => v > 0).sort((a, b) => a - b);
+		const med = pos.length ? pos[Math.floor(pos.length / 2)] : 0;
+		const metricThr = curveName === 'DTC' ? 220 : 450;
+		const isMetric = med > metricThr;
+		const baseRange = meta.range ?? (curveName === 'DTC' ? [140, 40] : [260, 70]);
+		return {
+			range: isMetric
+				? [Math.round(baseRange[0] * 3.28084), Math.round(baseRange[1] * 3.28084)]
+				: [baseRange[0], baseRange[1]],
+			unit: isMetric ? 'µs/m' : 'µs/ft',
+			log: false
+		};
+	}
+	if (meta.range) {
+		return {
+			range: [meta.range[0], meta.range[1]],
+			unit: meta.unit,
+			log: Boolean(meta.log)
+		};
+	}
+	if (finite.length >= 2) {
+		const lo = Math.min(...finite);
+		const hi = Math.max(...finite);
+		const span = hi - lo;
+		const pad = span > 1e-9 ? span * 0.08 : Math.max(Math.abs(lo) * 0.1, 1);
+		return { range: [lo - pad, hi + pad], unit: meta.unit, log: false };
+	}
+	return { range: [0, 1], unit: meta.unit, log: false };
+}
 
 const ELIGIBLE_ORDER = ['RHOB', 'NPHI', 'DTC', 'DTS', 'GR', 'RT', 'PEF'];
 
@@ -245,7 +300,7 @@ export interface BuildImputationQcPlotOptions {
 export function buildImputationQcPlot(opts: BuildImputationQcPlotOptions): {
 	traces: any[];
 	layout: Record<string, any>;
-	headerTracks: any[];
+	headerTracks: TrackHeaderSpec[];
 } {
 	const {
 		curves,
@@ -300,14 +355,21 @@ export function buildImputationQcPlot(opts: BuildImputationQcPlotOptions): {
 	// 1. DEPTH QC VIEW (multi-track depth strip, depth increasing downward)
 	// ------------------------------------------------------------------
 	if (viewMode === 'depth') {
-		// Show GR/Flag context track + up to 4 imputed curves (prioritizing curves with filled points)
-		const targetTracks = [...qc.curves]
-			.sort((a, b) => {
-				if (a.curve === activeTargetInfo.curve) return -1;
-				if (b.curve === activeTargetInfo.curve) return 1;
-				return b.filledCount - a.filledCount;
-			})
-			.slice(0, 4);
+		// Show GR/Flag context track + up to 4 imputed curves in fixed canonical
+		// petrophysical order (ELIGIBLE_ORDER). If >4 curves exist, keep those with
+		// filled points first while preserving canonical left-to-right track order.
+		const targetTracks =
+			qc.curves.length <= 4
+				? [...qc.curves]
+				: (() => {
+						const picked = new Set(
+							[...qc.curves]
+								.sort((a, b) => b.filledCount - a.filledCount)
+								.slice(0, 4)
+								.map((c) => c.curve)
+						);
+						return qc.curves.filter((c) => picked.has(c.curve));
+					})();
 
 		const numTracks = 1 + targetTracks.length; // Track 1 = GR + Flags
 		const gapFrac = 0.025;
@@ -327,21 +389,28 @@ export function buildImputationQcPlot(opts: BuildImputationQcPlotOptions): {
 
 		const traces: any[] = [];
 		const shapes: any[] = [];
-		const annotations: any[] = [];
+		const headerTracks: TrackHeaderSpec[] = [];
 		const layout: Record<string, any> = {
-			paper_bgcolor: 'transparent',
+			dragmode: 'pan',
+			showlegend: false,
+			margin: { l: TRACK_HEADER_MARGIN_L, r: TRACK_HEADER_MARGIN_R, t: 6, b: 24 },
+			paper_bgcolor: '#FFFFFF',
 			plot_bgcolor: '#FFFFFF',
-			margin: { l: 58, r: 16, t: 44, b: 24 },
-			showlegend: true,
-			legend: {
-				orientation: 'h',
-				x: 0,
-				y: 1.09,
-				font: { size: 10 },
-				bgcolor: 'rgba(255,255,255,0.85)'
-			},
+			font: { family: 'Inter, system-ui, sans-serif', size: 9.5, color: '#1E293B' },
 			hovermode: 'y unified',
 			hoverlabel: { font: { size: 10 } }
+		};
+
+		const baseTrackXAxis = {
+			anchor: 'y',
+			side: 'bottom',
+			title: undefined,
+			automargin: false,
+			showgrid: true,
+			gridcolor: '#E2E8F0',
+			zeroline: false,
+			fixedrange: true,
+			tickfont: { family: 'JetBrains Mono', size: 8.5, color: '#64748B' }
 		};
 
 		// Depth range (reversed so depth increases downward!)
@@ -361,32 +430,38 @@ export function buildImputationQcPlot(opts: BuildImputationQcPlotOptions): {
 		}
 
 		layout.yaxis = {
-			title: { text: depthLabel, font: { size: 10 } },
+			title: { text: depthLabel, standoff: 6, font: { size: 10, color: '#334155' } },
 			range: [yBot, yTop],
+			automargin: false,
+			fixedrange: false,
+			showgrid: true,
 			gridcolor: '#E2E8F0',
-			tickfont: { size: 9.5 },
-			zeroline: false
+			zeroline: false,
+			tickfont: { family: 'JetBrains Mono', size: 9.5, color: '#64748B' }
 		};
 
 		// Track 1: GR reference + BADHOLE highlight
+		const grName = curves['GR'] ? 'GR' : curves['CGR'] ? 'CGR' : 'GR';
 		const grArr = curves['GR'] ?? curves['CGR'];
 		const grVals = indices.map((i) => (grArr && isFin(grArr[i]) ? grArr[i] : null));
+		const grScale = resolveFixedCurveScale(grName, CURVE_DISPLAY_META.GR, grVals);
 		traces.push({
 			type: 'scatter',
 			mode: 'lines',
-			name: 'GR (ref)',
+			name: `${grName} (ref)`,
 			x: grVals,
 			y: depthsDisp,
 			xaxis: 'x',
 			yaxis: 'y',
-			line: { color: '#64748B', width: 1.1 },
+			line: { color: '#15803D', width: 1.15 },
 			fill: 'tozerox',
-			fillcolor: 'rgba(250, 204, 21, 0.14)',
-			hovertemplate: 'GR: %{x:.1f} gAPI<extra></extra>'
+			fillcolor: 'rgba(250, 204, 21, 0.12)',
+			connectgaps: false,
+			hovertemplate: `${grName}: %{x:.1f} gAPI<extra></extra>`
 		});
 
 		// Shade BADHOLE intervals lightly on Track 1
-		const bhArr = curves['BADHOLE'];
+		const bhArr = curves['BADHOLE'] ?? curves['BAD_HOLE'] ?? curves['BAD_HOLE_FLAG'];
 		if (bhArr) {
 			let inBh = false;
 			let b0 = 0;
@@ -418,15 +493,45 @@ export function buildImputationQcPlot(opts: BuildImputationQcPlotOptions): {
 					inBh = false;
 				}
 			}
+			if (inBh) {
+				shapes.push({
+					type: 'rect',
+					xref: 'x domain',
+					yref: 'y',
+					x0: 0,
+					x1: 1,
+					y0: b0,
+					y1: b1,
+					fillcolor: 'rgba(245, 158, 11, 0.18)',
+					line: { width: 0 },
+					layer: 'below'
+				});
+			}
 		}
 
-		layout.xaxis = {
+		headerTracks.push({
+			key: 'gr_ref',
+			title: `${grName} (gAPI)`,
+			leftLabel: formatAxisBound(grScale.range[0]),
+			rightLabel: formatAxisBound(grScale.range[1]),
 			domain: domains[0],
-			range: [0, 200],
-			side: 'top',
-			tickfont: { size: 9 },
-			gridcolor: '#E2E8F0',
-			title: { text: 'GR (gAPI)', font: { size: 9.5, color: '#475569' }, standoff: 4 }
+			items: grArr
+				? [
+						{
+							traceName: `${grName} (ref)`,
+							label: grName,
+							title: `${grName} lithology reference (gAPI)`,
+							color: '#15803D',
+							kind: 'solid'
+						}
+					]
+				: []
+		});
+
+		layout.xaxis = {
+			...baseTrackXAxis,
+			domain: domains[0],
+			range: grScale.range
 		};
 
 		// Tracks 2..N: Imputed target curves
@@ -448,35 +553,44 @@ export function buildImputationQcPlot(opts: BuildImputationQcPlotOptions): {
 			const impVals = indices.map((i) => (impArr && isFin(impArr[i]) ? impArr[i] : null));
 			const flagVals = indices.map((i) => (flagArr && isFin(flagArr[i]) ? flagArr[i] : null));
 			const impMasked = maskImputedWithAnchors(impVals, rawVals, flagVals);
+			const synVals =
+				showSyn && synArr && info.hasSyn
+					? indices.map((i) => (isFin(synArr[i]) ? synArr[i] : null))
+					: null;
 
-			const unitStr = meta.unit ? ` (${meta.unit})` : '';
+			const scale = resolveFixedCurveScale(info.curve, meta, [...rawVals, ...impVals]);
+			const unitStr = scale.unit ? ` (${scale.unit})` : '';
+			const rawTraceName = `${info.curve} (raw)`;
+			const synTraceName = `${info.curve}_SYN (OOF QC)`;
+			const impTraceName = `${info.curve}_IMP (${info.filledCount} pts)`;
 
 			// Measured raw curve
 			traces.push({
 				type: 'scatter',
 				mode: 'lines',
-				name: `${info.curve} (raw)`,
+				name: rawTraceName,
 				x: rawVals,
 				y: depthsDisp,
 				xaxis: xRef,
 				yaxis: 'y',
-				line: { color: meta.color, width: 1.5 },
+				line: { color: meta.color, width: 1.4 },
+				connectgaps: false,
 				hovertemplate: `${info.curve} raw: %{x:.3f}${unitStr}<extra></extra>`
 			});
 
 			// Optional continuous OOF synthetic QC curve
-			if (showSyn && synArr && info.hasSyn) {
-				const synVals = indices.map((i) => (isFin(synArr[i]) ? synArr[i] : null));
+			if (synVals) {
 				traces.push({
 					type: 'scatter',
 					mode: 'lines',
-					name: `${info.curve}_SYN (OOF QC)`,
+					name: synTraceName,
 					x: synVals,
 					y: depthsDisp,
 					xaxis: xRef,
 					yaxis: 'y',
 					line: { color: '#0F766E', width: 1.1, dash: 'dot' },
-					opacity: 0.78,
+					opacity: 0.8,
+					connectgaps: false,
 					hovertemplate: `${info.curve} OOF QC: %{x:.3f}${unitStr}<extra></extra>`
 				});
 			}
@@ -485,12 +599,13 @@ export function buildImputationQcPlot(opts: BuildImputationQcPlotOptions): {
 			traces.push({
 				type: 'scatter',
 				mode: 'lines',
-				name: `${info.curve}_IMP (${info.filledCount} pts)`,
+				name: impTraceName,
 				x: impMasked,
 				y: depthsDisp,
 				xaxis: xRef,
 				yaxis: 'y',
-				line: { color: '#0284C7', width: 2.4, dash: 'dash' },
+				line: { color: '#0284C7', width: 2.2, dash: 'dash' },
+				connectgaps: false,
 				hovertemplate: `${info.curve}_IMP: %{x:.3f}${unitStr}<extra></extra>`
 			});
 
@@ -514,31 +629,58 @@ export function buildImputationQcPlot(opts: BuildImputationQcPlotOptions): {
 
 			const r2Txt =
 				info.summary?.cv_metrics?.r2 != null
-					? ` · R²=${info.summary.cv_metrics.r2.toFixed(2)}`
+					? ` · R² ${info.summary.cv_metrics.r2.toFixed(2)}`
 					: '';
-			const edgeTxt =
-				info.summary?.max_edge_step != null
-					? ` · Δ=${info.summary.max_edge_step.toFixed(3)}`
-					: '';
+			const trackItems: TrackHeaderItem[] = [
+				{
+					traceName: rawTraceName,
+					label: 'Raw',
+					title: `Measured raw ${info.curve}${unitStr}`,
+					color: meta.color,
+					kind: 'solid'
+				},
+				...(synVals
+					? [
+							{
+								traceName: synTraceName,
+								label: 'SYN',
+								title: `Out-of-fold synthetic ${info.curve}_SYN (blind holdout QC)`,
+								color: '#0F766E',
+								kind: 'dotted' as const
+							}
+						]
+					: []),
+				{
+					traceName: impTraceName,
+					label: `IMP (${info.filledCount})`,
+					title: `Imputed ${info.curve}_IMP (${info.filledCount} filled pts)`,
+					color: '#0284C7',
+					kind: 'dashed',
+					emphasized: true
+				}
+			];
+
+			headerTracks.push({
+				key: `imp_${info.curve.toLowerCase()}`,
+				title: `${info.curve}${unitStr}${r2Txt}`,
+				leftLabel: formatAxisBound(scale.range[0], scale.log),
+				rightLabel: formatAxisBound(scale.range[1], scale.log),
+				reversed: !scale.log && scale.range[0] > scale.range[1],
+				domain: domains[tIdx + 1],
+				items: trackItems
+			});
 
 			layout[xAxisKey] = {
+				...baseTrackXAxis,
 				domain: domains[tIdx + 1],
-				side: 'top',
-				type: meta.log ? 'log' : 'linear',
-				...(meta.range ? { range: meta.range } : {}),
-				tickfont: { size: 9 },
-				gridcolor: '#E2E8F0',
-				title: {
-					text: `${info.curve}${unitStr}${r2Txt}${edgeTxt}`,
-					font: { size: 9.5, color: '#0F172A' },
-					standoff: 4
-				}
+				type: scale.log ? 'log' : 'linear',
+				range: scale.range,
+				...(scale.log ? { dtick: 1 } : {})
 			};
 		});
 
 		layout.shapes = shapes;
-		layout.annotations = annotations;
-		return { traces, layout, headerTracks: [] };
+		return { traces, layout, headerTracks };
 	}
 
 	// ------------------------------------------------------------------
@@ -645,23 +787,28 @@ export function buildImputationQcPlot(opts: BuildImputationQcPlotOptions): {
 			traces,
 			headerTracks: [],
 			layout: {
-				paper_bgcolor: 'transparent',
-				plot_bgcolor: '#FFFFFF',
-				margin: { l: 56, r: 24, t: 36, b: 48 },
+				dragmode: 'zoom',
+				paper_bgcolor: '#FFFFFF',
+				plot_bgcolor: '#FAFAFA',
+				font: { family: 'Inter, system-ui, sans-serif', size: 10, color: '#1E293B' },
+				margin: { l: 56, r: 24, t: 28, b: 46 },
 				xaxis: {
-					title: { text: `Observed ${activeTargetInfo.curve} (${meta.unit})`, font: { size: 11 } },
+					title: { text: `Observed ${activeTargetInfo.curve} (${meta.unit})`, font: { size: 10.5 } },
 					type: isLog ? 'log' : 'linear',
-					gridcolor: '#E2E8F0'
+					gridcolor: '#E2E8F0',
+					zeroline: false
 				},
 				yaxis: {
 					title: {
 						text: `Blind OOF Predicted ${activeTargetInfo.curve} (${meta.unit})`,
-						font: { size: 11 }
+						font: { size: 10.5 }
 					},
 					type: isLog ? 'log' : 'linear',
-					gridcolor: '#E2E8F0'
+					gridcolor: '#E2E8F0',
+					zeroline: false
 				},
 				showlegend: false,
+				hovermode: 'closest',
 				annotations: statBox
 					? [
 							{
@@ -737,19 +884,30 @@ export function buildImputationQcPlot(opts: BuildImputationQcPlotOptions): {
 	];
 
 	const layout: Record<string, any> = {
-		paper_bgcolor: 'transparent',
-		plot_bgcolor: '#FFFFFF',
+		dragmode: 'zoom',
+		paper_bgcolor: '#FFFFFF',
+		plot_bgcolor: '#FAFAFA',
+		font: { family: 'Inter, system-ui, sans-serif', size: 10, color: '#1E293B' },
 		barmode: 'overlay',
-		margin: { l: 52, r: 20, t: 38, b: 46 },
-		legend: { orientation: 'h', x: 0, y: 1.09, font: { size: 10 } },
+		margin: { l: 52, r: 16, t: 24, b: 64 },
+		legend: {
+			orientation: 'h',
+			x: 0,
+			y: -0.22,
+			xanchor: 'left',
+			yanchor: 'top',
+			font: { size: 9 }
+		},
 		xaxis: {
 			domain: hasNdOverlay ? [0, 0.47] : [0, 1],
 			title: { text: `${activeTargetInfo.curve} (${meta.unit})`, font: { size: 10.5 } },
-			gridcolor: '#E2E8F0'
+			gridcolor: '#E2E8F0',
+			zeroline: false
 		},
 		yaxis: {
 			title: { text: 'Density', font: { size: 10.5 } },
-			gridcolor: '#E2E8F0'
+			gridcolor: '#E2E8F0',
+			zeroline: false
 		}
 	};
 
@@ -809,13 +967,15 @@ export function buildImputationQcPlot(opts: BuildImputationQcPlotOptions): {
 			domain: [0.55, 1.0],
 			range: [-0.05, 0.55],
 			title: { text: 'NPHI (v/v)', font: { size: 10.5 } },
-			gridcolor: '#E2E8F0'
+			gridcolor: '#E2E8F0',
+			zeroline: false
 		};
 		layout.yaxis2 = {
 			anchor: 'x2',
 			range: [2.95, 1.85],
 			title: { text: 'RHOB (g/cc)', font: { size: 10.5 } },
-			gridcolor: '#E2E8F0'
+			gridcolor: '#E2E8F0',
+			zeroline: false
 		};
 	}
 

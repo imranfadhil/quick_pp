@@ -243,6 +243,7 @@
 	let swCompHeaderTracks = $state<SwCompHeaderTrack[]>([]);
 	let swCompHiddenTraces = $state<Record<string, boolean>>({});
 	let swCompBasisMode = $state<'native' | 'total' | 'effective'>('native');
+	let imputationQcZoomResetRev = $state(0);
 
 	function toggleSwCompTrace(traceName: string) {
 		const nextHidden = !swCompHiddenTraces[traceName];
@@ -1341,11 +1342,18 @@
 				summaries: workbench.imputationSummaries,
 				activeWellId: workbench.wellId
 			});
-			impPlot.layout.uirevision = `imputation-qc-${workbench.projectId}-${workbench.wellId}-${depthDisplay.unit}-${workbench.imputationQcViewMode}-${workbench.imputationQcTargetCurve}-${workbench.imputationQcShowSyn}-${workbench.imputationQcActiveGapIdx}-${workbench.selectedZones.join(',')}-${workbench.depthFilter?.min ?? ''}_${workbench.depthFilter?.max ?? ''}`;
+			for (const t of impPlot.traces) {
+				if (t?.name && swCompHiddenTraces[t.name]) {
+					t.visible = 'legendonly';
+				}
+			}
+			const uirevTarget =
+				workbench.imputationQcViewMode === 'depth' ? 'all' : workbench.imputationQcTargetCurve;
+			impPlot.layout.uirevision = `imputation-qc-${workbench.projectId}-${workbench.wellId}-${depthDisplay.unit}-${workbench.imputationQcViewMode}-${uirevTarget}-${workbench.imputationQcShowSyn}-${workbench.imputationQcActiveGapIdx}-${imputationQcZoomResetRev}-${workbench.selectedZones.join(',')}-${workbench.depthFilter?.min ?? ''}_${workbench.depthFilter?.max ?? ''}`;
 			return {
 				traces: impPlot.traces,
 				layout: impPlot.layout,
-				swCompHeaderTracks: []
+				swCompHeaderTracks: impPlot.headerTracks
 			};
 		}
 
@@ -13270,6 +13278,7 @@
 			void workbench.imputationQcTargetCurve;
 			void workbench.imputationQcShowSyn;
 			void workbench.imputationQcActiveGapIdx;
+			void imputationQcZoomResetRev;
 			void workbench.imputationSummaries;
 			void workbench.imputationPreviewActive;
 			void workbench.projectId;
@@ -13834,7 +13843,10 @@
 				return res;
 			});
 			swCompHeaderTracks =
-				mode === 'sw-comparison' || mode === 'hc-corr-qc' || mode === 'rhob-recon-qc'
+				mode === 'sw-comparison' ||
+				mode === 'hc-corr-qc' ||
+				mode === 'rhob-recon-qc' ||
+				mode === 'imputation-qc'
 					? (nextSwHeaders ?? [])
 					: [];
 			emptyPlotMessage = untrack(() => getEmptyPlotMessage(mode, traces));
@@ -14715,7 +14727,7 @@
 						</button>
 					{/each}
 				</div>
-				{#if imputationQcSummary && imputationQcSummary.curves.length > 0 && workbench.imputationQcViewMode !== 'matrix'}
+				{#if imputationQcSummary && imputationQcSummary.curves.length > 0 && (workbench.imputationQcViewMode === 'parity' || workbench.imputationQcViewMode === 'distributions')}
 					<div
 						class="inline-flex rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)]"
 					>
@@ -14768,7 +14780,10 @@
 						<button
 							type="button"
 							title="Click to reset zoom to full active interval"
-							onclick={() => (workbench.imputationQcActiveGapIdx = 0)}
+							onclick={() => {
+								workbench.imputationQcActiveGapIdx = 0;
+								imputationQcZoomResetRev += 1;
+							}}
 							class="mono-num h-5 border-r border-[var(--border-hairline)] px-1.5 font-medium text-sky-800 hover:bg-sky-50"
 						>
 							{idx === 0 ? `All (${nGaps} gaps)` : `Gap ${idx}/${nGaps}`}
@@ -15749,71 +15764,135 @@
 	{/if}
 
 	{#if effectiveMode === 'imputation-qc' && imputationQcSummary && imputationQcSummary.curves.length > 0 && workbench.imputationQcViewMode !== 'matrix'}
-		{@const activeCurveInfo =
-			imputationQcSummary.curves.find((c) => c.curve === workbench.imputationQcTargetCurve) ??
-			imputationQcSummary.curves[0]}
-		{@const cv = activeCurveInfo?.summary?.cv_metrics}
-		{@const edgeStatus = activeCurveInfo?.summary?.edge_qc_status ?? 'ok'}
-		<div
-			class="mono-num flex shrink-0 flex-wrap items-center justify-between gap-x-2.5 gap-y-1 border-b border-[var(--border-hairline)] bg-slate-50/90 px-2.5 py-1 text-[10px]"
-		>
-			<div class="flex flex-wrap items-center gap-x-2.5 text-slate-700">
-				<span
-					class="rounded-xs border px-1.5 py-0 font-sans text-[9.5px] font-semibold {workbench.imputationPreviewActive
-						? 'border-amber-300 bg-amber-50 text-amber-900'
-						: 'border-cyan-200 bg-cyan-50 text-cyan-900'}"
-				>
-					{workbench.imputationPreviewActive ? 'Preview (Unsaved)' : 'Saved *_IMP'} · {activeCurveInfo.curve}
-				</span>
-				<span>
-					Filled: <strong class="text-sky-800">{activeCurveInfo.filledCount}</strong> pts
-					({activeCurveInfo.gaps.length} gap{activeCurveInfo.gaps.length === 1 ? '' : 's'})
-				</span>
-				{#if cv && cv.rmse != null}
-					<span>
-						Holdout RMSE: <strong>{cv.rmse.toFixed(4)}</strong>
+		{#if workbench.imputationQcViewMode === 'depth'}
+			<div
+				class="mono-num flex shrink-0 flex-col gap-1 border-b border-[var(--border-hairline)] bg-slate-50/90 px-2.5 py-1 text-[10px]"
+			>
+				<div class="flex flex-wrap items-center gap-1.5 text-slate-700">
+					<span
+						class="rounded-xs border px-1.5 py-0 font-sans text-[9.5px] font-semibold {workbench.imputationPreviewActive
+							? 'border-amber-300 bg-amber-50 text-amber-900'
+							: 'border-cyan-200 bg-cyan-50 text-cyan-900'}"
+					>
+						{workbench.imputationPreviewActive ? 'Preview (Unsaved)' : 'Saved *_IMP'}
 					</span>
-				{/if}
-				{#if cv && cv.r2 != null}
-					<span>
-						R²:
-						<strong
-							class={cv.r2 >= 0.75
-								? 'text-emerald-700'
-								: cv.r2 >= 0.5
-									? 'text-amber-700'
-									: 'text-red-700'}
+					{#each imputationQcSummary.curves as cInfo (cInfo.curve)}
+						{@const cv = cInfo.summary?.cv_metrics}
+						{@const edgeStatus = cInfo.summary?.edge_qc_status ?? 'ok'}
+						{@const preds = cInfo.summary?.predictors_used}
+						<span
+							title={preds?.length ? `Predictors for ${cInfo.curve}: ${preds.join(', ')}` : `${cInfo.curve} imputation summary`}
+							class="inline-flex flex-wrap items-center gap-x-1.5 rounded-xs border border-slate-200/90 bg-white px-1.5 py-0.5 text-[9.5px] text-slate-700"
 						>
-							{cv.r2.toFixed(2)}
-						</strong>
+							<strong class="font-sans text-slate-900">{cInfo.curve}</strong>
+							<span>
+								<strong class="text-sky-800">{cInfo.filledCount}</strong> pts ({cInfo.gaps.length}g)
+							</span>
+							{#if cv && cv.rmse != null}
+								<span class="text-slate-600">RMSE <strong>{cv.rmse.toFixed(3)}</strong></span>
+							{/if}
+							{#if cv && cv.r2 != null}
+								<span>
+									R²
+									<strong
+										class={cv.r2 >= 0.75
+											? 'text-emerald-700'
+											: cv.r2 >= 0.5
+												? 'text-amber-700'
+												: 'text-red-700'}
+									>
+										{cv.r2.toFixed(2)}
+									</strong>
+								</span>
+							{/if}
+							{#if cv && cv.ccc != null}
+								<span class="text-slate-600">CCC <strong>{cv.ccc.toFixed(2)}</strong></span>
+							{/if}
+							{#if cInfo.summary?.max_edge_step != null}
+								<span>
+									Δ
+									<strong
+										class={edgeStatus === 'fail'
+											? 'text-red-700'
+											: edgeStatus === 'warn'
+												? 'text-amber-700'
+												: 'text-emerald-700'}
+									>
+										{cInfo.summary.max_edge_step.toFixed(3)}
+									</strong>
+								</span>
+							{/if}
+						</span>
+					{/each}
+				</div>
+			</div>
+		{:else}
+			{@const activeCurveInfo =
+				imputationQcSummary.curves.find((c) => c.curve === workbench.imputationQcTargetCurve) ??
+				imputationQcSummary.curves[0]}
+			{@const cv = activeCurveInfo?.summary?.cv_metrics}
+			{@const edgeStatus = activeCurveInfo?.summary?.edge_qc_status ?? 'ok'}
+			<div
+				class="mono-num flex shrink-0 flex-wrap items-center justify-between gap-x-2.5 gap-y-1 border-b border-[var(--border-hairline)] bg-slate-50/90 px-2.5 py-1 text-[10px]"
+			>
+				<div class="flex flex-wrap items-center gap-x-2.5 text-slate-700">
+					<span
+						class="rounded-xs border px-1.5 py-0 font-sans text-[9.5px] font-semibold {workbench.imputationPreviewActive
+							? 'border-amber-300 bg-amber-50 text-amber-900'
+							: 'border-cyan-200 bg-cyan-50 text-cyan-900'}"
+					>
+						{workbench.imputationPreviewActive ? 'Preview (Unsaved)' : 'Saved *_IMP'} · {activeCurveInfo.curve}
 					</span>
-				{/if}
-				{#if cv && cv.ccc != null}
 					<span>
-						CCC: <strong>{cv.ccc.toFixed(2)}</strong>
+						Filled: <strong class="text-sky-800">{activeCurveInfo.filledCount}</strong> pts
+						({activeCurveInfo.gaps.length} gap{activeCurveInfo.gaps.length === 1 ? '' : 's'})
 					</span>
-				{/if}
-				{#if activeCurveInfo?.summary?.max_edge_step != null}
-					<span>
-						Max Edge Δ:
-						<strong
-							class={edgeStatus === 'fail'
-								? 'text-red-700'
-								: edgeStatus === 'warn'
-									? 'text-amber-700'
-									: 'text-emerald-700'}
-						>
-							{activeCurveInfo.summary.max_edge_step.toFixed(3)}
-						</strong>
+					{#if cv && cv.rmse != null}
+						<span>
+							Holdout RMSE: <strong>{cv.rmse.toFixed(4)}</strong>
+						</span>
+					{/if}
+					{#if cv && cv.r2 != null}
+						<span>
+							R²:
+							<strong
+								class={cv.r2 >= 0.75
+									? 'text-emerald-700'
+									: cv.r2 >= 0.5
+										? 'text-amber-700'
+										: 'text-red-700'}
+							>
+								{cv.r2.toFixed(2)}
+							</strong>
+						</span>
+					{/if}
+					{#if cv && cv.ccc != null}
+						<span>
+							CCC: <strong>{cv.ccc.toFixed(2)}</strong>
+						</span>
+					{/if}
+					{#if activeCurveInfo?.summary?.max_edge_step != null}
+						<span>
+							Max Edge Δ:
+							<strong
+								class={edgeStatus === 'fail'
+									? 'text-red-700'
+									: edgeStatus === 'warn'
+										? 'text-amber-700'
+										: 'text-emerald-700'}
+							>
+								{activeCurveInfo.summary.max_edge_step.toFixed(3)}
+							</strong>
+						</span>
+					{/if}
+				</div>
+				{#if activeCurveInfo?.summary?.predictors_used?.length}
+					<span class="font-sans text-[9.5px] text-slate-500">
+						Predictors: {activeCurveInfo.summary.predictors_used.join(', ')}
 					</span>
 				{/if}
 			</div>
-			{#if activeCurveInfo?.summary?.predictors_used?.length}
-				<span class="font-sans text-[9.5px] text-slate-500">
-					Predictors: {activeCurveInfo.summary.predictors_used.join(', ')}
-				</span>
-			{/if}
-		</div>
+		{/if}
 	{/if}
 
 	{#if effectiveMode === 'rhob-recon-qc' && rhobReconQcSummary && rhobReconQcSummary.totalSamples > 0}
@@ -16898,7 +16977,7 @@
 			</span>
 		</div>
 	{/if}
-	{#if (effectiveMode === 'sw-comparison' || effectiveMode === 'hc-corr-qc' || effectiveMode === 'rhob-recon-qc') && swCompHeaderTracks.length > 0}
+	{#if (effectiveMode === 'sw-comparison' || effectiveMode === 'hc-corr-qc' || effectiveMode === 'rhob-recon-qc' || effectiveMode === 'imputation-qc') && swCompHeaderTracks.length > 0}
 		<div
 			class="flex shrink-0 items-stretch border-b border-slate-200 bg-slate-50/90 select-none"
 		>

@@ -2012,7 +2012,7 @@
 				>
 					{#if isVolumetricsMode}
 						<VolumetricsRightPanel />
-					{:else if workbench.rightPaneTab === 'missing'}
+					{:else if workbench.rightPaneTab === 'missing' && workbench.scope === 'multi-well'}
 						<MissingDataMatrix />
 					{:else if workbench.rightPaneTab === 'crossplot'}
 						{#if isFptMode}
