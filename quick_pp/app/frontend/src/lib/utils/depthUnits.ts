@@ -18,6 +18,45 @@ export function depthFromMeters(value: number, unit: DepthUnit): number {
 	return unit === 'ft' ? value / METERS_PER_FOOT : value;
 }
 
+/**
+ * Convert a meter depth to the active display unit and round cleanly for UI inputs,
+ * avoiding IEEE-754 noise (e.g. 11379.98687664042 -> 11379.99) and `-0`.
+ */
+export function roundDepthForInput(value: number, unit: DepthUnit, decimals: number = 2): number {
+	const converted = depthFromMeters(value, unit);
+	return Number(converted.toFixed(decimals)) + 0;
+}
+
+/**
+ * Format a meter depth as a clean string for numeric input values/placeholders
+ * without unnecessary trailing zeros or floating-point noise.
+ */
+export function formatDepthInput(
+	value: number | null | undefined,
+	unit: DepthUnit,
+	decimals: number = 2
+): string {
+	if (value === null || value === undefined || !Number.isFinite(value)) return '';
+	return String(roundDepthForInput(value, unit, decimals));
+}
+
+/**
+ * Convert an in-progress numeric depth input string between display units with clean rounding.
+ */
+export function convertDepthInputDraft(
+	raw: string,
+	fromUnit: DepthUnit,
+	toUnit: DepthUnit,
+	decimals: number = 2
+): string {
+	const trimmed = raw.trim();
+	if (!trimmed) return raw;
+	const parsed = Number(trimmed);
+	if (!Number.isFinite(parsed)) return raw;
+	if (fromUnit === toUnit) return String(Number(parsed.toFixed(decimals)) + 0);
+	return String(roundDepthForInput(depthToMeters(parsed, fromUnit), toUnit, decimals));
+}
+
 export function khUnitLabel(unit: DepthUnit): string {
 	return unit === 'ft' ? 'mD·ft' : 'mD·m';
 }

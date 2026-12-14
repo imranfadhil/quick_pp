@@ -60,6 +60,7 @@ import {
 } from '$lib/utils/coreDepthShift';
 import { depthDisplay } from './depthDisplay.svelte';
 import { depthFromMeters } from '$lib/utils/depthUnits';
+import { fmtDepth } from '$lib/utils/formatters';
 import {
 	clone,
 	extractWellManualOverrides,
@@ -4565,9 +4566,18 @@ class WellDataState {
 				const nextPending = { ...this.pendingModuleCurves };
 				delete nextPending['qaqc-edit'];
 				this.pendingModuleCurves = nextPending;
+				const dispUnit = depthDisplay.unit;
+				const topLabel =
+					newStats.top != null
+						? fmtDepth(depthFromMeters(newStats.top, dispUnit), dispUnit)
+						: '—';
+				const botLabel =
+					newStats.bottom != null
+						? fmtDepth(depthFromMeters(newStats.bottom, dispUnit), dispUnit)
+						: '—';
 				this.lastSavedMessage = `Spliced ${validSources.join(' + ')} → ${dst} ✓`;
 				appStatus.success(
-					`Spliced ${validSources.join(' + ')} → ${dst} (${newStats.count.toLocaleString()} valid pts, ${newStats.top ?? '—'}–${newStats.bottom ?? '—'} m)`,
+					`Spliced ${validSources.join(' + ')} → ${dst} (${newStats.count.toLocaleString()} valid pts, ${topLabel}–${botLabel})`,
 					workbench.wellId
 				);
 			} finally {
@@ -4579,8 +4589,17 @@ class WellDataState {
 				editedCols.push(oriName);
 			}
 			this.markModuleComputed('qaqc-edit', editedCols);
+			const dispUnit = depthDisplay.unit;
+			const topLabel =
+				newStats.top != null
+					? fmtDepth(depthFromMeters(newStats.top, dispUnit), dispUnit)
+					: '—';
+			const botLabel =
+				newStats.bottom != null
+					? fmtDepth(depthFromMeters(newStats.bottom, dispUnit), dispUnit)
+					: '—';
 			appStatus.success(
-				`Spliced ${validSources.join(' + ')} → ${dst} (${newStats.top ?? '—'}–${newStats.bottom ?? '—'} m)`,
+				`Spliced ${validSources.join(' + ')} → ${dst} (${topLabel}–${botLabel})`,
 				workbench.wellId ?? undefined
 			);
 		}
@@ -4649,9 +4668,12 @@ class WellDataState {
 					focus_max_depth: finalMax
 				}
 			);
-			this.lastSavedMessage = `Working Depth [${finalMin}–${finalMax}m] ✓`;
+			const dispUnit = depthDisplay.unit;
+			const dispMin = fmtDepth(depthFromMeters(finalMin, dispUnit), dispUnit);
+			const dispMax = fmtDepth(depthFromMeters(finalMax, dispUnit), dispUnit);
+			this.lastSavedMessage = `Working Depth [${dispMin}–${dispMax}] ✓`;
 			appStatus.success(
-				`Saved working depth interval: ${finalMin.toFixed(1)} – ${finalMax.toFixed(1)} m`,
+				`Saved working depth interval: ${dispMin} – ${dispMax}`,
 				wid
 			);
 		}

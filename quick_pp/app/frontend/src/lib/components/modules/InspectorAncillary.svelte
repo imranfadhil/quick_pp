@@ -888,6 +888,11 @@
 					depthFromMeters(depthToMeters(newPerfBottom, oldUnit), unit).toFixed(2)
 				);
 			}
+			if (newGasBottom !== null && Number.isFinite(newGasBottom)) {
+				newGasBottom = Number(
+					depthFromMeters(depthToMeters(newGasBottom, oldUnit), unit).toFixed(2)
+				);
+			}
 			if (newHoleTop !== null && Number.isFinite(newHoleTop)) {
 				newHoleTop = Number(
 					depthFromMeters(depthToMeters(newHoleTop, oldUnit), unit).toFixed(2)

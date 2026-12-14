@@ -9,7 +9,12 @@
 	import { workbench } from '$lib/state/workbench.svelte';
 	import { type SatBasis } from '$lib/utils/satBasis';
 	import { downloadCsv, fmtDepth } from '$lib/utils/formatters';
-	import { depthFromMeters, depthToMeters } from '$lib/utils/depthUnits';
+	import {
+		convertDepthInputDraft,
+		depthFromMeters,
+		depthToMeters,
+		formatDepthInput
+	} from '$lib/utils/depthUnits';
 	import {
 		apiPost,
 		downloadDeliverablesPackage,
@@ -65,6 +70,8 @@
 	let mgmtError = $state<string | null>(null);
 	let minDepthInput = $state<string>('');
 	let maxDepthInput = $state<string>('');
+	let initialMinDepthInput = '';
+	let initialMaxDepthInput = '';
 	let previousDepthUnit = depthDisplay.unit;
 	onMount(() => depthDisplay.initialize());
 
@@ -75,12 +82,19 @@
 		previousDepthUnit = unit;
 		untrack(() => {
 			if (!showFilterPopover) return;
-			const convertDraft = (value: string) => {
-				if (!value.trim() || !Number.isFinite(Number(value))) return value;
-				return String(depthFromMeters(depthToMeters(Number(value), oldUnit), unit));
-			};
-			minDepthInput = convertDraft(minDepthInput);
-			maxDepthInput = convertDraft(maxDepthInput);
+			const df = workbench.depthFilter;
+			if (minDepthInput === initialMinDepthInput) {
+				minDepthInput = df ? formatDepthInput(df.min, unit) : '';
+				initialMinDepthInput = minDepthInput;
+			} else {
+				minDepthInput = convertDepthInputDraft(minDepthInput, oldUnit, unit);
+			}
+			if (maxDepthInput === initialMaxDepthInput) {
+				maxDepthInput = df ? formatDepthInput(df.max, unit) : '';
+				initialMaxDepthInput = maxDepthInput;
+			} else {
+				maxDepthInput = convertDepthInputDraft(maxDepthInput, oldUnit, unit);
+			}
 		});
 	});
 
@@ -184,6 +198,10 @@
 	}
 
 	async function applyFilterInput() {
+		if (minDepthInput === initialMinDepthInput && maxDepthInput === initialMaxDepthInput) {
+			showFilterPopover = false;
+			return;
+		}
 		const minV = parseFloat(minDepthInput);
 		const maxV = parseFloat(maxDepthInput);
 		if (Number.isFinite(minV) || Number.isFinite(maxV)) {
@@ -1014,11 +1032,13 @@
 			title={filterSummaryTooltip}
 			onclick={() => {
 				minDepthInput = workbench.depthFilter
-					? String(depthFromMeters(workbench.depthFilter.min, depthDisplay.unit))
+					? formatDepthInput(workbench.depthFilter.min, depthDisplay.unit)
 					: '';
 				maxDepthInput = workbench.depthFilter
-					? String(depthFromMeters(workbench.depthFilter.max, depthDisplay.unit))
+					? formatDepthInput(workbench.depthFilter.max, depthDisplay.unit)
 					: '';
+				initialMinDepthInput = minDepthInput;
+				initialMaxDepthInput = maxDepthInput;
 				showFilterPopover = !showFilterPopover;
 			}}
 			class="flex h-7 min-w-0 items-center gap-1.5 rounded-sm border px-2 text-xs transition-colors {hasActiveFilter
@@ -1136,6 +1156,8 @@
 							wellData.saveWellFocusDepth(null, null, true);
 							minDepthInput = '';
 							maxDepthInput = '';
+							initialMinDepthInput = '';
+							initialMaxDepthInput = '';
 							showFilterPopover = false;
 						}}
 						class="text-[11px] text-blue-600 hover:underline"
@@ -1217,14 +1239,7 @@
 						<input
 							type="number"
 							step="any"
-							placeholder={String(
-								Number(
-									depthFromMeters(
-										wellData.depthRange.min,
-										depthDisplay.unit
-									).toFixed(4)
-								)
-							)}
+							placeholder={formatDepthInput(wellData.depthRange.min, depthDisplay.unit)}
 							bind:value={minDepthInput}
 							class="mono-num h-7 w-full rounded-sm border border-[var(--border-hairline)] px-2 text-xs"
 						/>
@@ -1236,14 +1251,7 @@
 						<input
 							type="number"
 							step="any"
-							placeholder={String(
-								Number(
-									depthFromMeters(
-										wellData.depthRange.max,
-										depthDisplay.unit
-									).toFixed(4)
-								)
-							)}
+							placeholder={formatDepthInput(wellData.depthRange.max, depthDisplay.unit)}
 							bind:value={maxDepthInput}
 							class="mono-num h-7 w-full rounded-sm border border-[var(--border-hairline)] px-2 text-xs"
 						/>

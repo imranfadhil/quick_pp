@@ -1,6 +1,8 @@
 <script lang="ts">
+	import { depthDisplay } from '$lib/state/depthDisplay.svelte';
 	import { projectData, type CoreParityCell } from '$lib/state/projectData.svelte';
 	import { workbench } from '$lib/state/workbench.svelte';
+	import { depthFromMeters } from '$lib/utils/depthUnits';
 	import { fmtNum } from '$lib/utils/formatters';
 	import {
 		diagnosisGlyph,
@@ -586,8 +588,12 @@
 									<td class="px-1.5 whitespace-nowrap">
 										<div class="flex items-center gap-1 text-[9px]">
 											{#if cell.provenance.shift_applied}
+												{@const shiftDisp = depthFromMeters(
+													cell.provenance.applied_shift_m,
+													depthDisplay.unit
+												)}
 												<span
-													title={`Applied shift: ${cell.provenance.applied_shift_m >= 0 ? '+' : ''}${cell.provenance.applied_shift_m}m`}
+													title={`Applied shift: ${shiftDisp >= 0 ? '+' : ''}${fmtNum(shiftDisp, 2)}${depthDisplay.unit}`}
 													class="rounded-2xs bg-violet-50 px-1 py-0.2 font-medium text-violet-700 border border-violet-200"
 												>
 													Shifted

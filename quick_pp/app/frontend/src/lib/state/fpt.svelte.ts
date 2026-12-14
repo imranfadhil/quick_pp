@@ -1642,17 +1642,18 @@ class FptState {
 				}
 				projectData.shfParams.fwlByZone = nextMap;
 				const blockNote = fbTag ? ` [${fbTag}]` : '';
+				const fwlLabel = fwl.toFixed(1);
 				this.lastApplied =
 					members.length > 1
-						? `FWL ${fwl} m TVDSS → SHF${blockNote} zones: ${members.join(', ')} (${targetZone})`
-						: `FWL ${fwl} m TVDSS → SHF${blockNote} zone '${members[0]}'`;
+						? `FWL ${fwlLabel} m TVDSS → SHF${blockNote} zones: ${members.join(', ')} (${targetZone})`
+						: `FWL ${fwlLabel} m TVDSS → SHF${blockNote} zone '${members[0]}'`;
 			} else {
 				projectData.shfParams.fwl = fwl;
-				this.lastApplied = `FWL ${fwl} m TVDSS → SHF (field-wide)`;
+				this.lastApplied = `FWL ${fwl.toFixed(1)} m TVDSS → SHF (field-wide)`;
 			}
 		} else {
 			projectData.shfParams.fwl = fwl;
-			this.lastApplied = `FWL ${fwl} m TVDSS → SHF (field-wide)`;
+			this.lastApplied = `FWL ${fwl.toFixed(1)} m TVDSS → SHF (field-wide)`;
 		}
 		projectData.shfResult = null;
 		appStatus.success(this.lastApplied);

@@ -26,7 +26,7 @@
 	import { getCurveUnit } from '$lib/utils/petrophysicsColors';
 	import { fmtDepth, fmtNum } from '$lib/utils/formatters';
 	import { depthDisplay } from '$lib/state/depthDisplay.svelte';
-	import { depthFromMeters, depthToMeters } from '$lib/utils/depthUnits';
+	import { depthFromMeters, depthToMeters, roundDepthForInput } from '$lib/utils/depthUnits';
 	import { selectSpliceInterval, type SpliceInterval } from '$lib/utils/spliceIntervals';
 	import { salinityFromRmf } from '$lib/utils/fluidUnits';
 	import { parseHeaderWaterDepthMeters, syncHeaderToEnvParams } from '$lib/utils/envCorrQc';
@@ -821,12 +821,8 @@
 	$effect(() => {
 		const dr = wellData.depthRange;
 		const df = workbench.depthFilter;
-		workingTopDepth = Number(
-			depthFromMeters(df ? df.min : dr.min, depthDisplay.unit).toFixed(4)
-		);
-		workingBottomDepth = Number(
-			depthFromMeters(df ? df.max : dr.max, depthDisplay.unit).toFixed(4)
-		);
+		workingTopDepth = roundDepthForInput(df ? df.min : dr.min, depthDisplay.unit, 2);
+		workingBottomDepth = roundDepthForInput(df ? df.max : dr.max, depthDisplay.unit, 2);
 	});
 
 	async function applyWorkingDepthInterval(persist: boolean = true) {
@@ -839,8 +835,8 @@
 
 	async function resetWorkingDepthInterval() {
 		const dr = wellData.depthRange;
-		workingTopDepth = Number(depthFromMeters(dr.min, depthDisplay.unit).toFixed(4));
-		workingBottomDepth = Number(depthFromMeters(dr.max, depthDisplay.unit).toFixed(4));
+		workingTopDepth = roundDepthForInput(dr.min, depthDisplay.unit, 2);
+		workingBottomDepth = roundDepthForInput(dr.max, depthDisplay.unit, 2);
 		await wellData.saveWellFocusDepth(null, null, true);
 	}
 
@@ -850,8 +846,8 @@
 		if (topD === undefined) return;
 		const botD =
 			topIdx + 1 < sorted.length ? sorted[topIdx + 1].depth : wellData.depthRange.max;
-		workingTopDepth = Number(depthFromMeters(topD, depthDisplay.unit).toFixed(4));
-		workingBottomDepth = Number(depthFromMeters(botD, depthDisplay.unit).toFixed(4));
+		workingTopDepth = roundDepthForInput(topD, depthDisplay.unit, 2);
+		workingBottomDepth = roundDepthForInput(botD, depthDisplay.unit, 2);
 		await wellData.saveWellFocusDepth(topD, botD, true);
 	}
 
@@ -1880,8 +1876,8 @@
 					<input
 						type="number"
 						step="any"
-						min={depthFromMeters(wellData.depthRange.min, depthDisplay.unit)}
-						max={depthFromMeters(wellData.depthRange.max, depthDisplay.unit)}
+						min={Math.floor(depthFromMeters(wellData.depthRange.min, depthDisplay.unit) * 100) / 100}
+						max={Math.ceil(depthFromMeters(wellData.depthRange.max, depthDisplay.unit) * 100) / 100}
 						bind:value={workingTopDepth}
 						class="mono-num h-6 w-full rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 text-xs font-semibold text-[var(--text-primary)]"
 					/>
@@ -1895,8 +1891,8 @@
 					<input
 						type="number"
 						step="any"
-						min={depthFromMeters(wellData.depthRange.min, depthDisplay.unit)}
-						max={depthFromMeters(wellData.depthRange.max, depthDisplay.unit)}
+						min={Math.floor(depthFromMeters(wellData.depthRange.min, depthDisplay.unit) * 100) / 100}
+						max={Math.ceil(depthFromMeters(wellData.depthRange.max, depthDisplay.unit) * 100) / 100}
 						bind:value={workingBottomDepth}
 						class="mono-num h-6 w-full rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 text-xs font-semibold text-[var(--text-primary)]"
 					/>
@@ -2823,8 +2819,8 @@
 								label="Splice Tie-In Depth"
 								bind:value={spliceDepthBinding.get, spliceDepthBinding.set}
 								unit={depthDisplay.unit}
-								min={depthFromMeters(wellData.depthRange.min, depthDisplay.unit)}
-								max={depthFromMeters(wellData.depthRange.max, depthDisplay.unit)}
+								min={roundDepthForInput(wellData.depthRange.min, depthDisplay.unit, 1)}
+								max={roundDepthForInput(wellData.depthRange.max, depthDisplay.unit, 1)}
 								step={depthDisplay.unit === 'ft' ? 1 : 0.5}
 								decimals={1}
 							/>

@@ -172,7 +172,9 @@
 							: p.md,
 						p.fluid_type,
 						p.test_quality,
-						p.mobility ?? '—',
+						typeof p.mobility === 'number' && Number.isFinite(p.mobility)
+							? fmtNum(p.mobility, p.mobility >= 10 ? 1 : 2)
+							: '—',
 						rawZ,
 						grpSuffix,
 						residSuffix,

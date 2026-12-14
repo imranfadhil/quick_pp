@@ -1,5 +1,6 @@
 <script lang="ts">
-	import { depthFromMeters, type DepthUnit } from '$lib/utils/depthUnits';
+	import { untrack } from 'svelte';
+	import { convertDepthInputDraft, depthFromMeters, type DepthUnit } from '$lib/utils/depthUnits';
 	import {
 		HEADER_HEIGHT_ESTIMATE,
 		computeStaticSize,
@@ -53,6 +54,17 @@
 	let rangeMode = $state<ExportRangeMode>('current');
 	let customTop = $state('');
 	let customBottom = $state('');
+	let prevUnit: DepthUnit | null = null;
+	$effect(() => {
+		const nextUnit = unit;
+		untrack(() => {
+			if (prevUnit !== null && prevUnit !== nextUnit) {
+				customTop = convertDepthInputDraft(customTop, prevUnit, nextUnit, 1);
+				customBottom = convertDepthInputDraft(customBottom, prevUnit, nextUnit, 1);
+			}
+			prevUnit = nextUnit;
+		});
+	});
 	let scalePreset = $state('fit');
 	let customScale = $state('250');
 	let dpi = $state(150);

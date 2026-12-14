@@ -2,9 +2,11 @@
 	import { browser } from '$app/environment';
 	import { onDestroy, onMount } from 'svelte';
 	import { postJson } from '$lib/api/client';
+	import { depthDisplay } from '$lib/state/depthDisplay.svelte';
 	import { projectData, type CoreParityCell } from '$lib/state/projectData.svelte';
 	import { workbench } from '$lib/state/workbench.svelte';
-	import { fmtNum } from '$lib/utils/formatters';
+	import { depthFromMeters } from '$lib/utils/depthUnits';
+	import { fmtDepth, fmtNum } from '$lib/utils/formatters';
 	import {
 		diagnosisColorHex,
 		diagnosisGlyph,
@@ -138,7 +140,9 @@
 					const g = grouped.get(k)!;
 					g.x.push(p.core);
 					g.y.push(p.log);
-					g.text.push(`${p.well_name} · ${p.zone} @ ${p.depth}m`);
+					g.text.push(
+						`${p.well_name} · ${p.zone} @ ${fmtDepth(depthFromMeters(p.depth, depthDisplay.unit), depthDisplay.unit)}`
+					);
 				}
 				for (const [name, g] of grouped.entries()) {
 					traces.push({
@@ -167,7 +171,10 @@
 							name: `${sel.well_name} · ${sel.zone}`,
 							x: hiPts.map((p) => p.core),
 							y: hiPts.map((p) => p.log),
-							text: hiPts.map((p) => `${p.well_name} · ${p.zone} @ ${p.depth}m`),
+							text: hiPts.map(
+							(p) =>
+								`${p.well_name} · ${p.zone} @ ${fmtDepth(depthFromMeters(p.depth, depthDisplay.unit), depthDisplay.unit)}`
+						),
 							marker: {
 								size: 8,
 								color: '#1D4ED8',
@@ -266,7 +273,7 @@
 				g.x.push(p.core);
 				g.y.push(p.log);
 				g.text.push(
-					`${p.well_name} · ${p.zone} @ ${p.depth}m${p.shoulder ? ' [shoulder]' : ''}`
+					`${p.well_name} · ${p.zone} @ ${fmtDepth(depthFromMeters(p.depth, depthDisplay.unit), depthDisplay.unit)}${p.shoulder ? ' [shoulder]' : ''}`
 				);
 			}
 			for (const [name, g] of grouped.entries()) {
@@ -297,7 +304,10 @@
 						name: `${sel.well_name} · ${sel.zone}`,
 						x: hiPts.map((p) => p.core),
 						y: hiPts.map((p) => p.log),
-						text: hiPts.map((p) => `${p.well_name} · ${p.zone} @ ${p.depth}m`),
+						text: hiPts.map(
+							(p) =>
+								`${p.well_name} · ${p.zone} @ ${fmtDepth(depthFromMeters(p.depth, depthDisplay.unit), depthDisplay.unit)}`
+						),
 						marker: {
 							size: 8,
 							color: '#1D4ED8',
@@ -516,8 +526,9 @@
 				}
 			);
 			const r0 = res?.results?.[0];
+			const r0ShiftDisp = r0 ? depthFromMeters(r0.delta_m, depthDisplay.unit) : 0;
 			shiftMsg = r0
-				? `Shifted ${r0.well_name} (${r0.delta_m >= 0 ? '+' : ''}${r0.delta_m}m): RMSE ${fmtNum(r0.before_rmse, 3)} → ${fmtNum(r0.after_rmse, 3)} ✓`
+				? `Shifted ${r0.well_name} (${r0ShiftDisp >= 0 ? '+' : ''}${fmtNum(r0ShiftDisp, 2)}${depthDisplay.unit}): RMSE ${fmtNum(r0.before_rmse, 3)} → ${fmtNum(r0.after_rmse, 3)} ✓`
 				: 'Applied shift ✓';
 			// Trigger parity refresh by nudging a custom event caught by MultiWellQaqc
 			window.dispatchEvent(new CustomEvent('quickpp:refresh-core-parity'));

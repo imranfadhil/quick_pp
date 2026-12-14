@@ -11,7 +11,7 @@
 	import { wellData } from '$lib/state/wellData.svelte';
 	import { workbench } from '$lib/state/workbench.svelte';
 	import { depthFromMeters, depthToMeters } from '$lib/utils/depthUnits';
-	import { fmtNum } from '$lib/utils/formatters';
+	import { fmtNum, roundInputNum } from '$lib/utils/formatters';
 	import { gradeR2Parity, metricCardToneClass } from '$lib/utils/coreParityMetrics';
 	import { topMatchesBlockSystemFilter } from '$lib/utils/zoneFilter';
 
@@ -2418,7 +2418,7 @@
 													'height'
 														? '1.0'
 														: '0.01'}
-													value={fit.a}
+													value={roundInputNum(fit.a, 4)}
 													onchange={(e) =>
 														updatePseudoJFitParam(
 															rf,
@@ -2438,7 +2438,7 @@
 												<input
 													type="number"
 													step="0.05"
-													value={fit.b}
+													value={roundInputNum(fit.b, 3)}
 													onchange={(e) =>
 														updatePseudoJFitParam(
 															rf,

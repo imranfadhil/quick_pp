@@ -26,7 +26,7 @@
 	} from '$lib/state/projectData.svelte';
 	import { krTestKey, wellData, type KrTestQc } from '$lib/state/wellData.svelte';
 	import { workbench } from '$lib/state/workbench.svelte';
-	import { fmtNum } from '$lib/utils/formatters';
+	import { fmtNum, roundInputNum } from '$lib/utils/formatters';
 	import { gradeR2Parity, metricCardToneClass } from '$lib/utils/coreParityMetrics';
 	import { getRockTypeColor } from '$lib/utils/petrophysicsColors';
 	import { SCAL_FLUID_SYSTEM_OPTIONS, SCAL_FLUID_DEFAULT_PARAMS, type ScalFluidSystem } from '$lib/utils/poreThroat';
@@ -1308,7 +1308,7 @@
 											<input
 												type="number"
 												step="0.01"
-												value={rule.a}
+												value={roundInputNum(rule.a, 4)}
 												onchange={(e) =>
 													updateRuleCoeff(
 														scopeKey,
@@ -1322,7 +1322,7 @@
 											<input
 												type="number"
 												step="0.01"
-												value={rule.b}
+												value={roundInputNum(rule.b, 4)}
 												onchange={(e) =>
 													updateRuleCoeff(
 														scopeKey,
@@ -1337,7 +1337,7 @@
 												<input
 													type="number"
 													step="0.01"
-													value={rule.c ?? 0.5}
+													value={roundInputNum(rule.c ?? 0.5, 4)}
 													onchange={(e) =>
 														updateRuleCoeff(
 															scopeKey,
@@ -2612,7 +2612,7 @@
 												<input
 													type="number"
 													step="0.005"
-													value={fit.a}
+													value={roundInputNum(fit.a, 4)}
 													onchange={(e) =>
 														updateShfFitParam(
 															rf,
@@ -2627,7 +2627,7 @@
 												<input
 													type="number"
 													step="0.01"
-													value={fit.b}
+													value={roundInputNum(fit.b, 3)}
 													onchange={(e) =>
 														updateShfFitParam(
 															rf,
@@ -2645,7 +2645,7 @@
 														min="0"
 														max="0.95"
 														step="0.01"
-														value={fit.swr ?? 0}
+														value={roundInputNum(fit.swr ?? 0, 3)}
 														title={fit.swr_fixed
 															? `Swr fixed at prior (${fmtNum(fit.swr ?? 0, 3)}) due to limited plugs/points`
 															: Number.isFinite(fit.swr_lo) && Number.isFinite(fit.swr_hi)
@@ -2670,7 +2670,7 @@
 													<input
 														type="number"
 														step="0.05"
-														value={fit.c ?? 1.5}
+														value={roundInputNum(fit.c ?? 1.5, 3)}
 														onchange={(e) =>
 															updateShfFitParam(
 																rf,
@@ -2686,7 +2686,7 @@
 													<input
 														type="number"
 														step="0.1"
-														value={fit.d ?? 0.5}
+														value={roundInputNum(fit.d ?? 0.5, 3)}
 														onchange={(e) =>
 															updateShfFitParam(
 																rf,

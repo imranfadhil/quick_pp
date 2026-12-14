@@ -629,8 +629,8 @@
 			workbench.saturationParams.surfaceTemp,
 			workbench.saturationParams.measSystem
 		);
-		workbench.lithoParams.fluidTempGrad = temperature.gradient;
-		workbench.lithoParams.fluidSurfTemp = temperature.surface;
+		workbench.lithoParams.fluidTempGrad = Number(temperature.gradient.toFixed(2));
+		workbench.lithoParams.fluidSurfTemp = Number(temperature.surface.toFixed(2));
 		workbench.lithoParams.fluidSalinityPpm = workbench.saturationParams.waterSalinity;
 		executeLithoPoro(false);
 	}
@@ -4737,8 +4737,8 @@
 						label="Pressure Gradient"
 						bind:value={fluidPressureGradient.get, fluidPressureGradient.set}
 						unit="psi/ft"
-						min={pressureGradientMpaKmToPsiFt(5)}
-						max={pressureGradientMpaKmToPsiFt(25)}
+						min={Number(pressureGradientMpaKmToPsiFt(5).toFixed(4))}
+						max={Number(pressureGradientMpaKmToPsiFt(25).toFixed(4))}
 						step={0.001}
 						decimals={4}
 						hint={presFromCurve ? `Overridden by ${hcSummary?.pres_source} where finite` : undefined}
@@ -4750,7 +4750,7 @@
 						bind:value={fluidSurfacePressure.get, fluidSurfacePressure.set}
 						unit="psia"
 						min={0}
-						max={pressureMpaToPsi(5)}
+						max={Number(pressureMpaToPsi(5).toFixed(2))}
 						step={0.1}
 						decimals={2}
 						onchange={scheduleHcRun}
@@ -4786,7 +4786,7 @@
 						bind:value={fluidSolutionGor.get, fluidSolutionGor.set}
 						unit="scf/STB"
 						min={0}
-						max={gorMetricToScfStb(5000)}
+						max={Number(gorMetricToScfStb(5000).toFixed(1))}
 						step={10}
 						decimals={1}
 						hint={fsOverridden.has('gor') ? 'Overridden by Project Fluid Systems on matched rows' : undefined}
