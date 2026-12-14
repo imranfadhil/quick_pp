@@ -212,9 +212,17 @@
 		median_temp_c?: number | null;
 		median_pres_mpa?: number | null;
 		median_rho_w?: number | null;
+		median_rho_w_app?: number | null;
+		median_rho_mf?: number | null;
+		median_hi_mf?: number | null;
+		filtrate_source?: string | null;
 		median_hi_w?: number | null;
 		median_rho_h?: number | null;
 		median_hi_h?: number | null;
+		angle_to_sand_line_deg?: number | null;
+		ray_conditioning_status?: 'good' | 'marginal' | 'ill_conditioned';
+		shc_capped_count?: number;
+		max_shc?: number;
 		fluid_systems_applied?: {
 			rows: number;
 			systems: string[];
@@ -234,6 +242,15 @@
 			status: 'pass' | 'warn' | 'fail';
 			detail: string;
 		}[];
+	} | null>(null);
+
+	let porosityFrameMeta = $state<{
+		method: string;
+		fluid_density_mode: string;
+		phit_uses_hc_corrected: boolean;
+		rho_fl_pre_hc_rerouted: boolean;
+		vclay_uses_hc_corrected: boolean;
+		advisories: string[];
 	} | null>(null);
 
 	let coalSummary = $state<{
@@ -1296,6 +1313,7 @@
 						hc_fluid_type: lp.hcFluidType ?? 'auto',
 						mode: lp.hcFluidMode,
 						use_apparent_elec_density: lp.hcUseApparentDensity,
+						use_filtrate_in_crossplot: lp.hcUseFiltrateInCrossplot ?? true,
 						allow_md_as_tvd: lp.hcAssumeVerticalMd ?? true,
 						use_fluid_systems: lp.hcUseFluidSystems ?? true,
 						correction_method: lp.hcCorrectionMethod,
@@ -1303,6 +1321,9 @@
 						mud_filtrate_density: filt.filtDen,
 						mud_filtrate_salinity: filt.filtSal,
 						shale_cutoff: lp.hcShaleCutoff ?? 0.5,
+						max_shc: lp.hcMaxShc ?? 0.85,
+						use_enhanced_logs: workbench.enhanceParams.useEnhancedLogs,
+						fluid_density: fluidDensityParameters(lp, workbench.saturationParams),
 						lithology_coeff: lp.hcLithologyCoeff,
 						temp_grad: lp.fluidTempGrad,
 						surf_temp: lp.fluidSurfTemp,
@@ -1462,6 +1483,7 @@
 				if (poroData.data) Object.assign(batchedCurves, poroData.data);
 				if (poroData.stats) Object.assign(batchedStats, poroData.stats);
 				wellData.poroCoreMetrics = poroData.core_metrics;
+				porosityFrameMeta = (poroData as any).porosity_frame_meta ?? null;
 				wellData.poroGrainDensityProvenance =
 					(poroData as any).grain_density_correlation ?? null;
 				vugSummary = lp.model === 'carbonate' ? ((poroData as any).vug_summary ?? null) : null;
@@ -4808,6 +4830,15 @@
 						<label class="flex items-center gap-2 py-0.5 text-[10px] font-medium">
 							<input
 								type="checkbox"
+								bind:checked={workbench.lithoParams.hcUseFiltrateInCrossplot}
+								onchange={flushHcRun}
+								class="h-3.5 w-3.5 rounded-xs border-[var(--border-hairline)] text-[var(--accent-primary)]"
+							/>
+							<span>Use mud filtrate (flushed zone) in correction angle</span>
+						</label>
+						<label class="flex items-center gap-2 py-0.5 text-[10px] font-medium">
+							<input
+								type="checkbox"
 								bind:checked={workbench.lithoParams.hcUseApparentDensity}
 								onchange={flushHcRun}
 								class="h-3.5 w-3.5 rounded-xs border-[var(--border-hairline)] text-[var(--accent-primary)]"
@@ -4821,6 +4852,22 @@
 								<span>In-situ P–T (med):</span>
 								<span class="mono-num font-semibold text-[var(--text-primary)]">
 									{fmtNum(hcSummary.median_temp_c ?? medianVisibleCurve('TEMP_FL'), 1)} °C · {fmtNum(hcSummary.median_pres_mpa ?? medianVisibleCurve('PRES_FL'), 1)} MPa
+								</span>
+							</div>
+							<div class="flex items-center justify-between">
+								<span>
+									{hcSummary.filtrate_source?.startsWith('mud_filtrate')
+										? `Filtrate (${hcSummary.filtrate_source.split(':')[1] ?? 'MF'}):`
+										: 'Ref Brine (ρ / HI):'}
+								</span>
+								<span class="mono-num font-semibold text-sky-800">
+									{fmtNum(
+										hcSummary.median_rho_mf ??
+											(workbench.lithoParams.hcUseApparentDensity
+												? hcSummary.median_rho_w_app ?? hcSummary.median_rho_w
+												: hcSummary.median_rho_w),
+										2
+									)} g/cc · {fmtNum(hcSummary.median_hi_mf ?? hcSummary.median_hi_w, 2)} v/v
 								</span>
 							</div>
 							<div class="flex items-center justify-between">
@@ -4905,6 +4952,65 @@
 						onchange={scheduleHcRun}
 						onrun={flushHcRun}
 					/>
+				{/if}
+				{#if workbench.lithoParams.hcCorrectionMethod !== 'sxo_flushed_zone'}
+					<div class="grid grid-cols-2 gap-x-2">
+						<NumericScrubber
+							label="Max Flushed S_hi"
+							bind:value={workbench.lithoParams.hcMaxShc}
+							unit="v/v"
+							min={0.1}
+							max={1.0}
+							step={0.05}
+							decimals={2}
+							onchange={scheduleHcRun}
+							onrun={flushHcRun}
+						/>
+						<NumericScrubber
+							label="Shale Cutoff"
+							bind:value={workbench.lithoParams.hcShaleCutoff}
+							unit="v/v"
+							min={0.1}
+							max={1.0}
+							step={0.05}
+							decimals={2}
+							onchange={scheduleHcRun}
+							onrun={flushHcRun}
+						/>
+					</div>
+				{/if}
+				{#if workbench.lithoParams.hcCorrectionMethod === 'crossplot' && hcSummary && (hcSummary.ray_conditioning_status === 'ill_conditioned' || hcSummary.ray_conditioning_status === 'marginal' || (hcSummary.shc_capped_count ?? 0) > 0)}
+					<div class="mt-1 rounded-xs border border-amber-300 bg-amber-50/90 px-2 py-1 text-[9.5px] leading-snug text-amber-950">
+						<div class="flex items-center justify-between gap-1">
+							<span>
+								{#if hcSummary.ray_conditioning_status === 'ill_conditioned'}
+									<strong>Ill-conditioned oil ray</strong> ({fmtNum(hcSummary.angle_to_sand_line_deg, 1)}° from sand line).
+								{:else if hcSummary.ray_conditioning_status === 'marginal'}
+									<strong>Marginal ray angle</strong> ({fmtNum(hcSummary.angle_to_sand_line_deg, 1)}° from sand line).
+								{:else}
+									<strong>{hcSummary.shc_capped_count}</strong> samples capped at S<sub>hi</sub> ≤ {fmtNum(hcSummary.max_shc ?? 0.85, 2)}.
+								{/if}
+								Flushed (S<sub>xo</sub>) is recommended for oil or radioactive sands.
+							</span>
+							<button
+								type="button"
+								onclick={() => {
+									workbench.lithoParams.hcCorrectionMethod = 'sxo_flushed_zone';
+									executeLithoPoro(false);
+								}}
+								class="shrink-0 rounded-xs border border-amber-700 bg-amber-700 px-1.5 py-0.5 text-[9px] font-semibold text-white hover:bg-amber-800"
+							>
+								Use Sxo
+							</button>
+						</div>
+					</div>
+				{/if}
+				{#if porosityFrameMeta?.advisories && porosityFrameMeta.advisories.length > 0}
+					<div class="mt-1 rounded-xs border border-sky-200 bg-sky-50/80 px-2 py-1 text-[9.5px] leading-snug text-sky-950">
+						{#each porosityFrameMeta.advisories as adv}
+							<div>{adv}</div>
+						{/each}
+					</div>
 				{/if}
 
 				{#if hcSummary}

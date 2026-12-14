@@ -113,6 +113,153 @@ def obm_filtrate_density(
     return np.asarray(rho, dtype=float)
 
 
+def brine_apparent_density(
+    rho_w: np.ndarray | float,
+    salinity_ppm: np.ndarray | float = 0.0,
+) -> np.ndarray:
+    """Density-tool apparent bulk density of NaCl brine from electron density.
+
+    Compton-scattering density tools are calibrated in freshwater-filled
+    limestone using ``rho_b = 1.0704 * rho_e - 0.1883``, where
+    ``rho_e = 2 * (Z/A) * rho_true``. For NaCl brine with salt weight fraction
+    ``S``, ``2 * (Z/A) = 1.1101 * (1 - S) + 0.958 * S = 1.1101 - 0.152 * S``,
+    yielding:
+
+        rho_w,app = (1.188 - 0.163 * S) * rho_w - 0.1883
+
+    At ``rho_w = 1.00 g/cc, S = 0``, ``rho_w,app = 1.000 g/cc``.
+
+    Args:
+        rho_w: True brine density in g/cc.
+        salinity_ppm: NaCl-equivalent salinity in ppm by weight (0-1,000,000).
+
+    Returns:
+        np.ndarray: Apparent density-tool reading in g/cc.
+
+    References:
+        Ellis, D.V. and Singer, J.M. (2007). Well Logging for Earth Scientists,
+            2nd ed., Springer, Chapter 10 (Gamma-Ray Scattering / Density).
+        Schlumberger (1989). Log Interpretation Principles/Applications, Ch. 5.
+        Gaymard, R. and Poupon, A. (1968). Response of Neutron and Formation
+            Density Logs in Hydrocarbon Bearing Formations. The Log Analyst,
+            9(5), 3-12 (SPWLA 9th Annual Logging Symposium, Paper Q).
+    """
+    rho_arr = np.asarray(rho_w, dtype=float)
+    sal = np.clip(np.asarray(salinity_ppm, dtype=float) / 1_000_000.0, 0.0, 1.0)
+    return np.asarray((1.188 - 0.163 * sal) * rho_arr - 0.1883, dtype=float)
+
+
+def gas_hydrogen_mass_fraction(gas_gravity: np.ndarray | float) -> np.ndarray:
+    """Stoichiometric hydrogen mass fraction of alkane natural gas (C_n H_{2n+2}).
+
+    For an alkane series with molecular weight ``M = 28.9647 * gamma_g``, the
+    hydrogen weight fraction follows ``w_H = 1/7 + (12/7) / M``, calibrated so
+    that pure methane (``gamma_g = 0.554``) reproduces the Schlumberger
+    benchmark ``HI_g / rho_g = 9 * w_H = 2.25``.
+
+    Args:
+        gas_gravity: Gas specific gravity relative to air (dimensionless, > 0).
+
+    Returns:
+        np.ndarray: Hydrogen mass fraction (dimensionless, ~0.143 to 0.250).
+
+    References:
+        Gaymard, R. and Poupon, A. (1968). The Log Analyst, 9(5), 3-12.
+        Ellis, D.V. and Singer, J.M. (2007). Well Logging for Earth Scientists,
+            2nd ed., Chapter 11 (Neutron Porosity / Hydrogen Index).
+    """
+    g = np.asarray(gas_gravity, dtype=float)
+    w_h = 0.142857 + 0.05936 / np.maximum(g, 0.2)
+    return np.asarray(np.clip(w_h, 0.1429, 0.2500), dtype=float)
+
+
+def live_oil_hydrogen_mass_fraction(
+    oil_api: np.ndarray | float,
+    rs_sm3_sm3: np.ndarray | float = 0.0,
+    gas_gravity: np.ndarray | float = 0.65,
+) -> np.ndarray:
+    """Mass-balanced hydrogen weight fraction of live reservoir crude oil.
+
+    Combines a monotonic stock-tank crude assay trend in API gravity
+    (decreasing from paraffinic light oils ~0.147 toward aromatic heavy crudes
+    ~0.112) with dissolved solution gas (``rs_sm3_sm3`` at specific gravity
+    ``gas_gravity``) by mass conservation.
+
+    Args:
+        oil_api: Stock-tank oil gravity in degrees API.
+        rs_sm3_sm3: Effective solution GOR in Sm³/Sm³ (non-negative).
+        gas_gravity: Solution gas specific gravity relative to air.
+
+    Returns:
+        np.ndarray: Live-oil hydrogen mass fraction (dimensionless, ~0.105-0.165).
+
+    References:
+        Kleinberg, R.L. and Vinegar, H.J. (1996). NMR Properties of Reservoir
+            Fluids. The Log Analyst, 37(6), 20-32.
+        Gaymard, R. and Poupon, A. (1968). The Log Analyst, 9(5), 3-12.
+        Ellis, D.V. and Singer, J.M. (2007). Well Logging for Earth Scientists,
+            2nd ed., Chapter 11.
+    """
+    api = np.asarray(oil_api, dtype=float)
+    rs = np.maximum(np.asarray(rs_sm3_sm3, dtype=float), 0.0)
+    g = np.asarray(gas_gravity, dtype=float)
+    rho_o0 = 141.5 / (api + 131.5)
+    # Monotonic crude hydrogen mass fraction vs API (avoids quadratic heavy-oil inversion)
+    w_h_dead = np.clip(0.095 + 0.00115 * api, 0.105, 0.155)
+    w_h_gas = gas_hydrogen_mass_fraction(g)
+    # Mass of dissolved gas per unit stock-tank oil volume (rho_air_std ~ 0.001225 g/cc)
+    m_gas = 0.001225 * g * rs
+    w_h_live = (rho_o0 * w_h_dead + m_gas * w_h_gas) / (rho_o0 + m_gas)
+    return np.asarray(np.clip(w_h_live, 0.105, 0.180), dtype=float)
+
+
+def hydrocarbon_apparent_density(
+    rho_hc: np.ndarray | float,
+    w_h: np.ndarray | float | None = None,
+    fluid_type: str = "auto",
+) -> np.ndarray:
+    """Density-tool apparent bulk density of hydrocarbon from electron density.
+
+    For any C_x H_y hydrocarbon with hydrogen mass fraction ``w_H``,
+    ``2 * (Z/A) = 1 + w_H`` (since ``2*Z/A = 1.000`` for carbon and ``1.984``
+    for hydrogen), giving the Schlumberger density-tool response:
+
+        rho_h,app = 1.0704 * (1 + w_H) * rho_hc - 0.1883
+
+    Unlike naive floored approximations, ``rho_h,app`` is NOT clamped at 0.0:
+    low-pressure gas (``rho_g < 0.14 g/cc``) legitimately produces negative
+    apparent bulk density readings down to ``-0.1883 g/cc`` at ``rho_g -> 0``.
+
+    Args:
+        rho_hc: True in-situ hydrocarbon density in g/cc.
+        w_h: Optional hydrogen mass fraction (dimensionless). If None, defaults
+            to 0.250 for gas (``1.338 * rho - 0.1883``) and 0.140 for oil
+            (``1.220 * rho - 0.1883``), selected via ``fluid_type``.
+        fluid_type: ``"auto"`` (gas when ``rho_hc <= 0.25``), ``"gas"``, or ``"oil"``.
+
+    Returns:
+        np.ndarray: Apparent density-tool reading in g/cc.
+
+    References:
+        Ellis, D.V. and Singer, J.M. (2007). Well Logging for Earth Scientists,
+            2nd ed., Chapter 10 (pp. 262-267).
+        Schlumberger (1989). Log Interpretation Principles/Applications, Ch. 5.
+        Gaymard, R. and Poupon, A. (1968). The Log Analyst, 9(5), 3-12.
+    """
+    rho = np.asarray(rho_hc, dtype=float)
+    if w_h is not None:
+        wh_arr = np.asarray(w_h, dtype=float)
+    else:
+        ft = (fluid_type or "auto").strip().lower()
+        if ft == "gas":
+            wh_arr = np.full_like(rho, 0.250, dtype=float)
+        elif ft == "oil":
+            wh_arr = np.full_like(rho, 0.140, dtype=float)
+        else:
+            wh_arr = np.where(rho <= 0.25, 0.250, 0.140)
+    return np.asarray(1.0704 * (1.0 + wh_arr) * rho - 0.1883, dtype=float)
+
+
 def estimate_fluid_properties(
     tvd: np.ndarray | float,
     temp_grad: float = 30.0,
@@ -127,6 +274,14 @@ def estimate_fluid_properties(
     pres_curve: np.ndarray | None = None,
 ) -> dict[str, np.ndarray]:
     """Estimate in-situ brine, oil, and gas properties along a depth profile.
+
+    Uses Batzle & Wang (1992) P-T equations of state for brine density (Eq. 27),
+    gas Z-factor and density (Eqs. 10-11), and live-oil bubble-point GOR,
+    formation volume factor, and density (Eqs. 18-21). Apparent electron
+    densities follow Ellis & Singer (2007) / Schlumberger (1989)
+    ``rho_b,app = 1.0704 * 2(Z/A) * rho - 0.1883`` consistently across brine,
+    oil, and gas. Hydrogen indices follow Gaymard & Poupon (1968) and
+    Kleinberg & Vinegar (1996).
 
     Args:
         tvd: True vertical depth in meters.
@@ -144,8 +299,17 @@ def estimate_fluid_properties(
 
     Returns:
         Depth-aligned fluid properties. TEMP_FL is in degrees Celsius, PRES_FL
-        is in MPa absolute, densities are in g/cc, and hydrogen indices and
-        Z_FACTOR are dimensionless.
+        is in MPa absolute, true and apparent densities (RHO_W, RHO_W_APP,
+        RHO_O, RHO_O_APP, RHO_G, RHO_G_APP) are in g/cc, and hydrogen indices
+        (HI_W, HI_O, HI_G) and Z_FACTOR are dimensionless.
+
+    References:
+        Batzle, M. and Wang, Z. (1992). Seismic properties of pore fluids.
+            Geophysics, 57(11), 1396-1408.
+        Gaymard, R. and Poupon, A. (1968). The Log Analyst, 9(5), 3-12.
+        Kleinberg, R.L. and Vinegar, H.J. (1996). The Log Analyst, 37(6), 20-32.
+        Ellis, D.V. and Singer, J.M. (2007). Well Logging for Earth Scientists,
+            2nd ed., Chapters 10-11.
 
     Finite pressure and temperature curve samples take precedence over their
     synthesized profiles.
@@ -204,6 +368,7 @@ def estimate_fluid_properties(
 
     salinity = salinity_ppm / 1_000_000.0
     rho_w = brine_density(temp_c, pressure_mpa, salinity_ppm)
+    rho_w_app = brine_apparent_density(rho_w, salinity_ppm)
     hi_w = rho_w * (1.0 - salinity)
 
     p_pc = 4.892 - 0.4048 * gas_gravity
@@ -216,17 +381,16 @@ def estimate_fluid_properties(
     d = np.exp(-(0.45 + 8.0 * (0.56 - 1.0 / t_pr) ** 2) * p_pr**1.2 / t_pr)
     z_factor = np.maximum(a * p_pr + b + c * d, 0.30)
     rho_g = 28.8 * gas_gravity * pressure_mpa / (z_factor * 8.31446 * (temp_c + 273.15))
-    rho_g_app = np.maximum(1.335 * rho_g - 0.188, 0.0)
-    w_h_g = (4.0 - gas_gravity) / (15.0 + 3.0 * gas_gravity)
-    methane_hydrogen_factor = 9.0 * (4.0 - 0.554) / (15.0 + 3.0 * 0.554)
-    # Normalize the stated stoichiometric relation to its methane HI/rho benchmark.
-    hi_g = 9.0 * rho_g * w_h_g * (2.25 / methane_hydrogen_factor)
+    w_h_g = gas_hydrogen_mass_fraction(gas_gravity)
+    rho_g_app = hydrocarbon_apparent_density(rho_g, w_h=w_h_g, fluid_type="gas")
+    hi_g = 9.0 * rho_g * w_h_g
 
     rho_o0 = 141.5 / (oil_api + 131.5)
+    # Batzle & Wang (1992) Eq. 21a: maximum dissolved GOR at reservoir P-T (Sm³/Sm³)
     rs_max = (
         2.03
         * gas_gravity
-        * (pressure_mpa * np.exp(4.12 / rho_o0 - 0.0091 * temp_c)) ** 1.205
+        * (pressure_mpa * np.exp(0.02878 * oil_api - 0.00377 * temp_c)) ** 1.205
     )
     rs_eff = np.minimum(gor, rs_max)
     bo_base = 2.495 * rs_eff * np.sqrt(gas_gravity / rho_o0) + temp_c + 17.8
@@ -241,14 +405,15 @@ def estimate_fluid_properties(
         + (0.00277 * pressure_mpa - 1.71e-7 * pressure_mpa**3) * (rho_o_g - 1.15) ** 2
         + 3.49e-4 * pressure_mpa
     )
-    rho_o_app = np.maximum(1.190 * rho_o - 0.188, 0.0)
-    w_h_o = 0.15 + 0.20 * (0.9 - rho_o) ** 2
-    hi_o = np.clip(9.0 * rho_o * w_h_o, 0.0, 1.05)
+    w_h_o = live_oil_hydrogen_mass_fraction(oil_api, rs_eff, gas_gravity)
+    rho_o_app = hydrocarbon_apparent_density(rho_o, w_h=w_h_o, fluid_type="oil")
+    hi_o = np.clip(9.0 * rho_o * w_h_o, 0.0, 1.00)
 
     return {
         "TEMP_FL": np.asarray(temp_c),
         "PRES_FL": np.asarray(pressure_mpa),
         "RHO_W": np.asarray(rho_w),
+        "RHO_W_APP": np.asarray(rho_w_app),
         "RHO_O": np.asarray(rho_o),
         "RHO_G": np.asarray(rho_g),
         "RHO_O_APP": np.asarray(rho_o_app),

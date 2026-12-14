@@ -11,7 +11,7 @@ import pandas as pd
 
 from quick_pp import logger
 from quick_pp.config import Config
-from quick_pp.utils import length_a_b, line_intersection
+from quick_pp.utils import nd_triangle_coords
 
 
 def normalize_volumetric(phit, **volumetrics):
@@ -514,20 +514,29 @@ def neu_den_xplot_poro_pt(
     dry_clay_point: tuple = (),
     fluid_point: tuple = (1.0, 1.0),
 ):
-    """Calculate porosity given a pair of neutron porosity and bulk density data point.
-    This function is designed to process a single data point.
+    """Calculate signed crossplot porosity for a single (NPHI, RHOB) point.
+
+    Uses signed barycentric triangle coordinates (`nd_triangle_coords`) so that
+    dense/tight matrix points plotting below the zero-porosity rock line yield
+    ``phi <= 0`` instead of folding into positive Euclidean distances.
+
+    References:
+        Bateman, R.M. (2012). Openhole Log Analysis and Formation Evaluation,
+            Society of Petroleum Engineers.
+        Schlumberger (1989). Log Interpretation Charts, Chart CP-1.
 
     Args:
-        nphi (float): Neutron porosity log value.
-        rhob (float): Bulk density log value.
-        model (str, optional): Lithology model, either 'ssc' (Sand Silt Clay) or 'ss' (Sand Shale). Defaults to 'ssc'.
-        dry_min1_point (tuple, optional): Neutron porosity and bulk density of mineral 1 point. Defaults to ().
-        dry_silt_point (tuple, optional): Neutron porosity and bulk density of dry silt point. Defaults to ().
-        dry_clay_point (tuple, optional): Neutron porosity and bulk density of dry clay point. Defaults to ().
-        fluid_point (tuple, optional): Neutron porosity and bulk density of fluid point. Defaults to (1.0, 1.0).
+        nphi (float): Neutron porosity log value (v/v).
+        rhob (float): Bulk density log value (g/cc).
+        model (str, optional): Lithology model, either 'ssc' (Sand Silt Clay),
+            'ss' (Sand Shale), or 'carb' (Carbonate). Defaults to 'ssc'.
+        dry_min1_point (tuple, optional): (NPHI, RHOB) of mineral 1 endpoint.
+        dry_silt_point (tuple, optional): (NPHI, RHOB) of dry silt endpoint.
+        dry_clay_point (tuple, optional): (NPHI, RHOB) of dry clay endpoint.
+        fluid_point (tuple, optional): (NPHI, RHOB) of fluid endpoint. Defaults to (1.0, 1.0).
 
     Returns:
-        float: Total porosity for the given data point.
+        float: Signed total porosity for the given data point (v/v).
     """
     logger.debug(f"Calculating neutron-density crossplot porosity with model: {model}")
     assert model in ["ssc", "ss", "carb"], (
@@ -539,31 +548,16 @@ def neu_den_xplot_poro_pt(
     C = dry_clay_point
     D = fluid_point
 
-    phit = []
     if model == "ssc":
-        # Check if the point is in the reservoir or non-reservoir section
-        thold_pt = line_intersection((A, C), (D, B))
-        thold_line = length_a_b(thold_pt, A)
-        proj_pt = line_intersection((A, C), (D, (nphi, rhob)))
-        proj_line = length_a_b(proj_pt, A)
-        if proj_line < thold_line:
-            m = (A[1] - B[1]) / (A[0] - B[0])
-        else:
-            m = (C[1] - B[1]) / (C[0] - B[0])
-
-        c = rhob - m * nphi
-        iso_poro_pt = line_intersection(((0, c), (nphi, rhob)), (D, B))
-        iso_poro_line = length_a_b(iso_poro_pt, B)
-        poro_line = length_a_b(D, B)
-        phit = iso_poro_line / poro_line
+        phi_res, v_b = nd_triangle_coords(nphi, rhob, A, B, D)
+        phi_nonres, _ = nd_triangle_coords(nphi, rhob, B, C, D)
+        # Positive barycentric weight on A (1 - phi - v_b > 0) lies on the
+        # reservoir (Sand-Silt) side of the Fluid-Silt line D-B.
+        phit = float(phi_res if (1.0 - phi_res - v_b) > 0.0 else phi_nonres)
     else:
-        m = (A[1] - C[1]) / (A[0] - C[0])
-        c = rhob - m * nphi
-        iso_poro_pt = line_intersection(((0, c), (nphi, rhob)), (D, A))
-        iso_poro_line = length_a_b(iso_poro_pt, A)
-        poro_line = length_a_b(D, A)
+        phi_val, _ = nd_triangle_coords(nphi, rhob, A, C, D)
+        phit = float(phi_val)
 
-    phit = iso_poro_line / poro_line
     logger.debug(f"Crossplot porosity: {phit:.3f}")
     return phit
 
@@ -577,22 +571,31 @@ def neu_den_xplot_poro(
     dry_clay_point: tuple = (),
     fluid_point: tuple = (1.0, 1.0),
 ):
-    """Calculate porosity given neutron porosity and bulk density logs.
+    """Calculate signed neutron-density crossplot porosity for log arrays.
 
-    This function processes arrays of log data.
+    Solves ``P = A + phi * (D - A) + v * (M - A)`` in signed barycentric
+    coordinates (`nd_triangle_coords`) for each mineral-fluid triangle so that
+    tight/dense intervals below the zero-porosity rock line return ``phi <= 0``
+    rather than folding to positive Euclidean lengths, and gas-crossover points
+    left of the clean-sand line stay in the reservoir branch.
+
+    References:
+        Bateman, R.M. (2012). Openhole Log Analysis and Formation Evaluation,
+            Society of Petroleum Engineers.
+        Schlumberger (1989). Log Interpretation Charts, Chart CP-1.
 
     Args:
-        nphi (np.ndarray or float): Neutron porosity log.
-        rhob (np.ndarray or float): Bulk density log.
-        model (str, optional): Lithology model, either 'ssc' (Sand Silt Clay), 'ss' (Sand Shale) or 'carb' (Carbonate).
-                               Defaults to 'ssc'.
-        dry_min1_point (tuple, optional): Neutron porosity and bulk density of dry min1 point. Defaults to ().
-        dry_silt_point (tuple, optional): Neutron porosity and bulk density of dry silt point. Defaults to ().
-        dry_clay_point (tuple, optional): Neutron porosity and bulk density of dry clay point. Defaults to ().
-        fluid_point (tuple, optional): Neutron porosity and bulk density of fluid point. Defaults to (1.0, 1.0).
+        nphi (np.ndarray or float): Neutron porosity log (v/v).
+        rhob (np.ndarray or float): Bulk density log (g/cc).
+        model (str, optional): Lithology model, either 'ssc' (Sand Silt Clay),
+            'ss' (Sand Shale) or 'carb' (Carbonate). Defaults to 'ssc'.
+        dry_min1_point (tuple, optional): (NPHI, RHOB) of dry min1 endpoint.
+        dry_silt_point (tuple, optional): (NPHI, RHOB) of dry silt endpoint.
+        dry_clay_point (tuple, optional): (NPHI, RHOB) of dry clay endpoint.
+        fluid_point (tuple, optional): (NPHI, RHOB) of fluid endpoint. Defaults to (1.0, 1.0).
 
     Returns:
-        np.ndarray or float: Total porosity log.
+        np.ndarray or float: Signed total porosity log (v/v).
     """
     logger.debug(
         f"Calculating neutron-density crossplot porosity for {len(nphi)} points with model: {model}"
@@ -612,29 +615,12 @@ def neu_den_xplot_poro(
     D = fluid_point
 
     if model == "ssc":
-        thold_pt = line_intersection((A, C), (D, B))
-        thold_line = length_a_b(thold_pt, A)
-        proj_pt = line_intersection((A, C), (D, (nphi_arr, rhob_arr)))
-        proj_line = length_a_b(proj_pt, A)
-        m_res = (A[1] - B[1]) / (A[0] - B[0])
-        m_nonres = (C[1] - B[1]) / (C[0] - B[0])
-        m = np.where(proj_line < thold_line, m_res, m_nonres)
-        c = rhob_arr - m * nphi_arr
-        iso_poro_pt = line_intersection(
-            ((np.zeros_like(c), c), (nphi_arr, rhob_arr)), (D, B)
-        )
-        iso_poro_line = length_a_b(iso_poro_pt, B)
-        poro_line = length_a_b(D, B)
-        phit = iso_poro_line / poro_line
+        phi_res, v_b = nd_triangle_coords(nphi_arr, rhob_arr, A, B, D)
+        phi_nonres, _ = nd_triangle_coords(nphi_arr, rhob_arr, B, C, D)
+        in_res = (1.0 - phi_res - v_b) > 0.0
+        phit = np.where(in_res, phi_res, phi_nonres)
     else:
-        m = (A[1] - C[1]) / (A[0] - C[0])
-        c = rhob_arr - m * nphi_arr
-        iso_poro_pt = line_intersection(
-            ((np.zeros_like(c), c), (nphi_arr, rhob_arr)), (D, A)
-        )
-        iso_poro_line = length_a_b(iso_poro_pt, A)
-        poro_line = length_a_b(D, A)
-        phit = iso_poro_line / poro_line
+        phit, _ = nd_triangle_coords(nphi_arr, rhob_arr, A, C, D)
 
     logger.debug(
         f"Crossplot porosity range: {np.nanmin(phit):.3f} - {np.nanmax(phit):.3f}"

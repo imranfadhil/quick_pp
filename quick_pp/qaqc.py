@@ -11,6 +11,10 @@ import pandas as pd
 
 from quick_pp import logger
 from quick_pp.config import Config
+from quick_pp.fluid_type import (
+    brine_apparent_density,
+    hydrocarbon_apparent_density,
+)
 from quick_pp.ressum import calc_reservoir_summary, flag_interval
 from quick_pp.rock_type import estimate_vsh_gr
 from quick_pp.utils import length_a_b, line_intersection, nd_triangle_coords
@@ -980,6 +984,10 @@ def neu_den_xplot_hc_correction(
     nphi_max: float = 0.45,
     dry_silt_point: tuple = (),
     model: str = "sand_shale",
+    shale_cutoff: float | None = None,
+    max_shc: float | None = None,
+    rho_fluid_ref=None,
+    rho_hc_ref=None,
 ):
     """Correct neutron porosity and bulk density for light hydrocarbon effects.
 
@@ -998,6 +1006,16 @@ def neu_den_xplot_hc_correction(
     endpoint terminates at the Silt line intersection on line A-C rather than
     the Dry Clay point, because non-sand volume (VSILT + VCLAY = 1 - VSAND) reaches
     1.0 at the Silt boundary.
+
+    Physical Guardrails:
+        * ``shale_cutoff``: when provided with ``vsh_gr``, non-reservoir shales
+          (``vsh_gr >= shale_cutoff``) are excluded from flagging and shifting.
+        * ``max_shc`` + ``rho_fluid_ref`` + ``rho_hc_ref``: caps the ray length
+          so the implied density shift never exceeds the physical flushed-zone
+          maximum ``phi_est * max_shc * max(rho_fluid_ref - rho_hc_ref, 0)``,
+          preventing unphysical >100% saturation shifts when GR overestimates
+          shale (e.g., radioactive/feldspathic sands) or in oil zones where the
+          correction ray is nearly parallel to the clean-sand line.
 
     Flagging:
         * ``flag_mode="strict"`` (default): only points plotting beyond the
@@ -1023,6 +1041,14 @@ def neu_den_xplot_hc_correction(
     on the shaly side of the target are left unchanged) and never cross the
     zero-porosity (A-C) line.
 
+    References:
+        Gaymard, R. and Poupon, A. (1968). Response of Neutron and Formation
+            Density Logs in Hydrocarbon Bearing Formations. The Log Analyst,
+            9(5), 3-12 (SPWLA 9th Annual Logging Symposium, Paper Q).
+        Schlumberger (1989). Log Interpretation Principles/Applications, Ch. 5.
+        Ellis, D.V. and Singer, J.M. (2007). Well Logging for Earth Scientists,
+            2nd ed., Chapters 10-11.
+
     Args:
         nphi (np.ndarray or float): Neutron porosity log in fraction (v/v).
         rhob (np.ndarray or float): Bulk density log in g/cc.
@@ -1043,6 +1069,14 @@ def neu_den_xplot_hc_correction(
         nphi_max (float, optional): Points with NPHI >= nphi_max are never corrected. Defaults to 0.45.
         dry_silt_point (tuple, optional): (NPHI, RHOB) of dry silt (B). Used when ``model='ssc'``.
         model (str, optional): 'sand_shale' or 'ssc'. Defaults to 'sand_shale'.
+        shale_cutoff (float, optional): If provided with ``vsh_gr``, samples with
+            ``vsh_gr >= shale_cutoff`` are left unflagged and unchanged. Defaults to None.
+        max_shc (float, optional): Optional maximum flushed-zone HC saturation cap
+            (0 < max_shc <= 1.0) applied when ``rho_fluid_ref`` and ``rho_hc_ref`` are given.
+        rho_fluid_ref (float or np.ndarray, optional): Reference filtrate/water density (g/cc)
+            in the same frame as ``rho_hc_ref`` for computing the physical ``max_shc`` cap.
+        rho_hc_ref (float or np.ndarray, optional): Reference HC density (g/cc) in the same
+            frame as ``rho_fluid_ref`` for computing the physical ``max_shc`` cap.
 
     Returns:
         tuple[np.ndarray, np.ndarray, np.ndarray]: A tuple containing:
@@ -1057,9 +1091,14 @@ def neu_den_xplot_hc_correction(
         raise ValueError("target_mode must be 'bulk' or 'solid'")
     if flag_mode not in ("strict", "vsh_gr"):
         raise ValueError("flag_mode must be 'strict' or 'vsh_gr'")
+    if max_shc is not None and (
+        not np.isfinite(max_shc) or not (0.0 < float(max_shc) <= 1.0)
+    ):
+        raise ValueError("max_shc must be in (0, 1].")
 
     A = (float(dry_min1_point[0]), float(dry_min1_point[1]))
-    C = (float(dry_clay_point[0]), float(dry_clay_point[1]))
+    C_orig = (float(dry_clay_point[0]), float(dry_clay_point[1]))
+    C = C_orig
     D = (float(water_point[0]), float(water_point[1]))
     rock_len = float(length_a_b(A, C))
     if rock_len <= 0:
@@ -1106,6 +1145,8 @@ def neu_den_xplot_hc_correction(
             & (nphi < nphi_max)
             & (phi0 < 1.0)
         )
+        if vsh_gr is not None and shale_cutoff is not None:
+            valid = valid & (target_vsh < float(shale_cutoff))
 
         # 1. Flag hydrocarbon-affected points
         flag = vsh_dn_solid < (float(buffer) / rock_len)
@@ -1147,6 +1188,28 @@ def neu_den_xplot_hc_correction(
         else:
             s = np.where(dphi < 0, np.minimum(s, -phi0 / dphi), s)
 
+        # Physical flushed-zone saturation cap: ΔRHOB <= phi_est * max_shc * (rho_fl - rho_hc)
+        if max_shc is not None and rho_fluid_ref is not None and rho_hc_ref is not None:
+            r_fl = np.broadcast_to(np.asarray(rho_fluid_ref, dtype=float), nphi.shape)
+            r_hc = np.broadcast_to(np.asarray(rho_hc_ref, dtype=float), nphi.shape)
+            shc_lim = float(max_shc)
+            drho_fl = np.maximum(r_fl - r_hc, 0.0)
+            rho_ma_est = (1.0 - target_vsh) * A[1] + target_vsh * C_orig[1]
+            rho_fl_min = (1.0 - shc_lim) * r_fl + shc_lim * r_hc
+            phi_est = np.clip(
+                (rho_ma_est - rhob) / np.maximum(rho_ma_est - rho_fl_min, 0.1),
+                0.0,
+                0.60,
+            )
+            max_drhob = phi_est * shc_lim * drho_fl
+            uy_arr = np.broadcast_to(np.asarray(uy, dtype=float), nphi.shape)
+            s_cap = np.where(
+                np.isfinite(max_drhob) & (uy_arr > 1e-6),
+                max_drhob / uy_arr,
+                np.inf,
+            )
+            s = np.minimum(s, s_cap)
+
         move = flag & np.isfinite(s) & (s > 0)
         nphi_corrected = np.where(move, nphi + s * ux, nphi)
         rhob_corrected = np.where(move, rhob + s * uy, rhob)
@@ -1160,13 +1223,22 @@ def estimate_hc_hydrogen_index(rho_hc, fluid_type: str = "auto"):
     Uses the Gaymard & Poupon (1968) two-regime linear simplification:
 
     * gas: ``HI = 2.2 * rho_hc``
-    * oil: ``HI = rho_hc + 0.3`` (capped at 1.05)
+    * oil: ``HI = min(rho_hc + 0.3, 1.00)``
+
+    Oil HI is capped at ``1.00`` (fresh-water equivalent, Schlumberger 1989 /
+    Kleinberg & Vinegar 1996) so constant-mode reservoir oil does not
+    spuriously exceed water HI and invert the NPHI shift direction.
 
     With ``fluid_type="auto"`` the regime is chosen by density (gas when
     ``rho_hc <= 0.25`` g/cc). Both regimes give 0.55 at 0.25 g/cc, so the auto
     switch is continuous. ``"gas"`` or ``"oil"`` force a regime, which matters
     for dense gas / light condensate (about 0.25-0.4 g/cc) where density alone
     is ambiguous.
+
+    References:
+        Gaymard, R. and Poupon, A. (1968). The Log Analyst, 9(5), 3-12.
+        Schlumberger (1989). Log Interpretation Principles/Applications, Ch. 5.
+        Kleinberg, R.L. and Vinegar, H.J. (1996). The Log Analyst, 37(6), 20-32.
 
     Args:
         rho_hc (float or np.ndarray): True (not apparent) HC density in g/cc.
@@ -1180,7 +1252,7 @@ def estimate_hc_hydrogen_index(rho_hc, fluid_type: str = "auto"):
         raise ValueError("fluid_type must be 'auto', 'gas' or 'oil'.")
     rho = np.asarray(rho_hc, dtype=float)
     gas = 2.2 * rho
-    oil = np.minimum(rho + 0.3, 1.05)
+    oil = np.minimum(rho + 0.3, 1.00)
     if ft == "gas":
         hi = gas
     elif ft == "oil":
@@ -1191,44 +1263,88 @@ def estimate_hc_hydrogen_index(rho_hc, fluid_type: str = "auto"):
 
 
 def neu_den_xplot_hc_correction_angle(
-    rho_water=1.0, rho_hc=0.3, HI_hc=None, HI_water=1.0
+    rho_water=1.0,
+    rho_hc=0.3,
+    HI_hc=None,
+    HI_water=1.0,
+    excavation_phi=None,
+    excavation_shc=None,
+    lithology_coeff: float = 1.0,
 ):
     """Estimate the hydrocarbon correction angle on the NPHI-RHOB crossplot.
 
-    Replacing formation water (or mud filtrate) with hydrocarbon lowers NPHI by
-    ``phi * Shc * (HI_water - HI_hc)`` and RHOB by ``phi * Shc * (rho_water - rho_hc)``.
-    The correction vector therefore satisfies
-    ``tan(angle) = dRHOB / dNPHI = (rho_water - rho_hc) / (HI_water - HI_hc)``,
-    with the angle measured counter-clockwise from the positive NPHI (horizontal)
-    axis, the same convention used by `neu_den_xplot_hc_correction`.
+    Replacing mud filtrate / formation water with hydrocarbon lowers NPHI by
+    ``phi * Shc * (HI_water - HI_hc) + delta_phi_Nex`` and RHOB by
+    ``phi * Shc * (rho_water - rho_hc)``. Both ``rho_water`` and ``rho_hc``
+    must be supplied in the same density frame (either both true densities or
+    both apparent electron densities; see `brine_apparent_density` and
+    `hydrocarbon_apparent_density`).
 
-    The neutron excavation effect is not modelled; in gas zones the real NPHI
-    depression is larger, so the effective angle may be somewhat shallower.
+    The correction vector satisfies:
+        ``tan(angle) = dRHOB / dNPHI = (rho_water - rho_hc) / dHI_eff``
+    measured counter-clockwise from the positive NPHI (horizontal) axis,
+    matching `neu_den_xplot_hc_correction`.
+
+    When ``excavation_phi`` and ``excavation_shc`` are provided, the excess
+    Segesman & Liu (1971) neutron excavation term is included in ``dHI_eff``,
+    yielding a shallower, more realistic angle in gas sands.
+
+    References:
+        Gaymard, R. and Poupon, A. (1968). The Log Analyst, 9(5), 3-12.
+        Segesman, F. and Liu, O. (1971). The Excavation Effect. SPWLA 12th
+            Annual Logging Symposium, Paper N.
+        Ellis, D.V. and Singer, J.M. (2007). Well Logging for Earth Scientists,
+            2nd ed., Chapters 10-11.
 
     Args:
-        rho_water (float or np.ndarray, optional): Water/filtrate density, typically
-            0.8-1.2 g/cc. Defaults to 1.0.
-        rho_hc (float or np.ndarray, optional): Hydrocarbon density (gas: 0.1-0.3,
-            oil: 0.4-0.8 g/cc). Defaults to 0.3.
+        rho_water (float or np.ndarray, optional): Water/filtrate density (true
+            or apparent, matching ``rho_hc``), typically 0.8-1.2 g/cc. Defaults to 1.0.
+        rho_hc (float or np.ndarray, optional): Hydrocarbon density (true or
+            apparent, matching ``rho_water``). Defaults to 0.3.
         HI_hc (float or np.ndarray, optional): Hydrogen Index of the hydrocarbon
-            (gas: 0.2-0.7, oil: 0.8-1.0). If None, it is estimated with the gas
-            relation ``2.2 * rho_hc`` capped at 1.0 (liquids). Use
-            `estimate_hc_hydrogen_index` for a gas/oil-aware estimate. Defaults to None.
-        HI_water (float or np.ndarray, optional): Hydrogen Index of the formation
-            water / mud filtrate (v/v). Defaults to 1.0 (fresh water).
+            (gas: 0.2-0.7, oil: 0.8-1.0). If None, estimated via ``min(2.2 * rho_hc, 1.0)``.
+        HI_water (float or np.ndarray, optional): Hydrogen Index of the filtrate /
+            formation water (v/v). Defaults to 1.0 (fresh water).
+        excavation_phi (float or np.ndarray, optional): Representative porosity (v/v)
+            for optional Segesman-Liu excavation adjustment. Defaults to None (disabled).
+        excavation_shc (float or np.ndarray, optional): Representative flushed-zone
+            HC saturation (v/v) for optional Segesman-Liu excavation adjustment.
+        lithology_coeff (float, optional): Segesman-Liu lithology coefficient K
+            (1.00 sandstone, 1.046 limestone, 1.173 dolomite). Defaults to 1.0.
 
     Returns:
         float or np.ndarray: The hydrocarbon correction angle in degrees (90 for
-            HI_hc = HI_water, > 90 for HI_hc > HI_water).
+            dHI_eff = 0, > 90 when HI_hc > HI_water).
     """
+    rho_w_arr = np.asarray(rho_water, dtype=float)
+    rho_h_arr = np.asarray(rho_hc, dtype=float)
+    hi_w_arr = np.asarray(HI_water, dtype=float)
     if HI_hc is None:
-        HI_hc = np.minimum(2.2 * np.asarray(rho_hc, dtype=float), 1.0)
-    return np.degrees(
-        np.arctan2(
-            np.asarray(rho_water, dtype=float) - np.asarray(rho_hc, dtype=float),
-            np.asarray(HI_water, dtype=float) - np.asarray(HI_hc, dtype=float),
+        hi_h_arr = np.minimum(2.2 * rho_h_arr, 1.0)
+    else:
+        hi_h_arr = np.asarray(HI_hc, dtype=float)
+
+    d_hi = hi_w_arr - hi_h_arr
+    if excavation_phi is not None and excavation_shc is not None:
+        phi_e = np.maximum(np.asarray(excavation_phi, dtype=float), 0.0)
+        shc_e = np.clip(np.asarray(excavation_shc, dtype=float), 0.0, 1.0)
+        denom_e = phi_e * shc_e
+        hi_mix = (1.0 - shc_e) * hi_w_arr + shc_e * hi_h_arr
+        base_ex = (
+            float(lithology_coeff)
+            * np.maximum(1.0 - hi_w_arr, 0.0)
+            * (2.0 * phi_e**2 * hi_w_arr + 0.04 * phi_e)
         )
-    )
+        raw_ex = (
+            float(lithology_coeff)
+            * np.maximum(1.0 - hi_mix, 0.0)
+            * (2.0 * phi_e**2 * hi_mix + 0.04 * phi_e)
+        )
+        ex_delta = np.maximum(raw_ex - base_ex, 0.0)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            d_hi = d_hi + np.where(denom_e > 1e-6, ex_delta / denom_e, 0.0)
+
+    return np.degrees(np.arctan2(rho_w_arr - rho_h_arr, d_hi))
 
 
 def invaded_zone_hc_correction(
@@ -1248,21 +1364,39 @@ def invaded_zone_hc_correction(
     dry_silt_point=(),
     model="sand_shale",
     hi_hc=None,
+    hc_fluid_type="auto",
+    max_shc=1.0,
+    shale_cutoff=None,
+    water_point=None,
 ):
-    """Correct NPHI/RHOB using the standard invaded-zone saturation iteration.
+    """Correct NPHI/RHOB using self-consistent invaded-zone saturation iteration.
 
-    The invaded-zone hydrocarbon saturation is searched from 0 to 1 in 0.01
-    increments. For each candidate, the mud-filtrate and hydrocarbon mixing
-    terms plus Segesman-Liu neutron excavation effect are calculated; the
-    candidate whose corrected density-neutron shale volume is closest to the GR
-    target is used.
+    The invaded-zone hydrocarbon saturation ``S_hi = 1 - S_xo`` is searched
+    from 0 to ``max_shc`` in 0.01 increments. For each candidate ``S_hi``:
+      1. Self-consistent porosity ``phi(S_hi)`` is solved from clay-adjusted
+         matrix density and the apparent electron density of the mixed flushed-
+         zone fluid ``rho_fl,app(S_hi) = (1 - S_hi)*rho_mf,app + S_hi*rho_hc,app``.
+      2. Bulk density restoration is ``dRHOB = phi(S_hi) * S_hi * (rho_mf,app - rho_hc,app)``.
+      3. Freshwater-calibrated neutron restoration is
+         ``dNPHI = phi(S_hi) * S_hi * (HI_mf - HI_hc) + dPhi_Nex(S_hi)``,
+         where ``dPhi_Nex`` is the excess Segesman & Liu (1971) excavation
+         effect above the 100%-filtrate baseline.
+      4. The candidate minimizing ``|Vsh_DN(NPHI + dNPHI, RHOB + dRHOB) - Vsh_GR|``
+         is selected.
 
-    Supports both WBM (brine filtrate) and OBM/SBM (base-oil filtrate, default
-    ``hi_mf = 1.0`` and oil apparent electron-density factor), per-depth
-    dynamic ``rho_mf``, ``hi_mf``, and ``hi_hc`` arrays, as well as
-    ``model="ssc"`` via ``dry_silt_point`` and clay-adjusted matrix density for
-    ``phi_dn``. ``target_mode="bulk"`` (default) compares bulk clay volume;
-    ``"solid"`` compares the clay fraction of solids.
+    Apparent electron densities for both mud filtrate (WBM brine or OBM/SBM
+    base oil) and hydrocarbon (honoring ``hc_fluid_type``) come from the
+    shared Ellis & Singer (2007) / Schlumberger (1989) electron-density
+    equations in `quick_pp.fluid_type`, guaranteeing zero phantom shift when
+    filtrate and hydrocarbon properties are identical.
+
+    References:
+        Gaymard, R. and Poupon, A. (1968). The Log Analyst, 9(5), 3-12.
+        Segesman, F. and Liu, O. (1971). The Excavation Effect. SPWLA 12th
+            Annual Logging Symposium, Paper N.
+        Ellis, D.V. and Singer, J.M. (2007). Well Logging for Earth Scientists,
+            2nd ed., Chapters 10-11.
+        Schlumberger (1989). Log Interpretation Principles/Applications, Ch. 5.
     """
     target_mode = str(target_mode).strip().lower()
     if target_mode not in ("bulk", "solid"):
@@ -1270,6 +1404,11 @@ def invaded_zone_hc_correction(
     mud_str = str(mud_type or "WBM").strip().upper()
     is_obm = mud_str in ("OBM", "SBM")
     model_str = str(model or "sand_shale").strip().lower()
+    ft_str = str(hc_fluid_type or "auto").strip().lower()
+    if ft_str not in ("auto", "gas", "oil"):
+        raise ValueError("hc_fluid_type must be 'auto', 'gas', or 'oil'.")
+    if not np.isfinite(max_shc) or not (0.0 < float(max_shc) <= 1.0):
+        raise ValueError("max_shc must be in (0, 1].")
 
     nphi = np.asarray(nphi, dtype=float)
     rhob = np.asarray(rhob, dtype=float)
@@ -1290,7 +1429,12 @@ def invaded_zone_hc_correction(
         raise ValueError("lithology_coeff must be finite and non-negative.")
     if np.any(rho_hc[np.isfinite(rho_hc)] < 0):
         raise ValueError("Hydrocarbon density must be non-negative.")
+
+    target_vsh = np.clip(vsh_gr, 0.0, 1.0)
+    target_vsh = np.where(np.isfinite(target_vsh), target_vsh, 0.0)
     hc_flag = hc_flag & np.isfinite(rho_hc) & np.isfinite(nphi) & np.isfinite(rhob)
+    if shale_cutoff is not None:
+        hc_flag = hc_flag & (target_vsh < float(shale_cutoff))
 
     salinity = 0.0 if is_obm else float(salinity_ppm) / 1_000_000.0
     if hi_mf is not None:
@@ -1309,6 +1453,16 @@ def invaded_zone_hc_correction(
             raise ValueError("Mud-filtrate hydrogen index must be positive.")
         hw_med = float(np.median(hw))
 
+    tri_fluid_pt = (
+        (float(water_point[0]), float(water_point[1]))
+        if (
+            water_point is not None
+            and len(water_point) == 2
+            and all(v is not None and np.isfinite(v) for v in water_point)
+        )
+        else (hw_med, rho_mf_med)
+    )
+
     # Resolve effective shale endpoint for SSC models (Silt boundary intersection)
     eff_clay_pt = (float(dry_clay_point[0]), float(dry_clay_point[1]))
     if (
@@ -1319,39 +1473,35 @@ def invaded_zone_hc_correction(
     ):
         sand_pt = (float(dry_sand_point[0]), float(dry_sand_point[1]))
         silt_pt = (float(dry_silt_point[0]), float(dry_silt_point[1]))
-        b_eff = line_intersection(
-            (sand_pt, eff_clay_pt), ((hw_med, rho_mf_med), silt_pt)
-        )
+        b_eff = line_intersection((sand_pt, eff_clay_pt), (tri_fluid_pt, silt_pt))
         if all(np.isfinite(coord) for coord in b_eff):
             eff_clay_pt = (float(b_eff[0]), float(b_eff[1]))
 
-    light_hc = rho_hc <= 0.25
-    hh_default = np.where(light_hc, 2.2 * rho_hc, rho_hc + 0.3)
+    hh_default = np.asarray(
+        estimate_hc_hydrogen_index(rho_hc, fluid_type=ft_str), dtype=float
+    )
     if hi_hc is not None:
         hh_in = np.broadcast_to(np.asarray(hi_hc, dtype=float), nphi.shape)
         hh = np.where(np.isfinite(hh_in), hh_in, hh_default)
     else:
         hh = hh_default
-    mf_app_term = (
-        1.19 * rho_mf_clean + 0.032
+
+    # Consistent apparent electron densities for both mud filtrate and hydrocarbon
+    rho_mf_app = (
+        hydrocarbon_apparent_density(rho_mf_clean, fluid_type="oil")
         if is_obm
-        else (1.19 - 0.16 * salinity) * rho_mf_clean
+        else brine_apparent_density(rho_mf_clean, salinity * 1_000_000.0)
     )
-    coeff_a = np.where(
-        light_hc,
-        mf_app_term - 1.33 * rho_hc,
-        mf_app_term - 1.19 * rho_hc - 0.032,
-    )
-    coeff_b = 1.0 - hh / hw
-    target_vsh = np.clip(vsh_gr, 0.0, 1.0)
-    target_vsh = np.where(np.isfinite(target_vsh), target_vsh, 0.0)
+    rho_hc_app = hydrocarbon_apparent_density(rho_hc, fluid_type=ft_str)
+    coeff_a = rho_mf_app - rho_hc_app
+    # Freshwater-calibrated NPHI contrast (no spurious / hw division)
+    coeff_b = hw - hh
+
     rho_sand = float(dry_sand_point[1])
     rho_clay = float(dry_clay_point[1])
     matrix_density = (1.0 - target_vsh) * rho_sand + target_vsh * rho_clay
     if np.any(np.abs(matrix_density - rho_mf_clean) < 1e-8):
         raise ValueError("Matrix density must differ from mud-filtrate density.")
-    phi_d = (matrix_density - rhob) / (matrix_density - rho_mf_clean)
-    phi_dn = np.maximum(0.5 * (phi_d + nphi), 0.0)
 
     corrected_nphi = nphi.copy()
     corrected_rhob = rhob.copy()
@@ -1359,24 +1509,31 @@ def invaded_zone_hc_correction(
     best_error = np.full(nphi.shape, np.inf, dtype=float)
     best_angle = np.full(nphi.shape, np.nan, dtype=float)
 
-    # Segesman & Liu (1971) excavation baseline at 100% mud filtrate (S_hi = 0)
-    # so pure water/filtrate zones produce zero hydrocarbon excavation delta.
-    base_excavation = (
-        lithology_coeff
-        * np.maximum(1.0 - hw, 0.0)
-        * (2.0 * phi_dn**2 * hw + 0.04 * phi_dn)
-    )
+    n_steps = max(int(round(float(max_shc) * 100.0)), 1)
+    sat_grid = np.linspace(0.0, float(max_shc), n_steps + 1)
 
-    for saturation in np.linspace(0.0, 1.0, 101):
+    for saturation in sat_grid:
+        rho_fl_cand = (1.0 - saturation) * rho_mf_app + saturation * rho_hc_app
+        phi_cand = np.clip(
+            (matrix_density - rhob) / np.maximum(matrix_density - rho_fl_cand, 0.1),
+            0.0,
+            0.60,
+        )
         mixed_hi = saturation * hh + (1.0 - saturation) * hw
-        delta_rhob = coeff_a * phi_dn * saturation
+        delta_rhob = coeff_a * phi_cand * saturation
+        # Segesman & Liu (1971) excavation excess above 100% mud-filtrate baseline
+        base_excavation = (
+            lithology_coeff
+            * np.maximum(1.0 - hw, 0.0)
+            * (2.0 * phi_cand**2 * hw + 0.04 * phi_cand)
+        )
         raw_excavation = (
             lithology_coeff
             * np.maximum(1.0 - mixed_hi, 0.0)
-            * (2.0 * phi_dn**2 * mixed_hi + 0.04 * phi_dn)
+            * (2.0 * phi_cand**2 * mixed_hi + 0.04 * phi_cand)
         )
         excavation = np.maximum(raw_excavation - base_excavation, 0.0)
-        delta_nphi = coeff_b * phi_dn * saturation + excavation
+        delta_nphi = coeff_b * phi_cand * saturation + excavation
         candidate_nphi = nphi + delta_nphi
         candidate_rhob = rhob + delta_rhob
         phi, vcl = nd_triangle_coords(
@@ -1384,7 +1541,7 @@ def invaded_zone_hc_correction(
             candidate_rhob,
             dry_sand_point,
             eff_clay_pt,
-            (hw_med, rho_mf_med),
+            tri_fluid_pt,
         )
         candidate_vsh = (
             vcl
@@ -1428,19 +1585,37 @@ def sxo_hc_correction(
     vsh=None,
     rhob_sh=2.70,
     shale_cutoff: float | None = 0.50,
+    mud_type: str = "WBM",
+    salinity_ppm: float = 0.0,
+    hc_fluid_type: str = "auto",
 ):
     """Strip flushed-zone residual hydrocarbons (1 - Sxo) directly from NPHI and RHOB.
 
     Implements the flushed-zone mixing equations without requiring ``VSH_GR``
     anchoring (suitable for radioactive/feldspathic sands and carbonates):
 
-    * ``delta_rhob = phi * (1 - Sxo) * (rho_mf - rho_hc_eff)``
+    * ``delta_rhob = phi * (1 - Sxo) * (rho_mf_eff - rho_hc_eff)``
     * ``delta_nphi = phi * (1 - Sxo) * (hi_mf - hi_hc) + delta_phi_Nex``
 
-    where ``Sxo`` is clamped to ``[0, 1]`` and ``delta_phi_Nex`` is the
-    Segesman & Liu (1971) excavation excess above the filtrate baseline.
-    Confirmed water zones (``Sxo >= 1.0``) and non-reservoir shales
-    (``vsh >= shale_cutoff``) are returned unchanged.
+    When ``use_apparent_hc_density=True``, BOTH ``rho_mf`` and ``rho_hc`` are
+    converted to Compton density-tool apparent electron densities via
+    `brine_apparent_density` (WBM) and `hydrocarbon_apparent_density` (OBM
+    filtrate and HC, honoring ``hc_fluid_type``), guaranteeing zero phantom
+    shift when OBM base-oil filtrate matches in-situ oil density and allowing
+    physically negative apparent gas densities at low pressure.
+
+    ``Sxo`` is clamped to ``[0, 1]`` and ``delta_phi_Nex`` is the Segesman &
+    Liu (1971) excavation excess above the filtrate baseline. Confirmed water
+    zones (``Sxo >= 1.0``) and non-reservoir shales (``vsh >= shale_cutoff``)
+    are returned unchanged.
+
+    References:
+        Gaymard, R. and Poupon, A. (1968). The Log Analyst, 9(5), 3-12.
+        Segesman, F. and Liu, O. (1971). The Excavation Effect. SPWLA 12th
+            Annual Logging Symposium, Paper N.
+        Ellis, D.V. and Singer, J.M. (2007). Well Logging for Earth Scientists,
+            2nd ed., Chapters 10-11.
+        Schlumberger (1989). Log Interpretation Principles/Applications, Ch. 5.
 
     Returns:
         tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
@@ -1452,30 +1627,34 @@ def sxo_hc_correction(
     sxo_arr = np.clip(np.broadcast_to(np.asarray(sxo, dtype=float), shape), 0.0, 1.0)
     shc = 1.0 - sxo_arr
 
+    mud_str = str(mud_type or "WBM").strip().upper()
+    is_obm = mud_str in ("OBM", "SBM")
+    ft_str = str(hc_fluid_type or "auto").strip().lower()
+    if ft_str not in ("auto", "gas", "oil"):
+        raise ValueError("hc_fluid_type must be 'auto', 'gas', or 'oil'.")
+
     rho_ma_arr = np.broadcast_to(np.asarray(rho_ma, dtype=float), shape)
     rho_mf_arr = np.broadcast_to(np.asarray(rho_mf, dtype=float), shape)
     hi_mf_arr = np.broadcast_to(np.asarray(hi_mf, dtype=float), shape)
     rho_hc_arr = np.broadcast_to(np.asarray(rho_hc, dtype=float), shape)
     if hi_hc is None:
-        hi_hc_arr = np.where(
-            rho_hc_arr <= 0.25, 2.2 * rho_hc_arr, np.minimum(rho_hc_arr + 0.3, 1.05)
+        hi_hc_arr = np.asarray(
+            estimate_hc_hydrogen_index(rho_hc_arr, fluid_type=ft_str), dtype=float
         )
     else:
         hi_hc_arr = np.broadcast_to(np.asarray(hi_hc, dtype=float), shape)
 
     if use_apparent_hc_density:
-        # Schlumberger density-tool apparent electron density (matches fluid_type.py):
-        # rho_b,app = 1.0704 * rho_e - 0.1883  (~1.335*rho_g - 0.188 for gas,
-        # ~1.190*rho_o - 0.188 for oil), floored at 0.0 for ultra-light gas.
-        rho_hc_eff = np.maximum(
-            np.where(
-                rho_hc_arr <= 0.25,
-                1.335 * rho_hc_arr - 0.188,
-                1.190 * rho_hc_arr - 0.188,
-            ),
-            0.0,
+        # Consistent Schlumberger/Ellis-Singer apparent electron density for BOTH
+        # mud filtrate and hydrocarbon (no 0.0 floor on low-pressure gas).
+        rho_mf_eff = (
+            hydrocarbon_apparent_density(rho_mf_arr, fluid_type="oil")
+            if is_obm
+            else brine_apparent_density(rho_mf_arr, float(salinity_ppm or 0.0))
         )
+        rho_hc_eff = hydrocarbon_apparent_density(rho_hc_arr, fluid_type=ft_str)
     else:
+        rho_mf_eff = rho_mf_arr
         rho_hc_eff = rho_hc_arr
 
     if vsh is not None:
@@ -1489,7 +1668,7 @@ def sxo_hc_correction(
         vsh_arr = None
         rho_ma_eff = rho_ma_arr
 
-    rho_fl = sxo_arr * rho_mf_arr + shc * rho_hc_eff
+    rho_fl = sxo_arr * rho_mf_eff + shc * rho_hc_eff
     denom = np.maximum(rho_ma_eff - rho_fl, 0.1)
     phi = np.clip((rho_ma_eff - rhob_arr) / denom, 0.0, 0.60)
 
@@ -1506,7 +1685,7 @@ def sxo_hc_correction(
     )
     exc = np.maximum(raw_exc - base_exc, 0.0)
 
-    delta_rhob = phi * shc * (rho_mf_arr - rho_hc_eff)
+    delta_rhob = phi * shc * (rho_mf_eff - rho_hc_eff)
     delta_nphi = phi * shc * (hi_mf_arr - hi_hc_arr) + exc
 
     active = (

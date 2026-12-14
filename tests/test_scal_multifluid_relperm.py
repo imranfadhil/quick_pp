@@ -294,11 +294,13 @@ def test_welge_craig_three_phase_uncertainty_hysteresis_and_skjaeveland():
     st = land_trapped_saturation(si, land_c=1.8)
     lfit = fit_land_trapping(si, st)
     assert lfit["land_c"] == pytest.approx(1.8, abs=0.05)
+
     def drain_fn(s):
         return 0.85 * np.power(np.clip(s / 0.85, 0.0, 1.0), 2.5)
 
     def imb_fn(s):
         return 0.70 * np.power(np.clip((s - 0.30) / 0.55, 0.0, 1.0), 3.0)
+
     s_scan = np.linspace(0.0, 0.60, 20)
     k_kill = killough_scanning_curve(
         s_scan, 0.60, 0.25, drain_fn, imb_fn, s_max=0.85, s_trapped_max=0.30

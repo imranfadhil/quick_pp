@@ -1033,7 +1033,8 @@ def test_rho_fluid_shale_guard_simandoux_min_sxo_and_non_negative_gas_app():
     """Verify non-negative RHO_G_APP, shale guard, Simandoux correction, and min_sxo_wbm floor."""
     from quick_pp.fluid_type import estimate_fluid_properties
 
-    # Shallow/low-pressure gas (15 MPa, 70 C): RHO_G_APP must be floored >= 0.0
+    # Shallow/low-pressure gas (15 MPa, 70 C): Ellis & Singer (2007) density-tool
+    # apparent electron density is legitimately negative down to -0.1883 g/cc.
     fl = estimate_fluid_properties(
         tvd=1500.0,
         surf_temp=25.0,
@@ -1042,7 +1043,7 @@ def test_rho_fluid_shale_guard_simandoux_min_sxo_and_non_negative_gas_app():
         pres_grad=10.2,
         gas_gravity=0.65,
     )
-    assert float(fl["RHO_G_APP"]) >= 0.0
+    assert -0.1883 <= float(fl["RHO_G_APP"]) < float(fl["RHO_G"])
 
     # Shale guard forces Sxo = 1.0 and RHO_FL = RHO_MF in shale (vshale >= 0.5)
     n = 10

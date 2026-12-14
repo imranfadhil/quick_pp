@@ -94,8 +94,10 @@ from quick_pp.database import models as db_models
 from quick_pp.database import objects as db_objects
 from quick_pp.dst_calibration import build_net_mask, compare_tests
 from quick_pp.fluid_type import (
+    brine_apparent_density,
     brine_density,
     estimate_fluid_properties,
+    hydrocarbon_apparent_density,
     obm_filtrate_density,
 )
 from quick_pp.geostatistics import (
@@ -604,14 +606,14 @@ def _resolve_log_column(
     optional Step-2 imputed ``*_IMP`` curve, then the raw mnemonic.
     """
     name = name.upper()
-    if use_enhanced:
-        enhanced = _ENHANCED_LOG_ALIASES.get(name)
-        if enhanced and enhanced in df.columns and df[enhanced].notna().any():
-            return enhanced
     if use_hc_corrected:
         corrected = _HC_LOG_ALIASES.get(name)
         if corrected and corrected in df.columns and df[corrected].notna().any():
             return corrected
+    if use_enhanced:
+        enhanced = _ENHANCED_LOG_ALIASES.get(name)
+        if enhanced and enhanced in df.columns and df[enhanced].notna().any():
+            return enhanced
     if use_imputed:
         imp_col = f"{name}_IMP"
         if (
@@ -3776,7 +3778,32 @@ class WorkspaceHCCorrectionRequest(
         0.50,
         ge=0.0,
         le=1.0,
-        description="Vsh cutoff above which Sxo HC correction leaves non-reservoir shales unchanged",
+        description="Vsh cutoff above which HC correction leaves non-reservoir shales unchanged",
+    )
+    max_shc: float = Field(
+        0.85,
+        gt=0.0,
+        le=1.0,
+        description="Maximum physically plausible flushed-zone HC saturation cap for crossplot & invaded-zone HC correction",
+    )
+    use_filtrate_in_crossplot: bool = Field(
+        True,
+        description=(
+            "Dynamic crossplot mode: use mud-filtrate density and HI (Hole Sections / Well Header) "
+            "for flushed-zone correction angles, falling back to formation brine when filtrate metadata is absent."
+        ),
+    )
+    use_enhanced_logs: bool = Field(
+        False,
+        description="Use resolution-enhanced NPHI/RHOB inputs when available",
+    )
+    use_imputed_logs: bool = Field(
+        False,
+        description="Use Step-2 imputed NPHI/RHOB inputs when available",
+    )
+    fluid_density: Optional[FluidDensityConfig] = Field(
+        None,
+        description="Optional continuous RHO_FL config shared with Flushed (Sxo) HC correction for fresh Simandoux/OBM SXO_EST",
     )
     mud_filtrate_density: Optional[float] = Field(
         None, gt=0, description="Mud-filtrate density from well metadata (g/cc)"
@@ -7037,12 +7064,99 @@ def workspace_hc_correction(
             project_id, well_name, req.min_depth, req.max_depth, req.zones
         )
         df = _apply_qc_weighted_inputs(df, req)
-        nphi, rhob = _select_nphi_rhob(df, use_hc_corrected=False)
+        nphi, rhob = _select_nphi_rhob(
+            df,
+            use_hc_corrected=False,
+            use_enhanced=bool(req.use_enhanced_logs),
+            use_imputed=bool(req.use_imputed_logs),
+        )
         valid_mask = nphi.notna() & rhob.notna()
         if not valid_mask.any():
             raise ValueError(
                 "No valid NPHI and RHOB pairs found in the selected interval"
             )
+
+        # Resolve mud-filtrate metadata once (request > Hole Sections > well header)
+        # so Dynamic Crossplot, Invaded Zone, and Flushed (Sxo) share one filtrate source.
+        well_header_hc: Dict[str, Any] = {}
+        try:
+            with get_db() as hdr_sess:
+                hdr_proj = db_objects.Project.load(hdr_sess, project_id=project_id)
+                hdr_well = hdr_proj.get_well(
+                    resolve_db_well_name(project_id, well_name)
+                )
+                if hdr_well._orm_well and isinstance(
+                    hdr_well._orm_well.header_data, dict
+                ):
+                    well_header_hc = dict(hdr_well._orm_well.header_data)
+        except Exception:
+            well_header_hc = {}
+        eph_hdr_hc = _ephemeral_well_headers.get((project_id, well_name))
+        if eph_hdr_hc:
+            well_header_hc = {**well_header_hc, **eph_hdr_hc}
+
+        hs_hc_shared = _load_well_hole_sections(project_id, well_name)
+        deepest_hs_shared = (
+            sorted(
+                hs_hc_shared,
+                key=lambda s: float(s.get("bottom") or 0.0),
+                reverse=True,
+            )[0]
+            if hs_hc_shared
+            else None
+        )
+        shared_mud_type = (
+            req.mud_type
+            or (
+                str(deepest_hs_shared["mud_type"]).strip().upper()
+                if deepest_hs_shared and deepest_hs_shared.get("mud_type")
+                else None
+            )
+            or (
+                str(well_header_hc["mud_type"]).strip().upper()
+                if well_header_hc.get("mud_type")
+                else None
+            )
+            or "WBM"
+        )
+        if shared_mud_type not in ("WBM", "OBM", "SBM"):
+            shared_mud_type = "WBM"
+        shared_mf_density: Optional[float] = req.mud_filtrate_density
+        if (
+            shared_mf_density is None
+            and deepest_hs_shared
+            and deepest_hs_shared.get("filtrate_density") is not None
+        ):
+            shared_mf_density = float(deepest_hs_shared["filtrate_density"])
+        if (
+            shared_mf_density is None
+            and well_header_hc.get("mud_filtrate_density") is not None
+        ):
+            try:
+                shared_mf_density = float(well_header_hc["mud_filtrate_density"])
+            except (TypeError, ValueError):
+                shared_mf_density = None
+        shared_mf_salinity: Optional[float] = req.mud_filtrate_salinity
+        if (
+            shared_mf_salinity is None
+            and deepest_hs_shared
+            and deepest_hs_shared.get("mud_salinity") is not None
+        ):
+            shared_mf_salinity = float(deepest_hs_shared["mud_salinity"])
+        if (
+            shared_mf_salinity is None
+            and well_header_hc.get("mud_filtrate_salinity") is not None
+        ):
+            try:
+                shared_mf_salinity = float(well_header_hc["mud_filtrate_salinity"])
+            except (TypeError, ValueError):
+                shared_mf_salinity = None
+        has_explicit_filtrate = (
+            shared_mud_type in ("OBM", "SBM")
+            or shared_mf_density is not None
+            or shared_mf_salinity is not None
+        )
+        filtrate_source = "formation_brine"
 
         fluid_curves: Dict[str, np.ndarray] = {}
         tvd: Optional[np.ndarray] = None
@@ -7458,15 +7572,92 @@ def workspace_hc_correction(
                 oil_fraction * fluid_curves["HI_O"]
                 + gas_fraction * fluid_curves["HI_G"]
             )
-            corr_angle = neu_den_xplot_hc_correction_angle(
-                rho_water=fluid_curves["RHO_W"],
-                rho_hc=(
-                    fluid_curves["RHO_H_APP"]
+            # Dynamic mud-filtrate reference (flushed-zone fluid seen by density/neutron tools).
+            # Falls back to formation brine when no mud-filtrate metadata is available.
+            use_filt_xplot = (
+                bool(req.use_filtrate_in_crossplot) and has_explicit_filtrate
+            )
+            if use_filt_xplot:
+                t_full = fluid_curves["TEMP_FL"]
+                p_full = fluid_curves["PRES_FL"]
+                if shared_mud_type in ("OBM", "SBM"):
+                    base_mf = float(
+                        shared_mf_density if shared_mf_density is not None else 0.82
+                    )
+                    rho_mf_dyn_full = obm_filtrate_density(
+                        t_full, p_full, base_oil_density=base_mf
+                    )
+                    rho_mf_full = np.where(
+                        np.isfinite(rho_mf_dyn_full) & (rho_mf_dyn_full > 0),
+                        rho_mf_dyn_full,
+                        base_mf,
+                    )
+                    rho_mf_app_full = hydrocarbon_apparent_density(
+                        rho_mf_full, fluid_type="oil"
+                    )
+                    hi_mf_full = np.full(
+                        len(df),
+                        float(req.hi_mf) if req.hi_mf is not None else 1.0,
+                        dtype=float,
+                    )
+                    filtrate_source = f"mud_filtrate:{shared_mud_type}"
+                else:
+                    sal_ppm_x = float(
+                        shared_mf_salinity
+                        if shared_mf_salinity is not None
+                        else req.salinity_ppm
+                    )
+                    sal_frac_x = max(0.0, min(0.35, sal_ppm_x / 1_000_000.0))
+                    rho_dyn_w = brine_density(t_full, p_full, sal_ppm_x)
+                    if shared_mf_density is not None:
+                        rho_surf_w = float(brine_density(25.0, 0.1013, sal_ppm_x))
+                        scale_w = (
+                            float(shared_mf_density) / rho_surf_w
+                            if np.isfinite(rho_surf_w) and rho_surf_w > 0
+                            else 1.0
+                        )
+                        rho_mf_full = np.where(
+                            np.isfinite(rho_dyn_w) & (rho_dyn_w > 0),
+                            rho_dyn_w * scale_w,
+                            float(shared_mf_density),
+                        )
+                    else:
+                        rho_mf_full = rho_dyn_w
+                    rho_mf_app_full = brine_apparent_density(rho_mf_full, sal_ppm_x)
+                    hi_mf_full = (
+                        np.full(len(df), float(req.hi_mf), dtype=float)
+                        if req.hi_mf is not None
+                        else rho_mf_full * (1.0 - sal_frac_x)
+                    )
+                    filtrate_source = "mud_filtrate:WBM"
+                fluid_curves["RHO_MF"] = np.asarray(rho_mf_full, dtype=float)
+                fluid_curves["RHO_MF_APP"] = np.asarray(rho_mf_app_full, dtype=float)
+                fluid_curves["HI_MF"] = np.asarray(hi_mf_full, dtype=float)
+                rho_fl_angle_ref = (
+                    fluid_curves["RHO_MF_APP"]
                     if req.use_apparent_elec_density
-                    else fluid_curves["RHO_H"]
-                ),
+                    else fluid_curves["RHO_MF"]
+                )
+                hi_fl_angle_ref = fluid_curves["HI_MF"]
+            else:
+                rho_fl_angle_ref = (
+                    fluid_curves["RHO_W_APP"]
+                    if req.use_apparent_elec_density
+                    else fluid_curves["RHO_W"]
+                )
+                hi_fl_angle_ref = fluid_curves["HI_W"]
+                filtrate_source = "formation_brine"
+
+            rho_hc_angle_ref = (
+                fluid_curves["RHO_H_APP"]
+                if req.use_apparent_elec_density
+                else fluid_curves["RHO_H"]
+            )
+            corr_angle = neu_den_xplot_hc_correction_angle(
+                rho_water=rho_fl_angle_ref,
+                rho_hc=rho_hc_angle_ref,
                 HI_hc=fluid_curves["HI_H"],
-                HI_water=fluid_curves["HI_W"],
+                HI_water=hi_fl_angle_ref,
             )
             if not np.isfinite(corr_angle).any():
                 raise ValueError(
@@ -7474,10 +7665,14 @@ def workspace_hc_correction(
                 )
         elif req.corr_angle is not None:
             corr_angle = float(req.corr_angle)
+            rho_fl_angle_ref = float(req.rho_water)
+            rho_hc_angle_ref = float(req.rho_hc)
         else:
+            rho_fl_angle_ref = float(req.rho_water)
+            rho_hc_angle_ref = float(req.rho_hc)
             corr_angle = neu_den_xplot_hc_correction_angle(
-                rho_water=float(req.rho_water),
-                rho_hc=float(req.rho_hc),
+                rho_water=rho_fl_angle_ref,
+                rho_hc=rho_hc_angle_ref,
                 HI_hc=_resolve_constant_hi_hc(req),
             )
 
@@ -7541,10 +7736,28 @@ def workspace_hc_correction(
             else None
         )
 
+        # Auto-select Segesman-Liu lithology coefficient K for carbonate when user left default 1.0
+        eff_lith_k = float(req.lithology_coeff)
+        if (
+            abs(eff_lith_k - 1.0) < 1e-6
+            and str(req.model or "").strip().lower() == "carbonate"
+        ):
+            eff_lith_k = 1.173 if float(req.dry_sand_point[1]) >= 2.80 else 1.046
+
         corr_angle_for_valid = (
             np.asarray(corr_angle, dtype=float)[valid_mask.to_numpy()]
             if np.ndim(corr_angle) > 0
             else corr_angle
+        )
+        rho_fl_ref_valid = (
+            np.asarray(rho_fl_angle_ref, dtype=float)[valid_mask.to_numpy()]
+            if np.ndim(rho_fl_angle_ref) > 0
+            else float(rho_fl_angle_ref)
+        )
+        rho_hc_ref_valid = (
+            np.asarray(rho_hc_angle_ref, dtype=float)[valid_mask.to_numpy()]
+            if np.ndim(rho_hc_angle_ref) > 0
+            else float(rho_hc_angle_ref)
         )
         nphi_c, rhob_c, hc_flag = neu_den_xplot_hc_correction(
             nphi_valid,
@@ -7560,7 +7773,46 @@ def workspace_hc_correction(
             vsh_tol=req.vsh_tol,
             dry_silt_point=req.dry_silt_point,
             model=req.model,
+            shale_cutoff=req.shale_cutoff,
+            max_shc=req.max_shc,
+            rho_fluid_ref=rho_fl_ref_valid,
+            rho_hc_ref=rho_hc_ref_valid,
         )
+        # Count crossplot points capped by the physical max_shc guardrail
+        shc_capped_count = 0
+        if req.correction_method == "crossplot" and req.max_shc is not None:
+            r_fl_b = np.broadcast_to(
+                np.asarray(rho_fl_ref_valid, dtype=float), nphi_valid.shape
+            )
+            r_hc_b = np.broadcast_to(
+                np.asarray(rho_hc_ref_valid, dtype=float), nphi_valid.shape
+            )
+            vsh_b = (
+                np.clip(np.where(np.isfinite(vsh_gr_arr), vsh_gr_arr, 0.0), 0.0, 1.0)
+                if vsh_gr_arr is not None
+                else np.zeros_like(nphi_valid)
+            )
+            rho_ma_b = (1.0 - vsh_b) * float(req.dry_sand_point[1]) + vsh_b * float(
+                req.dry_clay_point[1]
+            )
+            rho_fl_min_b = (1.0 - float(req.max_shc)) * r_fl_b + float(
+                req.max_shc
+            ) * r_hc_b
+            phi_b = np.clip(
+                (rho_ma_b - rhob_valid) / np.maximum(rho_ma_b - rho_fl_min_b, 0.1),
+                0.0,
+                0.60,
+            )
+            max_dr_b = phi_b * float(req.max_shc) * np.maximum(r_fl_b - r_hc_b, 0.0)
+            dr_applied = rhob_c - rhob_valid
+            shc_capped_count = int(
+                (
+                    (hc_flag >= 0.5)
+                    & (~exclude_valid)
+                    & (max_dr_b > 1e-4)
+                    & (dr_applied >= max_dr_b - 1e-4)
+                ).sum()
+            )
         if exclude_valid.any():
             nphi_c = np.where(exclude_valid, nphi_valid, nphi_c)
             rhob_c = np.where(exclude_valid, rhob_valid, rhob_c)
@@ -7571,31 +7823,9 @@ def workspace_hc_correction(
             else corr_angle_for_valid
         )
         if req.correction_method == "invaded_zone_standard":
-            eff_mf_density = req.mud_filtrate_density
-            eff_mf_salinity = req.mud_filtrate_salinity
-            eff_mud_type = req.mud_type or "WBM"
-            if (
-                eff_mf_density is None
-                or eff_mf_salinity is None
-                or req.mud_type is None
-            ):
-                hs_hc = _load_well_hole_sections(project_id, well_name)
-                if hs_hc:
-                    deepest_hs = sorted(
-                        hs_hc, key=lambda s: float(s.get("bottom") or 0.0), reverse=True
-                    )[0]
-                    if req.mud_type is None and deepest_hs.get("mud_type"):
-                        eff_mud_type = str(deepest_hs["mud_type"]).strip().upper()
-                    if (
-                        eff_mf_density is None
-                        and deepest_hs.get("filtrate_density") is not None
-                    ):
-                        eff_mf_density = float(deepest_hs["filtrate_density"])
-                    if (
-                        eff_mf_salinity is None
-                        and deepest_hs.get("mud_salinity") is not None
-                    ):
-                        eff_mf_salinity = float(deepest_hs["mud_salinity"])
+            eff_mf_density = shared_mf_density
+            eff_mf_salinity = shared_mf_salinity
+            eff_mud_type = shared_mud_type
             if eff_mud_type in ("OBM", "SBM"):
                 if eff_mf_density is None:
                     eff_mf_density = 0.82
@@ -7675,60 +7905,165 @@ def workspace_hc_correction(
                 dry_sand_point=req.dry_sand_point,
                 dry_clay_point=req.dry_clay_point,
                 hc_flag=np.asarray(hc_flag) >= 0.5,
-                lithology_coeff=req.lithology_coeff,
+                lithology_coeff=eff_lith_k,
                 target_mode=req.target_mode,
                 mud_type=eff_mud_type,
                 hi_mf=hi_mf_for_valid,
                 dry_silt_point=req.dry_silt_point,
                 model=req.model,
                 hi_hc=hi_hc_for_valid,
+                hc_fluid_type=req.hc_fluid_type,
+                max_shc=req.max_shc,
+                shale_cutoff=req.shale_cutoff,
+                water_point=req.water_point,
             )
             invaded_saturation_full.loc[valid_mask] = invaded_saturation
         elif req.correction_method == "sxo_flushed_zone":
-            # Direct flushed-zone (1 - Sxo) hydrocarbon stripping without VSH_GR anchoring
+            # Direct flushed-zone (1 - Sxo) hydrocarbon stripping without VSH_GR anchoring.
+            # Prefer a fresh Simandoux/OBM-aware SXO_EST from the continuous RHO_FL solver
+            # so Sxo HC correction and RHO_FL density porosity stay in one unified fluid frame.
+            eff_mud_type = shared_mud_type
+            eff_mf_density_raw = shared_mf_density
+            eff_mf_salinity = shared_mf_salinity
+            sal_frac = (
+                0.0
+                if eff_mud_type in ("OBM", "SBM")
+                else max(0.0, min(0.35, float(eff_mf_salinity or 0.0) / 1_000_000.0))
+            )
+            eff_rho_mf = (
+                float(eff_mf_density_raw)
+                if eff_mf_density_raw is not None
+                else (0.82 if eff_mud_type in ("OBM", "SBM") else float(req.rho_water))
+            )
+            if eff_mud_type == "WBM" and sal_frac > 0.01 and eff_rho_mf <= 1.005:
+                eff_rho_mf = max(eff_rho_mf, 1.0 + 0.73 * sal_frac)
+            eff_hi_mf = (
+                float(req.hi_mf)
+                if req.hi_mf is not None
+                else (
+                    1.0
+                    if eff_mud_type in ("OBM", "SBM")
+                    else eff_rho_mf * (1.0 - sal_frac)
+                )
+            )
             sxo_arr = None
-            if "SXO_EST" in df.columns:
+            try:
+                contacts_sxo: List[Dict[str, Any]] = []
+                with get_db() as c_sxo_sess:
+                    c_sxo_proj = db_objects.Project.load(
+                        c_sxo_sess, project_id=project_id
+                    )
+                    c_sxo_well = c_sxo_proj.get_well(
+                        resolve_db_well_name(project_id, well_name)
+                    )
+                    cdf_sxo = c_sxo_well.get_fluid_contacts()
+                    if isinstance(cdf_sxo, pd.DataFrame) and not cdf_sxo.empty:
+                        contacts_sxo = cdf_sxo.to_dict(orient="records")
+                fd_cfg_sxo = (
+                    req.fluid_density
+                    if (
+                        req.fluid_density is not None
+                        and req.fluid_density.mode != "static"
+                    )
+                    else FluidDensityConfig(
+                        mode="continuous",
+                        mud_type=eff_mud_type,
+                        mud_salinity_ppm=eff_mf_salinity,
+                        obm_filtrate_density=(
+                            float(eff_rho_mf)
+                            if eff_mud_type in ("OBM", "SBM")
+                            else 0.82
+                        ),
+                        temp_grad=req.temp_grad,
+                        surf_temp=req.surf_temp,
+                        pres_grad=req.pres_grad,
+                        surf_pres=req.surf_pres,
+                        gas_gravity=req.gas_gravity,
+                        oil_api=req.oil_api,
+                        gor_scf_stb=float(req.gor) / SCF_STB_TO_SM3_SM3,
+                        water_salinity_ppm=req.salinity_ppm,
+                        shale_vsh_cutoff=float(req.shale_cutoff or 0.50),
+                    )
+                )
+                vsh_clean_sxo = (
+                    np.clip(
+                        np.where(np.isfinite(vsh_gr_arr), vsh_gr_arr, 0.0), 0.0, 1.0
+                    )
+                    if vsh_gr_arr is not None
+                    else np.zeros(len(rhob_valid), dtype=float)
+                )
+                rho_ma_sxo_est = (1.0 - vsh_clean_sxo) * float(
+                    req.dry_sand_point[1]
+                ) + vsh_clean_sxo * float(req.dry_clay_point[1])
+                sxo_rho_res = _compute_continuous_rho_fluid(
+                    df=df.loc[valid_mask],
+                    depth=df.loc[valid_mask, "DEPTH"],
+                    rhob_v=rhob_valid,
+                    rho_ma=rho_ma_sxo_est,
+                    cfg=fd_cfg_sxo,
+                    well_header=well_header_hc,
+                    contacts=contacts_sxo,
+                    badhole_mask=badhole_mask.loc[valid_mask],
+                    hole_sections=hs_hc_shared,
+                    vshale=vsh_gr_arr,
+                    project_id=project_id,
+                )
+                cand_sxo_fresh = np.asarray(sxo_rho_res["SXO_EST"], dtype=float)
+                if np.isfinite(cand_sxo_fresh).any():
+                    sxo_arr = cand_sxo_fresh
+            except Exception as exc_sxo:
+                logger.debug(
+                    f"HC Sxo: inline continuous SXO_EST unavailable, falling back: {exc_sxo}"
+                )
+            if sxo_arr is None and "SXO_EST" in df.columns:
                 cand_sxo = pd.to_numeric(
                     df.loc[valid_mask, "SXO_EST"], errors="coerce"
                 ).to_numpy(dtype=float)
                 if np.isfinite(cand_sxo).any():
                     sxo_arr = cand_sxo
             if sxo_arr is None:
-                # Derive Sxo via Archie (RXO/RXO_EST + ENV_RMF) or Poupon (RT + ENV_RW)
+                # Fallback: derive Sxo via Archie (WBM RXO + ENV_RMF) or Poupon (RT + ENV_RW)
                 rho_ma_s = float(req.dry_sand_point[1])
-                eff_rho_mf_est = float(req.mud_filtrate_density or req.rho_water or 1.0)
                 phi_est = np.clip(
-                    (rho_ma_s - rhob[valid_mask].to_numpy(dtype=float))
-                    / max(rho_ma_s - eff_rho_mf_est, 0.1),
+                    (rho_ma_s - rhob_valid) / max(rho_ma_s - eff_rho_mf, 0.1),
                     0.02,
                     0.60,
                 )
-                rxo_col = next(
-                    (
-                        c
-                        for c in (
-                            "RXO",
-                            "RXOZ",
-                            "MSFL",
-                            "RXO_EST",
-                            "RMLL",
-                            "MLL",
-                            "MCFL",
-                            "RS",
-                            "RSHAL",
-                            "RSHA",
-                            "LLS",
-                            "SFL",
-                            "RLA1",
-                        )
-                        if c in df.columns
-                        and (
-                            pd.to_numeric(df.loc[valid_mask, c], errors="coerce") > 0
-                        ).any()
-                    ),
-                    None,
+                rxo_col = (
+                    next(
+                        (
+                            c
+                            for c in (
+                                "RXO",
+                                "RXOZ",
+                                "MSFL",
+                                "RXO_EST",
+                                "RMLL",
+                                "MLL",
+                                "MCFL",
+                                "RS",
+                                "RSHAL",
+                                "RSHA",
+                                "LLS",
+                                "SFL",
+                                "RLA1",
+                            )
+                            if c in df.columns
+                            and (
+                                pd.to_numeric(df.loc[valid_mask, c], errors="coerce")
+                                > 0
+                            ).any()
+                        ),
+                        None,
+                    )
+                    if eff_mud_type == "WBM"
+                    else None
                 )
-                rmf_col = "ENV_RMF" if "ENV_RMF" in df.columns else None
+                rmf_col = (
+                    "ENV_RMF"
+                    if (eff_mud_type == "WBM" and "ENV_RMF" in df.columns)
+                    else None
+                )
                 rt_fallback_col = next(
                     (
                         c
@@ -7769,64 +8104,17 @@ def workspace_hc_correction(
                             0.02,
                             1.0,
                         )
-                        sxo_arr = np.clip(sw_v**0.2, sw_v, 1.0)
+                        sxo_arr = (
+                            sw_v
+                            if eff_mud_type in ("OBM", "SBM")
+                            else np.clip(sw_v**0.2, sw_v, 1.0)
+                        )
             if sxo_arr is None or not np.isfinite(sxo_arr).any():
                 raise ValueError(
                     "Flushed-zone Sxo hydrocarbon correction requires SXO_EST, or "
                     "RXO/RXO_EST + ENV_RMF (or RT + ENV_RW). Run Borehole Environmental "
                     "Corrections or Continuous Fluid Density first."
                 )
-            eff_mud_type = req.mud_type or "WBM"
-            eff_mf_density_raw = req.mud_filtrate_density
-            eff_mf_salinity = req.mud_filtrate_salinity
-            if (
-                eff_mf_density_raw is None
-                or eff_mf_salinity is None
-                or req.mud_type is None
-            ):
-                hs_sxo = _load_well_hole_sections(project_id, well_name)
-                if hs_sxo:
-                    deepest_hs = sorted(
-                        hs_sxo,
-                        key=lambda s: float(s.get("bottom") or 0.0),
-                        reverse=True,
-                    )[0]
-                    if req.mud_type is None and deepest_hs.get("mud_type"):
-                        eff_mud_type = str(deepest_hs["mud_type"]).strip().upper()
-                    if (
-                        eff_mf_density_raw is None
-                        and deepest_hs.get("filtrate_density") is not None
-                    ):
-                        eff_mf_density_raw = float(deepest_hs["filtrate_density"])
-                    if (
-                        eff_mf_salinity is None
-                        and deepest_hs.get("mud_salinity") is not None
-                    ):
-                        eff_mf_salinity = float(deepest_hs["mud_salinity"])
-            sal_frac = (
-                0.0
-                if eff_mud_type in ("OBM", "SBM")
-                else max(0.0, min(0.35, float(eff_mf_salinity or 0.0) / 1_000_000.0))
-            )
-            eff_rho_mf = (
-                float(eff_mf_density_raw)
-                if eff_mf_density_raw is not None
-                else (0.82 if eff_mud_type in ("OBM", "SBM") else float(req.rho_water))
-            )
-            # Keep WBM brine density physically consistent with salinity when filtrate
-            # density was defaulted to freshwater (~1.00 g/cc) so HI_mf = rho_mf*(1-S)
-            # is not artificially depressed below oil HI (which would invert ΔNPHI).
-            if eff_mud_type == "WBM" and sal_frac > 0.01 and eff_rho_mf <= 1.005:
-                eff_rho_mf = max(eff_rho_mf, 1.0 + 0.73 * sal_frac)
-            eff_hi_mf = (
-                float(req.hi_mf)
-                if req.hi_mf is not None
-                else (
-                    1.0
-                    if eff_mud_type in ("OBM", "SBM")
-                    else eff_rho_mf * (1.0 - sal_frac)
-                )
-            )
             eff_rho_mf_sxo: Any = eff_rho_mf
             eff_hi_mf_sxo: Any = eff_hi_mf
             if req.mode == "dynamic":
@@ -7860,15 +8148,22 @@ def workspace_hc_correction(
                     )
                     if req.hi_mf is None:
                         eff_hi_mf_sxo = eff_rho_mf_sxo * (1.0 - sal_frac)
-            rho_hc_v = (
-                fluid_curves["RHO_H_APP"][valid_mask.to_numpy()]
-                if (req.mode == "dynamic" and req.use_apparent_elec_density)
-                else (
-                    fluid_curves["RHO_H"][valid_mask.to_numpy()]
-                    if req.mode == "dynamic"
-                    else float(req.rho_hc)
+                # In dynamic mode, pass BOTH apparent electron densities so exact live-oil/gas
+                # w_H from estimate_fluid_properties is preserved without double conversion.
+                rho_mf_app_sxo = (
+                    hydrocarbon_apparent_density(eff_rho_mf_sxo, fluid_type="oil")
+                    if eff_mud_type in ("OBM", "SBM")
+                    else brine_apparent_density(
+                        eff_rho_mf_sxo, float(eff_mf_salinity or 0.0)
+                    )
                 )
-            )
+                rho_hc_sxo_in = fluid_curves["RHO_H_APP"][valid_mask.to_numpy()]
+                use_app_inside_sxo = False
+                rho_mf_sxo_in = rho_mf_app_sxo
+            else:
+                rho_mf_sxo_in = eff_rho_mf_sxo
+                rho_hc_sxo_in = float(req.rho_hc)
+                use_app_inside_sxo = True
             hi_hc_v = (
                 fluid_curves["HI_H"][valid_mask.to_numpy()]
                 if req.mode == "dynamic"
@@ -7879,17 +8174,18 @@ def workspace_hc_correction(
                 rhob=rhob_valid,
                 sxo=sxo_arr,
                 rho_ma=float(req.dry_sand_point[1]),
-                rho_mf=eff_rho_mf_sxo,
+                rho_mf=rho_mf_sxo_in,
                 hi_mf=eff_hi_mf_sxo,
-                rho_hc=rho_hc_v,
+                rho_hc=rho_hc_sxo_in,
                 hi_hc=hi_hc_v,
-                use_apparent_hc_density=not (
-                    req.mode == "dynamic" and req.use_apparent_elec_density
-                ),
-                lithology_coeff=req.lithology_coeff,
+                use_apparent_hc_density=use_app_inside_sxo,
+                lithology_coeff=eff_lith_k,
                 vsh=vsh_gr_arr,
                 rhob_sh=float(req.dry_clay_point[1]),
                 shale_cutoff=req.shale_cutoff,
+                mud_type=eff_mud_type,
+                salinity_ppm=float(eff_mf_salinity or 0.0),
+                hc_fluid_type=req.hc_fluid_type,
             )
             if exclude_valid.any():
                 nphi_c = np.where(exclude_valid, nphi_valid, nphi_c)
@@ -7976,6 +8272,22 @@ def workspace_hc_correction(
             vals = vals[np.isfinite(vals)]
             return round(float(np.median(vals)), digits) if vals.size > 0 else None
 
+        sand_line_angle_deg = float(
+            np.degrees(
+                np.arctan2(
+                    float(req.dry_sand_point[1]) - float(req.water_point[1]),
+                    float(req.dry_sand_point[0]) - float(req.water_point[0]),
+                )
+            )
+        )
+        ang_diff_mod = abs(mean_corr_angle - sand_line_angle_deg) % 180.0
+        angle_to_sand_line_deg = round(min(ang_diff_mod, 180.0 - ang_diff_mod), 1)
+        ray_conditioning_status = (
+            "ill_conditioned"
+            if angle_to_sand_line_deg < 15.0
+            else ("marginal" if angle_to_sand_line_deg < 25.0 else "good")
+        )
+
         qc_assertions = _evaluate_hc_qc_assertions(
             nphi_raw=nphi.loc[valid_mask],
             rhob_raw=rhob.loc[valid_mask],
@@ -7990,10 +8302,14 @@ def workspace_hc_correction(
             ),
             vsh_gr=vsh_gr_s.loc[valid_mask] if vsh_gr_s.notna().any() else None,
             correction_method=req.correction_method,
+            angle_to_sand_line_deg=angle_to_sand_line_deg,
+            shc_capped_count=shc_capped_count,
+            max_shc=req.max_shc,
         )
         hc_summary = {
             "correction_method": req.correction_method,
             "mode": req.mode,
+            "filtrate_source": filtrate_source,
             "tvd_source": tvd_source,
             "tvd_unit": tvd_unit_resolved,
             "tvd_valid_pct": tvd_valid_pct,
@@ -8007,6 +8323,11 @@ def workspace_hc_correction(
             "median_temp_c": _median_fluid("TEMP_FL", 1),
             "median_pres_mpa": _median_fluid("PRES_FL", 2),
             "median_rho_w": _median_fluid("RHO_W", 3),
+            "median_rho_w_app": _median_fluid("RHO_W_APP", 3),
+            "median_rho_mf": _median_fluid(
+                "RHO_MF_APP" if req.use_apparent_elec_density else "RHO_MF", 3
+            ),
+            "median_hi_mf": _median_fluid("HI_MF", 3),
             "median_hi_w": _median_fluid("HI_W", 3),
             "median_rho_h": _median_fluid(
                 "RHO_H_APP" if req.use_apparent_elec_density else "RHO_H", 3
@@ -8014,6 +8335,10 @@ def workspace_hc_correction(
             "median_hi_h": _median_fluid("HI_H", 3),
             "fluid_systems_applied": fluid_systems_meta,
             "corr_angle": round(mean_corr_angle, 2),
+            "angle_to_sand_line_deg": angle_to_sand_line_deg,
+            "ray_conditioning_status": ray_conditioning_status,
+            "shc_capped_count": shc_capped_count,
+            "max_shc": float(req.max_shc),
             "hc_flagged_count": n_hc,
             "hc_shifted_count": n_hc_shifted,
             "coal_excluded_count": int((valid_mask & coal_mask).sum()),
@@ -8049,6 +8374,10 @@ def workspace_hc_correction(
                 "TEMP_FL",
                 "PRES_FL",
                 "RHO_W",
+                "RHO_W_APP",
+                "RHO_MF",
+                "RHO_MF_APP",
+                "HI_MF",
                 "RHO_O",
                 "RHO_G",
                 "RHO_O_APP",
@@ -13563,10 +13892,12 @@ def workspace_porosity(
                 )
             )
 
+        # Keep PHIT_SH in the same fluid/HC frame as PHIT when crossplot porosity is active.
+        phi_for_shale = phit_v if req.method.lower() == "neu_den" else phid_v
         phit_sh_v = np.asarray(
             estimate_shale_porosity(
                 nphi_v,
-                phid_v,
+                phi_for_shale,
                 vshale=vsh_for_phit_sh,
                 rho_dry_clay=rho_dry_clay_sh,
                 rho_wet_clay=rho_wet_clay_sh,
@@ -14106,6 +14437,30 @@ def workspace_porosity(
             else rhob
         )
         nphi_used_s = nphi
+        porosity_advisories: List[str] = []
+        if (
+            req.use_hc_corrected
+            and rho_fl_pre_hc_rerouted
+            and req.method.lower() == "den"
+        ):
+            porosity_advisories.append(
+                "Fluid (RHO_FL) routes PHIT through pre-HC RHOB to prevent double hydrocarbon stripping; HC Corr updates crossplot lithology (VCLAY) and PHIE."
+            )
+        if req.use_hc_corrected and req.method.lower() in ("avg_gaymard", "avg_gas"):
+            porosity_advisories.append(
+                "Gaymard/Gas RMS averaging empirically corrects gas crossover; combining it with HC-corrected NPHI_HC/RHOB_HC may double-correct porosity."
+            )
+        porosity_frame_meta = {
+            "method": req.method.lower(),
+            "fluid_density_mode": fd_cfg.mode if fd_cfg else "static",
+            "phit_uses_hc_corrected": bool(
+                req.use_hc_corrected
+                and not (rho_fl_pre_hc_rerouted and req.method.lower() == "den")
+            ),
+            "rho_fl_pre_hc_rerouted": bool(rho_fl_pre_hc_rerouted),
+            "vclay_uses_hc_corrected": bool(req.use_hc_corrected),
+            "advisories": porosity_advisories,
+        }
         return {
             "well_name": well_name,
             "method": req.method,
@@ -14124,6 +14479,7 @@ def workspace_porosity(
             "badhole_nd_summary": badhole_nd_summary,
             "fluid_density_mode": fd_cfg.mode if fd_cfg else "static",
             "rho_fl_pre_hc_rerouted": rho_fl_pre_hc_rerouted,
+            "porosity_frame_meta": porosity_frame_meta,
             "rhob_used": _sanitize_for_json(
                 pd.to_numeric(rhob_used_s, errors="coerce").tolist()
             ),
@@ -28706,6 +29062,9 @@ def _evaluate_hc_qc_assertions(
     shc_inv: Optional[pd.Series] = None,
     vsh_gr: Optional[pd.Series] = None,
     correction_method: str = "crossplot",
+    angle_to_sand_line_deg: Optional[float] = None,
+    shc_capped_count: int = 0,
+    max_shc: Optional[float] = None,
 ) -> List[Dict[str, str]]:
     """Run automated physical and diagnostic QC checks on hydrocarbon-corrected logs."""
     assertions: List[Dict[str, str]] = []
@@ -28839,6 +29198,42 @@ def _evaluate_hc_qc_assertions(
                     ),
                 }
             )
+
+    if correction_method == "crossplot" and angle_to_sand_line_deg is not None:
+        capped_pct = (shc_capped_count / nhc) * 100.0 if nhc > 0 else 0.0
+        if angle_to_sand_line_deg < 15.0:
+            cond_status = "fail"
+            cond_detail = (
+                f"Correction ray is within {angle_to_sand_line_deg:.1f}° of the clean-sand line "
+                "(ill-conditioned in oil zones — use Flushed Zone (Sxo) instead)."
+            )
+        elif angle_to_sand_line_deg < 25.0 or (nhc > 0 and capped_pct > 5.0):
+            cond_status = "warn"
+            parts_c = [f"Ray-to-sand-line separation is {angle_to_sand_line_deg:.1f}°."]
+            if shc_capped_count > 0 and max_shc is not None:
+                parts_c.append(
+                    f"{shc_capped_count}/{nhc} ({capped_pct:.1f}%) samples hit the S_hi <= {max_shc:.2f} physical cap (check radioactive sand GR or switch to Flushed (Sxo))."
+                )
+            cond_detail = " ".join(parts_c)
+        else:
+            cond_status = "pass"
+            cond_detail = (
+                f"Ray-to-sand-line separation is {angle_to_sand_line_deg:.1f}° (well-conditioned"
+                + (
+                    f"; {shc_capped_count} capped at S_hi <= {max_shc:.2f}"
+                    if shc_capped_count > 0 and max_shc is not None
+                    else ""
+                )
+                + ")."
+            )
+        assertions.append(
+            {
+                "id": "hc_ray_conditioning",
+                "label": "Crossplot ray conditioning & saturation cap",
+                "status": cond_status,
+                "detail": cond_detail,
+            }
+        )
 
     return assertions
 

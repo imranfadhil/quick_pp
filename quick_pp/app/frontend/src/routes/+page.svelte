@@ -1250,6 +1250,10 @@
 						useNormalizedLogs: lp.useNormalizedLogs,
 						useRawOriLogs: !lp.useEditedLogs,
 						useApparentElecDensity: lp.hcUseApparentDensity,
+						hcFluidType: lp.hcFluidType ?? 'auto',
+						useFiltrateInCrossplot: lp.hcUseFiltrateInCrossplot ?? true,
+						porosityMethod: lp.porosityMethod,
+						fluidDensityMode: lp.fluidDensityMode,
 						mudType: filt.mudType,
 						mudFiltrateDensity: filt.mudFiltrateDensity,
 						mudFiltrateSalinity: filt.mudFiltrateSalinity

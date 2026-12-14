@@ -196,17 +196,25 @@ async def apply_hc_correction(inputs: HCCorrectionInput):
             [float(p["sxo"]) if p.get("sxo") is not None else 1.0 for p in data_points],
             dtype=float,
         )
+        mud_t = str(input_dict.get("mud_type") or "WBM").strip().upper()
+        rho_mf_val = float(input_dict["mud_filtrate_density"])
+        sal_ppm_val = float(input_dict.get("mud_filtrate_salinity") or 0.0)
+        sal_frac_val = (
+            0.0
+            if mud_t in ("OBM", "SBM")
+            else max(0.0, min(0.35, sal_ppm_val / 1_000_000.0))
+        )
         hi_mf_val = (
             float(input_dict["hi_mf"])
             if input_dict.get("hi_mf") is not None
-            else (1.0 if input_dict["mud_type"] in ("OBM", "SBM") else 1.0)
+            else (1.0 if mud_t in ("OBM", "SBM") else rho_mf_val * (1.0 - sal_frac_val))
         )
         nphi_corrected, rhob_corrected, hc_flag, shc_inv_arr = sxo_hc_correction(
             nphi_array,
             rhob_array,
             sxo=sxo_arr,
             rho_ma=float(input_dict["dry_sand_point"][1]),
-            rho_mf=float(input_dict["mud_filtrate_density"]),
+            rho_mf=rho_mf_val,
             hi_mf=hi_mf_val,
             rho_hc=float(input_dict["rho_hc"]),
             hi_hc=input_dict.get("hi_hc"),
@@ -214,6 +222,8 @@ async def apply_hc_correction(inputs: HCCorrectionInput):
             vsh=vsh_gr_array,
             rhob_sh=float(input_dict["dry_clay_point"][1]),
             shale_cutoff=input_dict.get("shale_cutoff"),
+            mud_type=mud_t,
+            salinity_ppm=sal_ppm_val,
         )
     elif method == "invaded_zone_standard":
         _, _, hc_flag = neu_den_xplot_hc_correction(

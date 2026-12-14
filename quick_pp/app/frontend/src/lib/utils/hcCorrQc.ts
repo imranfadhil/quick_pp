@@ -50,6 +50,10 @@ export interface HcQcParamsInput {
 	useNormalizedLogs?: boolean;
 	useRawOriLogs?: boolean;
 	useApparentElecDensity?: boolean;
+	hcFluidType?: 'auto' | 'gas' | 'oil';
+	useFiltrateInCrossplot?: boolean;
+	porosityMethod?: string;
+	fluidDensityMode?: string;
 	mudType?: 'WBM' | 'OBM' | 'SBM';
 	mudFiltrateDensity?: number | null;
 	mudFiltrateSalinity?: number | null;
@@ -109,6 +113,7 @@ export interface HcQcSummary {
 	badholeSkippedCount: number;
 	meanEffAngleDeg: number | null;
 	theoreticalAngleDeg: number | null;
+	angleToSandLineDeg: number | null;
 	effRhoMf: number | null;
 	effHiMf: number | null;
 	effRhoHc: number | null;
@@ -119,9 +124,12 @@ export interface HcQcSummary {
 	meanShcInv: number | null;
 	hasShcInv: boolean;
 	hasDynamicFluid: boolean;
+	porosityReroutedToPreHc: boolean;
 	coreCount: number;
 	coreRmseRaw: number | null;
 	coreRmseHc: number | null;
+	coreRmseActivePhit: number | null;
+	coreRmseActivePhie: number | null;
 	coreHcCount: number;
 	coreHcRmseRaw: number | null;
 	coreHcRmseHc: number | null;
@@ -626,6 +634,9 @@ function medianInIndices(
 /**
  * Resolve active effective fluid endpoints `(rhoMf, hiMf, rhoHcEff, hiHc)` and theoretical
  * correction angle matching the backend HC correction method and Constant vs. Dynamic (P-T) mode.
+ *
+ * Uses consistent Ellis & Singer (2007) / Schlumberger (1989) apparent electron densities for
+ * BOTH filtrate/water and hydrocarbon whenever apparent density is active (no 0.0 gas floor).
  */
 function resolveEffectiveFluidEndpoints(
 	curves: Record<string, Array<number | null> | undefined>,
@@ -642,21 +653,61 @@ function resolveEffectiveFluidEndpoints(
 	const isInvadedOrSxo =
 		params.hcCorrectionMethod === 'sxo_flushed_zone' ||
 		params.hcCorrectionMethod === 'invaded_zone_standard';
-
-	// 1. Water / mud filtrate density & HI
-	let rhoMf = params.rhoWater;
-	let hiMf = 1.0;
-
-	if (isInvadedOrSxo) {
-		const mudType = (params.mudType ?? 'WBM').toUpperCase();
-		if (mudType === 'OBM' || mudType === 'SBM') {
-			rhoMf = isFiniteNum(params.mudFiltrateDensity) ? params.mudFiltrateDensity : 0.82;
-			hiMf = 1.0;
-		} else {
-			const salFrac = Math.max(
+	const useApp = isInvadedOrSxo || Boolean(params.useApparentElecDensity && isDynamic);
+	const mudType = (params.mudType ?? 'WBM').toUpperCase();
+	const isObm = mudType === 'OBM' || mudType === 'SBM';
+	const salFrac = isObm
+		? 0
+		: Math.max(
 				0,
 				Math.min(0.35, (isFiniteNum(params.mudFiltrateSalinity) ? params.mudFiltrateSalinity : 0) / 1_000_000)
 			);
+
+	const toBrineApp = (rhoW: number, sal: number) => (1.188 - 0.163 * sal) * rhoW - 0.1883;
+	const toHcApp = (rhoH: number, ft?: 'auto' | 'gas' | 'oil') => {
+		const isGas = ft === 'gas' ? true : ft === 'oil' ? false : rhoH <= 0.25;
+		const wh = isGas ? 0.25 : 0.14;
+		return 1.0704 * (1.0 + wh) * rhoH - 0.1883;
+	};
+
+	// 1. Water / mud filtrate density & HI (prefer backend-emitted dynamic curves when present)
+	let rhoMf = params.rhoWater;
+	let hiMf = 1.0;
+	let mfAlreadyApparent = false;
+
+	if (isDynamic) {
+		const dynRhoMfApp = medianInIndices(curves['RHO_MF_APP'], indices);
+		const dynRhoMf = medianInIndices(curves['RHO_MF'], indices);
+		const dynHiMf = medianInIndices(curves['HI_MF'], indices);
+		const dynRhoWApp = medianInIndices(curves['RHO_W_APP'], indices);
+		const dynRhoW = medianInIndices(curves['RHO_W'], indices);
+		const dynHiW = medianInIndices(curves['HI_W'], indices);
+		const preferFiltrate = isInvadedOrSxo || params.useFiltrateInCrossplot !== false;
+
+		if (preferFiltrate && (dynRhoMfApp !== null || dynRhoMf !== null)) {
+			if (useApp && dynRhoMfApp !== null) {
+				rhoMf = dynRhoMfApp;
+				mfAlreadyApparent = true;
+			} else if (dynRhoMf !== null) {
+				rhoMf = dynRhoMf;
+			}
+			if (dynHiMf !== null) hiMf = dynHiMf;
+		} else if (!isInvadedOrSxo) {
+			if (useApp && dynRhoWApp !== null) {
+				rhoMf = dynRhoWApp;
+				mfAlreadyApparent = true;
+			} else if (dynRhoW !== null) {
+				rhoMf = dynRhoW;
+			}
+			if (dynHiW !== null) hiMf = dynHiW;
+		}
+	}
+
+	if (isInvadedOrSxo && !mfAlreadyApparent && (!isDynamic || medianInIndices(curves['RHO_MF'], indices) === null)) {
+		if (isObm) {
+			rhoMf = isFiniteNum(params.mudFiltrateDensity) ? params.mudFiltrateDensity : 0.82;
+			hiMf = 1.0;
+		} else {
 			const rawRhoMf = isFiniteNum(params.mudFiltrateDensity)
 				? params.mudFiltrateDensity
 				: params.rhoWater;
@@ -666,25 +717,27 @@ function resolveEffectiveFluidEndpoints(
 					: rawRhoMf;
 			hiMf = rhoMf * (1.0 - salFrac);
 		}
-	} else if (isDynamic) {
-		const dynRhoW = medianInIndices(curves['RHO_W'], indices);
-		const dynHiW = medianInIndices(curves['HI_W'], indices);
-		if (dynRhoW !== null) rhoMf = dynRhoW;
-		if (dynHiW !== null) hiMf = dynHiW;
 	}
+
+	const rhoMfEff =
+		useApp && !mfAlreadyApparent
+			? isObm
+				? toHcApp(rhoMf, 'oil')
+				: toBrineApp(rhoMf, salFrac)
+			: rhoMf;
 
 	// 2. Hydrocarbon density (apparent if applicable) & HI
 	let rhoHc = params.rhoHc;
 	let hiHc = params.hiHc;
-	let alreadyApparent = false;
+	let hcAlreadyApparent = false;
 
 	if (isDynamic) {
 		const dynRhoApp = medianInIndices(curves['RHO_H_APP'], indices);
 		const dynRho = medianInIndices(curves['RHO_H'], indices);
 		const dynHi = medianInIndices(curves['HI_H'], indices);
-		if (params.useApparentElecDensity && dynRhoApp !== null) {
+		if (useApp && dynRhoApp !== null) {
 			rhoHc = dynRhoApp;
-			alreadyApparent = true;
+			hcAlreadyApparent = true;
 		} else if (dynRho !== null) {
 			rhoHc = dynRho;
 		}
@@ -692,12 +745,10 @@ function resolveEffectiveFluidEndpoints(
 	}
 
 	const rhoHcEff =
-		isInvadedOrSxo && !alreadyApparent
-			? Math.max(0, rhoHc <= 0.25 ? 1.335 * rhoHc - 0.188 : 1.19 * rhoHc - 0.188)
-			: rhoHc;
+		useApp && !hcAlreadyApparent ? toHcApp(rhoHc, params.hcFluidType) : rhoHc;
 
-	const angleDeg = computeTheoreticalHcAngleDeg(rhoMf, rhoHcEff, hiHc, hiMf);
-	return { rhoMf, hiMf, rhoHcEff, hiHc, angleDeg };
+	const angleDeg = computeTheoreticalHcAngleDeg(rhoMfEff, rhoHcEff, hiHc, hiMf);
+	return { rhoMf: rhoMfEff, hiMf, rhoHcEff, hiHc, angleDeg };
 }
 
 function resolveVshGrCurve(
@@ -1072,17 +1123,33 @@ export function computeHcCorrQcSummary(
 		}
 	}
 
-	// Core porosity RMSE (before vs after)
+	// Core porosity RMSE (crossplot before vs after, plus actual active PHIT/PHIE curves)
 	const corePts = resolveDiscreteCorePorosity(depthsMeters, indices, curves, coreSamples);
+	const phitCurve = curves['PHIT'];
+	const phieCurve = curves['PHIE'];
 	let coreSqRaw = 0;
 	let coreSqHc = 0;
 	let coreCount = 0;
 	let coreHcSqRaw = 0;
 	let coreHcSqHc = 0;
 	let coreHcCount = 0;
+	let coreSqActivePhit = 0;
+	let coreActivePhitCount = 0;
+	let coreSqActivePhie = 0;
+	let coreActivePhieCount = 0;
 	for (const pt of corePts) {
 		const pr = phiRawByIdx.get(pt.idx);
 		const ph = phiHcByIdx.get(pt.idx);
+		const pAct = phitCurve?.[pt.idx];
+		const peAct = phieCurve?.[pt.idx];
+		if (isFiniteNum(pAct)) {
+			coreActivePhitCount++;
+			coreSqActivePhit += (pAct - pt.cpore) ** 2;
+		}
+		if (isFiniteNum(peAct)) {
+			coreActivePhieCount++;
+			coreSqActivePhie += (peAct - pt.cpore) ** 2;
+		}
 		if (pr === undefined || ph === undefined) continue;
 		coreCount++;
 		coreSqRaw += (pr - pt.cpore) ** 2;
@@ -1095,10 +1162,20 @@ export function computeHcCorrQcSummary(
 	}
 	const coreRmseRaw = coreCount > 0 ? roundTo(Math.sqrt(coreSqRaw / coreCount), 4) : null;
 	const coreRmseHc = coreCount > 0 ? roundTo(Math.sqrt(coreSqHc / coreCount), 4) : null;
+	const coreRmseActivePhit =
+		coreActivePhitCount > 0 ? roundTo(Math.sqrt(coreSqActivePhit / coreActivePhitCount), 4) : null;
+	const coreRmseActivePhie =
+		coreActivePhieCount > 0 ? roundTo(Math.sqrt(coreSqActivePhie / coreActivePhieCount), 4) : null;
 	const coreHcRmseRaw =
 		coreHcCount > 0 ? roundTo(Math.sqrt(coreHcSqRaw / coreHcCount), 4) : null;
 	const coreHcRmseHc =
 		coreHcCount > 0 ? roundTo(Math.sqrt(coreHcSqHc / coreHcCount), 4) : null;
+	const porosityReroutedToPreHc = Boolean(
+		activeMode === 'hc' &&
+			(params.porosityMethod ?? 'den').toLowerCase() === 'den' &&
+			params.fluidDensityMode != null &&
+			params.fluidDensityMode !== 'static'
+	);
 
 	// Build physical QC assertions mirroring backend _evaluate_hc_qc_assertions
 	const assertions: HcQcAssertion[] = [];
@@ -1358,11 +1435,34 @@ export function computeHcCorrQcSummary(
 		}
 	}
 
+	const effFluid = resolveEffectiveFluidEndpoints(curves, indices, params);
+	const meanEffAngleVal = meanOf(hcAngles);
+	const refAngleForCond = meanEffAngleVal ?? effFluid.angleDeg;
+	let angleToSandLineDeg: number | null = null;
+	if (refAngleForCond !== null && Number.isFinite(refAngleForCond)) {
+		const sandLineAng = (Math.atan2(sand[1] - fluid[1], sand[0] - fluid[0]) * 180) / Math.PI;
+		const diffMod = Math.abs(refAngleForCond - sandLineAng) % 180;
+		angleToSandLineDeg = roundTo(Math.min(diffMod, 180 - diffMod), 1);
+	}
+	if (activeMode === 'hc' && params.hcCorrectionMethod === 'crossplot' && angleToSandLineDeg !== null) {
+		const condStatus: 'pass' | 'warn' | 'fail' =
+			angleToSandLineDeg < 15 ? 'fail' : angleToSandLineDeg < 25 ? 'warn' : 'pass';
+		assertions.push({
+			id: 'hc_ray_conditioning',
+			label: 'Crossplot ray conditioning (vs. clean-sand line)',
+			status: condStatus,
+			detail:
+				condStatus === 'fail'
+					? `Correction ray is within ${angleToSandLineDeg.toFixed(1)}° of the clean-sand line — ill-conditioned in oil zones; switch to Flushed (Sxo).`
+					: condStatus === 'warn'
+						? `Ray-to-sand-line separation is ${angleToSandLineDeg.toFixed(1)}° (marginal; Flushed (Sxo) is more stable for oil/radioactive sands).`
+						: `Ray-to-sand-line separation is ${angleToSandLineDeg.toFixed(1)}° (well-conditioned).`
+		});
+	}
+
 	const passCount = assertions.filter((a) => a.status === 'pass').length;
 	const warnCount = assertions.filter((a) => a.status === 'warn').length;
 	const failCount = assertions.filter((a) => a.status === 'fail').length;
-
-	const effFluid = resolveEffectiveFluidEndpoints(curves, indices, params);
 
 	return {
 		hasCorrected,
@@ -1376,8 +1476,9 @@ export function computeHcCorrQcSummary(
 		flaggedPct,
 		coalSkippedCount: coalCount,
 		badholeSkippedCount: badholeCount,
-		meanEffAngleDeg: roundTo(meanOf(hcAngles), 1),
+		meanEffAngleDeg: roundTo(meanEffAngleVal, 1),
 		theoreticalAngleDeg: roundTo(effFluid.angleDeg, 1),
+		angleToSandLineDeg,
 		effRhoMf: roundTo(effFluid.rhoMf, 2),
 		effHiMf: roundTo(effFluid.hiMf, 2),
 		effRhoHc: roundTo(effFluid.rhoHcEff, 2),
@@ -1388,9 +1489,12 @@ export function computeHcCorrQcSummary(
 		meanShcInv: roundTo(meanOf(hcShi), 3),
 		hasShcInv,
 		hasDynamicFluid,
+		porosityReroutedToPreHc,
 		coreCount,
 		coreRmseRaw,
 		coreRmseHc,
+		coreRmseActivePhit,
+		coreRmseActivePhie,
 		coreHcCount,
 		coreHcRmseRaw,
 		coreHcRmseHc,

@@ -265,6 +265,8 @@ export interface LithoEndpointParams {
 	hcCorrectionMethod: 'crossplot' | 'invaded_zone_standard' | 'sxo_flushed_zone';
 	hcLithologyCoeff: number;
 	hcShaleCutoff: number;
+	hcMaxShc: number;
+	hcUseFiltrateInCrossplot: boolean;
 	hcUseApparentDensity: boolean;
 	hcAssumeVerticalMd: boolean;
 	/** Dynamic mode: when true, project Fluid Systems override matching pressure-system rows. */
@@ -1731,6 +1733,8 @@ class WorkbenchState {
 		hcCorrectionMethod: 'crossplot',
 		hcLithologyCoeff: 1.0,
 		hcShaleCutoff: 0.5,
+		hcMaxShc: 0.85,
+		hcUseFiltrateInCrossplot: true,
 		hcUseApparentDensity: false,
 		hcAssumeVerticalMd: true,
 		hcUseFluidSystems: true,

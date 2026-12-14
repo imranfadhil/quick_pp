@@ -14535,6 +14535,10 @@
 			useNormalizedLogs: lp.useNormalizedLogs,
 			useRawOriLogs: !lp.useEditedLogs,
 			useApparentElecDensity: lp.hcUseApparentDensity,
+			hcFluidType: lp.hcFluidType ?? 'auto',
+			useFiltrateInCrossplot: lp.hcUseFiltrateInCrossplot ?? true,
+			porosityMethod: lp.porosityMethod,
+			fluidDensityMode: lp.fluidDensityMode,
 			mudType: filt.mudType,
 			mudFiltrateDensity: filt.mudFiltrateDensity,
 			mudFiltrateSalinity: filt.mudFiltrateSalinity
@@ -15349,11 +15353,6 @@
 							type="button"
 							onclick={() => {
 								workbench.hcQcSummaryTab = tKey as 'curves' | 'regimes';
-								workbench.rightGridSubTab = 'data';
-								if (
-									workbench.rightPaneTab === 'crossplot' ||
-									workbench.rightPaneTab === 'missing'
-								) {
 									workbench.rightPaneTab = 'split';
 								}
 							}}
@@ -16687,10 +16686,10 @@
 				<div class="flex flex-wrap items-center gap-x-2 text-[9.5px]">
 					{#if hcQcSummary.coreCount > 0 && hcQcSummary.coreRmseRaw !== null && hcQcSummary.coreRmseHc !== null}
 						<span
-							title={`Core CPORE RMSE (n=${hcQcSummary.coreCount}${hcQcSummary.coreHcCount > 0 ? `, HC n=${hcQcSummary.coreHcCount}: ${hcQcSummary.coreHcRmseRaw?.toFixed(3)} → ${hcQcSummary.coreHcRmseHc?.toFixed(3)}` : ''})`}
+							title={`N-D Crossplot Core CPORE RMSE (n=${hcQcSummary.coreCount}${hcQcSummary.coreHcCount > 0 ? `, HC n=${hcQcSummary.coreHcCount}: ${hcQcSummary.coreHcRmseRaw?.toFixed(3)} → ${hcQcSummary.coreHcRmseHc?.toFixed(3)}` : ''})`}
 							class="text-slate-700"
 						>
-							Core RMSE: <strong>{hcQcSummary.coreRmseRaw.toFixed(3)}</strong> →
+							{hcQcSummary.porosityReroutedToPreHc ? 'Xplot' : 'Core'} RMSE: <strong>{hcQcSummary.coreRmseRaw.toFixed(3)}</strong> →
 							<strong
 								class={hcQcSummary.coreRmseHc <= hcQcSummary.coreRmseRaw
 									? 'text-emerald-700'
@@ -16699,6 +16698,14 @@
 								{hcQcSummary.coreRmseHc.toFixed(3)}
 							</strong>
 						</span>
+						{#if hcQcSummary.porosityReroutedToPreHc && hcQcSummary.coreRmseActivePhit !== null}
+							<span
+								title="Active Density + Fluid (RHO_FL) PHIT vs. Core CPORE RMSE (uses pre-HC RHOB so HC is not double-stripped; HC Corr drives VCLAY → PHIE)"
+								class="text-sky-800"
+							>
+								Active PHIT RMSE: <strong>{hcQcSummary.coreRmseActivePhit.toFixed(3)}</strong>{#if hcQcSummary.coreRmseActivePhie !== null} (PHIE {hcQcSummary.coreRmseActivePhie.toFixed(3)}){/if}
+							</span>
+						{/if}
 					{/if}
 					<button
 						type="button"
