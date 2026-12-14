@@ -11723,63 +11723,327 @@
 		) {
 			const sr = workbench.scalResult;
 			const sp = workbench.scalParams;
-			const sw = sr?.sw ?? Array.from({ length: 41 }, (_, i) => Number((i / 40).toFixed(3)));
-			const krw =
-				sr?.krw ??
-				sw.map((s) => {
-					const se = Math.min(
-						1,
-						Math.max(0, (s - sp.swirr) / Math.max(1e-6, 1 - sp.swirr - sp.sor))
-					);
-					return sp.krw_max * Math.pow(se, sp.nw);
-				});
-			const kro =
-				sr?.kro ??
-				sw.map((s) => {
-					const se = Math.min(
-						1,
-						Math.max(0, (s - sp.swirr) / Math.max(1e-6, 1 - sp.swirr - sp.sor))
-					);
-					return sp.kro_max * Math.pow(1 - se, sp.no);
-				});
-			const fw =
-				sr?.fw ??
-				sw.map((_, i) => {
-					const kw = krw[i] / Math.max(1e-6, sp.mu_w);
-					const ko = kro[i] / Math.max(1e-6, sp.mu_o);
-					return kw + ko > 0 ? kw / (kw + ko) : 0;
-				});
+			const viewFs = projectData.relpermFluidSystem;
+			const isLogY = projectData.relpermPlotScale === 'semilog';
+			const isNorm = projectData.relpermPlotSpace === 'normalized';
+			const useSlAxis = projectData.relpermGasXAxis === 'sl';
+
+			// --- 3-Phase Oil Rel-Perm Ternary Preview (Stone I / Stone II / Baker) ---
+			if (viewFs === 'three_phase') {
+				const tp = sr?.threePhase;
+				if (tp && tp.sw.length > 0) {
+					traces.push({
+						type: 'scatterternary',
+						mode: 'markers',
+						name: `kro (${tp.model.toUpperCase()})`,
+						a: tp.so,
+						b: tp.sw,
+						c: tp.sg,
+						marker: {
+							size: 8,
+							color: tp.kro,
+							colorscale: 'Viridis',
+							cmin: 0,
+							cmax: Math.max(tp.krow_at_swc, 0.1),
+							colorbar: { title: { text: 'kro' }, thickness: 12, len: 0.75 },
+							line: { width: 0.4, color: 'rgba(15,23,42,0.25)' }
+						},
+						hovertemplate:
+							'So: %{a:.3f}<br>Sw: %{b:.3f}<br>Sg: %{c:.3f}<br>kro: %{marker.color:.4f}<extra>3-Phase</extra>'
+					});
+					baseLayout.ternary = {
+						sum: 1,
+						aaxis: { title: { text: 'So (Oil)' }, min: 0, tickformat: '.1f' },
+						baxis: { title: { text: 'Sw (Water)' }, min: 0, tickformat: '.1f' },
+						caxis: { title: { text: 'Sg (Gas)' }, min: 0, tickformat: '.1f' },
+						bgcolor: '#F8FAFC'
+					};
+					baseLayout.title = {
+						text: `3-Phase Oil Rel-Perm (${tp.model.toUpperCase()}) · ${tp.consistent ? 'KROW(Swc)=KROG(0) ✓' : `Δ=${tp.endpoint_delta.toFixed(4)} ⚠`}`,
+						font: { size: 12 }
+					};
+					delete baseLayout.xaxis;
+					delete baseLayout.yaxis;
+				} else {
+					baseLayout.xaxis.title = { text: 'Click "Refresh 3-Phase Contour Grid" to evaluate Stone I / II / Baker' };
+					baseLayout.xaxis.range = [0, 1];
+					baseLayout.yaxis.range = [0, 1];
+				}
+				return { traces, layout: baseLayout };
+			}
+
+			const fs: 'water_oil' | 'gas_oil' | 'gas_water' = viewFs;
+			const fmtLogY = (arr: number[]) =>
+				isLogY ? arr.map((v) => (v > 1e-4 ? v : null)) : arr;
+
+			// Build primary phase arrays from backend result (or live client fallback)
+			let xVals: number[] = [];
+			let xNormVals: number[] = [];
+			let y1: number[] = [];
+			let y2: number[] = [];
+			let fVals: number[] = [];
+			let p1Name = 'krw (Water)';
+			let p2Name = 'kro (Oil)';
+			let fName = 'fw (Fractional Flow)';
+			let p1Color = '#2563EB';
+			let p2Color = '#16A34A';
+			let xTitle = isNorm ? 'Normalized Saturation Swn (frac)' : 'Water Saturation Sw (v/v)';
+
+			if (fs === 'gas_oil') {
+				p1Name = 'krg (Gas)';
+				p2Name = 'krog (Oil in Gas)';
+				fName = 'fg (Gas Fractional Flow)';
+				p1Color = '#DC2626';
+				p2Color = '#16A34A';
+				xTitle = isNorm
+					? 'Normalized Gas Saturation Sgn (frac)'
+					: useSlAxis
+						? 'Total Liquid Saturation Sl = 1 − Sg (v/v)'
+						: 'Gas Saturation Sg (v/v)';
+
+				const sgMax = Math.max(0.15, 1 - sp.swirr);
+				const sgMaxMob = Math.max(sp.sgc + 0.05, sgMax - sp.sorg);
+				const krog0 = projectData.relpermSyncKroEndpoint ? sp.kro_max : sp.krog_max;
+				const sg =
+					sr?.fluid_system === 'gas_oil' && sr.sg?.length
+						? sr.sg
+						: Array.from({ length: 41 }, (_, i) => Number(((i / 40) * sgMax).toFixed(4)));
+				const sgn =
+					sr?.fluid_system === 'gas_oil' && sr.sgn?.length
+						? sr.sgn
+						: sg.map((g) => Math.min(1, Math.max(0, (g - sp.sgc) / Math.max(1e-6, sgMaxMob - sp.sgc))));
+				y1 =
+					sr?.fluid_system === 'gas_oil' && sr.krg?.length
+						? sr.krg
+						: sg.map((g, idx) => (g <= sp.sgc ? 0 : sp.krg_max * Math.pow(sgn[idx], sp.ng)));
+				y2 =
+					sr?.fluid_system === 'gas_oil' && sr.krog?.length
+						? sr.krog
+						: sg.map((g) => {
+								const so = Math.min(1, Math.max(0, (sgMaxMob - g) / Math.max(1e-6, sgMaxMob)));
+								return krog0 * Math.pow(so, sp.nog);
+							});
+				fVals =
+					sr?.fluid_system === 'gas_oil' && sr.fg?.length
+						? sr.fg
+						: sg.map((_, i) => {
+								const mg = y1[i] / Math.max(1e-6, sp.mu_g);
+								const mo = y2[i] / Math.max(1e-6, sp.mu_o);
+								return mg + mo > 0 ? mg / (mg + mo) : 0;
+							});
+				xVals = useSlAxis ? sg.map((g) => Number((1 - g).toFixed(4))) : sg;
+				xNormVals = sgn;
+			} else if (fs === 'gas_water') {
+				p1Name = 'krw (Water)';
+				p2Name = 'krg (Gas)';
+				fName = 'fw (Water Fractional Flow)';
+				p1Color = '#2563EB';
+				p2Color = '#DC2626';
+				xTitle = isNorm ? 'Normalized Water Saturation Swn (frac)' : 'Water Saturation Sw (v/v)';
+
+				const sw =
+					sr?.fluid_system === 'gas_water' && sr.sw?.length
+						? sr.sw
+						: Array.from({ length: 41 }, (_, i) => Number((i / 40).toFixed(3)));
+				const se =
+					sr?.fluid_system === 'gas_water' && sr.se?.length
+						? sr.se
+						: sw.map((s) =>
+								Math.min(1, Math.max(0, (s - sp.swirr) / Math.max(1e-6, 1 - sp.swirr - sp.sgr)))
+							);
+				y1 =
+					sr?.fluid_system === 'gas_water' && sr.krw?.length
+						? sr.krw
+						: se.map((e) => sp.krw_max * Math.pow(e, sp.nw));
+				y2 =
+					sr?.fluid_system === 'gas_water' && sr.krg?.length
+						? sr.krg
+						: se.map((e) => sp.krg_max * Math.pow(1 - e, sp.ng));
+				fVals =
+					sr?.fluid_system === 'gas_water' && sr.fw?.length
+						? sr.fw
+						: sw.map((_, i) => {
+								const mw = y1[i] / Math.max(1e-6, sp.mu_w);
+								const mg = y2[i] / Math.max(1e-6, sp.mu_g);
+								return mw + mg > 0 ? mw / (mw + mg) : 0;
+							});
+				xVals = sw;
+				xNormVals = se;
+			} else {
+				const sw =
+					sr?.fluid_system !== 'gas_oil' && sr?.sw?.length
+						? sr.sw
+						: Array.from({ length: 41 }, (_, i) => Number((i / 40).toFixed(3)));
+				const se =
+					sr?.fluid_system !== 'gas_oil' && sr?.se?.length
+						? sr.se
+						: sw.map((s) =>
+								Math.min(1, Math.max(0, (s - sp.swirr) / Math.max(1e-6, 1 - sp.swirr - sp.sor)))
+							);
+				y1 =
+					sr?.fluid_system !== 'gas_oil' && sr?.krw?.length
+						? sr.krw
+						: se.map((e) => sp.krw_max * Math.pow(e, sp.nw));
+				y2 =
+					sr?.fluid_system !== 'gas_oil' && sr?.kro?.length
+						? sr.kro
+						: se.map((e) => sp.kro_max * Math.pow(1 - e, sp.no));
+				fVals =
+					sr?.fluid_system !== 'gas_oil' && sr?.fw?.length
+						? sr.fw
+						: sw.map((_, i) => {
+								const kw = y1[i] / Math.max(1e-6, sp.mu_w);
+								const ko = y2[i] / Math.max(1e-6, sp.mu_o);
+								return kw + ko > 0 ? kw / (kw + ko) : 0;
+							});
+				xVals = sw;
+				xNormVals = se;
+			}
+
+			const plotX = isNorm ? xNormVals : xVals;
+			const max1 = Math.max(...y1, 1e-6);
+			const max2 = Math.max(...y2, 1e-6);
+			const plotY1 = isNorm ? y1.map((v) => v / max1) : y1;
+			const plotY2 = isNorm ? y2.map((v) => v / max2) : y2;
+
+			// Optional P10/P90 Uncertainty Shaded Bands (Actual space only)
+			if (!isNorm && projectData.relpermShowUncertainty && sr?.uncertainty?.fluid_system === fs) {
+				const env = sr.uncertainty.envelopes;
+				const lo = env?.pessimistic;
+				const hi = env?.optimistic;
+				if (lo && hi) {
+					const xEnv =
+						fs === 'gas_oil'
+							? (useSlAxis ? (lo.sg ?? []).map((g: number) => 1 - g) : (lo.sg ?? []))
+							: (lo.sw ?? []);
+					const p1Lo = fs === 'gas_oil' ? lo.krg : lo.krw;
+					const p1Hi = fs === 'gas_oil' ? hi.krg : hi.krw;
+					const p2Lo = fs === 'gas_oil' ? lo.krog : fs === 'gas_water' ? lo.krg : lo.kro;
+					const p2Hi = fs === 'gas_oil' ? hi.krog : fs === 'gas_water' ? hi.krg : hi.kro;
+					if (xEnv.length && p1Lo && p1Hi) {
+						traces.push({
+							type: 'scatter',
+							mode: 'lines',
+							name: 'P10–P90 Band (Phase 1)',
+							showlegend: false,
+							x: xEnv,
+							y: fmtLogY(p1Hi),
+							line: { width: 0 },
+							hoverinfo: 'skip'
+						});
+						traces.push({
+							type: 'scatter',
+							mode: 'lines',
+							name: 'P10/P90 Envelope',
+							x: xEnv,
+							y: fmtLogY(p1Lo),
+							fill: 'tonexty',
+							fillcolor: fs === 'gas_oil' ? 'rgba(220,38,38,0.12)' : 'rgba(37,99,235,0.12)',
+							line: { width: 0 },
+							hoverinfo: 'skip'
+						});
+					}
+					if (xEnv.length && p2Lo && p2Hi) {
+						traces.push({
+							type: 'scatter',
+							mode: 'lines',
+							name: 'P10–P90 Band (Phase 2)',
+							showlegend: false,
+							x: xEnv,
+							y: fmtLogY(p2Hi),
+							line: { width: 0 },
+							hoverinfo: 'skip'
+						});
+						traces.push({
+							type: 'scatter',
+							mode: 'lines',
+							showlegend: false,
+							x: xEnv,
+							y: fmtLogY(p2Lo),
+							fill: 'tonexty',
+							fillcolor: fs === 'gas_water' ? 'rgba(220,38,38,0.10)' : 'rgba(22,163,74,0.12)',
+							line: { width: 0 },
+							hoverinfo: 'skip'
+						});
+					}
+				}
+			}
 
 			traces.push({
 				type: 'scatter',
 				mode: 'lines',
-				name: 'krw (Water)',
-				x: sw,
-				y: krw,
-				line: { color: '#2563EB', width: 2.2 },
-				hovertemplate: 'Sw: %{x:.3f}<br>krw: %{y:.4f}<extra></extra>'
+				name: isNorm ? `${p1Name} / kr°` : p1Name,
+				x: plotX,
+				y: fmtLogY(plotY1),
+				line: { color: p1Color, width: 2.2 },
+				hovertemplate: '%{x:.3f} → %{y:.4f}<extra>' + p1Name + '</extra>'
 			});
 			traces.push({
 				type: 'scatter',
 				mode: 'lines',
-				name: 'kro (Oil)',
-				x: sw,
-				y: kro,
-				line: { color: '#16A34A', width: 2.2 },
-				hovertemplate: 'Sw: %{x:.3f}<br>kro: %{y:.4f}<extra></extra>'
+				name: isNorm ? `${p2Name} / kr°` : p2Name,
+				x: plotX,
+				y: fmtLogY(plotY2),
+				line: { color: p2Color, width: 2.2 },
+				hovertemplate: '%{x:.3f} → %{y:.4f}<extra>' + p2Name + '</extra>'
 			});
-			traces.push({
-				type: 'scatter',
-				mode: 'lines',
-				name: 'fw (Fractional Flow)',
-				x: sw,
-				y: fw,
-				line: { color: '#D97706', width: 1.5, dash: 'dash' },
-				hovertemplate: 'Sw: %{x:.3f}<br>fw: %{y:.4f}<extra></extra>'
-			});
+			if (!isNorm && !isLogY) {
+				traces.push({
+					type: 'scatter',
+					mode: 'lines',
+					name: fName,
+					x: plotX,
+					y: fVals,
+					line: { color: '#D97706', width: 1.5, dash: 'dash' },
+					hovertemplate: '%{x:.3f} → %{y:.4f}<extra>' + fName + '</extra>'
+				});
+			}
 
-			// Measured lab Kr points (SCAL ancillary), grouped by rock type. Follows the multi-well
-			// process filter, test exclusions and the active rock-type set.
+			// Optional Buckley-Leverett Welge Tangent overlay
+			if (
+				!isNorm &&
+				!isLogY &&
+				projectData.relpermShowWelge &&
+				sr?.welge &&
+				sr.welge.tangent_x?.length >= 2 &&
+				!(fs === 'gas_oil' && useSlAxis)
+			) {
+				traces.push({
+					type: 'scatter',
+					mode: 'lines+markers',
+					name: `Welge Tangent (Sf=${sr.welge.sw_f?.toFixed(2)}, Sbt=${sr.welge.sw_avg_bt?.toFixed(2)})`,
+					x: sr.welge.tangent_x,
+					y: sr.welge.tangent_y,
+					line: { color: '#92400E', width: 1.8, dash: 'dot' },
+					marker: { size: [6, 9, 8], symbol: ['circle', 'star', 'diamond'], color: '#B45309' },
+					hovertemplate: 'Sat: %{x:.3f}<br>f: %{y:.3f}<extra>Welge</extra>'
+				});
+			}
+
+			// Optional Hysteresis Scanning Curve overlay (Killough / Carlson)
+			if (!isNorm && projectData.relpermShowHysteresis && sr?.hysteresis) {
+				const h = sr.hysteresis;
+				const hx = (arr: number[]) =>
+					fs === 'gas_oil' && useSlAxis ? arr.map((v) => 1 - v) : arr;
+				traces.push({
+					type: 'scatter',
+					mode: 'lines',
+					name: `Hyst. Imbibition (C=${h.land.land_c})`,
+					x: hx(h.s),
+					y: fmtLogY(h.kr_imbibition),
+					line: { color: '#7C3AED', width: 1.5, dash: 'dot' }
+				});
+				traces.push({
+					type: 'scatter',
+					mode: 'lines',
+					name: `${h.model === 'carlson' ? 'Carlson' : 'Killough'} Scan (Srev=${h.s_rev}, Str=${h.s_trapped})`,
+					x: hx(h.s_scan),
+					y: fmtLogY(h.kr_scan),
+					line: { color: '#7C3AED', width: 2.2 }
+				});
+			}
+
+			// Measured lab Kr points (SCAL ancillary), filtered by fluid_system, process, exclusions, method & RT
 			const krExcluded = new Set(projectData.relpermExcludedTests);
 			const krWantImb = projectData.relpermProcess === 'imbibition';
 			const krMethodFilter = projectData.relpermMethods;
@@ -11787,9 +12051,11 @@
 			const krSource = (
 				wellData.projectScalKr.length > 0 ? wellData.projectScalKr : wellData.scalKr
 			).filter((r) => {
+				const rowFs = String(r.fluid_system || 'water_oil').toLowerCase();
+				if (rowFs !== fs) return false;
 				if ((String(r.process || 'drainage').toLowerCase() === 'imbibition') !== krWantImb)
 					return false;
-				if (krExcluded.has(krTestKey(r.well_name, r.sample_name, r.depth, r.process)))
+				if (krExcluded.has(krTestKey(r.well_name, r.sample_name, r.depth, r.process, rowFs)))
 					return false;
 				if (
 					krMethodFilter.length > 0 &&
@@ -11802,67 +12068,128 @@
 				}
 				return true;
 			});
+
+			// Group by plug test first so normalized-space mode normalizes each plug by its own endpoints
+			const byPlug = new Map<string, { rt: number; rows: Record<string, any>[] }>();
+			for (const r of krSource) {
+				const pk = krTestKey(r.well_name, r.sample_name, r.depth, r.process, fs);
+				let g = byPlug.get(pk);
+				if (!g) {
+					g = {
+						rt: Number(projectData.classifyRockType(r.porosity, r.permeability)) || 1,
+						rows: []
+					};
+					byPlug.set(pk, g);
+				}
+				g.rows.push(r);
+			}
+
 			const krByRt = new Map<
 				number,
-				{ swW: number[]; krw: number[]; txtW: string[]; swO: number[]; kro: number[]; txtO: string[] }
+				{ x1: number[]; y1: number[]; t1: string[]; x2: number[]; y2: number[]; t2: string[] }
 			>();
-			for (const r of krSource) {
-				const swV = Number(r.sw);
-				if (!Number.isFinite(swV)) continue;
-				const rt = Number(projectData.classifyRockType(r.porosity, r.permeability)) || 1;
-				if (!krByRt.has(rt)) {
-					krByRt.set(rt, { swW: [], krw: [], txtW: [], swO: [], kro: [], txtO: [] });
+			for (const plug of byPlug.values()) {
+				const rawSats = plug.rows
+					.map((r) => Number(fs === 'gas_oil' ? (r.sg ?? r.sw) : r.sw))
+					.filter(Number.isFinite);
+				if (rawSats.length === 0) continue;
+				const sMin = Math.min(...rawSats);
+				const sMax = Math.max(...rawSats);
+				const span = Math.max(sMax - sMin, 1e-6);
+				const p1Key = fs === 'gas_oil' ? 'krg' : 'krw';
+				const p2Key = fs === 'gas_oil' ? 'krog' : fs === 'gas_water' ? 'krg' : 'kro';
+				const p1Vals = plug.rows.map((r) => Number(r[p1Key])).filter(Number.isFinite);
+				const p2Vals = plug.rows
+					.map((r) => Number(r[p2Key] ?? (fs === 'gas_oil' ? r.kro : undefined)))
+					.filter(Number.isFinite);
+				const k1End = p1Vals.length ? Math.max(...p1Vals, 1e-6) : 1;
+				const k2End = p2Vals.length ? Math.max(...p2Vals, 1e-6) : 1;
+
+				if (!krByRt.has(plug.rt)) {
+					krByRt.set(plug.rt, { x1: [], y1: [], t1: [], x2: [], y2: [], t2: [] });
 				}
-				const g = krByRt.get(rt)!;
-				const label = `${r.well_name ? r.well_name + ' · ' : ''}${r.sample_name ?? ''}${
-					r.process ? ' · ' + r.process : ''
-				}`;
-				if (r.krw !== null && r.krw !== undefined && Number.isFinite(Number(r.krw))) {
-					g.swW.push(swV);
-					g.krw.push(Number(r.krw));
-					g.txtW.push(label);
-				}
-				if (r.kro !== null && r.kro !== undefined && Number.isFinite(Number(r.kro))) {
-					g.swO.push(swV);
-					g.kro.push(Number(r.kro));
-					g.txtO.push(label);
+				const outG = krByRt.get(plug.rt)!;
+				for (const r of plug.rows) {
+					const sRaw = Number(fs === 'gas_oil' ? (r.sg ?? r.sw) : r.sw);
+					if (!Number.isFinite(sRaw)) continue;
+					const xCoord = isNorm
+						? (sRaw - sMin) / span
+						: fs === 'gas_oil' && useSlAxis
+							? 1 - sRaw
+							: sRaw;
+					const label = `${r.well_name ? r.well_name + ' · ' : ''}${r.sample_name ?? ''}${r.process ? ' · ' + r.process : ''}`;
+					const v1 = r[p1Key];
+					if (v1 !== null && v1 !== undefined && Number.isFinite(Number(v1))) {
+						const nv = isNorm ? Number(v1) / k1End : Number(v1);
+						if (!isLogY || nv > 1e-4) {
+							outG.x1.push(xCoord);
+							outG.y1.push(nv);
+							outG.t1.push(label);
+						}
+					}
+					const v2 = r[p2Key] ?? (fs === 'gas_oil' ? r.kro : null);
+					if (v2 !== null && v2 !== undefined && Number.isFinite(Number(v2))) {
+						const nv = isNorm ? Number(v2) / k2End : Number(v2);
+						if (!isLogY || nv > 1e-4) {
+							outG.x2.push(xCoord);
+							outG.y2.push(nv);
+							outG.t2.push(label);
+						}
+					}
 				}
 			}
+
+			const sym1 = fs === 'gas_oil' ? 'triangle-up' : 'circle';
+			const sym2 = fs === 'gas_water' ? 'triangle-up' : 'diamond';
+			const lbl1 = fs === 'gas_oil' ? 'krg' : 'krw';
+			const lbl2 = fs === 'gas_oil' ? 'krog' : fs === 'gas_water' ? 'krg' : 'kro';
 			for (const [rt, g] of [...krByRt.entries()].sort((a, b) => a[0] - b[0])) {
 				const col = getRockTypeColor(rt);
-				if (g.swW.length > 0) {
+				if (g.x1.length > 0) {
 					traces.push({
 						type: 'scatter',
 						mode: 'markers',
-						name: `Lab krw · RT ${rt}`,
+						name: `Lab ${lbl1} · RT ${rt}`,
 						legendgroup: `lab-kr-${rt}`,
-						x: g.swW,
-						y: g.krw,
-						text: g.txtW,
-						marker: { size: 7, symbol: 'circle', color: col, line: { color: '#0F172A', width: 0.8 } },
-						hovertemplate: '%{text}<br>Sw: %{x:.3f}<br>krw: %{y:.4f}<extra>Lab</extra>'
+						x: g.x1,
+						y: g.y1,
+						text: g.t1,
+						marker: { size: 7, symbol: sym1, color: col, line: { color: '#0F172A', width: 0.8 } },
+						hovertemplate: `%{text}<br>Sat: %{x:.3f}<br>${lbl1}: %{y:.4f}<extra>Lab</extra>`
 					});
 				}
-				if (g.swO.length > 0) {
+				if (g.x2.length > 0) {
 					traces.push({
 						type: 'scatter',
 						mode: 'markers',
-						name: `Lab kro · RT ${rt}`,
+						name: `Lab ${lbl2} · RT ${rt}`,
 						legendgroup: `lab-kr-${rt}`,
-						x: g.swO,
-						y: g.kro,
-						text: g.txtO,
-						marker: { size: 7, symbol: 'diamond', color: col, line: { color: '#0F172A', width: 0.8 } },
-						hovertemplate: '%{text}<br>Sw: %{x:.3f}<br>kro: %{y:.4f}<extra>Lab</extra>'
+						x: g.x2,
+						y: g.y2,
+						text: g.t2,
+						marker: { size: 7, symbol: sym2, color: col, line: { color: '#0F172A', width: 0.8 } },
+						hovertemplate: `%{text}<br>Sat: %{x:.3f}<br>${lbl2}: %{y:.4f}<extra>Lab</extra>`
 					});
 				}
 			}
 
 			baseLayout.dragmode = 'zoom';
-			baseLayout.xaxis.title = { text: 'Water Saturation Sw (v/v)' };
+			baseLayout.xaxis.title = { text: xTitle };
 			baseLayout.xaxis.range = [0, 1];
-			baseLayout.yaxis.title = { text: 'Relative Permeability / Fractional Flow (frac)' };
-			baseLayout.yaxis.range = [0, 1.05];
+			baseLayout.yaxis.title = {
+				text: isNorm
+					? 'Normalized Relative Permeability kr / kr° (frac)'
+					: isLogY
+						? 'Relative Permeability (log10)'
+						: 'Relative Permeability / Fractional Flow (frac)'
+			};
+			if (isLogY) {
+				baseLayout.yaxis.type = 'log';
+				baseLayout.yaxis.range = [-4, 0.05];
+			} else {
+				baseLayout.yaxis.type = 'linear';
+				baseLayout.yaxis.range = [0, 1.05];
+			}
 			return { traces, layout: baseLayout };
 		}
 
@@ -13666,18 +13993,35 @@
 			void workbench.scalResult;
 			void wellData.projectScalKr;
 			void wellData.scalKr;
+			void projectData.relpermFluidSystem;
+			void projectData.relpermPlotScale;
+			void projectData.relpermPlotSpace;
+			void projectData.relpermGasXAxis;
+			void projectData.relpermShowWelge;
+			void projectData.relpermShowUncertainty;
+			void projectData.relpermShowHysteresis;
+			void projectData.relpermThreePhaseModel;
+			void projectData.relpermSyncKroEndpoint;
 			void projectData.relpermExcludedTests;
 			void projectData.relpermProcess;
 			void projectData.relpermMethods;
 			void workbench.relpermActiveRt;
 			void workbench.scalParams.swirr;
 			void workbench.scalParams.sor;
+			void workbench.scalParams.sgc;
+			void workbench.scalParams.sorg;
+			void workbench.scalParams.sgr;
 			void workbench.scalParams.krw_max;
 			void workbench.scalParams.kro_max;
+			void workbench.scalParams.krg_max;
+			void workbench.scalParams.krog_max;
 			void workbench.scalParams.nw;
 			void workbench.scalParams.no;
+			void workbench.scalParams.ng;
+			void workbench.scalParams.nog;
 			void workbench.scalParams.mu_w;
 			void workbench.scalParams.mu_o;
+			void workbench.scalParams.mu_g;
 		} else if (mode === 'swirr-fit') {
 			void projectData.swirrResult;
 			void projectData.selectedWellNames;
@@ -13713,11 +14057,27 @@
 			void workbench.scalResult;
 			void wellData.projectScalKr;
 			void wellData.scalKr;
+			void projectData.relpermFluidSystem;
+			void projectData.relpermPlotScale;
+			void projectData.relpermPlotSpace;
+			void projectData.relpermGasXAxis;
+			void projectData.relpermShowWelge;
+			void projectData.relpermShowUncertainty;
+			void projectData.relpermShowHysteresis;
+			void projectData.relpermThreePhaseModel;
+			void projectData.relpermSyncKroEndpoint;
 			void projectData.relpermExcludedTests;
 			void projectData.relpermProcess;
 			void projectData.relpermMethods;
 			void workbench.relpermActiveRt;
 			void workbench.scalParams.model;
+			void workbench.scalParams.sgc;
+			void workbench.scalParams.sorg;
+			void workbench.scalParams.sgr;
+			void workbench.scalParams.krg_max;
+			void workbench.scalParams.krog_max;
+			void workbench.scalParams.ng;
+			void workbench.scalParams.nog;
 			void workbench.scalParams.swirr;
 			void workbench.scalParams.sor;
 			void workbench.scalParams.krw_max;
@@ -15115,6 +15475,63 @@
 					>
 						Log-Log
 					</button>
+				{:else if workbench.swirrCrossplotTab === 'relperm' && projectData.relpermFluidSystem !== 'three_phase'}
+					<div class="inline-flex rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)]">
+						{#each [['linear', 'Linear'], ['semilog', 'Semi-Log']] as [sk, sl]}
+							<button
+								type="button"
+								onclick={() => (projectData.relpermPlotScale = sk as 'linear' | 'semilog')}
+								title="Toggle linear vs semi-log Y-axis (inspect low-Kr breakthrough tails)"
+								class="h-5 px-1.5 text-[10px] font-medium transition-colors first:border-r first:border-[var(--border-hairline)] {projectData.relpermPlotScale === sk
+									? 'bg-blue-600 font-semibold text-white'
+									: 'text-[var(--text-secondary)] hover:bg-slate-100'}"
+							>
+								{sl}
+							</button>
+						{/each}
+					</div>
+					<div class="inline-flex rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)]">
+						{#each [['actual', 'Actual'], ['normalized', 'Norm']] as [spKey, spLbl]}
+							<button
+								type="button"
+								onclick={() => (projectData.relpermPlotSpace = spKey as 'actual' | 'normalized')}
+								title="Compare actual saturations vs normalized kr/kr° vs Sn space across pooled plugs"
+								class="h-5 px-1.5 text-[10px] font-medium transition-colors first:border-r first:border-[var(--border-hairline)] {projectData.relpermPlotSpace === spKey
+									? 'bg-blue-600 font-semibold text-white'
+									: 'text-[var(--text-secondary)] hover:bg-slate-100'}"
+							>
+								{spLbl}
+							</button>
+						{/each}
+					</div>
+					{#if projectData.relpermFluidSystem === 'gas_oil' && projectData.relpermPlotSpace === 'actual'}
+						<div class="inline-flex rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)]">
+							{#each [['sg', 'Sg'], ['sl', 'Sl']] as [gxKey, gxLbl]}
+								<button
+									type="button"
+									onclick={() => (projectData.relpermGasXAxis = gxKey as 'sg' | 'sl')}
+									title="Switch X-axis between Gas Saturation Sg (Eclipse SGOF) and Liquid Saturation Sl (CMG *SLT)"
+									class="h-5 px-1.5 text-[10px] font-medium transition-colors first:border-r first:border-[var(--border-hairline)] {projectData.relpermGasXAxis === gxKey
+										? 'bg-blue-600 font-semibold text-white'
+										: 'text-[var(--text-secondary)] hover:bg-slate-100'}"
+								>
+									{gxLbl}
+								</button>
+							{/each}
+						</div>
+					{/if}
+					{#if projectData.relpermPlotSpace === 'actual' && projectData.relpermPlotScale === 'linear'}
+						<button
+							type="button"
+							onclick={() => (projectData.relpermShowWelge = !projectData.relpermShowWelge)}
+							title="Overlay Buckley-Leverett Welge shock-front tangent on fractional flow"
+							class="h-5 rounded-xs border px-1.5 text-[10px] font-medium transition-colors {projectData.relpermShowWelge
+								? 'border-amber-600 bg-amber-50 font-semibold text-amber-800'
+								: 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-slate-100'}"
+						>
+							Welge
+						</button>
+					{/if}
 				{:else if workbench.swirrCrossplotTab !== 'relperm'}
 					<button
 						type="button"

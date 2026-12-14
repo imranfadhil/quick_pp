@@ -72,34 +72,50 @@ import {
 	type ParamModuleKey
 } from './moduleParams.svelte';
 
-/** QC flags and measured end points for one rel-perm test (one plug, one process). */
+/** QC flags and measured end points for one rel-perm test (one plug, fluid system, process). */
 export interface KrTestQc {
 	well_name?: string;
 	sample_name: string;
 	depth: number;
+	fluid_system?: 'water_oil' | 'gas_oil' | 'gas_water' | string;
 	process: string;
 	n_points: number;
 	endpoints: {
-		swc: number | null;
-		sw_max: number | null;
-		sor: number | null;
-		krw_at_sor: number | null;
-		kro_at_swc: number | null;
-		n_krw: number;
-		n_kro: number;
+		fluid_system?: string;
+		swc?: number | null;
+		swcr?: number | null;
+		sw_max?: number | null;
+		sor?: number | null;
+		krw_at_sor?: number | null;
+		kro_at_swc?: number | null;
+		n_krw?: number;
+		n_kro?: number;
+		sgc?: number | null;
+		sg_max?: number | null;
+		sorg?: number | null;
+		krg_at_sorg?: number | null;
+		krog_at_sg0?: number | null;
+		n_krg?: number;
+		n_krog?: number;
+		sgr?: number | null;
+		krw_at_sgr?: number | null;
+		krg_at_swc?: number | null;
 	};
 	flags: Array<{ code: string; severity: 'error' | 'warning' | 'info'; message: string }>;
 }
 
-/** Stable key for one rel-perm test: `well|sample|depth|process`. */
+/** Stable key for one rel-perm test: `well|sample|depth|process` (plus `|fluidSystem` for non-water-oil). */
 export function krTestKey(
 	well: string | null | undefined,
 	sample: string | null | undefined,
 	depth: number | string | null | undefined,
-	process: string | null | undefined
+	process: string | null | undefined,
+	fluidSystem?: string | null
 ): string {
 	const d = Number(depth);
-	return `${well ?? ''}|${String(sample ?? '').trim()}|${Number.isFinite(d) ? d.toFixed(2) : ''}|${String(process || 'drainage').toLowerCase()}`;
+	const base = `${well ?? ''}|${String(sample ?? '').trim()}|${Number.isFinite(d) ? d.toFixed(2) : ''}|${String(process || 'drainage').toLowerCase()}`;
+	const fs = String(fluidSystem || 'water_oil').toLowerCase();
+	return fs === 'water_oil' ? base : `${base}|${fs}`;
 }
 
 export interface FormationTop {
@@ -686,6 +702,8 @@ class WellDataState {
 	projectScalKr = $state.raw<Record<string, any>[]>([]);
 	/** Project-wide per-test QC flags (each tagged with well_name). */
 	projectScalKrQc = $state.raw<KrTestQc[]>([]);
+	/** Project-wide per-plug test conditions and wettability (each tagged with well_name). */
+	projectScalKrConditions = $state.raw<Record<string, any>[]>([]);
 
 	/** Store a `/scal_kr` response (GET or POST) for the active well. */
 	applyScalKrResponse(res: {
@@ -2046,18 +2064,22 @@ class WellDataState {
 		}
 	}
 
-	/** Load measured SCAL relative permeability rows for every well in the project. */
+	/** Load measured SCAL relative permeability rows and conditions for every well in the project. */
 	async loadProjectScalKr(projectId: string | number) {
 		if (!projectId) return;
 		try {
-			const res = await getJson<{ scal_kr?: Record<string, any>[]; qc?: KrTestQc[] }>(
-				`/quick_pp/database/projects/${encodeURIComponent(String(projectId))}/scal_kr`
-			);
+			const res = await getJson<{
+				scal_kr?: Record<string, any>[];
+				qc?: KrTestQc[];
+				conditions?: Record<string, any>[];
+			}>(`/quick_pp/database/projects/${encodeURIComponent(String(projectId))}/scal_kr`);
 			this.projectScalKr = res.scal_kr || [];
 			this.projectScalKrQc = res.qc || [];
+			this.projectScalKrConditions = res.conditions || [];
 		} catch {
 			this.projectScalKr = [];
 			this.projectScalKrQc = [];
+			this.projectScalKrConditions = [];
 		}
 	}
 

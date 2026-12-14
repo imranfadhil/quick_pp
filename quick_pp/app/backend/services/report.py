@@ -876,34 +876,89 @@ def _collect_relperm_summary(
                     well = proj.get_well(wn)
                     rows = well.get_scal_relperm_data()
                     conds = {
-                        (c["sample_name"], round(float(c["depth"]), 2)): c
+                        (
+                            c["sample_name"],
+                            round(float(c["depth"]), 2),
+                            str(c.get("fluid_system") or "water_oil"),
+                        ): c
                         for c in well.get_relperm_conditions()
                     }
                 except Exception:
                     continue
-                groups: Dict[Tuple[str, float, str], List[Dict[str, Any]]] = {}
+                groups: Dict[Tuple[str, float, str, str], List[Dict[str, Any]]] = {}
                 for r in rows:
+                    fs = str(r.get("fluid_system") or "water_oil")
                     key = (
                         str(r["sample_name"]),
                         round(float(r["depth"]), 2),
+                        fs,
                         str(r.get("process") or "drainage"),
                     )
                     groups.setdefault(key, []).append(r)
-                for (sname, depth, process), g in sorted(
-                    groups.items(), key=lambda kv: (kv[0][1], kv[0][0], kv[0][2])
+                for (sname, depth, fs, process), g in sorted(
+                    groups.items(),
+                    key=lambda kv: (kv[0][2], kv[0][1], kv[0][0], kv[0][3]),
                 ):
-                    g = sorted(g, key=lambda x: float(x["sw"]))
-                    sw = [float(x["sw"]) for x in g]
+                    sat_key = "sg" if fs == "gas_oil" else "sw"
+                    g = sorted(
+                        g,
+                        key=lambda x: float(
+                            x.get(sat_key)
+                            if x.get(sat_key) is not None
+                            else x.get("sw") or 0.0
+                        ),
+                    )
+                    sat = [
+                        float(
+                            x.get(sat_key)
+                            if x.get(sat_key) is not None
+                            else x.get("sw") or 0.0
+                        )
+                        for x in g
+                    ]
                     krw = [x.get("krw") for x in g]
                     kro = [x.get("kro") for x in g]
-                    ep = extract_relperm_endpoints(sw, krw, kro)
-                    flags = qc_relperm_sample(sw, krw, kro)
-                    cond = conds.get((sname, depth), {})
+                    krg = [x.get("krg") for x in g]
+                    krog = [
+                        x.get("krog") if x.get("krog") is not None else x.get("kro")
+                        for x in g
+                    ]
+                    cond = (
+                        conds.get((sname, depth, fs))
+                        or conds.get((sname, depth, "water_oil"))
+                        or {}
+                    )
+                    ep = extract_relperm_endpoints(
+                        sat,
+                        krw=krw,
+                        kro=kro,
+                        krg=krg,
+                        krog=krog,
+                        fluid_system=fs,
+                        swc_test=cond.get("swc_test"),
+                    )
+                    flags = qc_relperm_sample(
+                        sat,
+                        krw=krw,
+                        kro=kro,
+                        krg=krg,
+                        krog=krog,
+                        fluid_system=fs,
+                        swc_test=cond.get("swc_test"),
+                        method=next(
+                            (x.get("method") for x in g if x.get("method")), None
+                        ),
+                        mu_w=cond.get("mu_w_cp"),
+                        mu_o=cond.get("mu_o_cp"),
+                        net_stress_psi=cond.get("net_stress_psi"),
+                        base_perm_type=cond.get("base_perm_type"),
+                    )
                     measured.append(
                         {
                             "well": wn,
                             "sample": sname,
                             "depth": depth,
+                            "fluid_system": fs,
                             "process": process,
                             "method": next(
                                 (x.get("method") for x in g if x.get("method")), None
@@ -911,10 +966,26 @@ def _collect_relperm_summary(
                             "porosity": g[0].get("porosity"),
                             "permeability": g[0].get("permeability"),
                             "n_points": len(g),
-                            "swc": ep.get("swc"),
-                            "sor": ep.get("sor"),
-                            "krw_at_sor": ep.get("krw_at_sor"),
-                            "kro_at_swc": ep.get("kro_at_swc"),
+                            "swc": ep.get("swc") if fs != "gas_oil" else ep.get("sgc"),
+                            "sor": ep.get("sorg")
+                            if fs == "gas_oil"
+                            else (
+                                ep.get("sgr") if fs == "gas_water" else ep.get("sor")
+                            ),
+                            "krw_at_sor": ep.get("krg_at_sorg")
+                            if fs == "gas_oil"
+                            else (
+                                ep.get("krw_at_sgr")
+                                if fs == "gas_water"
+                                else ep.get("krw_at_sor")
+                            ),
+                            "kro_at_swc": ep.get("krog_at_sg0")
+                            if fs == "gas_oil"
+                            else (
+                                ep.get("krg_at_swc")
+                                if fs == "gas_water"
+                                else ep.get("kro_at_swc")
+                            ),
                             "wettability": cond.get("wettability"),
                             "amott_index": cond.get("amott_index"),
                             "qc": ", ".join(
@@ -930,39 +1001,108 @@ def _collect_relperm_summary(
 
     rt_rows: List[Dict[str, Any]] = []
     saved = _load_saved_project_module_entry(int(project_id), "relperm", target_zones)
-    sets = (saved.get("params") or {}).get("relperm_rt_sets") if saved else None
-    if isinstance(sets, dict):
-        for key, s in sets.items():
+    saved_params = (saved.get("params") or {}) if saved else {}
+
+    def _append_rt_sets(sets_obj: Any, fs_code: str, fs_label: str) -> None:
+        if not isinstance(sets_obj, dict):
+            return
+        rows_local: List[Dict[str, Any]] = []
+        for key, s in sets_obj.items():
             if not isinstance(s, dict):
                 continue
             model = str(s.get("model") or "corey").lower()
-            if model == "let":
-                shape_w = f"L {_safe_float(s.get('lw')):.2f} / E {_safe_float(s.get('ew')):.2f} / T {_safe_float(s.get('tw')):.2f}"
-                shape_o = f"L {_safe_float(s.get('lo')):.2f} / E {_safe_float(s.get('eo')):.2f} / T {_safe_float(s.get('to')):.2f}"
-            elif model == "brooks_corey":
-                shape_w = shape_o = f"λ {_safe_float(s.get('lam')):.2f}"
+            if fs_code == "gas_oil":
+                if model == "let":
+                    shape_1 = f"L {_safe_float(s.get('lg')):.2f} / E {_safe_float(s.get('eg')):.2f} / T {_safe_float(s.get('tg')):.2f}"
+                    shape_2 = f"L {_safe_float(s.get('log')):.2f} / E {_safe_float(s.get('eog')):.2f} / T {_safe_float(s.get('tog')):.2f}"
+                elif model == "brooks_corey":
+                    shape_1 = shape_2 = f"λ {_safe_float(s.get('lam')):.2f}"
+                else:
+                    shape_1 = f"{_safe_float(s.get('ng')):.2f}"
+                    shape_2 = f"{_safe_float(s.get('nog')):.2f}"
+                rows_local.append(
+                    {
+                        "fluid_system": fs_label,
+                        "rt": "Field" if key == "all" else f"RT {key}",
+                        "_sort": -1 if key == "all" else _safe_float(key, 999.0),
+                        "model": model.replace("_", "-").upper(),
+                        "swirr": _safe_float(s.get("sgc")),
+                        "sor": _safe_float(s.get("sorg")),
+                        "krw_max": _safe_float(s.get("krg_max")),
+                        "kro_max": _safe_float(s.get("krog_max")),
+                        "shape_w": shape_1,
+                        "shape_o": shape_2,
+                        "n_samples": int(_safe_float(s.get("n_samples"), 0.0)),
+                        "process": str(s.get("process") or "—"),
+                        "source": "Edited by hand"
+                        if s.get("source") == "edited"
+                        else "Fitted to lab tests",
+                    }
+                )
+            elif fs_code == "gas_water":
+                if model == "let":
+                    shape_1 = f"L {_safe_float(s.get('lw')):.2f} / E {_safe_float(s.get('ew')):.2f} / T {_safe_float(s.get('tw')):.2f}"
+                    shape_2 = f"L {_safe_float(s.get('lg')):.2f} / E {_safe_float(s.get('eg')):.2f} / T {_safe_float(s.get('tg')):.2f}"
+                elif model == "brooks_corey":
+                    shape_1 = shape_2 = f"λ {_safe_float(s.get('lam')):.2f}"
+                else:
+                    shape_1 = f"{_safe_float(s.get('nw')):.2f}"
+                    shape_2 = f"{_safe_float(s.get('ng')):.2f}"
+                rows_local.append(
+                    {
+                        "fluid_system": fs_label,
+                        "rt": "Field" if key == "all" else f"RT {key}",
+                        "_sort": -1 if key == "all" else _safe_float(key, 999.0),
+                        "model": model.replace("_", "-").upper(),
+                        "swirr": _safe_float(s.get("swirr")),
+                        "sor": _safe_float(s.get("sgr")),
+                        "krw_max": _safe_float(s.get("krw_max")),
+                        "kro_max": _safe_float(s.get("krg_max")),
+                        "shape_w": shape_1,
+                        "shape_o": shape_2,
+                        "n_samples": int(_safe_float(s.get("n_samples"), 0.0)),
+                        "process": str(s.get("process") or "—"),
+                        "source": "Edited by hand"
+                        if s.get("source") == "edited"
+                        else "Fitted to lab tests",
+                    }
+                )
             else:
-                shape_w = f"{_safe_float(s.get('nw')):.2f}"
-                shape_o = f"{_safe_float(s.get('no')):.2f}"
-            rt_rows.append(
-                {
-                    "rt": "Field" if key == "all" else f"RT {key}",
-                    "_sort": -1 if key == "all" else _safe_float(key, 999.0),
-                    "model": model.replace("_", "-").upper(),
-                    "swirr": _safe_float(s.get("swirr")),
-                    "sor": _safe_float(s.get("sor")),
-                    "krw_max": _safe_float(s.get("krw_max")),
-                    "kro_max": _safe_float(s.get("kro_max")),
-                    "shape_w": shape_w,
-                    "shape_o": shape_o,
-                    "n_samples": int(_safe_float(s.get("n_samples"), 0.0)),
-                    "process": str(s.get("process") or "—"),
-                    "source": "Edited by hand"
-                    if s.get("source") == "edited"
-                    else "Fitted to lab tests",
-                }
-            )
-        rt_rows.sort(key=lambda r: r["_sort"])
+                if model == "let":
+                    shape_1 = f"L {_safe_float(s.get('lw')):.2f} / E {_safe_float(s.get('ew')):.2f} / T {_safe_float(s.get('tw')):.2f}"
+                    shape_2 = f"L {_safe_float(s.get('lo')):.2f} / E {_safe_float(s.get('eo')):.2f} / T {_safe_float(s.get('to')):.2f}"
+                elif model == "brooks_corey":
+                    shape_1 = shape_2 = f"λ {_safe_float(s.get('lam')):.2f}"
+                else:
+                    shape_1 = f"{_safe_float(s.get('nw')):.2f}"
+                    shape_2 = f"{_safe_float(s.get('no')):.2f}"
+                rows_local.append(
+                    {
+                        "fluid_system": fs_label,
+                        "rt": "Field" if key == "all" else f"RT {key}",
+                        "_sort": -1 if key == "all" else _safe_float(key, 999.0),
+                        "model": model.replace("_", "-").upper(),
+                        "swirr": _safe_float(s.get("swirr")),
+                        "sor": _safe_float(s.get("sor")),
+                        "krw_max": _safe_float(s.get("krw_max")),
+                        "kro_max": _safe_float(s.get("kro_max")),
+                        "shape_w": shape_1,
+                        "shape_o": shape_2,
+                        "n_samples": int(_safe_float(s.get("n_samples"), 0.0)),
+                        "process": str(s.get("process") or "—"),
+                        "source": "Edited by hand"
+                        if s.get("source") == "edited"
+                        else "Fitted to lab tests",
+                    }
+                )
+        rows_local.sort(key=lambda r: r["_sort"])
+        rt_rows.extend(rows_local)
+
+    _append_rt_sets(saved_params.get("relperm_rt_sets"), "water_oil", "Water–Oil")
+    _append_rt_sets(saved_params.get("relperm_gas_oil_rt_sets"), "gas_oil", "Gas–Oil")
+    _append_rt_sets(
+        saved_params.get("relperm_gas_water_rt_sets"), "gas_water", "Gas–Water"
+    )
     return measured, rt_rows
 
 

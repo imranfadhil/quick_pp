@@ -2424,6 +2424,26 @@ def build_handover_archive_bytes(
                 f"{root_prefix}/08_dynamic_model/eclipse/SGOF.inc",
                 dynamic_bundle.eclipse_sgof_inc,
             )
+            if dynamic_bundle.eclipse_swof_low_inc:
+                zf.writestr(
+                    f"{root_prefix}/08_dynamic_model/eclipse/SWOF_LOW.inc",
+                    dynamic_bundle.eclipse_swof_low_inc,
+                )
+            if dynamic_bundle.eclipse_swof_high_inc:
+                zf.writestr(
+                    f"{root_prefix}/08_dynamic_model/eclipse/SWOF_HIGH.inc",
+                    dynamic_bundle.eclipse_swof_high_inc,
+                )
+            if dynamic_bundle.eclipse_sgof_low_inc:
+                zf.writestr(
+                    f"{root_prefix}/08_dynamic_model/eclipse/SGOF_LOW.inc",
+                    dynamic_bundle.eclipse_sgof_low_inc,
+                )
+            if dynamic_bundle.eclipse_sgof_high_inc:
+                zf.writestr(
+                    f"{root_prefix}/08_dynamic_model/eclipse/SGOF_HIGH.inc",
+                    dynamic_bundle.eclipse_sgof_high_inc,
+                )
             zf.writestr(
                 f"{root_prefix}/08_dynamic_model/eclipse/SWFN_SGFN_SOF3.inc",
                 dynamic_bundle.eclipse_three_phase_inc,

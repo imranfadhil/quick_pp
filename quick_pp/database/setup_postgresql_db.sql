@@ -291,12 +291,13 @@ CREATE TABLE IF NOT EXISTS "core_measurements" (
 CREATE TABLE IF NOT EXISTS "relative_permeability" (
     "relperm_id" SERIAL PRIMARY KEY,
     "sample_id" INTEGER NOT NULL REFERENCES "core_samples"("sample_id") ON DELETE CASCADE,
+    "fluid_system" VARCHAR(30) NOT NULL DEFAULT 'water_oil',
     "saturation" REAL NOT NULL,
     "kr" REAL NOT NULL,
     "phase" VARCHAR(50) NOT NULL,
     "process" VARCHAR(50) NOT NULL DEFAULT 'drainage',
     "method" VARCHAR(50),
-    UNIQUE("sample_id", "phase", "saturation", "process")
+    UNIQUE("sample_id", "fluid_system", "phase", "saturation", "process")
 );
 
 -- -----------------------------------------------------------------------------
@@ -305,17 +306,21 @@ CREATE TABLE IF NOT EXISTS "relative_permeability" (
 -- -----------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS "relperm_conditions" (
     "condition_id" SERIAL PRIMARY KEY,
-    "sample_id" INTEGER NOT NULL UNIQUE REFERENCES "core_samples"("sample_id") ON DELETE CASCADE,
+    "sample_id" INTEGER NOT NULL REFERENCES "core_samples"("sample_id") ON DELETE CASCADE,
+    "fluid_system" VARCHAR(30) NOT NULL DEFAULT 'water_oil',
     "base_perm_md" REAL,
     "base_perm_type" VARCHAR(50),
     "mu_w_cp" REAL,
     "mu_o_cp" REAL,
+    "mu_g_cp" REAL,
+    "swc_test" REAL,
     "temperature_c" REAL,
     "net_stress_psi" REAL,
     "amott_index" REAL,
     "usbm_index" REAL,
     "wettability" VARCHAR(50),
-    "remarks" TEXT
+    "remarks" TEXT,
+    UNIQUE("sample_id", "fluid_system")
 );
 
 -- -----------------------------------------------------------------------------

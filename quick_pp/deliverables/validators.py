@@ -876,12 +876,25 @@ def run_preflight_validation(
         pcog = df["PCOG"].to_numpy(dtype=float)
         if not np.all(np.diff(sg) > 0):
             sim_errors.append(f"SGOF SATNUM {sn}: SG not strictly increasing")
+        if abs(sg[0]) > 1e-6:
+            sim_errors.append(f"SGOF SATNUM {sn}: SG[0] = {sg[0]:.4f} != 0.0")
+        if abs(krg[0]) > 1e-6:
+            sim_errors.append(f"SGOF SATNUM {sn}: KRG(0) = {krg[0]:.4f} != 0.0")
         if np.any(np.diff(krg) < -1e-6):
             sim_errors.append(f"SGOF SATNUM {sn}: KRG decreases with SG")
         if np.any(np.diff(krog) > 1e-6):
             sim_errors.append(f"SGOF SATNUM {sn}: KROG increases with SG")
         if np.any(np.diff(pcog) < -1e-4):
             sim_errors.append(f"SGOF SATNUM {sn}: PCOG decreases with SG")
+        # PHY-02: 3-phase oil endpoint identity KROW(SWL) == KROG(SG=0)
+        swof_df = dynamic_bundle.swof_by_satnum.get(sn)
+        if swof_df is not None and not swof_df.empty:
+            krow0 = float(swof_df["KROW"].iloc[0])
+            krog0 = float(krog[0])
+            if abs(krow0 - krog0) > 1e-3:
+                sim_errors.append(
+                    f"SATNUM {sn}: 3-phase endpoint mismatch KROW(Swl)={krow0:.4f} != KROG(Sg=0)={krog0:.4f}"
+                )
 
     if sim_errors:
         checks.append(
@@ -902,7 +915,7 @@ def run_preflight_validation(
                 status="PASS",
                 message=(
                     f"All {len(dynamic_bundle.swof_by_satnum)} SATNUM SWOF & SGOF tables passed "
-                    "monotonicity, endpoint (KRW(Swl)=0, KROW(1)=0), and Pc sanity checks."
+                    "monotonicity, 3-phase endpoint identity (KROW(Swl)=KROG(0)), and Pc sanity checks."
                 ),
                 metrics={"satnum_count": len(dynamic_bundle.swof_by_satnum)},
             )
@@ -921,8 +934,16 @@ def run_preflight_validation(
             fallback_items.append(f"Pc fallback on SATNUM {fb_pc['SATNUM'].tolist()}")
         if not fb_rp.empty:
             fallback_items.append(
-                f"RelPerm fallback on SATNUM {fb_rp['SATNUM'].tolist()}"
+                f"RelPerm (SWOF) fallback on SATNUM {fb_rp['SATNUM'].tolist()}"
             )
+        if "SGOF_SOURCE" in dynamic_bundle.endpoints_df.columns:
+            fb_sgof = dynamic_bundle.endpoints_df[
+                dynamic_bundle.endpoints_df["SGOF_SOURCE"] == "DEFAULT_FALLBACK"
+            ]
+            if not fb_sgof.empty:
+                fallback_items.append(
+                    f"Gas-Oil (SGOF) fallback on SATNUM {fb_sgof['SATNUM'].tolist()}"
+                )
     if not dynamic_bundle.rock_comp_df.empty:
         emp_cr = dynamic_bundle.rock_comp_df[
             dynamic_bundle.rock_comp_df["SOURCE"] == "EMPIRICAL_CORRELATION"

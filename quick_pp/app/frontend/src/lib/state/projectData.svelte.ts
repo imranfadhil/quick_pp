@@ -411,15 +411,29 @@ export interface ProjectListItem {
 
 export type MultiWellSaveModule = 'rock-typing' | 'perm-transform' | 'swirr-corr' | 'shf';
 
+export type RelpermFluidSystem = 'water_oil' | 'gas_oil' | 'gas_water';
+export type RelpermViewSystem = RelpermFluidSystem | 'three_phase';
+export type RelpermFitObjective = 'linear' | 'log' | 'hybrid';
+
 /** One saved rel-perm parameter set (per rock type or field-wide). */
 export interface RelpermRtSet {
+	fluid_system?: RelpermFluidSystem;
 	model: 'corey' | 'let' | 'brooks_corey';
+	objective?: RelpermFitObjective;
 	swirr: number;
+	swcr?: number | null;
 	sor: number;
+	sgc?: number;
+	sorg?: number;
+	sgr?: number;
 	krw_max: number;
 	kro_max: number;
+	krg_max?: number;
+	krog_max?: number;
 	nw?: number;
 	no?: number;
+	ng?: number;
+	nog?: number;
 	lam?: number;
 	lw?: number;
 	ew?: number;
@@ -427,11 +441,26 @@ export interface RelpermRtSet {
 	lo?: number;
 	eo?: number;
 	to?: number;
+	lg?: number;
+	eg?: number;
+	tg?: number;
+	log?: number;
+	eog?: number;
+	tog?: number;
 	n_samples?: number;
 	n_points_krw?: number;
 	n_points_kro?: number;
+	n_points_krg?: number;
+	n_points_krog?: number;
 	rmse_krw_norm?: number;
 	rmse_kro_norm?: number;
+	rmse_krg_norm?: number;
+	rmse_krog_norm?: number;
+	log_rmse_krw_norm?: number | null;
+	log_rmse_kro_norm?: number | null;
+	log_rmse_krg_norm?: number | null;
+	log_rmse_krog_norm?: number | null;
+	warnings?: string[];
 	samples?: string[];
 	process?: string;
 	source: 'lab_fit' | 'edited';
@@ -1289,10 +1318,31 @@ class ProjectDataState {
 	/**
 	 * Rel-perm parameter sets per rock type (key = rock type number as string, or `all` for the
 	 * field-wide set), fitted on the multi-well SCAL & Rel Perm page and saved under module `relperm`.
-	 * Deliverables uses them for the per-SATNUM SWOF tables.
+	 * Deliverables uses them for per-SATNUM SWOF and SGOF tables.
 	 */
 	relpermRtSets = $state<Record<string, RelpermRtSet>>({});
-	/** Measured Kr tests (`well|sample|depth|process`) left out of the rock-type fit and the plot. */
+	relpermGasOilRtSets = $state<Record<string, RelpermRtSet>>({});
+	relpermGasWaterRtSets = $state<Record<string, RelpermRtSet>>({});
+	/** Active SCAL rel-perm fluid system / view tab. */
+	relpermFluidSystem = $state<RelpermViewSystem>('water_oil');
+	/** Residual objective for rel-perm fitting (Hybrid default per approved plan). */
+	relpermFitObjective = $state<RelpermFitObjective>('hybrid');
+	/** Rebase lab kr curves to k_abs using per-plug base_perm_md / k_abs_md. */
+	relpermRebaseKabs = $state<boolean>(false);
+	/** Lock KROG(Sg=0) == KROW(Swc) for 3-phase simulator consistency (PHY-02). */
+	relpermSyncKroEndpoint = $state<boolean>(true);
+	/** Plot display toggles (toolbar above CrossplotCanvas). */
+	relpermPlotScale = $state<'linear' | 'semilog'>('linear');
+	relpermPlotSpace = $state<'actual' | 'normalized'>('actual');
+	relpermGasXAxis = $state<'sg' | 'sl'>('sg');
+	relpermShowWelge = $state<boolean>(false);
+	relpermShowUncertainty = $state<boolean>(false);
+	relpermThreePhaseModel = $state<'stone1' | 'stone2' | 'baker'>('stone1');
+	/** Hysteresis Land trapping constant C (saved for calibrated EHYSTR export). */
+	relpermHysteresisLandC = $state<number>(1.5);
+	relpermHysteresisModel = $state<'killough' | 'carlson'>('killough');
+	relpermShowHysteresis = $state<boolean>(false);
+	/** Measured Kr tests (`well|sample|depth|process[|fs]`) left out of the rock-type fit and plot. */
 	relpermExcludedTests = $state<string[]>([]);
 	/** Displacement process used for the rock-type fit. */
 	relpermProcess = $state<'imbibition' | 'drainage'>('imbibition');
@@ -2062,6 +2112,15 @@ class ProjectDataState {
 			case 'relperm':
 				return {
 					relperm_rt_sets: clone(this.relpermRtSets),
+					relperm_gas_oil_rt_sets: clone(this.relpermGasOilRtSets),
+					relperm_gas_water_rt_sets: clone(this.relpermGasWaterRtSets),
+					relperm_fit_objective: this.relpermFitObjective,
+					relperm_rebase_kabs: this.relpermRebaseKabs,
+					relperm_sync_kro_endpoint: this.relpermSyncKroEndpoint,
+					hysteresis_land_c: this.relpermHysteresisLandC,
+					hysteresis_model: this.relpermHysteresisModel,
+					ift_og: workbench.scalParams.ift_og,
+					theta_og: workbench.scalParams.theta_og,
 					excluded_tests: [...this.relpermExcludedTests],
 					process: this.relpermProcess,
 					endpoint_stat: this.relpermEndpointStat,
@@ -2232,6 +2291,39 @@ class ProjectDataState {
 					p.relperm_rt_sets && typeof p.relperm_rt_sets === 'object'
 						? clone(p.relperm_rt_sets)
 						: {};
+				this.relpermGasOilRtSets =
+					p.relperm_gas_oil_rt_sets && typeof p.relperm_gas_oil_rt_sets === 'object'
+						? clone(p.relperm_gas_oil_rt_sets)
+						: {};
+				this.relpermGasWaterRtSets =
+					p.relperm_gas_water_rt_sets && typeof p.relperm_gas_water_rt_sets === 'object'
+						? clone(p.relperm_gas_water_rt_sets)
+						: {};
+				if (
+					p.relperm_fit_objective === 'linear' ||
+					p.relperm_fit_objective === 'log' ||
+					p.relperm_fit_objective === 'hybrid'
+				) {
+					this.relpermFitObjective = p.relperm_fit_objective;
+				}
+				if (typeof p.relperm_rebase_kabs === 'boolean') {
+					this.relpermRebaseKabs = p.relperm_rebase_kabs;
+				}
+				if (typeof p.relperm_sync_kro_endpoint === 'boolean') {
+					this.relpermSyncKroEndpoint = p.relperm_sync_kro_endpoint;
+				}
+				if (typeof p.hysteresis_land_c === 'number' && Number.isFinite(p.hysteresis_land_c)) {
+					this.relpermHysteresisLandC = p.hysteresis_land_c;
+				}
+				if (p.hysteresis_model === 'killough' || p.hysteresis_model === 'carlson') {
+					this.relpermHysteresisModel = p.hysteresis_model;
+				}
+				if (typeof p.ift_og === 'number' && Number.isFinite(p.ift_og)) {
+					workbench.scalParams.ift_og = p.ift_og;
+				}
+				if (typeof p.theta_og === 'number' && Number.isFinite(p.theta_og)) {
+					workbench.scalParams.theta_og = p.theta_og;
+				}
 				this.relpermExcludedTests = Array.isArray(p.excluded_tests)
 					? p.excluded_tests.map((t: any) => String(t))
 					: [];

@@ -655,10 +655,9 @@ class CoreSample(Base):
         cascade="all, delete-orphan",
         passive_deletes=True,
     )
-    relperm_conditions: Mapped[Optional["RelpermConditions"]] = relationship(
+    relperm_conditions: Mapped[List["RelpermConditions"]] = relationship(
         "RelpermConditions",
         back_populates="sample",
-        uselist=False,
         cascade="all, delete-orphan",
         passive_deletes=True,
     )
@@ -709,6 +708,9 @@ class RelativePermeability(Base):
     sample_id: Mapped[int] = mapped_column(
         ForeignKey("core_samples.sample_id", ondelete="CASCADE"), nullable=False
     )
+    fluid_system: Mapped[str] = mapped_column(
+        String(30), nullable=False, default="water_oil"
+    )  # 'water_oil', 'gas_oil', 'gas_water'
     saturation: Mapped[float] = mapped_column(REAL, nullable=False)
     kr: Mapped[float] = mapped_column(REAL, nullable=False)  # Relative Permeability
     phase: Mapped[str] = mapped_column(
@@ -727,12 +729,17 @@ class RelativePermeability(Base):
 
     __table_args__ = (
         UniqueConstraint(
-            "sample_id", "phase", "saturation", "process", name="uq_relperm_point"
+            "sample_id",
+            "fluid_system",
+            "phase",
+            "saturation",
+            "process",
+            name="uq_relperm_point",
         ),
     )
 
     def __repr__(self):
-        return f"<RelativePermeability(sample_id={self.sample_id}, sat={self.saturation}, kr_{self.phase}={self.kr})>"
+        return f"<RelativePermeability(sample_id={self.sample_id}, fs='{self.fluid_system}', sat={self.saturation}, kr_{self.phase}={self.kr})>"
 
 
 class RelpermConditions(Base):
@@ -746,14 +753,18 @@ class RelpermConditions(Base):
     sample_id: Mapped[int] = mapped_column(
         ForeignKey("core_samples.sample_id", ondelete="CASCADE"),
         nullable=False,
-        unique=True,
     )
+    fluid_system: Mapped[str] = mapped_column(
+        String(30), nullable=False, default="water_oil"
+    )  # 'water_oil', 'gas_oil', 'gas_water'
     base_perm_md: Mapped[Optional[float]] = mapped_column(REAL)
     base_perm_type: Mapped[Optional[str]] = mapped_column(
         String(50)
-    )  # 'ko_swc', 'kw_sor', 'kair', 'klinkenberg', 'kw'
+    )  # 'ko_swc', 'kw_sor', 'kair', 'klinkenberg', 'kw', 'k_abs'
     mu_w_cp: Mapped[Optional[float]] = mapped_column(REAL)
     mu_o_cp: Mapped[Optional[float]] = mapped_column(REAL)
+    mu_g_cp: Mapped[Optional[float]] = mapped_column(REAL)
+    swc_test: Mapped[Optional[float]] = mapped_column(REAL)
     temperature_c: Mapped[Optional[float]] = mapped_column(REAL)
     net_stress_psi: Mapped[Optional[float]] = mapped_column(REAL)
     amott_index: Mapped[Optional[float]] = mapped_column(REAL)  # Amott-Harvey, -1..1
@@ -767,8 +778,18 @@ class RelpermConditions(Base):
         "CoreSample", back_populates="relperm_conditions"
     )
 
+    __table_args__ = (
+        UniqueConstraint(
+            "sample_id",
+            "fluid_system",
+            name="uq_relperm_conditions_sample_fs",
+        ),
+    )
+
     def __repr__(self):
-        return f"<RelpermConditions(sample_id={self.sample_id})>"
+        return (
+            f"<RelpermConditions(sample_id={self.sample_id}, fs='{self.fluid_system}')>"
+        )
 
 
 class CapillaryPressure(Base):

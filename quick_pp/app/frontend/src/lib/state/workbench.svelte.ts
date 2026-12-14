@@ -605,6 +605,7 @@ export interface FluidSwtOverride {
 export interface ScalModelParams {
 	model: 'let' | 'corey' | 'brooks_corey';
 	swirr: number;
+	swcr: number | null;
 	sor: number;
 	krw_max: number;
 	kro_max: number;
@@ -617,11 +618,36 @@ export interface ScalModelParams {
 	lo: number;
 	eo: number;
 	to: number;
+	// Gas-Oil & Gas-Water parameters
+	sgc: number;
+	sorg: number;
+	sgr: number;
+	krg_max: number;
+	krog_max: number;
+	ng: number;
+	nog: number;
+	lg: number;
+	eg: number;
+	tg: number;
+	log: number;
+	eog: number;
+	tog: number;
 	mu_w: number;
 	mu_o: number;
+	mu_g: number;
 	pc_entry: number;
 	pc_exponent: number;
 	pc_max: number;
+	allow_negative_pc: boolean;
+	skj_cw: number;
+	skj_aw: number;
+	skj_co: number;
+	skj_ao: number;
+	pcog_entry: number;
+	pcog_exponent: number;
+	pcog_max: number;
+	ift_og: number;
+	theta_og: number;
 	n_points: number;
 	// Core Overburden & Klinkenberg Correction Parameters
 	core_lithology: 'sandstone' | 'friable_sandstone' | 'carbonate';
@@ -684,14 +710,94 @@ export interface ScalModelParams {
 	gd_calibrated: boolean;
 }
 
+export interface ScalWelgeDiagnostics {
+	sw_f: number | null;
+	fw_f: number | null;
+	sw_avg_bt: number | null;
+	ed_bt: number | null;
+	mobility_ratio: number | null;
+	sat_crossover: number | null;
+	tangent_x: number[];
+	tangent_y: number[];
+}
+
+export interface ScalCraigWettability {
+	craig_class: string;
+	lab_class: string | null;
+	wettability_mismatch: boolean;
+	sw_crossover: number | null;
+	krw_at_sor: number | null;
+}
+
+export interface ScalThreePhaseResult {
+	model: string;
+	swl: number;
+	sw: number[];
+	sg: number[];
+	so: number[];
+	kro: number[];
+	krow_at_swc: number;
+	krog_at_sg0: number;
+	endpoint_delta: number;
+	consistent: boolean;
+	negative_intermediate_count: number;
+}
+
+export interface ScalUncertaintyResult {
+	fluid_system: string;
+	provenance: string;
+	n_samples: number;
+	pessimistic: Record<string, any>;
+	base: Record<string, any>;
+	optimistic: Record<string, any>;
+	envelopes: Record<string, Record<string, number[]>>;
+}
+
+export interface ScalHysteresisResult {
+	land: {
+		land_c: number;
+		sgt_max: number;
+		r2: number;
+		rmse: number;
+		count: number;
+		source: string;
+	};
+	model: string;
+	s_rev: number;
+	s_trapped: number;
+	s_trapped_max: number;
+	s: number[];
+	kr_drainage: number[];
+	kr_imbibition: number[];
+	s_scan: number[];
+	kr_scan: number[];
+	land_curve_si: number[];
+	land_curve_st: number[];
+}
+
 export interface ScalComputedResult {
+	fluid_system?: 'water_oil' | 'gas_oil' | 'gas_water';
 	sw: number[];
 	se: number[];
 	krw: number[];
 	kro: number[];
 	fw: number[];
+	sg?: number[];
+	sl?: number[];
+	sgn?: number[];
+	krg?: number[];
+	krog?: number[];
+	fg?: number[];
+	welge?: ScalWelgeDiagnostics | null;
+	craig?: ScalCraigWettability | null;
 	swofTable: Array<{ SW: number; KRW: number; KROW: number; PCOW: number }>;
 	swofKeyword: string;
+	sgofTable?: Array<{ SG: number; KRG: number; KROG: number; PCOG: number }>;
+	sgofKeyword?: string;
+	swgfKeyword?: string;
+	threePhase?: ScalThreePhaseResult | null;
+	uncertainty?: ScalUncertaintyResult | null;
+	hysteresis?: ScalHysteresisResult | null;
 }
 
 export interface EnvCorrectionParams {
@@ -1906,6 +2012,7 @@ class WorkbenchState {
 	scalParams = $state<ScalModelParams>({
 		model: 'let',
 		swirr: 0.15,
+		swcr: null,
 		sor: 0.2,
 		krw_max: 0.45,
 		kro_max: 0.9,
@@ -1918,11 +2025,35 @@ class WorkbenchState {
 		lo: 2.0,
 		eo: 1.5,
 		to: 2.0,
+		sgc: 0.05,
+		sorg: 0.15,
+		sgr: 0.2,
+		krg_max: 0.85,
+		krog_max: 0.9,
+		ng: 2.5,
+		nog: 2.5,
+		lg: 2.0,
+		eg: 1.5,
+		tg: 2.0,
+		log: 2.0,
+		eog: 1.5,
+		tog: 2.0,
 		mu_w: 0.5,
 		mu_o: 1.5,
+		mu_g: 0.02,
 		pc_entry: 1.5,
 		pc_exponent: 2.0,
 		pc_max: 50.0,
+		allow_negative_pc: false,
+		skj_cw: 2.0,
+		skj_aw: 0.5,
+		skj_co: -1.5,
+		skj_ao: 0.5,
+		pcog_entry: 0.5,
+		pcog_exponent: 1.5,
+		pcog_max: 35.0,
+		ift_og: 20.0,
+		theta_og: 0.0,
 		n_points: 25,
 		core_lithology: 'sandstone',
 		net_confining_stress: 3500,

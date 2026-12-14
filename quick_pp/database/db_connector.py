@@ -498,7 +498,7 @@ class DBConnector:
             pass
 
     def _migrate_relperm_columns(self):
-        """Ensure existing `relative_permeability` tables have `process` and `method` columns."""
+        """Ensure existing `relative_permeability` and `relperm_conditions` tables have multi-fluid columns."""
         if DBConnector._engine is None:
             return
         from sqlalchemy import inspect as sa_inspect
@@ -506,34 +506,74 @@ class DBConnector:
 
         try:
             inspector = sa_inspect(DBConnector._engine)
-            if not inspector.has_table("relative_permeability"):
-                return
-            existing_cols = {
-                c["name"] for c in inspector.get_columns("relative_permeability")
-            }
-            for col_name in ("process", "method"):
-                if col_name in existing_cols:
-                    continue
+            if inspector.has_table("relative_permeability"):
+                existing_cols = {
+                    c["name"] for c in inspector.get_columns("relative_permeability")
+                }
+                for col_name, col_def in (
+                    ("process", "VARCHAR(50)"),
+                    ("method", "VARCHAR(50)"),
+                    ("fluid_system", "VARCHAR(30) DEFAULT 'water_oil'"),
+                ):
+                    if col_name in existing_cols:
+                        continue
+                    try:
+                        with DBConnector._engine.begin() as conn:
+                            conn.execute(
+                                text(
+                                    f'ALTER TABLE "relative_permeability" ADD COLUMN "{col_name}" {col_def}'
+                                )
+                            )
+                    except Exception:
+                        pass
                 try:
                     with DBConnector._engine.begin() as conn:
                         conn.execute(
                             text(
-                                f'ALTER TABLE "relative_permeability" ADD COLUMN "{col_name}" VARCHAR(50)'
+                                'UPDATE "relative_permeability" SET "process" = \'drainage\' '
+                                'WHERE "process" IS NULL OR "process" = \'\''
+                            )
+                        )
+                        conn.execute(
+                            text(
+                                'UPDATE "relative_permeability" SET "fluid_system" = '
+                                "CASE WHEN LOWER(\"phase\") = 'gas' THEN 'gas_oil' ELSE 'water_oil' END "
+                                'WHERE "fluid_system" IS NULL OR "fluid_system" = \'\''
                             )
                         )
                 except Exception:
                     pass
-            # `process` is part of the unique key: legacy rows default to drainage
-            try:
-                with DBConnector._engine.begin() as conn:
-                    conn.execute(
-                        text(
-                            'UPDATE "relative_permeability" SET "process" = \'drainage\' '
-                            'WHERE "process" IS NULL OR "process" = \'\''
+
+            if inspector.has_table("relperm_conditions"):
+                cond_cols = {
+                    c["name"] for c in inspector.get_columns("relperm_conditions")
+                }
+                for col_name, col_def in (
+                    ("fluid_system", "VARCHAR(30) DEFAULT 'water_oil'"),
+                    ("mu_g_cp", "REAL"),
+                    ("swc_test", "REAL"),
+                ):
+                    if col_name in cond_cols:
+                        continue
+                    try:
+                        with DBConnector._engine.begin() as conn:
+                            conn.execute(
+                                text(
+                                    f'ALTER TABLE "relperm_conditions" ADD COLUMN "{col_name}" {col_def}'
+                                )
+                            )
+                    except Exception:
+                        pass
+                try:
+                    with DBConnector._engine.begin() as conn:
+                        conn.execute(
+                            text(
+                                'UPDATE "relperm_conditions" SET "fluid_system" = \'water_oil\' '
+                                'WHERE "fluid_system" IS NULL OR "fluid_system" = \'\''
+                            )
                         )
-                    )
-            except Exception:
-                pass
+                except Exception:
+                    pass
         except Exception:
             pass
 
@@ -674,8 +714,19 @@ class DBConnector:
             with DBConnector._engine.begin() as conn:
                 conn.execute(
                     text(
-                        'CREATE UNIQUE INDEX IF NOT EXISTS "uq_idx_relperm_sample_phase_sat_process" '
-                        'ON "relative_permeability"("sample_id", "phase", "saturation", "process")'
+                        'DROP INDEX IF EXISTS "uq_idx_relperm_sample_phase_sat_process"'
+                    )
+                )
+                conn.execute(
+                    text(
+                        'CREATE UNIQUE INDEX IF NOT EXISTS "uq_idx_relperm_sample_fs_phase_sat_process" '
+                        'ON "relative_permeability"("sample_id", "fluid_system", "phase", "saturation", "process")'
+                    )
+                )
+                conn.execute(
+                    text(
+                        'CREATE UNIQUE INDEX IF NOT EXISTS "uq_idx_relperm_conditions_sample_fs" '
+                        'ON "relperm_conditions"("sample_id", "fluid_system")'
                     )
                 )
         except Exception:
@@ -953,11 +1004,14 @@ class DBConnector:
                     cursor.execute("PRAGMA foreign_keys=ON;")
                     raw_conn.commit()
 
-                # 6. relative_permeability: add `process` to the unique key
+                # 6. relative_permeability: ensure `fluid_system` and `process` are in the unique key
                 row = cursor.execute(
                     "SELECT sql FROM sqlite_master WHERE type='table' AND name='relative_permeability'"
                 ).fetchone()
-                if row and 'UNIQUE("sample_id", "phase", "saturation")' in row[0]:
+                if (
+                    row
+                    and '"fluid_system", "phase", "saturation", "process"' not in row[0]
+                ):
                     cursor.execute("PRAGMA foreign_keys=OFF;")
                     old_cols = [
                         c[1]
@@ -969,12 +1023,13 @@ class DBConnector:
                         CREATE TABLE "relative_permeability_migration_tmp" (
                             "relperm_id" INTEGER PRIMARY KEY AUTOINCREMENT,
                             "sample_id" INTEGER NOT NULL REFERENCES "core_samples"("sample_id") ON DELETE CASCADE,
+                            "fluid_system" TEXT NOT NULL DEFAULT 'water_oil',
                             "saturation" REAL NOT NULL,
                             "kr" REAL NOT NULL,
                             "phase" TEXT NOT NULL,
                             "process" TEXT NOT NULL DEFAULT 'drainage',
                             "method" TEXT,
-                            UNIQUE("sample_id", "phase", "saturation", "process")
+                            UNIQUE("sample_id", "fluid_system", "phase", "saturation", "process")
                         );
                     """)
                     base_cols = [
@@ -990,6 +1045,12 @@ class DBConnector:
                     ]
                     src_exprs = [f'"{c}"' for c in base_cols]
                     dst_cols = list(base_cols)
+                    dst_cols.append("fluid_system")
+                    src_exprs.append(
+                        "COALESCE(NULLIF(\"fluid_system\", ''), CASE WHEN LOWER(\"phase\") = 'gas' THEN 'gas_oil' ELSE 'water_oil' END)"
+                        if "fluid_system" in old_cols
+                        else "CASE WHEN LOWER(\"phase\") = 'gas' THEN 'gas_oil' ELSE 'water_oil' END"
+                    )
                     dst_cols.append("process")
                     src_exprs.append(
                         "COALESCE(NULLIF(\"process\", ''), 'drainage')"
@@ -1010,6 +1071,77 @@ class DBConnector:
                     )
                     cursor.execute(
                         'CREATE INDEX IF NOT EXISTS "idx_relative_permeability_sample_id" ON "relative_permeability" ("sample_id");'
+                    )
+                    cursor.execute("PRAGMA foreign_keys=ON;")
+                    raw_conn.commit()
+
+                # 7. relperm_conditions: expand UNIQUE(sample_id) -> UNIQUE(sample_id, fluid_system)
+                row_c = cursor.execute(
+                    "SELECT sql FROM sqlite_master WHERE type='table' AND name='relperm_conditions'"
+                ).fetchone()
+                if row_c and 'UNIQUE("sample_id", "fluid_system")' not in row_c[0]:
+                    cursor.execute("PRAGMA foreign_keys=OFF;")
+                    old_cols = [
+                        c[1]
+                        for c in cursor.execute(
+                            "PRAGMA table_info('relperm_conditions')"
+                        ).fetchall()
+                    ]
+                    cursor.execute("""
+                        CREATE TABLE "relperm_conditions_migration_tmp" (
+                            "condition_id" INTEGER PRIMARY KEY AUTOINCREMENT,
+                            "sample_id" INTEGER NOT NULL REFERENCES "core_samples"("sample_id") ON DELETE CASCADE,
+                            "fluid_system" TEXT NOT NULL DEFAULT 'water_oil',
+                            "base_perm_md" REAL,
+                            "base_perm_type" TEXT,
+                            "mu_w_cp" REAL,
+                            "mu_o_cp" REAL,
+                            "mu_g_cp" REAL,
+                            "swc_test" REAL,
+                            "temperature_c" REAL,
+                            "net_stress_psi" REAL,
+                            "amott_index" REAL,
+                            "usbm_index" REAL,
+                            "wettability" TEXT,
+                            "remarks" TEXT,
+                            UNIQUE("sample_id", "fluid_system")
+                        );
+                    """)
+                    copy_cols = [
+                        c
+                        for c in (
+                            "condition_id",
+                            "sample_id",
+                            "base_perm_md",
+                            "base_perm_type",
+                            "mu_w_cp",
+                            "mu_o_cp",
+                            "mu_g_cp",
+                            "swc_test",
+                            "temperature_c",
+                            "net_stress_psi",
+                            "amott_index",
+                            "usbm_index",
+                            "wettability",
+                            "remarks",
+                        )
+                        if c in old_cols
+                    ]
+                    dst_cols = [*copy_cols, "fluid_system"]
+                    src_exprs = [f'"{c}"' for c in copy_cols]
+                    src_exprs.append(
+                        "COALESCE(NULLIF(\"fluid_system\", ''), 'water_oil')"
+                        if "fluid_system" in old_cols
+                        else "'water_oil'"
+                    )
+                    dst_str = ", ".join(f'"{c}"' for c in dst_cols)
+                    cursor.execute(
+                        f'INSERT OR IGNORE INTO "relperm_conditions_migration_tmp"({dst_str}) '
+                        f'SELECT {", ".join(src_exprs)} FROM "relperm_conditions";'
+                    )
+                    cursor.execute('DROP TABLE "relperm_conditions";')
+                    cursor.execute(
+                        'ALTER TABLE "relperm_conditions_migration_tmp" RENAME TO "relperm_conditions";'
                     )
                     cursor.execute("PRAGMA foreign_keys=ON;")
                     raw_conn.commit()

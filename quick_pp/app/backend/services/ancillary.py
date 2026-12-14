@@ -726,6 +726,20 @@ ANCILLARY_TARGET_SCHEMAS: Dict[str, Dict[str, List[str]]] = {
             "sw_pct",
             "wetting_phase_saturation",
         ],
+        "SG": [
+            "sg",
+            "gas_saturation",
+            "sg_frac",
+            "sg_pct",
+        ],
+        "SL": [
+            "sl",
+            "liquid_saturation",
+            "s_liq",
+            "sl_frac",
+            "sl_pct",
+            "total_liquid_saturation",
+        ],
         "KRW": [
             "krw",
             "kr_w",
@@ -743,6 +757,27 @@ ANCILLARY_TARGET_SCHEMAS: Dict[str, Dict[str, List[str]]] = {
             "oil_relative_permeability",
             "oil_relperm",
         ],
+        "KRG": [
+            "krg",
+            "kr_g",
+            "kr_gas",
+            "relperm_gas",
+            "gas_relative_permeability",
+            "gas_relperm",
+        ],
+        "KROG": [
+            "krog",
+            "kr_og",
+            "kr_oil_gas",
+            "oil_gas_relperm",
+        ],
+        "FLUID_SYSTEM": [
+            "fluid_system",
+            "system",
+            "fluid_pair",
+            "fluids",
+            "kr_system",
+        ],
         "PROCESS": ["process", "cycle", "drainage_imbibition", "displacement"],
         "METHOD": ["method", "test_type", "experiment_type", "test_method"],
         "BASE_PERM": [
@@ -753,8 +788,16 @@ ANCILLARY_TARGET_SCHEMAS: Dict[str, Dict[str, List[str]]] = {
             "ko_swc",
             "kw_sor",
         ],
+        "BASE_PERM_TYPE": [
+            "base_perm_type",
+            "k_base_type",
+            "perm_basis",
+            "kr_basis",
+        ],
         "MU_W": ["mu_w", "muw", "water_viscosity", "visc_w", "brine_viscosity"],
         "MU_O": ["mu_o", "muo", "oil_viscosity", "visc_o"],
+        "MU_G": ["mu_g", "mug", "gas_viscosity", "visc_g"],
+        "SWC_TEST": ["swc_test", "swi_test", "connate_sw", "sw_connate", "swc_init"],
         "TEMPERATURE": ["temperature", "test_temperature", "temp"],
         "NET_STRESS": ["net_stress", "net_confining_stress", "ncs", "confining_stress"],
         "AMOTT_INDEX": ["amott_index", "amott", "amott_harvey", "iah"],
@@ -868,8 +911,12 @@ ANCILLARY_TARGET_SCHEMAS: Dict[str, Dict[str, List[str]]] = {
 UNIT_EXTRACT_PATTERN = re.compile(r"[\(\[\{]\s*([a-zA-Z0-9/%.\-\^]+)\s*[\)\]\}]")
 WIDE_PC_COL_PATTERN = re.compile(r"^pc[\._\-\s]*(\d+)$", re.IGNORECASE)
 WIDE_SW_COL_PATTERN = re.compile(r"^(?:sw|sat|s_w)[\._\-\s]*(\d+)$", re.IGNORECASE)
+WIDE_SG_COL_PATTERN = re.compile(r"^(?:sg|s_g)[\._\-\s]*(\d+)$", re.IGNORECASE)
+WIDE_SL_COL_PATTERN = re.compile(r"^(?:sl|s_l|s_liq)[\._\-\s]*(\d+)$", re.IGNORECASE)
 WIDE_KRW_COL_PATTERN = re.compile(r"^kr[_\-\s]?w[\._\-\s]*(\d+)$", re.IGNORECASE)
 WIDE_KRO_COL_PATTERN = re.compile(r"^kr[_\-\s]?o(?:w)?[\._\-\s]*(\d+)$", re.IGNORECASE)
+WIDE_KRG_COL_PATTERN = re.compile(r"^kr[_\-\s]?g[\._\-\s]*(\d+)$", re.IGNORECASE)
+WIDE_KROG_COL_PATTERN = re.compile(r"^kr[_\-\s]?og[\._\-\s]*(\d+)$", re.IGNORECASE)
 
 
 def _extract_unit_from_header(header_str: str) -> Optional[str]:
@@ -938,14 +985,18 @@ def resolve_ancillary_columns(
                     detected["sw"] = h_str
                 assigned_by_header[h_str] = ("SW", 1.0, "wide_series")
 
-    # Pass 0b (Rel-Perm Wide-Format Series): Sw.1..N, Krw.1..N, Kro.1..N
+    # Pass 0b (Rel-Perm Wide-Format Series): Sw/Sg/Sl.1..N, Krw/Kro/Krg/Krog.1..N
     if data_type.lower() == "relperm":
         for h_str, _ in clean_headers:
             hs = h_str.strip()
             for pattern, target in (
                 (WIDE_SW_COL_PATTERN, "SW"),
+                (WIDE_SG_COL_PATTERN, "SG"),
+                (WIDE_SL_COL_PATTERN, "SL"),
                 (WIDE_KRW_COL_PATTERN, "KRW"),
+                (WIDE_KROG_COL_PATTERN, "KROG"),
                 (WIDE_KRO_COL_PATTERN, "KRO"),
+                (WIDE_KRG_COL_PATTERN, "KRG"),
             ):
                 if pattern.match(hs):
                     used_targets.add(target)
@@ -2370,32 +2421,86 @@ def add_scal_pc_project(
         ) from e
 
 
-def _scal_kr_qc(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """QC flags and measured end points per test, grouped by (sample, depth, process)."""
+def _scal_kr_qc(
+    rows: List[Dict[str, Any]],
+    conditions: Optional[List[Dict[str, Any]]] = None,
+) -> List[Dict[str, Any]]:
+    """QC flags and measured end points per test, grouped by (sample, depth, fluid_system, process)."""
     from quick_pp.scal import extract_relperm_endpoints, qc_relperm_sample
 
-    groups: Dict[Tuple[str, float, str], List[Dict[str, Any]]] = {}
+    cond_map: Dict[Tuple[str, float, str], Dict[str, Any]] = {}
+    for c in conditions or []:
+        ck = (
+            str(c.get("sample_name") or ""),
+            round(float(c.get("depth") or 0.0), 4),
+            str(c.get("fluid_system") or "water_oil"),
+        )
+        cond_map[ck] = c
+
+    groups: Dict[Tuple[str, float, str, str], List[Dict[str, Any]]] = {}
     for r in rows or []:
+        fs = str(r.get("fluid_system") or "water_oil")
         key = (
             str(r.get("sample_name") or ""),
             round(float(r.get("depth") or 0.0), 4),
+            fs,
             str(r.get("process") or "drainage"),
         )
         groups.setdefault(key, []).append(r)
     out: List[Dict[str, Any]] = []
-    for (sname, depth, process), g in groups.items():
-        g = sorted(g, key=lambda x: float(x.get("sw") or 0.0))
-        sw = [float(x["sw"]) for x in g]
+    for (sname, depth, fs, process), g in groups.items():
+        sat_key = "sg" if fs == "gas_oil" else "sw"
+        g = sorted(
+            g,
+            key=lambda x: float(
+                x.get(sat_key) if x.get(sat_key) is not None else x.get("sw") or 0.0
+            ),
+        )
+        sat = [
+            float(x.get(sat_key) if x.get(sat_key) is not None else x.get("sw") or 0.0)
+            for x in g
+        ]
         krw = [x.get("krw") for x in g]
         kro = [x.get("kro") for x in g]
+        krg = [x.get("krg") for x in g]
+        krog = [x.get("krog") if x.get("krog") is not None else x.get("kro") for x in g]
+        cond = (
+            cond_map.get((sname, depth, fs))
+            or cond_map.get((sname, depth, "water_oil"))
+            or {}
+        )
+        swc_test = cond.get("swc_test")
+        meth = next((x.get("method") for x in g if x.get("method")), None)
         out.append(
             {
                 "sample_name": sname,
                 "depth": depth,
+                "fluid_system": fs,
                 "process": process,
                 "n_points": len(g),
-                "endpoints": extract_relperm_endpoints(sw, krw, kro),
-                "flags": qc_relperm_sample(sw, krw, kro),
+                "endpoints": extract_relperm_endpoints(
+                    sat,
+                    krw=krw,
+                    kro=kro,
+                    krg=krg,
+                    krog=krog,
+                    fluid_system=fs,
+                    swc_test=swc_test,
+                ),
+                "flags": qc_relperm_sample(
+                    sat,
+                    krw=krw,
+                    kro=kro,
+                    krg=krg,
+                    krog=krog,
+                    fluid_system=fs,
+                    swc_test=swc_test,
+                    method=meth,
+                    mu_w=cond.get("mu_w_cp"),
+                    mu_o=cond.get("mu_o_cp"),
+                    net_stress_psi=cond.get("net_stress_psi"),
+                    base_perm_type=cond.get("base_perm_type"),
+                ),
             }
         )
     return out
@@ -2500,10 +2605,11 @@ def list_scal_kr_project(project_id: int, well_name: Optional[str] = None):
             if well_name:
                 well = proj.get_well(well_name)
                 rows = well.get_scal_relperm_data()
+                conds = well.get_relperm_conditions()
                 return {
                     "scal_kr": rows,
-                    "qc": _scal_kr_qc(rows),
-                    "conditions": well.get_relperm_conditions(),
+                    "qc": _scal_kr_qc(rows, conds),
+                    "conditions": conds,
                     "well_name": well_name,
                 }
             all_rows: List[Dict[str, Any]] = []
@@ -2513,11 +2619,12 @@ def list_scal_kr_project(project_id: int, well_name: Optional[str] = None):
                 try:
                     well = proj.get_well(wn)
                     w_rows = well.get_scal_relperm_data()
+                    w_conds = well.get_relperm_conditions()
                     all_rows.extend({"well_name": wn, **row} for row in w_rows)
-                    all_qc.extend({"well_name": wn, **q} for q in _scal_kr_qc(w_rows))
-                    all_cond.extend(
-                        {"well_name": wn, **c} for c in well.get_relperm_conditions()
+                    all_qc.extend(
+                        {"well_name": wn, **q} for q in _scal_kr_qc(w_rows, w_conds)
                     )
+                    all_cond.extend({"well_name": wn, **c} for c in w_conds)
                 except Exception:
                     continue
             return {"scal_kr": all_rows, "qc": all_qc, "conditions": all_cond}
@@ -2581,7 +2688,7 @@ def add_scal_kr_project(
             "well_name": str(target_well),
             "count": len(updated_rows),
             "scal_kr": updated_rows,
-            "qc": _scal_kr_qc(updated_rows),
+            "qc": _scal_kr_qc(updated_rows, conditions),
             "conditions": conditions,
         }
     except ValueError as e:
@@ -4720,8 +4827,9 @@ def commit_ancillary_data(
                     perm_col, perm_unit = col_map.get("CPERM", (None, None))
                     proc_col, _ = col_map.get("PROCESS", (None, None))
                     meth_col, _ = col_map.get("METHOD", (None, None))
+                    fs_col, _ = col_map.get("FLUID_SYSTEM", (None, None))
 
-                    # Wide series (Sw.1..N / Krw.1..N / Kro.1..N) detected from row headers
+                    # Wide series (Sw/Sg/Sl.1..N, Krw/Kro/Krg/Krog.1..N) detected from row headers
                     sample_keys = list(w_rows[0].keys()) if w_rows else []
                     unit_lookup = {
                         cm.source_column: cm.source_unit
@@ -4729,15 +4837,23 @@ def commit_ancillary_data(
                     }
                     wide: Dict[str, Dict[int, Tuple[str, Optional[str]]]] = {
                         "SW": {},
+                        "SG": {},
+                        "SL": {},
                         "KRW": {},
                         "KRO": {},
+                        "KRG": {},
+                        "KROG": {},
                     }
                     for k in sample_keys:
                         ks = str(k).strip()
                         for pattern, target in (
                             (WIDE_SW_COL_PATTERN, "SW"),
+                            (WIDE_SG_COL_PATTERN, "SG"),
+                            (WIDE_SL_COL_PATTERN, "SL"),
                             (WIDE_KRW_COL_PATTERN, "KRW"),
+                            (WIDE_KROG_COL_PATTERN, "KROG"),
                             (WIDE_KRO_COL_PATTERN, "KRO"),
+                            (WIDE_KRG_COL_PATTERN, "KRG"),
                         ):
                             m_w = pattern.match(ks)
                             if m_w:
@@ -4747,35 +4863,53 @@ def commit_ancillary_data(
                                 )
                                 break
 
-                    # Ordered list of (sw, krw, kro) column triples (each entry may be None)
-                    triples: List[
-                        Tuple[
-                            Tuple[str, Optional[str]],
-                            Optional[Tuple[str, Optional[str]]],
-                            Optional[Tuple[str, Optional[str]]],
-                        ]
+                    # Series specs: dicts of optional column pairs
+                    series_specs: List[
+                        Dict[str, Optional[Tuple[str, Optional[str]]]]
                     ] = []
-                    if wide["SW"] and (wide["KRW"] or wide["KRO"]):
-                        for series_idx in sorted(wide["SW"].keys()):
-                            if series_idx in wide["KRW"] or series_idx in wide["KRO"]:
-                                triples.append(
-                                    (
-                                        wide["SW"][series_idx],
-                                        wide["KRW"].get(series_idx),
-                                        wide["KRO"].get(series_idx),
-                                    )
+                    wide_sats = sorted(
+                        set(wide["SW"].keys())
+                        | set(wide["SG"].keys())
+                        | set(wide["SL"].keys())
+                    )
+                    if wide_sats and (
+                        wide["KRW"] or wide["KRO"] or wide["KRG"] or wide["KROG"]
+                    ):
+                        for series_idx in wide_sats:
+                            if any(
+                                series_idx in wide[t]
+                                for t in ("KRW", "KRO", "KRG", "KROG")
+                            ):
+                                series_specs.append(
+                                    {
+                                        "SW": wide["SW"].get(series_idx),
+                                        "SG": wide["SG"].get(series_idx),
+                                        "SL": wide["SL"].get(series_idx),
+                                        "KRW": wide["KRW"].get(series_idx),
+                                        "KRO": wide["KRO"].get(series_idx),
+                                        "KRG": wide["KRG"].get(series_idx),
+                                        "KROG": wide["KROG"].get(series_idx),
+                                    }
                                 )
                     else:
-                        sw_pair = col_map.get("SW", ("sw", None))
-                        krw_pair = col_map.get("KRW")
-                        kro_pair = col_map.get("KRO")
-                        if krw_pair or kro_pair:
-                            triples.append((sw_pair, krw_pair, kro_pair))
+                        spec = {
+                            "SW": col_map.get("SW"),
+                            "SG": col_map.get("SG"),
+                            "SL": col_map.get("SL"),
+                            "KRW": col_map.get("KRW"),
+                            "KRO": col_map.get("KRO"),
+                            "KRG": col_map.get("KRG"),
+                            "KROG": col_map.get("KROG"),
+                        }
+                        if any(spec[k] for k in ("KRW", "KRO", "KRG", "KROG")) and any(
+                            spec[k] for k in ("SW", "SG", "SL")
+                        ):
+                            series_specs.append(spec)
 
-                    if not triples:
+                    if not series_specs:
                         raise ValueError(
-                            "Rel-perm import needs a Sw column plus Krw and/or Kro columns "
-                            "(long format) or numbered Sw.1..N / Krw.1..N / Kro.1..N columns (wide format)."
+                            "Rel-perm import needs a saturation column (Sw, Sg, or Sl) plus "
+                            "Krw, Kro, Krg, and/or Krog columns (long or wide format)."
                         )
 
                     kr_rows: List[Dict[str, Any]] = []
@@ -4808,26 +4942,29 @@ def commit_ancillary_data(
                         )
                         proc_v = r.get(proc_col) if proc_col else None
                         meth_v = r.get(meth_col) if meth_col else None
+                        fs_v = r.get(fs_col) if fs_col else None
 
-                        for sw_pair, krw_pair, kro_pair in triples:
-                            sw_v = _convert_ancillary_numeric(
-                                r.get(sw_pair[0]), sw_pair[1], "SW"
+                        def _num(pair, target_name, row=r):
+                            if not pair:
+                                return None
+                            return _convert_ancillary_numeric(
+                                row.get(pair[0]), pair[1], target_name
                             )
-                            krw_v = (
-                                _convert_ancillary_numeric(
-                                    r.get(krw_pair[0]), krw_pair[1], "KRW"
-                                )
-                                if krw_pair
-                                else None
-                            )
-                            kro_v = (
-                                _convert_ancillary_numeric(
-                                    r.get(kro_pair[0]), kro_pair[1], "KRO"
-                                )
-                                if kro_pair
-                                else None
-                            )
-                            if sw_v is None or (krw_v is None and kro_v is None):
+
+                        for spec in series_specs:
+                            sw_v = _num(spec["SW"], "SW")
+                            sg_v = _num(spec["SG"], "SW")
+                            sl_v = _num(spec["SL"], "SW")
+                            krw_v = _num(spec["KRW"], "KRW")
+                            kro_v = _num(spec["KRO"], "KRO")
+                            krg_v = _num(spec["KRG"], "KRW")
+                            krog_v = _num(spec["KROG"], "KRO")
+                            if (sw_v is None and sg_v is None and sl_v is None) or (
+                                krw_v is None
+                                and kro_v is None
+                                and krg_v is None
+                                and krog_v is None
+                            ):
                                 continue
                             kr_rows.append(
                                 {
@@ -4835,9 +4972,14 @@ def commit_ancillary_data(
                                     "depth": d_v if d_v is not None else 0.0,
                                     "porosity": por_v,
                                     "permeability": perm_v,
+                                    "fluid_system": fs_v,
                                     "sw": sw_v,
+                                    "sg": sg_v,
+                                    "sl": sl_v,
                                     "krw": krw_v,
                                     "kro": kro_v,
+                                    "krg": krg_v,
+                                    "krog": krog_v,
                                     "process": proc_v,
                                     "method": meth_v,
                                 }
@@ -4846,19 +4988,26 @@ def commit_ancillary_data(
                         well.replace_scal_relperm_data(kr_rows, append=should_append)
                         summary_by_well[wn] = len(kr_rows)
 
-                    # Optional per-plug test conditions (first non-blank value per plug wins)
+                    # Optional per-plug test conditions (first non-blank value per plug+fluid_system wins)
                     cond_cols = {
                         "base_perm_md": ("BASE_PERM", "CPERM"),
                         "mu_w_cp": ("MU_W", None),
                         "mu_o_cp": ("MU_O", None),
+                        "mu_g_cp": ("MU_G", None),
+                        "swc_test": ("SWC_TEST", "SW"),
                         "temperature_c": ("TEMPERATURE", "TEMPERATURE"),
                         "net_stress_psi": ("NET_STRESS", "PRESSURE"),
                         "amott_index": ("AMOTT_INDEX", None),
                         "usbm_index": ("USBM_INDEX", None),
                     }
                     wet_col, _ = col_map.get("WETTABILITY", (None, None))
-                    if wet_col or any(col_map.get(t) for t, _u in cond_cols.values()):
-                        cond_by_plug: Dict[Tuple[str, float], Dict[str, Any]] = {}
+                    bptype_col, _ = col_map.get("BASE_PERM_TYPE", (None, None))
+                    if (
+                        wet_col
+                        or bptype_col
+                        or any(col_map.get(t) for t, _u in cond_cols.values())
+                    ):
+                        cond_by_plug: Dict[Tuple[str, float, str], Dict[str, Any]] = {}
                         for idx, r in enumerate(w_rows):
                             s_name = (
                                 str(r.get(s_col, "")).strip()
@@ -4874,9 +5023,26 @@ def commit_ancillary_data(
                                 if d_col
                                 else 0.0
                             )
+                            fs_row = well._normalize_relperm_fluid_system(
+                                r.get(fs_col) if fs_col else None,
+                                default=(
+                                    "gas_oil"
+                                    if (
+                                        col_map.get("SG")
+                                        or col_map.get("SL")
+                                        or col_map.get("KROG")
+                                    )
+                                    and not col_map.get("KRW")
+                                    else "water_oil"
+                                ),
+                            )
                             entry = cond_by_plug.setdefault(
-                                (s_name, round(float(d_v or 0.0), 4)),
-                                {"sample_name": s_name, "depth": float(d_v or 0.0)},
+                                (s_name, round(float(d_v or 0.0), 4), fs_row),
+                                {
+                                    "sample_name": s_name,
+                                    "depth": float(d_v or 0.0),
+                                    "fluid_system": fs_row,
+                                },
                             )
                             for field, (target, conv) in cond_cols.items():
                                 src, unit = col_map.get(target, (None, None))
@@ -4891,6 +5057,10 @@ def commit_ancillary_data(
                                 )
                                 if val is not None:
                                     entry[field] = val
+                            if bptype_col and not entry.get("base_perm_type"):
+                                bpv = r.get(bptype_col)
+                                if bpv is not None and str(bpv).strip():
+                                    entry["base_perm_type"] = str(bpv).strip()
                             if wet_col and not entry.get("wettability"):
                                 wv = r.get(wet_col)
                                 if wv is not None and str(wv).strip().lower() not in (
