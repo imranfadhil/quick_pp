@@ -4,150 +4,136 @@ Thank you for your interest in contributing to `quick_pp`! We welcome contributi
 
 Whether you are reporting a bug, writing documentation, adding a tutorial notebook, or proposing a new petrophysical method, your help is appreciated.
 
----
-
-## 💡 Core Philosophy & Guiding Principles
-
-Before writing code, please keep `quick_pp`'s architectural principles in mind:
-
-1. **Lightweight & Modular**:
-   - `quick_pp` is built to be fast, scriptable, and transparent.
-   - **Keep dependencies minimal.** Always consider whether a routine can be solved using standard Python or existing core packages (`numpy`, `scipy`, `pandas`) before proposing a new external library.
-   - Specialized capabilities (FastAPI backend, MLflow machine learning pipelines, visualization servers) belong in modular optional extras (`[app]`, `[ml]`, `[all]`), keeping the `[core]` petrophysics package featherlight.
-
-2. **Discuss Before Implementing Large Features**:
-   - **Please open an [Issue](https://github.com/imranfadhil/quick_pp/issues) or [GitHub Discussion](https://github.com/imranfadhil/quick_pp/discussions) first** before embarking on significant new features, architectural modifications, or API redesigns.
-   - This ensures your proposal fits within `quick_pp`'s scope and design goals, avoiding unnecessary or conflicting work.
-   - For bug fixes, typos, doc updates, or small optimizations, you are welcome to submit a Pull Request directly.
-
-3. **Geoscientific & Physical Rigor**:
-   - Petrophysical algorithms, empirical equations, and cutoffs should be physically grounded and cite literature/benchmarks where applicable (e.g., Archie, Simandoux, Thomas-Stieber, Leverett, Brooks-Corey).
+> **Using an AI coding assistant?** See [`AGENTS.md`](AGENTS.md) for the machine-readable repository guardrails automatically read by coding agents.
 
 ---
 
-## 🛠️ Development Setup
+## Core Philosophy & Engineering Guardrails
 
-We recommend using [`uv`](https://github.com/astral-sh/uv) for fast, deterministic Python environment management.
+Before writing code, keep `quick_pp`'s architectural and petrophysical invariants in mind (many are statically enforced in CI via `tests/test_repository_guardrails.py`):
 
-### 1. Fork and Clone
+1. **Lightweight & Modular Core**:
+   - `quick_pp/__init__.py` uses PEP 562 lazy imports so importing `quick_pp.core.*` or `quick_pp.constants` never eagerly imports `matplotlib`, `mlflow`, `welly`, or `fastapi`.
+   - `quick_pp/core/` must remain free of web, plotting, and ML dependencies (`fastapi`, `matplotlib`, `mlflow`, `welly`, `scikit-learn`).
+   - Keep external dependencies minimal; specialized capabilities belong in optional extras (`[app]`, `[ml]`, `[all]`).
+
+2. **Python Single Source of Truth (SSOT) & Cross-Language Parity**:
+   - Physical constants live in `quick_pp/constants.py` (served via `/quick_pp/meta/constants` and `/api/v1/meta/constants`).
+   - Units of Measure live in `quick_pp/core/units.py` (Energistics-aligned UoM registry). Always normalize explicitly and fail loudly (`UnrecognizedUnitError`) on unknown or incompatible units.
+   - Do not duplicate petrophysics formulas in TypeScript without adding a shared parity vector in `tests/golden/*.json` verified by both `tests/test_golden_vectors.py` and `quick_pp/app/frontend/tests/goldenVectors.test.mjs`.
+   - **Never coerce missing/null/NaN log values to `0`.** Use `quick_pp/app/frontend/src/lib/utils/numericGuards.ts` in TypeScript and `quick_pp/app/backend/utils/json_sanitize.py` in Python.
+
+3. **Petrophysical & Data Integrity Rigor**:
+   - Cite literature/benchmarks for petrophysical equations (e.g., Archie, Waxman-Smits, Juhasz, Thomas-Stieber, Passey, Batzle-Wang, Gassmann, Leverett, Brooks-Corey, Iman-Conover).
+   - Never bridge unlogged depth gaps or `-999.25` null sentinels during thickness integration (`ressum.py`, `upscaling.py`) or curve plotting (`curveDecimation.ts`).
+   - Enforce explicit KB/DFE elevation datums for TVDSS pressure/gradient/overburden workflows, API RP 40 stress/permeability basis homogeneity for core data, blind-well `GroupKFold` for multi-well ML, and `GATE-11` (`validate_simulator_deck_ascii`) for simulator exports.
+
+4. **Backend API Security, Errors & Contracts**:
+   - Place new REST endpoints under `quick_pp/app/backend/api/v1/routers/`.
+   - Every project- or well-scoped v1 route must enforce tenant RBAC & well ownership using dependencies from `quick_pp/app/backend/api/v1/deps.py` (`require_project_role`, `require_well_read_access`, `require_well_write_access`).
+   - Raise typed RFC 7807 `PetrophysicsDomainError` subclasses (`quick_pp/core/errors.py`) instead of silent `except Exception:` swallows.
+   - Offload CPU-bound Matplotlib/PDF rendering via `quick_pp/app/backend/services/report_worker.py` (`ProcessPoolExecutor`).
+   - Never introduce raw `pickle`/`joblib`/`cloudpickle` deserialization in `quick_pp/app/backend/fastapi_mlflow/` (always use `safe_loader.py`).
+   - **OpenAPI Contract Lock:** Whenever backend routes or Pydantic schemas change, regenerate `quick_pp/app/frontend/src/lib/api/openapi.generated.d.ts` (see below).
+
+5. **Discuss Before Implementing Large Features**:
+   - Open an [Issue](https://github.com/imranfadhil/quick_pp/issues) or [GitHub Discussion](https://github.com/imranfadhil/quick_pp/discussions) before embarking on major new features or API redesigns.
+
+---
+
+## Development Setup
+
+We recommend [`uv`](https://github.com/astral-sh/uv) for Python 3.11+ and Node.js 22 for the SvelteKit frontend.
+
+### 1. Fork, Clone & Create Python Environment
 
 ```bash
 git clone https://github.com/<your-username>/quick_pp.git
 cd quick_pp
-```
 
-### 2. Create Virtual Environment
-
-```bash
-# Using uv (recommended)
 uv venv --python 3.11
 source .venv/bin/activate    # On Windows: .venv\Scripts\activate
-
-# Or standard Python venv
-python -m venv .venv
-source .venv/bin/activate    # On Windows: .venv\Scripts\activate
+uv pip install -e ".[core,ml,app,test,dev]"
 ```
 
-### 3. Install Development Dependencies
-
-Install the editable package with full development and testing extras:
+### 2. Install Frontend Dependencies (Node.js 22)
 
 ```bash
-# Using uv
-uv pip install -e ".[dev]"
-
-# Or pip
-pip install -e ".[dev]"
+cd quick_pp/app/frontend
+npm ci
 ```
 
-### 4. Create a Working Branch
+### 3. Optional Pre-Commit Hooks (Recommended)
 
-Use descriptive branch names:
 ```bash
-git checkout -b feat/rock-typing-enhancement
-# or
-git checkout -b fix/las-splicing-null-gap
+pip install pre-commit
+pre-commit install
 ```
+
+This runs Ruff, YAML/JSON hygiene, and `tests/test_repository_guardrails.py` automatically before each commit.
 
 ---
 
-## 📐 Standards & Quality Checks
+## Standards & Quality Checks
 
-All contributions must meet our formatting, testing, and typing standards before they can be merged.
-
-### 1. Testing (`pytest`)
-All unit and regression tests must pass. When adding new functions or fixing bugs, include corresponding tests in `tests/`.
+### 1. Backend Testing (`pytest`)
+- **Use domain-named test files only** (e.g., `tests/test_units_and_las_hygiene.py`). Never name test files `test_sprint*` or `test_phase*`.
+- Tests must run offline with synthetic/mock well data (never commit proprietary logs).
 
 ```bash
-# Run test suite
-pytest -q
+# Run full test suite (matches CI with in-memory DB & Hypothesis CI profile)
+QPP_DATABASE_URL=sqlite:///:memory: QPP_HYPOTHESIS_PROFILE=ci pytest -q tests/
 
-# Run with coverage report
-pytest --cov=quick_pp tests/
+# Run static repository architecture & compliance guardrails
+pytest -q tests/test_repository_guardrails.py
 ```
 
-- Tests must run fast and run offline.
-- Use synthetic or mock log data rather than committing proprietary commercial well logs.
+### 2. Frontend Testing, Type-Check & Build
 
-### 2. Code Formatting & Linting (`ruff` & `black`)
-We enforce consistent style across the entire codebase:
+```bash
+cd quick_pp/app/frontend
+npm test          # Unit tests + 9 cross-language golden parity suites
+npm run check     # svelte-kit sync && svelte-check (must be 0 errors, 0 warnings)
+npm run build     # Production SSR + client build
+```
+
+### 3. OpenAPI TypeScript Contract Regeneration
+Required whenever FastAPI routes or Pydantic models change (enforced by CI):
+
+```bash
+QPP_DATABASE_URL=sqlite:///:memory: python scripts/export_openapi.py --output /tmp/quick_pp_openapi.json
+npx --prefix quick_pp/app/frontend openapi-typescript /tmp/quick_pp_openapi.json -o quick_pp/app/frontend/src/lib/api/openapi.generated.d.ts
+```
+
+### 4. Code Formatting & Linting (`ruff` & `black`)
 - **Line length**: 88 characters.
-- **Ruff**: Used for high-speed linting, code style, and import sorting.
-- **Black**: Standard code formatting.
 
-Run the linter and formatters:
 ```bash
-# Check for linting violations and import order
 ruff check quick_pp tests
-
-# Auto-fix common issues
 ruff check --fix quick_pp tests
-
-# Check formatting
 black --check quick_pp tests
-
-# Format in-place
-black quick_pp tests
 ```
 
-### 3. Type Annotations (`mypy`)
-Public functions, methods, and classes should include type annotations:
-
-```bash
-mypy quick_pp
-```
-
-### 4. Documentation (`mkdocs`)
-Documentation lives in `docs/` and is built using Material for MkDocs.
-- Function docstrings should follow **Google style**.
-- Preview documentation changes locally:
-
-```bash
-mkdocs serve
-# Open http://127.0.0.1:8000 in your browser
-```
+### 5. Documentation (`mkdocs`)
+- Use **Google-style** docstrings.
+- Preview locally with `mkdocs serve` (`http://127.0.0.1:8000`).
 
 ---
 
-## 📥 Submitting a Pull Request
+## Submitting a Pull Request
 
-1. **Commit your changes**: Write clear, imperative commit messages (e.g., `feat(lithology): add modified kuttan silt solver` or `fix(las): preserve missing null values`).
-2. **Sync with upstream**:
-   ```bash
-   git fetch origin
-   git rebase origin/main
-   ```
-3. **Verify all checks pass**:
+1. Create a descriptive branch (`feat/...`, `fix/...`, `docs/...`).
+2. Run all checks locally:
    ```bash
    ruff check quick_pp tests
-   black --check quick_pp tests
-   pytest -q
+   QPP_DATABASE_URL=sqlite:///:memory: QPP_HYPOTHESIS_PROFILE=ci pytest -q tests/
+   (cd quick_pp/app/frontend && npm test && npm run check && npm run build)
    ```
-4. **Push and open PR**: Push your branch to your fork and submit a PR against `main`. Provide a clear description of what changed, reference any linked issues (`Closes #123`), and include screenshots if modifying visual plots or the SvelteKit UI.
+3. If you touched backend routes/schemas, confirm `openapi.generated.d.ts` is regenerated and committed.
+4. Open a PR against `main`, complete the PR checklist, reference related issues (`Closes #123`), and attach screenshots for UI/plot changes.
 
 ---
 
-## 👥 Recognition
+## Recognition
 
-All contributors are valued! Contributors will be featured in the repository's `README.md` and `SUPPORTERS.md`.
-
+All contributors are valued and recognized in `README.md` and `SUPPORTERS.md`.

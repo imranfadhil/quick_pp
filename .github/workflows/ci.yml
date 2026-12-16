@@ -33,6 +33,9 @@ jobs:
       - name: Run Ruff Linter & Imports Check
         run: uvx ruff check quick_pp tests
 
+      - name: Run Static Architecture & Governance Guardrails
+        run: uvx pytest -q tests/test_repository_guardrails.py
+
   test:
     name: Test (Python ${{ matrix.python-version }})
     runs-on: ubuntu-latest
