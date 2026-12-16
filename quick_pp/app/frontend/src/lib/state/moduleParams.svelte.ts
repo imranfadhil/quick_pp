@@ -151,6 +151,7 @@ export const SINGLE_WELL_REGIONAL_DEFAULTS: Record<ParamModuleKey, Record<string
 			sonicFluidDt: 190,
 			logCorrectionMode: 'none',
 			useEditedLogs: true,
+			useImputedLogs: false,
 			useNormalizedLogs: false,
 			bypassManualOverrides: false,
 			grClean: 20.0,

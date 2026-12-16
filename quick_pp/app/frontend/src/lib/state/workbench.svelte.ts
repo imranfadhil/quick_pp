@@ -1502,6 +1502,7 @@ class WorkbenchState {
 			use_env_corrected: this.envCorrParams.useEnvCorrected,
 			confidence_weighting: this.envCorrParams.confidenceWeighting,
 			use_raw_ori_logs: !this.lithoParams.useEditedLogs,
+			use_imputed_logs: this.lithoParams.useImputedLogs,
 			use_normalized_logs: this.lithoParams.useNormalizedLogs
 		};
 	}

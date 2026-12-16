@@ -602,8 +602,10 @@ def _resolve_log_column(
 ) -> Optional[str]:
     """Resolve the physical column backing a canonical log mnemonic.
 
-    Prefers the resolution-enhanced curve, then the hydrocarbon-corrected curve, then
-    optional Step-2 imputed ``*_IMP`` curve, then the raw mnemonic.
+    Prefers the hydrocarbon-corrected curve, then the resolution-enhanced curve, then
+    optional Step-2 imputed ``*_IMP`` curve (unless ``_apply_qc_weighted_inputs`` has
+    already folded ``*_IMP`` together with ``*_NORM``/``*_ENV_CORR`` into the canonical
+    column), then the raw mnemonic.
     """
     name = name.upper()
     if use_hc_corrected:
@@ -615,12 +617,17 @@ def _resolve_log_column(
         if enhanced and enhanced in df.columns and df[enhanced].notna().any():
             return enhanced
     if use_imputed:
-        imp_col = f"{name}_IMP"
-        if (
-            imp_col in df.columns
-            and pd.to_numeric(df[imp_col], errors="coerce").notna().any()
-        ):
-            return imp_col
+        imputed_applied = {
+            str(c).upper()
+            for c in (getattr(df, "attrs", {}) or {}).get("imputed_inputs", [])
+        }
+        if name not in imputed_applied:
+            imp_col = f"{name}_IMP"
+            if (
+                imp_col in df.columns
+                and pd.to_numeric(df[imp_col], errors="coerce").notna().any()
+            ):
+                return imp_col
     if name in df.columns and pd.to_numeric(df[name], errors="coerce").notna().any():
         return name
     aliases = Config.CANONICAL_CURVE_ALIASES.get(name, ())
@@ -631,6 +638,38 @@ def _resolve_log_column(
         ):
             return alias
     return name if name in df.columns else None
+
+
+def _fill_series_with_imputed(
+    df: pd.DataFrame,
+    series: pd.Series,
+    name: str,
+    use_imputed: bool = False,
+) -> pd.Series:
+    """Fill residual NaN gaps in a resolved log series from Step-2 ``*_IMP`` when enabled.
+
+    Protects downstream tasks when a higher-precedence derived curve (e.g. a stale
+    ``RHOB_HC`` / ``NPHI_HC`` or ``*_ENH`` computed before imputation) contains NaNs
+    inside gaps that ``*_IMP`` has already filled.
+    """
+    if not use_imputed or not series.isna().any():
+        return series
+    uname = name.upper()
+    imputed_applied = {
+        str(c).upper()
+        for c in (getattr(df, "attrs", {}) or {}).get("imputed_inputs", [])
+    }
+    fallback_col: Optional[str] = None
+    if uname in imputed_applied and uname in df.columns:
+        fallback_col = uname
+    elif f"{uname}_IMP" in df.columns:
+        fallback_col = f"{uname}_IMP"
+    if fallback_col is None:
+        return series
+    imp_s = pd.to_numeric(df[fallback_col], errors="coerce")
+    if not imp_s.notna().any():
+        return series
+    return series.fillna(imp_s)
 
 
 def _select_nphi_rhob(
@@ -658,9 +697,13 @@ def _select_nphi_rhob(
         raise ValueError(
             f"Required curves NPHI and RHOB not found in well data. Available: {list(df.columns)}"
         )
-    return pd.to_numeric(df[nphi_col], errors="coerce"), pd.to_numeric(
-        df[rhob_col], errors="coerce"
+    nphi_s = _fill_series_with_imputed(
+        df, pd.to_numeric(df[nphi_col], errors="coerce"), "NPHI", use_imputed
     )
+    rhob_s = _fill_series_with_imputed(
+        df, pd.to_numeric(df[rhob_col], errors="coerce"), "RHOB", use_imputed
+    )
+    return nphi_s, rhob_s
 
 
 def _resolve_multi_mineral_input_logs(
@@ -668,6 +711,7 @@ def _resolve_multi_mineral_input_logs(
     requested: List[str],
     use_hc_corrected: bool = False,
     use_enhanced: bool = False,
+    use_imputed: bool = False,
 ) -> Tuple[Dict[str, pd.Series], pd.Series]:
     """Resolve user-selected multi-mineral inversion logs and the valid-row mask.
 
@@ -682,12 +726,18 @@ def _resolve_multi_mineral_input_logs(
     missing: List[str] = []
     for name in requested:
         column = _resolve_log_column(
-            df, name, use_hc_corrected=use_hc_corrected, use_enhanced=use_enhanced
+            df,
+            name,
+            use_hc_corrected=use_hc_corrected,
+            use_enhanced=use_enhanced,
+            use_imputed=use_imputed,
         )
         if column is None:
             missing.append(name)
             continue
-        logs[name] = pd.to_numeric(df[column], errors="coerce")
+        logs[name] = _fill_series_with_imputed(
+            df, pd.to_numeric(df[column], errors="coerce"), name, use_imputed
+        )
     if missing:
         raise ValueError(
             "Selected input log(s) not found in well data: "
@@ -711,6 +761,7 @@ def _multi_mineral_input_provenance(
     use_enhanced: bool,
     bh_spliced_masks: Dict[str, pd.Series],
     pef_barite_rows: int = 0,
+    use_imputed: bool = False,
 ) -> Tuple[List[Dict[str, Any]], List[str]]:
     """Describe which physical curve backs each multi-mineral input and why.
 
@@ -720,6 +771,7 @@ def _multi_mineral_input_provenance(
     """
     attrs = getattr(df, "attrs", {}) or {}
     raw_ori = {str(c).upper() for c in attrs.get("raw_ori_inputs", [])}
+    imputed_inputs = {str(c).upper() for c in attrs.get("imputed_inputs", [])}
     normalized = {str(c).upper() for c in attrs.get("normalized_inputs", [])}
     qc_weighted = {str(c).upper() for c in attrs.get("qc_weighted_inputs", [])}
 
@@ -727,7 +779,11 @@ def _multi_mineral_input_provenance(
     warnings: List[str] = []
     for name in requested:
         column = _resolve_log_column(
-            df, name, use_hc_corrected=use_hc_corrected, use_enhanced=use_enhanced
+            df,
+            name,
+            use_hc_corrected=use_hc_corrected,
+            use_enhanced=use_enhanced,
+            use_imputed=use_imputed,
         )
         col_u = str(column or "").upper()
         if not column:
@@ -736,6 +792,8 @@ def _multi_mineral_input_provenance(
             source = "enhanced"
         elif col_u.endswith("_HC"):
             source = "hc_corrected"
+        elif col_u.endswith("_IMP"):
+            source = "imputed"
         elif col_u == name:
             source = "raw"
         else:
@@ -744,6 +802,8 @@ def _multi_mineral_input_provenance(
         conditioning: List[str] = []
         if col_u in raw_ori:
             conditioning.append("raw_ori")
+        if col_u in imputed_inputs or name in imputed_inputs or source == "imputed":
+            conditioning.append("imputed")
         if col_u in normalized:
             conditioning.append("normalized")
         if col_u in qc_weighted:
@@ -2831,6 +2891,7 @@ def _compute_vsh_gr_bundle(
     gr_clean: Optional[float] = None,
     gr_clay: Optional[float] = None,
     use_enhanced: bool = False,
+    use_imputed: bool = False,
     gamma_source: str = "gr",
     gamma_curve: str = "CGR",
     thorium_curve: str = "THOR",
@@ -2895,6 +2956,7 @@ def _compute_vsh_gr_bundle(
             gr_clean=gr_clean,
             gr_clay=gr_clay,
             use_enhanced=use_enhanced,
+            use_imputed=use_imputed,
             gamma_source="gr",
             gamma_clean=gamma_clean,
             gamma_shale=gamma_shale,
@@ -2983,9 +3045,16 @@ def _compute_vsh_gr_bundle(
                     rho_shale=vsh_gr_rho_shale,
                 )
 
-    gr_col = "GR"
-    if use_enhanced and "GR_ENH" in df.columns and df["GR_ENH"].notna().any():
-        gr_col = "GR_ENH"
+    gr_col = (
+        _resolve_log_column(
+            df,
+            "GR",
+            use_hc_corrected=False,
+            use_enhanced=use_enhanced,
+            use_imputed=use_imputed,
+        )
+        or "GR"
+    )
     clean = gr_clean if gr_clean is not None else gamma_clean
     shale = gr_clay if gr_clay is not None else gamma_shale
     clean_bot = gr_clean_bottom if gr_clean_bottom is not None else gamma_clean_bottom
@@ -3003,7 +3072,9 @@ def _compute_vsh_gr_bundle(
         )
     )
     if gr_col in df.columns and has_explicit_gr_config:
-        gr_s = pd.to_numeric(df[gr_col], errors="coerce")
+        gr_s = _fill_series_with_imputed(
+            df, pd.to_numeric(df[gr_col], errors="coerce"), "GR", use_imputed
+        )
         if gr_s.notna().any():
             return _compute_gamma_vsh_from_series(
                 gr_s,
@@ -3025,7 +3096,9 @@ def _compute_vsh_gr_bundle(
             return clipped, clipped.copy(), nan_s.copy(), nan_s.copy()
     if gr_col not in df.columns:
         return nan_s, nan_s.copy(), nan_s.copy(), nan_s.copy()
-    gr_s = pd.to_numeric(df[gr_col], errors="coerce")
+    gr_s = _fill_series_with_imputed(
+        df, pd.to_numeric(df[gr_col], errors="coerce"), "GR", use_imputed
+    )
     if not gr_s.notna().any():
         return nan_s, nan_s.copy(), nan_s.copy(), nan_s.copy()
     return _compute_gamma_vsh_from_series(
@@ -3048,6 +3121,7 @@ def _compute_vsh_gr_series(
     gr_clean: Optional[float] = None,
     gr_clay: Optional[float] = None,
     use_enhanced: bool = False,
+    use_imputed: bool = False,
     gamma_source: str = "gr",
     gamma_curve: str = "CGR",
     thorium_curve: str = "THOR",
@@ -3077,6 +3151,7 @@ def _compute_vsh_gr_series(
         gr_clean=gr_clean,
         gr_clay=gr_clay,
         use_enhanced=use_enhanced,
+        use_imputed=use_imputed,
         gamma_source=gamma_source,
         gamma_curve=gamma_curve,
         thorium_curve=thorium_curve,
@@ -3107,12 +3182,19 @@ def _compute_vsh_bundle_from_request(
     df: pd.DataFrame,
     req: Any,
     use_enhanced: bool = False,
+    use_imputed: Optional[bool] = None,
 ) -> Tuple[pd.Series, pd.Series, pd.Series, pd.Series]:
+    eff_imp = (
+        bool(use_imputed)
+        if use_imputed is not None
+        else bool(getattr(req, "use_imputed_logs", False))
+    )
     return _compute_vsh_gr_bundle(
         df,
         gr_clean=getattr(req, "gr_clean", None),
         gr_clay=getattr(req, "gr_clay", None),
         use_enhanced=use_enhanced,
+        use_imputed=eff_imp,
         gamma_source=getattr(req, "gamma_source", "gr"),
         gamma_curve=getattr(req, "gamma_curve", "CGR"),
         thorium_curve=getattr(req, "thorium_curve", "THOR"),
@@ -3142,9 +3224,10 @@ def _compute_vsh_from_request(
     df: pd.DataFrame,
     req: Any,
     use_enhanced: bool = False,
+    use_imputed: Optional[bool] = None,
 ) -> pd.Series:
     vsh_s, _, _, _ = _compute_vsh_bundle_from_request(
-        df, req, use_enhanced=use_enhanced
+        df, req, use_enhanced=use_enhanced, use_imputed=use_imputed
     )
     return vsh_s
 
@@ -3154,6 +3237,7 @@ def _compute_carbonate_vsh(
     req: Any,
     valid_mask: pd.Series,
     use_enhanced: bool = False,
+    use_imputed: Optional[bool] = None,
 ) -> Tuple[pd.Series, Optional[np.ndarray], Optional[float], Optional[str]]:
     """Compute Vsh for carbonate lithology with per-row GR fallback when spectral CGR has gaps.
 
@@ -3232,12 +3316,18 @@ def _compute_carbonate_vsh(
             round(100.0 * valid_spec_count / n_valid, 1) if n_valid > 0 else 0.0
         )
 
+        eff_imp_carb = (
+            bool(use_imputed)
+            if use_imputed is not None
+            else bool(getattr(req, "use_imputed_logs", False))
+        )
         if missing_spec_count > 0:
             vsh_gr_fb = _compute_vsh_gr_series(
                 df,
                 gr_clean=getattr(req, "gr_clean", None),
                 gr_clay=getattr(req, "gr_clay", None),
                 use_enhanced=use_enhanced,
+                use_imputed=eff_imp_carb,
                 gamma_source="gr",
                 vsh_gr_transform=getattr(req, "vsh_gr_transform", "linear"),
                 vsh_gr_baseline_mode=getattr(req, "vsh_gr_baseline_mode", "constant"),
@@ -3274,7 +3364,9 @@ def _compute_carbonate_vsh(
         else:
             vsh_series = vsh_spec
     else:
-        vsh_series = _compute_vsh_from_request(df, req, use_enhanced=use_enhanced)
+        vsh_series = _compute_vsh_from_request(
+            df, req, use_enhanced=use_enhanced, use_imputed=use_imputed
+        )
 
     vsh_on_mask = vsh_series.loc[valid_mask]
     if vsh_on_mask.notna().any():
@@ -3308,7 +3400,7 @@ class WorkspaceFilterBase(BaseModel):
 
 
 class QcWeightedInputsMixin(BaseModel):
-    """Input conditioning & bypass flags (raw _ORI backups, *_NORM, *_ENV_CORR, and *_QC_CONF weighting)."""
+    """Input conditioning & bypass flags (raw _ORI backups, *_IMP, *_NORM, *_ENV_CORR, and *_QC_CONF weighting)."""
 
     confidence_weighting: bool = Field(
         True,
@@ -3321,6 +3413,10 @@ class QcWeightedInputsMixin(BaseModel):
     use_raw_ori_logs: bool = Field(
         False,
         description="Bypass in-place curve edits by substituting <LOG>_ORI backup curves when present",
+    )
+    use_imputed_logs: bool = Field(
+        False,
+        description="Substitute Step-2 imputed *_IMP gap-filled curves when present",
     )
     use_normalized_logs: bool = Field(
         False,
@@ -3342,21 +3438,82 @@ _PROTECTED_CORE_ORI_COLS = {"CPORE_ORI", "CPERM_ORI"}
 _NORMALIZABLE_LOGS = ("GR", "NPHI", "RHOB", "DTC", "DT", "RT", "RD", "CGR")
 
 
+def _apply_imputed_inputs(
+    df: pd.DataFrame,
+    *,
+    use_ori: bool = False,
+    restored_ori: Sequence[str] = (),
+) -> Tuple[pd.DataFrame, List[str]]:
+    """Non-destructively fold Step-2 ``<BASE>_IMP`` gap-filled curves into ``<BASE>`` on a copy.
+
+    Preserves observed raw values (or restored ``*_ORI`` values when ``use_ori=True``)
+    and fills NaN gaps / ``*_IMP_FLAG >= 0.5`` rows from ``*_IMP``. When ``<BASE>`` is
+    absent (e.g., full-well synthesis from offset wells), populates ``out[base]`` directly.
+    """
+    out = df
+    applied_imp: List[str] = []
+    restored_set = {str(c).upper() for c in restored_ori}
+    col_lookup = {str(c).upper(): c for c in df.columns}
+
+    for col in list(df.columns):
+        ucol = str(col).upper()
+        if (
+            not ucol.endswith("_IMP")
+            or ucol.endswith("_IMP_FLAG")
+            or ucol.endswith("_IMP_SYN")
+            or len(ucol) <= 4
+        ):
+            continue
+        base_col = ucol[:-4]
+        imp_s = pd.to_numeric(out[col], errors="coerce")
+        if not imp_s.notna().any():
+            continue
+        if out is df:
+            out = df.copy()
+        if base_col in out.columns:
+            raw_s = pd.to_numeric(out[base_col], errors="coerce")
+            flag_col = col_lookup.get(f"{base_col}_IMP_FLAG")
+            if use_ori and base_col in restored_set:
+                merged = raw_s.fillna(imp_s)
+            elif flag_col is not None and flag_col in out.columns:
+                flag_mask = (
+                    pd.to_numeric(out[flag_col], errors="coerce").fillna(0.0) >= 0.5
+                )
+                merged = raw_s.where(raw_s.notna() & (~flag_mask), imp_s).fillna(raw_s)
+            else:
+                merged = raw_s.fillna(imp_s)
+            out[base_col] = merged
+        else:
+            out[base_col] = imp_s
+        applied_imp.append(base_col)
+
+    if applied_imp:
+        existing_imp = list((getattr(out, "attrs", {}) or {}).get("imputed_inputs", []))
+        out.attrs["imputed_inputs"] = list(dict.fromkeys(existing_imp + applied_imp))
+    return out, applied_imp
+
+
 def _apply_qc_weighted_inputs(df: pd.DataFrame, req: Any) -> pd.DataFrame:
     """Apply non-destructive input curve conditioning / bypass switches on an in-memory copy.
 
+    Canonical petrophysical precedence (low -> high):
     1. ``use_raw_ori_logs``: Substitutes ``<CURVE>_ORI`` for ``<CURVE>`` (excluding core plug
        backups ``CPORE_ORI``/``CPERM_ORI``) so downstream modules can bypass in-place edits.
-    2. ``use_normalized_logs``: Substitutes ``<LOG>_NORM`` when present (skipped if ``use_raw_ori_logs``).
-    3. ``use_env_corrected`` / ``confidence_weighting``: Substitutes ``<QC>_ENV_CORR`` and/or
-       blends by ``<QC>_QC_CONF`` (RT blended in log10 space).
+    2. ``use_imputed_logs``: Folds Step-2 ``<LOG>_IMP`` gap-filled curves into ``<LOG>``.
+    3. ``use_env_corrected``: Substitutes borehole-corrected ``<QC>_ENV_CORR`` (preserving
+       ``*_IMP`` in NaN gaps and skipping curves restored from ``*_ORI``).
+    4. ``use_normalized_logs``: Substitutes multi-well stratigraphic ``<LOG>_NORM`` on top of
+       env-corrected / imputed inputs (skipped if ``use_raw_ori_logs``).
+    5. ``confidence_weighting``: Blends active ``GR/NPHI/RHOB/RT/DTC`` toward a local
+       high-confidence trend by ``<QC>_QC_CONF`` (RT blended in log10 space).
     """
     use_ori = bool(getattr(req, "use_raw_ori_logs", False))
+    use_imp = bool(getattr(req, "use_imputed_logs", False))
     use_norm = bool(getattr(req, "use_normalized_logs", False)) and not use_ori
     use_conf = bool(getattr(req, "confidence_weighting", False))
     use_env = bool(getattr(req, "use_env_corrected", False))
 
-    if not (use_ori or use_norm or use_conf or use_env):
+    if not (use_ori or use_imp or use_norm or use_conf or use_env):
         return df
 
     out = df
@@ -3379,6 +3536,46 @@ def _apply_qc_weighted_inputs(df: pd.DataFrame, req: Any) -> pd.DataFrame:
         if restored_ori:
             out.attrs["raw_ori_inputs"] = restored_ori
 
+    if use_imp:
+        out, _ = _apply_imputed_inputs(out, use_ori=use_ori, restored_ori=restored_ori)
+
+    applied_qc: List[str] = []
+    if use_env:
+        for log, qc in _QC_WEIGHTED_LOGS.items():
+            if log in restored_ori or log not in out.columns:
+                continue
+            corr_col = f"{qc}_ENV_CORR"
+            status_col = f"{qc}_QC_STATUS"
+            if corr_col not in out.columns:
+                continue
+            corr_s = pd.to_numeric(out[corr_col], errors="coerce")
+            is_masking_log = log in ("PEF", "DTC")
+            if not (is_masking_log or corr_s.notna().any()):
+                continue
+            raw = pd.to_numeric(out[log], errors="coerce")
+            if is_masking_log and status_col in out.columns:
+                st_s = pd.to_numeric(out[status_col], errors="coerce")
+                imp_flag_col = f"{log}_IMP_FLAG"
+                imp_filled_mask = (
+                    pd.to_numeric(out[imp_flag_col], errors="coerce").fillna(0.0) >= 0.5
+                    if (use_imp and imp_flag_col in out.columns)
+                    else pd.Series(False, index=out.index, dtype=bool)
+                )
+                # Preserve intentional NaN masking on unreliable (status == 2) PEF/DT samples,
+                # unless the sample was explicitly filled by Step-2 *_IMP imputation.
+                masked_unrel = (st_s == 2) & corr_s.isna() & (~imp_filled_mask)
+                env_applied = corr_s.fillna(raw).where(~masked_unrel, np.nan)
+            else:
+                env_applied = corr_s.fillna(raw)
+            if out is df:
+                out = df.copy()
+            out[log] = (
+                env_applied
+                if is_masking_log
+                else env_applied.where(raw.notna() | env_applied.notna())
+            )
+            applied_qc.append(log)
+
     applied_norm: List[str] = []
     if use_norm:
         for log in _NORMALIZABLE_LOGS:
@@ -3391,27 +3588,21 @@ def _apply_qc_weighted_inputs(df: pd.DataFrame, req: Any) -> pd.DataFrame:
             if out is df:
                 out = df.copy()
             if log in out.columns:
-                raw_s = pd.to_numeric(out[log], errors="coerce")
-                out[log] = norm_s.fillna(raw_s)
+                base_s = pd.to_numeric(out[log], errors="coerce")
+                out[log] = norm_s.fillna(base_s)
             else:
                 out[log] = norm_s
             applied_norm.append(log)
         if applied_norm:
             out.attrs["normalized_inputs"] = applied_norm
 
-    if not use_conf and not use_env:
-        return out
-
-    from quick_pp.borehole_corrections import (
-        build_qc_weighting_exclude_mask,
-        confidence_weighted_curve,
-    )
-
-    applied: List[str] = []
-    depth = out["DEPTH"].to_numpy(dtype=float) if "DEPTH" in out.columns else None
-    exclude_mask = None
-    gr_guide = None
     if use_conf:
+        from quick_pp.borehole_corrections import (
+            build_qc_weighting_exclude_mask,
+            confidence_weighted_curve,
+        )
+
+        depth = out["DEPTH"].to_numpy(dtype=float) if "DEPTH" in out.columns else None
         coal_rhob_max = float(getattr(req, "coal_rhob_max", 2.0) or 2.0)
         coal_nphi_min = float(getattr(req, "coal_nphi_min", 0.30) or 0.30)
         manual_ov = getattr(req, "manual_overrides", None)
@@ -3421,54 +3612,24 @@ def _apply_qc_weighted_inputs(df: pd.DataFrame, req: Any) -> pd.DataFrame:
             coal_nphi_min=coal_nphi_min,
             manual_overrides=manual_ov,
         )
-        if use_env and "GR_ENV_CORR" in out.columns:
-            gr_env = pd.to_numeric(out["GR_ENV_CORR"], errors="coerce")
-            if gr_env.notna().any():
-                gr_raw = (
-                    pd.to_numeric(out["GR"], errors="coerce")
-                    if "GR" in out.columns
-                    else gr_env
-                )
-                gr_guide = gr_env.fillna(gr_raw).to_numpy(dtype=float)
-        if gr_guide is None:
-            for gcol in ("GR", "CGR", "SGR"):
-                if gcol in out.columns:
-                    gs = pd.to_numeric(out[gcol], errors="coerce")
-                    if gs.notna().any():
-                        gr_guide = gs.to_numpy(dtype=float)
-                        break
+        gr_guide = None
+        for gcol in ("GR", "CGR", "SGR"):
+            if gcol in out.columns:
+                gs = pd.to_numeric(out[gcol], errors="coerce")
+                if gs.notna().any():
+                    gr_guide = gs.to_numpy(dtype=float)
+                    break
 
-    for log, qc in _QC_WEIGHTED_LOGS.items():
-        if log in restored_ori or log not in out.columns:
-            continue
-        conf_col, corr_col, status_col = (
-            f"{qc}_QC_CONF",
-            f"{qc}_ENV_CORR",
-            f"{qc}_QC_STATUS",
-        )
-        has_conf = (
-            conf_col in out.columns
-            and pd.to_numeric(out[conf_col], errors="coerce").notna().any()
-        )
-        corr_present = corr_col in out.columns
-        corr_s = pd.to_numeric(out[corr_col], errors="coerce") if corr_present else None
-        is_masking_log = log in ("PEF", "DTC")
-        has_corr = corr_present and (
-            is_masking_log or (corr_s is not None and corr_s.notna().any())
-        )
-        if not has_conf and not (has_corr and use_env):
-            continue
-        raw = pd.to_numeric(out[log], errors="coerce")
-        base = raw
-        if use_env and has_corr and corr_s is not None:
-            if is_masking_log and status_col in out.columns:
-                st_s = pd.to_numeric(out[status_col], errors="coerce")
-                # Preserve intentional NaN masking on unreliable (status == 2) PEF/DT samples
-                masked_unrel = (st_s == 2) & corr_s.isna()
-                base = corr_s.fillna(raw).where(~masked_unrel, np.nan)
-            else:
-                base = corr_s.fillna(raw)
-        if use_conf and has_conf and log != "PEF":
+        for log, qc in _QC_WEIGHTED_LOGS.items():
+            if log in restored_ori or log not in out.columns or log == "PEF":
+                continue
+            conf_col = f"{qc}_QC_CONF"
+            if (
+                conf_col not in out.columns
+                or not pd.to_numeric(out[conf_col], errors="coerce").notna().any()
+            ):
+                continue
+            base = pd.to_numeric(out[log], errors="coerce")
             conf = pd.to_numeric(out[conf_col], errors="coerce").fillna(1.0)
             log_guide = None if log == "GR" else gr_guide
             if log == "RT":
@@ -3494,14 +3655,15 @@ def _apply_qc_weighted_inputs(df: pd.DataFrame, req: Any) -> pd.DataFrame:
                     guide=log_guide,
                 )
                 new.index = out.index
-        else:
-            new = base
-        if out is df:
-            out = df.copy()
-        out[log] = new if is_masking_log else new.where(raw.notna() | new.notna())
-        applied.append(log)
-    if applied:
-        out.attrs["qc_weighted_inputs"] = applied
+            if out is df:
+                out = df.copy()
+            is_masking_log = log == "DTC"
+            out[log] = new if is_masking_log else new.where(base.notna() | new.notna())
+            if log not in applied_qc:
+                applied_qc.append(log)
+
+    if applied_qc:
+        out.attrs["qc_weighted_inputs"] = applied_qc
     return out
 
 
@@ -3882,10 +4044,6 @@ class WorkspaceHCCorrectionRequest(
     use_enhanced_logs: bool = Field(
         False,
         description="Use resolution-enhanced NPHI/RHOB inputs when available",
-    )
-    use_imputed_logs: bool = Field(
-        False,
-        description="Use Step-2 imputed NPHI/RHOB inputs when available",
     )
     fluid_density: Optional[FluidDensityConfig] = Field(
         None,
@@ -4356,10 +4514,6 @@ class WorkspaceBadholeRhobReconstructRequest(
         False,
         description="Calibrate separate good-hole reconstruction models per ZONES formation (falling back to global fit when sparse)",
     )
-    use_imputed_logs: bool = Field(
-        False,
-        description="Prefer Step-2 imputed *_IMP curves when available",
-    )
 
 
 class WorkspaceLithologyRequest(
@@ -4570,10 +4724,6 @@ class WorkspaceLithologyRequest(
     badhole_fit_by_zone: bool = Field(
         False,
         description="Calibrate separate badhole reconstruction models per ZONES formation",
-    )
-    use_imputed_logs: bool = Field(
-        False,
-        description="Prefer Step-2 imputed *_IMP curves when available",
     )
     use_qaqc_rhob_recon: bool = Field(
         False,
@@ -4871,10 +5021,6 @@ class WorkspacePorosityRequest(
         False,
         description="Calibrate separate badhole reconstruction models per ZONES formation",
     )
-    use_imputed_logs: bool = Field(
-        False,
-        description="Prefer Step-2 imputed *_IMP curves when available",
-    )
     use_qaqc_rhob_recon: bool = Field(
         False,
         description="Reuse QAQC RHOB_DEN_CORR / NPHI_NEU_CORR curves when present and covering all active badhole depths",
@@ -4968,7 +5114,7 @@ class WorkspaceThomasStieberRequest(WorkspaceFilterBase, QcWeightedInputsMixin):
     )
 
 
-class WorkspaceResolutionEnhancementRequest(WorkspaceFilterBase):
+class WorkspaceResolutionEnhancementRequest(WorkspaceFilterBase, QcWeightedInputsMixin):
     """1D constrained deconvolution and inter-sensor resolution harmonization settings."""
 
     mode: Literal["enhance_all", "match_finest"] = Field(
@@ -5030,7 +5176,7 @@ class WorkspaceResolutionEnhancementRequest(WorkspaceFilterBase):
     )
 
 
-class WorkspaceSourceRockRequest(WorkspaceFilterBase):
+class WorkspaceSourceRockRequest(WorkspaceFilterBase, QcWeightedInputsMixin):
     res_curve: Optional[str] = Field(
         None, description="Resistivity curve mnemonic (default 'RD')"
     )
@@ -8566,7 +8712,11 @@ def workspace_den_correction(
             project_id, well_name, req.min_depth, req.max_depth, req.zones
         )
         df = _apply_qc_weighted_inputs(df, req)
-        nphi, rhob = _select_nphi_rhob(df, use_hc_corrected=False)
+        nphi, rhob = _select_nphi_rhob(
+            df,
+            use_hc_corrected=False,
+            use_imputed=bool(getattr(req, "use_imputed_logs", False)),
+        )
         valid_mask = nphi.notna() & rhob.notna()
         if not valid_mask.any():
             raise ValueError(
@@ -8848,7 +8998,9 @@ def _prepare_badhole_reconstructed_nd(
     )
     if rhob_col is None:
         raise ValueError("RHOB curve is required for badhole reconstruction")
-    rhob_raw = pd.to_numeric(df[rhob_col], errors="coerce")
+    rhob_raw = _fill_series_with_imputed(
+        df, pd.to_numeric(df[rhob_col], errors="coerce"), "RHOB", use_imp
+    )
 
     nphi_col = _resolve_log_column(
         df,
@@ -8858,7 +9010,11 @@ def _prepare_badhole_reconstructed_nd(
         use_imputed=use_imp,
     )
     nphi_raw = (
-        pd.to_numeric(df[nphi_col], errors="coerce") if nphi_col is not None else None
+        _fill_series_with_imputed(
+            df, pd.to_numeric(df[nphi_col], errors="coerce"), "NPHI", use_imp
+        )
+        if nphi_col is not None
+        else None
     )
     nphi_arr = nphi_raw.to_numpy(dtype=float) if nphi_raw is not None else None
     dcali_arr = (
@@ -9276,13 +9432,19 @@ def _prepare_badhole_reconstructed_nd(
                 "joint_summary": joint_summary,
             }
 
-    gr_col = _resolve_log_column(df, "GR", use_hc_corrected=False, use_enhanced=use_enh)
+    gr_col = _resolve_log_column(
+        df, "GR", use_hc_corrected=False, use_enhanced=use_enh, use_imputed=use_imp
+    )
     gr_arr = (
-        pd.to_numeric(df[gr_col], errors="coerce").to_numpy(dtype=float)
+        _fill_series_with_imputed(
+            df, pd.to_numeric(df[gr_col], errors="coerce"), "GR", use_imp
+        ).to_numpy(dtype=float)
         if gr_col is not None
         else None
     )
-    vsh_gr_s = _compute_vsh_from_request(df, req, use_enhanced=use_enh)
+    vsh_gr_s = _compute_vsh_from_request(
+        df, req, use_enhanced=use_enh, use_imputed=use_imp
+    )
     vsh_arr = vsh_gr_s.to_numpy(dtype=float) if vsh_gr_s.notna().any() else None
     dtc_col = next((c for c in ("DTC", "DT", "DTCO", "AC") if c in df.columns), None)
     dtc_arr = (
@@ -10917,12 +11079,14 @@ def workspace_lithology(
             "NPHI",
             use_hc_corrected=False,
             use_enhanced=req.use_enhanced_logs,
+            use_imputed=bool(req.use_imputed_logs),
         )
         rhob_tight_col = _resolve_log_column(
             df,
             "RHOB",
             use_hc_corrected=False,
             use_enhanced=req.use_enhanced_logs,
+            use_imputed=bool(req.use_imputed_logs),
         )
         baseline_tight, baseline_tight_min, tight_summary = (
             _resolve_baseline_tight_mask_with_diagnostics(
@@ -10967,12 +11131,24 @@ def workspace_lithology(
                 use_imputed=bool(req.use_imputed_logs),
             )
             _miss_r = (
-                pd.to_numeric(df[_rc_m], errors="coerce").isna() & (~coal_mask)
+                _fill_series_with_imputed(
+                    df,
+                    pd.to_numeric(df[_rc_m], errors="coerce"),
+                    "RHOB",
+                    bool(req.use_imputed_logs),
+                ).isna()
+                & (~coal_mask)
                 if _rc_m is not None
                 else pd.Series(False, index=df.index, dtype=bool)
             )
             _miss_n = (
-                pd.to_numeric(df[_nc_m], errors="coerce").isna() & (~coal_mask)
+                _fill_series_with_imputed(
+                    df,
+                    pd.to_numeric(df[_nc_m], errors="coerce"),
+                    "NPHI",
+                    bool(req.use_imputed_logs),
+                ).isna()
+                & (~coal_mask)
                 if (_nc_m is not None and req.badhole_nphi_scope != "rhob_only")
                 else pd.Series(False, index=df.index, dtype=bool)
             )
@@ -11379,6 +11555,7 @@ def workspace_lithology(
                 "PEF",
                 use_hc_corrected=False,
                 use_enhanced=req.use_enhanced_logs,
+                use_imputed=bool(req.use_imputed_logs),
             )
             pef_available = pef_col is not None
             barite_fallback_count = 0
@@ -11601,6 +11778,7 @@ def workspace_lithology(
                         name,
                         use_hc_corrected=req.use_hc_corrected,
                         use_enhanced=req.use_enhanced_logs,
+                        use_imputed=bool(req.use_imputed_logs),
                     )
                     is not None
                 ]
@@ -11615,6 +11793,7 @@ def workspace_lithology(
                 requested_logs,
                 use_hc_corrected=req.use_hc_corrected,
                 use_enhanced=req.use_enhanced_logs,
+                use_imputed=bool(req.use_imputed_logs),
             )
             # Exclude barite-corrupted PEF (>10 b/e- or barite flag) from multi-mineral inversion
             if "PEF" in input_logs:
@@ -11665,6 +11844,7 @@ def workspace_lithology(
                 use_enhanced=bool(req.use_enhanced_logs),
                 bh_spliced_masks=bh_spliced_masks,
                 pef_barite_rows=pef_barite_rows,
+                use_imputed=bool(req.use_imputed_logs),
             )
             mm_warnings.extend(prov_warnings)
             if not valid_mask.any():
@@ -11855,6 +12035,7 @@ def workspace_lithology(
                             gr_clean=req.gr_clean,
                             gr_clay=req.gr_clay,
                             use_enhanced=req.use_enhanced_logs,
+                            use_imputed=bool(req.use_imputed_logs),
                             gamma_source="gr",
                             vsh_gr_transform=vsh_transform,
                             vsh_gr_baseline_mode=getattr(
@@ -11912,22 +12093,28 @@ def workspace_lithology(
                     out_df["CGR_SYN"] = gr
                     save_cols.append("CGR_SYN")
                 elif source in ("gr", "cgr"):
-                    if (
-                        source == "gr"
-                        and req.use_enhanced_logs
-                        and "GR_ENH" in df.columns
-                        and df["GR_ENH"].notna().any()
-                    ):
-                        name = "GR_ENH"
-                    else:
+                    if source == "gr":
                         name = (
-                            "GR" if source == "gr" else req.gamma_curve.strip().upper()
+                            _resolve_log_column(
+                                df,
+                                "GR",
+                                use_hc_corrected=False,
+                                use_enhanced=req.use_enhanced_logs,
+                                use_imputed=bool(req.use_imputed_logs),
+                            )
+                            or "GR"
                         )
+                    else:
+                        name = req.gamma_curve.strip().upper()
                     if not name or name not in df:
                         raise ValueError(
                             f"Selected gamma curve '{name}' not found in well data"
                         )
                     gr = pd.to_numeric(df[name], errors="coerce")
+                    if source == "gr":
+                        gr = _fill_series_with_imputed(
+                            df, gr, "GR", bool(req.use_imputed_logs)
+                        )
                 else:
                     raise ValueError(
                         "Gamma source must be GR, CGR, derived_cgr, sp, or min_gr_sp"
@@ -12216,6 +12403,7 @@ def workspace_lithology(
                         "NPHI",
                         use_hc_corrected=False,
                         use_enhanced=req.use_enhanced_logs,
+                        use_imputed=bool(req.use_imputed_logs),
                     )
                     nphi_raw_s = (
                         pd.to_numeric(df[nphi_bh_col], errors="coerce")
@@ -12272,6 +12460,7 @@ def workspace_lithology(
                         "RHOB",
                         use_hc_corrected=False,
                         use_enhanced=req.use_enhanced_logs,
+                        use_imputed=bool(req.use_imputed_logs),
                     )
                     rhob_den_s = (
                         pd.to_numeric(df[rhob_qc_col], errors="coerce").copy()
@@ -12982,6 +13171,7 @@ def workspace_resolution_enhancement(
         df = _get_filtered_well_df(
             project_id, well_name, req.min_depth, req.max_depth, req.zones
         )
+        df = _apply_qc_weighted_inputs(df, req)
         if "DEPTH" not in df.columns:
             raise ValueError("DEPTH column not found in well data")
 
@@ -13072,12 +13262,14 @@ def workspace_porosity(
             "NPHI",
             use_hc_corrected=False,
             use_enhanced=req.use_enhanced_logs,
+            use_imputed=bool(req.use_imputed_logs),
         )
         rhob_t_col = _resolve_log_column(
             df,
             "RHOB",
             use_hc_corrected=False,
             use_enhanced=req.use_enhanced_logs,
+            use_imputed=bool(req.use_imputed_logs),
         )
         baseline_tight, baseline_tight_min, _ = (
             _resolve_baseline_tight_mask_with_diagnostics(
@@ -13589,11 +13781,18 @@ def workspace_porosity(
                     "RHOB",
                     use_hc_corrected=False,
                     use_enhanced=req.use_enhanced_logs,
+                    use_imputed=bool(req.use_imputed_logs),
                 )
                 if pre_hc_rhob_col is not None:
-                    pre_hc_rhob_arr = pd.to_numeric(
-                        df.loc[valid_mask, pre_hc_rhob_col], errors="coerce"
-                    ).to_numpy(dtype=float)
+                    pre_hc_rhob_s = _fill_series_with_imputed(
+                        df,
+                        pd.to_numeric(df[pre_hc_rhob_col], errors="coerce"),
+                        "RHOB",
+                        bool(req.use_imputed_logs),
+                    )
+                    pre_hc_rhob_arr = pre_hc_rhob_s.loc[valid_mask].to_numpy(
+                        dtype=float
+                    )
                     if bh_mode == "reconstruct" and "RHOB_DEN_CORR" in bh_recon_curves:
                         bh_valid_mask = active_badhole.loc[valid_mask].to_numpy(
                             dtype=bool
@@ -14691,7 +14890,12 @@ def workspace_porosity_comparison(
                 break
         gr_out = (
             _sanitize_for_json(
-                pd.to_numeric(qc_gr_df[gr_col], errors="coerce").tolist()
+                _fill_series_with_imputed(
+                    qc_gr_df,
+                    pd.to_numeric(qc_gr_df[gr_col], errors="coerce"),
+                    "GR",
+                    bool(getattr(req, "use_imputed_logs", False)),
+                ).tolist()
             )
             if gr_col is not None
             else None
@@ -16337,13 +16541,18 @@ def workspace_saturation(
         )
         nphi_col = "NPHI_ENH" if use_enh else "NPHI"
         rhob_col = "RHOB_ENH" if use_enh else "RHOB"
+        use_imp_sat = bool(getattr(req, "use_imputed_logs", False))
         nphi = (
-            pd.to_numeric(df[nphi_col], errors="coerce")
+            _fill_series_with_imputed(
+                df, pd.to_numeric(df[nphi_col], errors="coerce"), "NPHI", use_imp_sat
+            )
             if nphi_col in df.columns
             else pd.Series(np.nan, index=df.index, dtype=float)
         )
         rhob = (
-            pd.to_numeric(df[rhob_col], errors="coerce")
+            _fill_series_with_imputed(
+                df, pd.to_numeric(df[rhob_col], errors="coerce"), "RHOB", use_imp_sat
+            )
             if rhob_col in df.columns
             else pd.Series(np.nan, index=df.index, dtype=float)
         )
@@ -18124,14 +18333,25 @@ def workspace_source_rock(
         df = _get_filtered_well_df(
             project_id, well_name, req.min_depth, req.max_depth, req.zones
         )
+        df = _apply_qc_weighted_inputs(df, req)
+        use_imp_sr = bool(getattr(req, "use_imputed_logs", False))
         cols_upper = {c.upper(): c for c in df.columns}
 
-        # Resolve resistivity curve
+        # Resolve resistivity curve (prefer canonical RT when imputed/conditioned)
         res_col = None
         if req.res_curve and req.res_curve.upper() in cols_upper:
-            res_col = cols_upper[req.res_curve.upper()]
+            req_res_u = req.res_curve.upper()
+            if (
+                use_imp_sr
+                and req_res_u in Config.CANONICAL_CURVE_ALIASES.get("RT", ())
+                and "RT" in cols_upper
+                and "RT" in (getattr(df, "attrs", {}) or {}).get("imputed_inputs", [])
+            ):
+                res_col = cols_upper["RT"]
+            else:
+                res_col = cols_upper[req_res_u]
         else:
-            for c in ["RD", "RT", "ILD", "LLD", "AHT90", "AT90", "RES_DEEP"]:
+            for c in ["RT", "RD", "ILD", "LLD", "AHT90", "AT90", "RES_DEEP"]:
                 if c in cols_upper:
                     res_col = cols_upper[c]
                     break
@@ -18140,14 +18360,27 @@ def workspace_source_rock(
                 "No valid deep resistivity log found for Source Rock / TOC calculation"
             )
 
-        # Resolve porosity curve
+        # Resolve porosity curve (prefer canonical DTC/RHOB/NPHI when imputed/conditioned)
         poro_col = None
         if req.poro_curve and req.poro_curve.upper() in cols_upper:
-            poro_col = cols_upper[req.poro_curve.upper()]
+            req_poro_u = req.poro_curve.upper()
+            imp_set_sr = {
+                str(x).upper()
+                for x in (getattr(df, "attrs", {}) or {}).get("imputed_inputs", [])
+            }
+            if (
+                use_imp_sr
+                and req_poro_u in Config.CANONICAL_CURVE_ALIASES.get("DTC", ())
+                and "DTC" in cols_upper
+                and "DTC" in imp_set_sr
+            ):
+                poro_col = cols_upper["DTC"]
+            else:
+                poro_col = cols_upper[req_poro_u]
         else:
             ptype = (req.porosity_type or "sonic").lower()
             if "son" in ptype or "dt" in ptype:
-                candidates = ["DT", "DTC", "DT_CO"]
+                candidates = ["DTC", "DT", "DT_CO"]
             elif "den" in ptype or "rho" in ptype:
                 candidates = (
                     ["RHOB_ENH", "RHOB_HC", "RHOB"]
@@ -18169,8 +18402,18 @@ def workspace_source_rock(
                 f"No valid {req.porosity_type} porosity curve found for Source Rock / TOC calculation"
             )
 
-        res_s = pd.to_numeric(df[res_col], errors="coerce")
-        poro_s = pd.to_numeric(df[poro_col], errors="coerce")
+        res_s = _fill_series_with_imputed(
+            df, pd.to_numeric(df[res_col], errors="coerce"), "RT", use_imp_sr
+        )
+        ptype_sr = (req.porosity_type or "sonic").lower()
+        poro_canon = (
+            "DTC"
+            if ("son" in ptype_sr or "dt" in ptype_sr)
+            else ("RHOB" if ("den" in ptype_sr or "rho" in ptype_sr) else "NPHI")
+        )
+        poro_s = _fill_series_with_imputed(
+            df, pd.to_numeric(df[poro_col], errors="coerce"), poro_canon, use_imp_sr
+        )
         if not req.poro_curve:
             ptype_l = (req.porosity_type or "sonic").lower()
             if (
@@ -25916,6 +26159,10 @@ class WorkspaceEnvCorrectionRequest(WorkspaceFilterBase):
     washout_thold: float = Field(2.0, gt=0)
     good_conf: float = Field(0.8, ge=0, le=1)
     unreliable_conf: float = Field(0.4, ge=0, le=1)
+    use_imputed_logs: bool = Field(
+        False,
+        description="Prefer Step-2 imputed *_IMP curves when available",
+    )
 
 
 class WorkspaceDepthAlignmentRequest(WorkspaceFilterBase):
@@ -25949,6 +26196,14 @@ class WorkspaceStratNormalizationRequest(BaseModel):
     quantiles: Tuple[float, float] = Field((0.05, 0.95))
     by_zone: bool = Field(True)
     exclude_badhole: bool = Field(True)
+    use_imputed_logs: bool = Field(
+        False,
+        description="Prefer Step-2 imputed *_IMP curves when available",
+    )
+    use_env_corrected: bool = Field(
+        False,
+        description="Normalize on borehole-corrected *_ENV_CORR curves when available",
+    )
     save: bool = Field(False)
 
 
@@ -29371,6 +29626,9 @@ def _run_env_corrections(
     """
     from quick_pp.environment import environment_from_config
 
+    if bool(getattr(req, "use_imputed_logs", False)):
+        df, _ = _apply_imputed_inputs(df)
+
     cfg, well_unit = _load_well_env_config(project_id, well_name)
     depth_unit = req.depth_unit or well_unit
     unit_note = None
@@ -29882,6 +30140,18 @@ def workspace_stratigraphic_normalization(
         )
         if not dfs:
             raise ValueError("No log data available across selected project wells.")
+
+        if bool(getattr(req, "use_imputed_logs", False)) or bool(
+            getattr(req, "use_env_corrected", False)
+        ):
+            norm_input_req = QcWeightedInputsMixin(
+                use_imputed_logs=bool(getattr(req, "use_imputed_logs", False)),
+                use_env_corrected=bool(getattr(req, "use_env_corrected", False)),
+                use_normalized_logs=False,
+                confidence_weighting=False,
+                use_raw_ori_logs=False,
+            )
+            dfs = [_apply_qc_weighted_inputs(wdf, norm_input_req) for wdf in dfs]
 
         combined = pd.concat(dfs, ignore_index=True)
         zone_col_used = "ZONES"
@@ -32034,7 +32304,7 @@ def workspace_contacts_summary(
         ) from exc
 
 
-class WorkspaceMlInferenceRequest(WorkspaceFilterBase):
+class WorkspaceMlInferenceRequest(WorkspaceFilterBase, QcWeightedInputsMixin):
     model_config_key: str = Field(
         "clastic",
         alias="model_config",
@@ -32257,6 +32527,7 @@ def workspace_ml_inference(
         df = _get_filtered_well_df(
             project_id, well_name, req.min_depth, req.max_depth, req.zones
         )
+        df = _apply_qc_weighted_inputs(df, req)
         pred_df = predict_well_dataframe(
             df,
             model_config=req.model_config_key,

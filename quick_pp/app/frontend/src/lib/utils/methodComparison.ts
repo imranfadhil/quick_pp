@@ -232,6 +232,8 @@ export function comparisonKey(kind: 'porosity' | 'permeability') {
 						([name]) =>
 							name.startsWith('V') ||
 							name.endsWith('_ORI') ||
+							name.endsWith('_IMP') ||
+							name.endsWith('_IMP_FLAG') ||
 							name.endsWith('_ENV_CORR') ||
 							name.endsWith('_QC_CONF') ||
 							name.endsWith('_NORM') ||

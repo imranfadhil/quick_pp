@@ -410,3 +410,72 @@ test('computeHcCorrQcSummary flags ill-conditioned oil ray and tracks active PHI
 	assert.ok(condChk, 'Expected hc_ray_conditioning assertion in crossplot mode');
 	assert.equal(condChk.status, 'fail');
 });
+
+test('resolveBaselineCurve folds *_IMP gaps when useImputedLogs=true and composes with *_ENV_CORR', () => {
+	const indices = [0, 1, 2, 3];
+	const curves = {
+		RHOB: [2.3, null, null, 2.35],
+		RHOB_IMP: [2.3, 2.32, 2.33, 2.35],
+		RHOB_IMP_FLAG: [0, 1, 1, 0],
+		RHOB_ENV_CORR: [2.31, null, null, 2.36]
+	};
+
+	const rawOnly = resolveBaselineCurve(curves, 'RHOB', indices, {
+		useRawOriLogs: false,
+		useImputedLogs: false,
+		useNormalizedLogs: false,
+		useEnvCorrected: false,
+		confidenceWeighting: false,
+		coalRhobMax: 2.0,
+		coalNphiMin: 0.3
+	});
+	assert.deepEqual(rawOnly?.values, [2.3, null, null, 2.35]);
+
+	const impAndEnv = resolveBaselineCurve(curves, 'RHOB', indices, {
+		useRawOriLogs: false,
+		useImputedLogs: true,
+		useNormalizedLogs: false,
+		useEnvCorrected: true,
+		confidenceWeighting: false,
+		coalRhobMax: 2.0,
+		coalNphiMin: 0.3
+	});
+	assert.deepEqual(impAndEnv?.values, [2.31, 2.32, 2.33, 2.36]);
+});
+
+test('resolveBaselineCurve follows canonical precedence: *_NORM > *_ENV_CORR > *_IMP > raw', () => {
+	const indices = [0, 1, 2, 3];
+	const curves = {
+		GR: [40, 40, 40, 40],
+		RHOB: [2.3, 2.31, null, 2.33],
+		RHOB_IMP: [2.3, 2.31, 2.32, 2.33],
+		RHOB_IMP_FLAG: [0, 0, 1, 0],
+		RHOB_ENV_CORR: [2.4, 2.41, null, 2.43],
+		RHOB_NORM: [2.5, null, null, 2.53],
+		RHOB_QC_CONF: [0.95, 0.95, 0.95, 0.95]
+	};
+
+	const res = resolveBaselineCurve(curves, 'RHOB', indices, {
+		useRawOriLogs: false,
+		useImputedLogs: true,
+		useNormalizedLogs: true,
+		useEnvCorrected: true,
+		confidenceWeighting: false,
+		coalRhobMax: 2.0,
+		coalNphiMin: 0.3
+	});
+	assert.equal(res?.name, 'RHOB_NORM');
+	assert.deepEqual(res?.values, [2.5, 2.41, 2.32, 2.53]);
+
+	const resConf = resolveBaselineCurve(curves, 'RHOB', indices, {
+		useRawOriLogs: false,
+		useImputedLogs: true,
+		useNormalizedLogs: true,
+		useEnvCorrected: true,
+		confidenceWeighting: true,
+		coalRhobMax: 2.0,
+		coalNphiMin: 0.3
+	});
+	assert.equal(resConf?.name, 'RHOB_NORM (conf-wt)');
+	assert.deepEqual(resConf?.values, [2.5, 2.41, 2.32, 2.53]);
+});

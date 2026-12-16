@@ -261,6 +261,8 @@
 						ro: tp.ro,
 						toc_baseline: tp.tocBaseline,
 						clamp_negative: tp.clampNegative,
+						use_enhanced_logs: workbench.enhanceParams.useEnhancedLogs,
+						...workbench.qcInputFlags,
 						save: persist && !selectionMode
 					} as any
 				} as any
@@ -323,6 +325,8 @@
 						porosity_type: tp.porosityType,
 						r_baseline: tp.rBaseline,
 						poro_baseline: tp.poroBaseline,
+						use_enhanced_logs: workbench.enhanceParams.useEnhancedLogs,
+						...workbench.qcInputFlags,
 						auto_detect_baseline: true,
 						save: false
 					} as any

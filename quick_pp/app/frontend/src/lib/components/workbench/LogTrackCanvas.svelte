@@ -3454,7 +3454,7 @@
 					mode: 'lines',
 					name: 'DTC_IMP',
 					x: dtcImpDec.map((d) =>
-						d !== null && d > 0 ? dtcToTrack3X(d, dtcScale) : null
+						d !== null && d > 0 ? 0.45 - ((140 - d) / (140 - 40)) * 0.6 : null
 					),
 					customdata: dtcImpDec,
 					y: svgDepth,

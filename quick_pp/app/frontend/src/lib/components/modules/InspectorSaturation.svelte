@@ -933,6 +933,7 @@
 		const deptArr = wellData.curves['DEPT'] ?? wellData.curves['DEPTH'] ?? [];
 		const rtArr =
 			(!workbench.lithoParams.useEditedLogs ? wellData.curves['RT_ORI'] : undefined) ??
+			(workbench.lithoParams.useImputedLogs ? wellData.curves['RT_IMP'] : undefined) ??
 			wellData.curves['RT'] ??
 			wellData.curves['RDEEP'] ??
 			wellData.curves['RD'] ??

@@ -326,6 +326,8 @@
 					quantiles: [qLow, qHigh],
 					by_zone: qp.normByZone,
 					exclude_badhole: qp.normExcludeBadhole,
+					use_imputed_logs: Boolean(workbench.lithoParams.useImputedLogs),
+					use_env_corrected: Boolean(workbench.envCorrParams.useEnvCorrected),
 					save: persist
 				}
 			);
@@ -566,6 +568,7 @@
 					barite: override && qp.envBarite ? true : null,
 					skip_curves: qp.envSkipCurves.length > 0 ? qp.envSkipCurves : null,
 					rho_mudcake: qp.envRhoMudcake,
+					use_imputed_logs: Boolean(workbench.lithoParams.useImputedLogs),
 					save: persist
 				}
 			);

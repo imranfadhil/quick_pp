@@ -47,6 +47,7 @@ export interface RhobReconQcParamsInput {
 	fluidPoint?: [number, number];
 	useEnvCorrected?: boolean;
 	useEnhancedLogs?: boolean;
+	useImputedLogs?: boolean;
 	bitsizeDefault?: number;
 }
 
@@ -159,6 +160,7 @@ function resolveRawRhob(
 	const order: string[] = [];
 	if (params.useEnhancedLogs) order.push('RHOB_ENH');
 	if (params.useEnvCorrected) order.push('RHOB_ENV_CORR');
+	if (params.useImputedLogs) order.push('RHOB_IMP');
 	order.push('RHOB', 'RHOZ', 'DEN', 'ZDEN');
 	return firstCurve(curves, order);
 }
@@ -170,6 +172,7 @@ function resolveRawNphi(
 	const order: string[] = [];
 	if (params.useEnhancedLogs) order.push('NPHI_ENH');
 	if (params.useEnvCorrected) order.push('NPHI_ENV_CORR');
+	if (params.useImputedLogs) order.push('NPHI_IMP');
 	order.push('NPHI', 'TNPH', 'NPOR', 'CNCF', 'NEU');
 	return firstCurve(curves, order);
 }

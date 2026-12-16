@@ -417,3 +417,488 @@ def test_petro_imputation_handles_readonly_cow_buffers_and_nonfinite_without_mut
     assert by_curve["NPHI"]["filled"] == 4  # 3 NaNs + 1 -inf internal point
     assert "RHOB" not in by_curve["RHOB"]["predictors_used"]
     assert "NPHI" not in by_curve["NPHI"]["predictors_used"]
+
+
+def _make_downstream_imputed_df(n: int = 40) -> pd.DataFrame:
+    depths = np.linspace(3000.0, 3000.0 + (n - 1) * 0.5, n)
+    gr = np.linspace(30.0, 95.0, n)
+    rhob = np.full(n, 2.34)
+    nphi = np.full(n, 0.21)
+    dtc = np.full(n, 82.0)
+    rt = np.full(n, 18.0)
+    pef = np.full(n, 2.4)
+
+    gr_imp = gr.copy()
+    rhob_imp = rhob.copy()
+    nphi_imp = nphi.copy()
+    dtc_imp = dtc.copy()
+    rt_imp = rt.copy()
+    pef_imp = pef.copy()
+
+    gap = slice(15, 22)
+    gr_obs = gr.copy()
+    rhob_obs = rhob.copy()
+    nphi_obs = nphi.copy()
+    dtc_obs = dtc.copy()
+    rt_obs = rt.copy()
+    pef_obs = pef.copy()
+
+    gr_obs[gap] = np.nan
+    rhob_obs[gap] = np.nan
+    nphi_obs[gap] = np.nan
+    dtc_obs[gap] = np.nan
+    rt_obs[gap] = np.nan
+    pef_obs[gap] = np.nan
+
+    flag = np.zeros(n)
+    flag[gap] = 1.0
+
+    # Stale pre-imputation HC & ENV curves that still have NaNs in the gap
+    rhob_hc_stale = rhob_obs.copy()
+    nphi_hc_stale = nphi_obs.copy()
+    rhob_env = np.where(np.isfinite(rhob_obs), rhob_obs + 0.02, np.nan)
+    nphi_env = np.where(np.isfinite(nphi_obs), nphi_obs - 0.01, np.nan)
+    dtc_env = np.where(np.isfinite(dtc_obs), dtc_obs - 1.0, np.nan)
+    dt_status = np.where(np.isfinite(dtc_obs), 0.0, 2.0)
+
+    return pd.DataFrame(
+        {
+            "WELL_NAME": ["W-IMP"] * n,
+            "DEPTH": depths,
+            "GR": gr_obs,
+            "GR_IMP": gr_imp,
+            "GR_IMP_FLAG": flag,
+            "RHOB": rhob_obs,
+            "RHOB_IMP": rhob_imp,
+            "RHOB_IMP_FLAG": flag,
+            "RHOB_HC": rhob_hc_stale,
+            "RHOB_ENV_CORR": rhob_env,
+            "NPHI": nphi_obs,
+            "NPHI_IMP": nphi_imp,
+            "NPHI_IMP_FLAG": flag,
+            "NPHI_HC": nphi_hc_stale,
+            "NPHI_ENV_CORR": nphi_env,
+            "DTC": dtc_obs,
+            "DTC_IMP": dtc_imp,
+            "DTC_IMP_FLAG": flag,
+            "DT_ENV_CORR": dtc_env,
+            "DT_QC_STATUS": dt_status,
+            "RT": rt_obs,
+            "RT_IMP": rt_imp,
+            "RT_IMP_FLAG": flag,
+            "PEF": pef_obs,
+            "PEF_IMP": pef_imp,
+            "PEF_IMP_FLAG": flag,
+            "CALI": np.full(n, 8.5),
+            "DRHO": np.zeros(n),
+            "BADHOLE": np.zeros(n),
+        }
+    )
+
+
+def test_apply_qc_weighted_inputs_composes_imputed_and_env_corrected():
+    df = _make_downstream_imputed_df()
+    req = workspace.WorkspaceLithologyRequest(
+        use_imputed_logs=True,
+        use_env_corrected=True,
+        confidence_weighting=False,
+    )
+    out = workspace._apply_qc_weighted_inputs(df, req)
+
+    # Observed depths keep *_ENV_CORR; imputed gap preserves *_IMP (including masking log DTC)
+    assert out.loc[0, "RHOB"] == pytest.approx(2.36)
+    assert out.loc[17, "RHOB"] == pytest.approx(2.34)
+    assert out.loc[0, "NPHI"] == pytest.approx(0.20)
+    assert out.loc[17, "NPHI"] == pytest.approx(0.21)
+    assert out.loc[0, "DTC"] == pytest.approx(81.0)
+    assert out.loc[17, "DTC"] == pytest.approx(82.0)
+    assert out.loc[17, "GR"] == pytest.approx(np.linspace(30.0, 95.0, 40)[17])
+    assert out.loc[17, "RT"] == pytest.approx(18.0)
+    assert "RHOB" in out.attrs.get("imputed_inputs", [])
+
+    # Stale RHOB_HC/NPHI_HC with NaN holes must still get filled from imputed RHOB/NPHI
+    nphi_s, rhob_s = workspace._select_nphi_rhob(
+        out, use_hc_corrected=True, use_imputed=True
+    )
+    assert nphi_s.iloc[15:22].notna().all()
+    assert rhob_s.iloc[15:22].notna().all()
+    assert rhob_s.iloc[17] == pytest.approx(2.34)
+
+
+def test_downstream_tasks_consume_imputed_logs_across_litho_poro_ts_sat_and_toc(
+    monkeypatch,
+):
+    base_df = _make_downstream_imputed_df()
+    store = base_df.copy()
+
+    def get_df(_pid, _wn, _min=None, _max=None, _zones=None, tolerance=0.16):
+        return store.copy()
+
+    def upd_cache(_pid, _wn, cdf):
+        for c in cdf.columns:
+            if c != "DEPTH":
+                store[c] = cdf[c].to_numpy()
+
+    monkeypatch.setattr(workspace, "_get_filtered_well_df", get_df)
+    monkeypatch.setattr(workspace, "_update_in_memory_well_cache", upd_cache)
+    monkeypatch.setattr(workspace, "_load_well_hole_sections", lambda *_a, **_k: [])
+    monkeypatch.setattr(workspace, "_record_well_model_config", lambda *_a, **_k: None)
+
+    gap_slice = slice(15, 22)
+
+    # 1. Lithology (SSC) with stale RHOB_HC/NPHI_HC: without use_imputed_logs -> gap is None
+    lith_off = workspace.workspace_lithology(
+        1,
+        "W-IMP",
+        workspace.WorkspaceLithologyRequest(
+            model="ssc",
+            use_hc_corrected=True,
+            use_imputed_logs=False,
+            use_env_corrected=False,
+            confidence_weighting=False,
+            save=False,
+        ),
+    )
+    assert all(v is None for v in lith_off["data"]["VSAND"][gap_slice])
+
+    # With use_imputed_logs=True -> gap is filled even before re-running HC correction
+    lith_on = workspace.workspace_lithology(
+        1,
+        "W-IMP",
+        workspace.WorkspaceLithologyRequest(
+            model="ssc",
+            use_hc_corrected=True,
+            use_imputed_logs=True,
+            use_env_corrected=False,
+            confidence_weighting=False,
+            save=False,
+        ),
+    )
+    assert all(
+        v is not None and np.isfinite(v) for v in lith_on["data"]["VSAND"][gap_slice]
+    )
+    assert all(
+        v is not None and np.isfinite(v) for v in lith_on["data"]["VSH_GR"][gap_slice]
+    )
+
+    # 2. Lithology (VSH_GR model) consumes GR_IMP
+    vsh_on = workspace.workspace_lithology(
+        1,
+        "W-IMP",
+        workspace.WorkspaceLithologyRequest(
+            model="vsh_gr",
+            gr_clean=20.0,
+            gr_clay=120.0,
+            use_imputed_logs=True,
+            use_env_corrected=False,
+            confidence_weighting=False,
+            save=False,
+        ),
+    )
+    assert all(
+        v is not None and np.isfinite(v) for v in vsh_on["data"]["VCLAY"][gap_slice]
+    )
+
+    # 3. Lithology (Multi-mineral) consumes *_IMP and records 'imputed' conditioning
+    mm_on = workspace.workspace_lithology(
+        1,
+        "W-IMP",
+        workspace.WorkspaceLithologyRequest(
+            model="multi_mineral",
+            minerals=["QUARTZ", "CALCITE", "SHALE"],
+            input_logs=["GR", "NPHI", "RHOB", "DTC", "PEF"],
+            use_hc_corrected=True,
+            use_imputed_logs=True,
+            use_env_corrected=False,
+            confidence_weighting=False,
+            save=False,
+        ),
+    )
+    assert all(
+        v is not None and np.isfinite(v) for v in mm_on["data"]["VSAND"][gap_slice]
+    )
+    prov = mm_on["multi_mineral_summary"]["input_provenance"]
+    assert all("imputed" in p["conditioning"] for p in prov)
+
+    # 4. Porosity (Density + Sonic with DTC_IMP)
+    poro_den = workspace.workspace_porosity(
+        1,
+        "W-IMP",
+        workspace.WorkspacePorosityRequest(
+            method="den",
+            lithology_model="ssc",
+            use_hc_corrected=True,
+            use_imputed_logs=True,
+            use_env_corrected=False,
+            confidence_weighting=False,
+            save=False,
+        ),
+    )
+    assert all(
+        v is not None and np.isfinite(v) for v in poro_den["data"]["PHIT"][gap_slice]
+    )
+
+    poro_sonic = workspace.workspace_porosity(
+        1,
+        "W-IMP",
+        workspace.WorkspacePorosityRequest(
+            method="sonic_wyllie",
+            lithology_model="ssc",
+            use_hc_corrected=True,
+            use_imputed_logs=True,
+            use_env_corrected=False,
+            confidence_weighting=False,
+            save=False,
+        ),
+    )
+    assert all(
+        v is not None and np.isfinite(v) for v in poro_sonic["data"]["PHIT"][gap_slice]
+    )
+
+    # 5. Thomas-Stieber accepts use_imputed_logs and fills gap
+    ts_on = workspace.workspace_thomas_stieber(
+        1,
+        "W-IMP",
+        workspace.WorkspaceThomasStieberRequest(
+            use_hc_corrected=True,
+            use_existing_phit_vsh=False,
+            use_imputed_logs=True,
+            use_env_corrected=False,
+            confidence_weighting=False,
+            save=False,
+        ),
+    )
+    assert all(
+        v is not None and np.isfinite(v) for v in ts_on["data"]["VSH_LAM"][gap_slice]
+    )
+
+    # 6. Saturation consumes RT_IMP + NPHI_IMP + RHOB_IMP
+    sat_on = workspace.workspace_saturation(
+        1,
+        "W-IMP",
+        workspace.WorkspaceSaturationRequest(
+            method="archie",
+            lithology_model="ssc",
+            use_fluid_systems=False,
+            use_fpt_temp=False,
+            use_imputed_logs=True,
+            use_env_corrected=False,
+            confidence_weighting=False,
+            save=False,
+        ),
+    )
+    assert all(
+        v is not None and np.isfinite(v) for v in sat_on["data"]["SWT"][gap_slice]
+    )
+
+    # 7. Source Rock (TOC) consumes RT_IMP + DTC_IMP
+    toc_on = workspace.workspace_source_rock(
+        1,
+        "W-IMP",
+        workspace.WorkspaceSourceRockRequest(
+            porosity_type="sonic",
+            use_imputed_logs=True,
+            use_env_corrected=False,
+            confidence_weighting=False,
+            save=False,
+        ),
+    )
+    assert all(
+        v is not None and np.isfinite(v) for v in toc_on["data"]["TOC"][gap_slice]
+    )
+
+
+def test_qc_weighted_inputs_canonical_precedence_env_before_norm_then_conf():
+    df = pd.DataFrame(
+        {
+            "DEPTH": [1000.0, 1000.5, 1001.0, 1001.5, 1002.0],
+            "GR": [40.0, 40.0, 40.0, 40.0, 40.0],
+            "RHOB_ORI": [2.20, 2.21, np.nan, 2.23, 2.24],
+            "RHOB": [2.30, 2.31, np.nan, 2.33, 2.34],
+            "RHOB_IMP": [2.30, 2.31, 2.32, 2.33, 2.34],
+            "RHOB_IMP_FLAG": [0.0, 0.0, 1.0, 0.0, 0.0],
+            "RHOB_ENV_CORR": [2.40, 2.41, np.nan, 2.43, 2.44],
+            "RHOB_NORM": [2.50, np.nan, np.nan, 2.53, 2.54],
+            "RHOB_QC_CONF": [0.95, 0.95, 0.95, 0.10, 0.95],
+        }
+    )
+
+    # Canonical order without confidence weighting: NORM > ENV_CORR > IMP > raw
+    req = workspace.QcWeightedInputsMixin(
+        use_raw_ori_logs=False,
+        use_imputed_logs=True,
+        use_env_corrected=True,
+        use_normalized_logs=True,
+        confidence_weighting=False,
+    )
+    out = workspace._apply_qc_weighted_inputs(df, req)
+    np.testing.assert_allclose(
+        out["RHOB"].to_numpy(),
+        [2.50, 2.41, 2.32, 2.53, 2.54],
+        atol=1e-9,
+    )
+
+    # Confidence weighting blends on top of the NORM > ENV_CORR > IMP baseline
+    req_conf = workspace.QcWeightedInputsMixin(
+        use_raw_ori_logs=False,
+        use_imputed_logs=True,
+        use_env_corrected=True,
+        use_normalized_logs=True,
+        confidence_weighting=True,
+    )
+    out_conf = workspace._apply_qc_weighted_inputs(df, req_conf)
+    assert out_conf["RHOB"].iloc[0] == pytest.approx(2.50)
+    # Row 3 has conf=0.10 (< min_conf=0.20) so it pulls toward local median trend (~2.50)
+    assert out_conf["RHOB"].iloc[3] != pytest.approx(2.53)
+    assert 2.40 <= out_conf["RHOB"].iloc[3] <= 2.53
+
+    # Raw/ORI bypass skips ENV_CORR, NORM, and QC_CONF while still optionally filling gaps from IMP
+    req_ori = workspace.QcWeightedInputsMixin(
+        use_raw_ori_logs=True,
+        use_imputed_logs=True,
+        use_env_corrected=True,
+        use_normalized_logs=True,
+        confidence_weighting=True,
+    )
+    out_ori = workspace._apply_qc_weighted_inputs(df, req_ori)
+    np.testing.assert_allclose(
+        out_ori["RHOB"].to_numpy(),
+        [2.20, 2.21, 2.32, 2.23, 2.24],
+        atol=1e-9,
+    )
+
+
+def test_resolution_enhancement_consumes_full_qc_conditioned_inputs(monkeypatch):
+    df = pd.DataFrame(
+        {
+            "DEPTH": np.linspace(3000.0, 3004.5, 10),
+            "GR": np.full(10, 45.0),
+            "RHOB": [2.30, np.nan, 2.32, 2.33, 2.34, 2.35, 2.36, 2.37, 2.38, 2.39],
+            "RHOB_IMP": [2.30, 2.31, 2.32, 2.33, 2.34, 2.35, 2.36, 2.37, 2.38, 2.39],
+            "RHOB_IMP_FLAG": [0, 1, 0, 0, 0, 0, 0, 0, 0, 0],
+            "RHOB_ENV_CORR": [
+                2.40,
+                np.nan,
+                2.42,
+                2.43,
+                2.44,
+                2.45,
+                2.46,
+                2.47,
+                2.48,
+                2.49,
+            ],
+            "RHOB_NORM": [
+                2.50,
+                np.nan,
+                np.nan,
+                2.53,
+                2.54,
+                2.55,
+                2.56,
+                2.57,
+                2.58,
+                2.59,
+            ],
+        }
+    )
+    captured = {}
+
+    class _DummyRes:
+        def __init__(self, in_df):
+            out = in_df.copy()
+            out["RHOB_ENH"] = in_df["RHOB"]
+            self.df = out
+            self.target_fwhm_m = 0.5
+            self.depth_step_m = 0.5
+            self.depth_uom = "m"
+            self.enhanced_curves = ["RHOB_ENH"]
+            self.diagnostics = {}
+            self.alignment_lags_samples = {}
+            self.warnings = []
+
+    monkeypatch.setattr(workspace, "_get_filtered_well_df", lambda *_a, **_k: df.copy())
+    monkeypatch.setattr(
+        workspace, "_update_in_memory_well_cache", lambda *_a, **_k: None
+    )
+
+    def _spy_harmonize(in_df, **_kwargs):
+        captured["RHOB"] = in_df["RHOB"].to_numpy().copy()
+        return _DummyRes(in_df)
+
+    monkeypatch.setattr(workspace, "harmonize_nuclear_logs", _spy_harmonize)
+
+    workspace.workspace_resolution_enhancement(
+        1,
+        "W-ENH",
+        workspace.WorkspaceResolutionEnhancementRequest(
+            curves=["RHOB"],
+            use_imputed_logs=True,
+            use_env_corrected=True,
+            use_normalized_logs=True,
+            confidence_weighting=False,
+            save=False,
+        ),
+    )
+    # Index 0 -> NORM (2.50), Index 1 -> IMP gap (2.31), Index 2 -> ENV_CORR fallback (2.42)
+    assert captured["RHOB"][0] == pytest.approx(2.50)
+    assert captured["RHOB"][1] == pytest.approx(2.31)
+    assert captured["RHOB"][2] == pytest.approx(2.42)
+    assert captured["RHOB"][3] == pytest.approx(2.53)
+
+
+def test_stratigraphic_normalization_consumes_imp_and_env_corrected_inputs(monkeypatch):
+    w1 = pd.DataFrame(
+        {
+            "WELL_NAME": ["W1"] * 4,
+            "DEPTH": [1000.0, 1000.5, 1001.0, 1001.5],
+            "ZONES": ["Z1"] * 4,
+            "GR": [20.0, np.nan, 60.0, 80.0],
+            "GR_IMP": [20.0, 40.0, 60.0, 80.0],
+            "GR_IMP_FLAG": [0.0, 1.0, 0.0, 0.0],
+            "GR_ENV_CORR": [25.0, np.nan, 65.0, 85.0],
+        }
+    )
+    w2 = pd.DataFrame(
+        {
+            "WELL_NAME": ["W2"] * 4,
+            "DEPTH": [1000.0, 1000.5, 1001.0, 1001.5],
+            "ZONES": ["Z1"] * 4,
+            "GR": [30.0, 50.0, 70.0, 90.0],
+            "GR_ENV_CORR": [35.0, 55.0, 75.0, 95.0],
+        }
+    )
+    captured = {}
+
+    monkeypatch.setattr(
+        workspace, "_load_multi_well_dfs", lambda *_a, **_k: [w1.copy(), w2.copy()]
+    )
+    monkeypatch.setattr(
+        workspace, "_update_in_memory_well_cache", lambda *_a, **_k: None
+    )
+
+    def _spy_norm(combined, **kwargs):
+        captured["W1_GR"] = (
+            combined.loc[combined["WELL_NAME"] == "W1", "GR"].to_numpy().copy()
+        )
+        captured["W2_GR"] = (
+            combined.loc[combined["WELL_NAME"] == "W2", "GR"].to_numpy().copy()
+        )
+        out = combined.copy()
+        out["GR_NORM"] = out["GR"]
+        return out, pd.DataFrame({"well": ["W1", "W2"], "zone": ["Z1", "Z1"]})
+
+    monkeypatch.setattr(workspace, "stratigraphic_normalization", _spy_norm)
+
+    workspace.workspace_stratigraphic_normalization(
+        1,
+        workspace.WorkspaceStratNormalizationRequest(
+            logs=["GR"],
+            use_imputed_logs=True,
+            use_env_corrected=True,
+            save=False,
+        ),
+    )
+    # W1 gets ENV_CORR on observed rows and IMP on the gap row (index 1)
+    np.testing.assert_allclose(captured["W1_GR"], [25.0, 40.0, 65.0, 85.0])
+    np.testing.assert_allclose(captured["W2_GR"], [35.0, 55.0, 75.0, 95.0])

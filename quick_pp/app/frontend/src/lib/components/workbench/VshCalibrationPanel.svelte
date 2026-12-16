@@ -60,6 +60,8 @@
 				curves['GR_ENV_CORR']?.some(Number.isFinite)
 			) {
 				activeCurve = 'GR_ENV_CORR';
+			} else if (lp.useImputedLogs && curves['GR_IMP']?.some(Number.isFinite)) {
+				activeCurve = 'GR_IMP';
 			} else {
 				activeCurve = 'GR';
 			}

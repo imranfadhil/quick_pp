@@ -47,6 +47,7 @@ export interface HcQcParamsInput {
 	coalNphiMin: number;
 	useEnvCorrected?: boolean;
 	confidenceWeighting?: boolean;
+	useImputedLogs?: boolean;
 	useNormalizedLogs?: boolean;
 	useRawOriLogs?: boolean;
 	useApparentElecDensity?: boolean;
@@ -390,21 +391,37 @@ function buildQcWeightingExcludeMask(
 }
 
 /**
- * Resolve lithology guide curve (GR_ENV_CORR when active, else GR/CGR/SGR)
+ * Resolve lithology guide curve (GR_NORM > GR_ENV_CORR > GR_IMP > GR/CGR/SGR)
  * matching `_apply_qc_weighted_inputs`.
  */
 function resolveGrGuideCurve(
 	curves: Record<string, Array<number | null> | undefined>,
-	useEnv: boolean
+	useEnv: boolean,
+	useNorm = false,
+	useImp = false
 ): Array<number | null> | null {
-	const grEnv = curves['GR_ENV_CORR'];
 	const grRaw = curves['GR'];
-	if (useEnv && grEnv && grEnv.some(isFiniteNum)) {
-		const len = Math.max(grEnv.length, grRaw?.length ?? 0);
+	const grImp = useImp ? curves['GR_IMP'] : undefined;
+	const grEnv = useEnv ? curves['GR_ENV_CORR'] : undefined;
+	const grNorm = useNorm ? curves['GR_NORM'] : undefined;
+	if (
+		(grImp && grImp.some(isFiniteNum)) ||
+		(grEnv && grEnv.some(isFiniteNum)) ||
+		(grNorm && grNorm.some(isFiniteNum))
+	) {
+		const len = Math.max(
+			grRaw?.length ?? 0,
+			grImp?.length ?? 0,
+			grEnv?.length ?? 0,
+			grNorm?.length ?? 0
+		);
 		const merged = new Array<number | null>(len).fill(null);
 		for (let i = 0; i < len; i++) {
-			if (isFiniteNum(grEnv[i])) merged[i] = grEnv[i]!;
-			else if (grRaw && isFiniteNum(grRaw[i])) merged[i] = grRaw[i]!;
+			let v: number | null = grRaw && isFiniteNum(grRaw[i]) ? grRaw[i]! : null;
+			if (v === null && grImp && isFiniteNum(grImp[i])) v = grImp[i]!;
+			if (grEnv && isFiniteNum(grEnv[i])) v = grEnv[i]!;
+			if (grNorm && isFiniteNum(grNorm[i])) v = grNorm[i]!;
+			merged[i] = v;
 		}
 		return merged;
 	}
@@ -554,6 +571,7 @@ export function resolveBaselineCurve(
 	params: Pick<
 		HcQcParamsInput,
 		| 'useRawOriLogs'
+		| 'useImputedLogs'
 		| 'useNormalizedLogs'
 		| 'useEnvCorrected'
 		| 'confidenceWeighting'
@@ -563,43 +581,62 @@ export function resolveBaselineCurve(
 ): { name: string; values: Array<number | null> } | null {
 	const rawArr = curves[base];
 	const oriArr = curves[`${base}_ORI`];
+	const impArr = curves[`${base}_IMP`];
+	const impFlagArr = curves[`${base}_IMP_FLAG`];
 	const normArr = curves[`${base}_NORM`];
 	const envArr = curves[`${base}_ENV_CORR`];
 	const confArr = curves[`${base}_QC_CONF`];
 
-	if (params.useRawOriLogs && oriArr && oriArr.some(isFiniteNum)) {
-		return { name: `${base}_ORI`, values: oriArr };
+	const useOri = Boolean(params.useRawOriLogs && oriArr && oriArr.some(isFiniteNum));
+	const useImp = Boolean(params.useImputedLogs && impArr && impArr.some(isFiniteNum));
+
+	if (useOri && !useImp) {
+		return { name: `${base}_ORI`, values: oriArr! };
 	}
 
-	const baseArr = rawArr && rawArr.some(isFiniteNum) ? rawArr : null;
-	if (!baseArr && !(envArr && envArr.some(isFiniteNum))) return null;
+	const baseArr = useOri ? oriArr! : rawArr && rawArr.some(isFiniteNum) ? rawArr : null;
+	if (
+		!baseArr &&
+		!useImp &&
+		!(envArr && envArr.some(isFiniteNum)) &&
+		!(normArr && normArr.some(isFiniteNum))
+	)
+		return null;
 
 	const len = Math.max(
 		baseArr?.length ?? 0,
+		impArr?.length ?? 0,
 		normArr?.length ?? 0,
 		envArr?.length ?? 0,
 		confArr?.length ?? 0
 	);
 	const merged: Array<number | null> = new Array(len).fill(null);
-	let sourceName: string = base;
+	let sourceName: string = useOri ? `${base}_ORI` : base;
 
-	const useNorm = Boolean(params.useNormalizedLogs && normArr && normArr.some(isFiniteNum));
-	const useEnv = Boolean(params.useEnvCorrected && envArr && envArr.some(isFiniteNum));
-	const useConf = Boolean(params.confidenceWeighting && confArr && confArr.some(isFiniteNum));
+	const useNorm = Boolean(!useOri && params.useNormalizedLogs && normArr && normArr.some(isFiniteNum));
+	const useEnv = Boolean(!useOri && params.useEnvCorrected && envArr && envArr.some(isFiniteNum));
+	const useConf = Boolean(!useOri && params.confidenceWeighting && confArr && confArr.some(isFiniteNum));
 
-	if (useNorm) sourceName = `${base}_NORM`;
+	if (useImp) sourceName = `${base}_IMP`;
 	if (useEnv) sourceName = `${base}_ENV_CORR`;
+	if (useNorm) sourceName = `${base}_NORM`;
 
 	for (let i = 0; i < len; i++) {
 		let v: number | null = baseArr && isFiniteNum(baseArr[i]) ? baseArr[i]! : null;
-		if (useNorm && normArr && isFiniteNum(normArr[i])) v = normArr[i]!;
+		if (useImp && impArr && isFiniteNum(impArr[i])) {
+			const isFlagged = Boolean(impFlagArr && isFiniteNum(impFlagArr[i]) && impFlagArr[i]! >= 0.5);
+			if (v === null || (!useOri && isFlagged)) {
+				v = impArr[i]!;
+			}
+		}
 		if (useEnv && envArr && isFiniteNum(envArr[i])) v = envArr[i]!;
+		if (useNorm && normArr && isFiniteNum(normArr[i])) v = normArr[i]!;
 		merged[i] = v;
 	}
 
 	if (useConf && confArr) {
 		const excludeMask = buildQcWeightingExcludeMask(curves, indices, params);
-		const guideCurve = resolveGrGuideCurve(curves, useEnv);
+		const guideCurve = resolveGrGuideCurve(curves, useEnv, useNorm, useImp);
 		return {
 			name: `${sourceName} (conf-wt)`,
 			values: confidenceWeightedOverIndices(

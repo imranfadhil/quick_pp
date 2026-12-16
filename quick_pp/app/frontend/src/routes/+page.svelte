@@ -1247,6 +1247,7 @@
 						coalNphiMin: lp.coalNphiMin,
 						useEnvCorrected: workbench.envCorrParams.useEnvCorrected,
 						confidenceWeighting: workbench.envCorrParams.confidenceWeighting,
+						useImputedLogs: lp.useImputedLogs,
 						useNormalizedLogs: lp.useNormalizedLogs,
 						useRawOriLogs: !lp.useEditedLogs,
 						useApparentElecDensity: lp.hcUseApparentDensity,

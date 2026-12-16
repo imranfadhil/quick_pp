@@ -2077,6 +2077,7 @@
 				(workbench.lithoParams.enableHcCorrection || workbench.lithoParams.useHcCorrected);
 			const baselineParams = {
 				useRawOriLogs: !workbench.lithoParams.useEditedLogs,
+				useImputedLogs: workbench.lithoParams.useImputedLogs,
 				useNormalizedLogs: workbench.lithoParams.useNormalizedLogs,
 				useEnvCorrected: workbench.envCorrParams.useEnvCorrected,
 				confidenceWeighting: workbench.envCorrParams.confidenceWeighting,
@@ -2093,17 +2094,33 @@
 				[];
 			const hasFiniteCurve = (arr?: Array<number | null>) =>
 				Boolean(arr && arr.some((v) => v !== null && Number.isFinite(v)));
+			const fillImputedGaps = (
+				primary: Array<number | null>,
+				fallback: Array<number | null>
+			): Array<number | null> => {
+				if (!workbench.lithoParams.useImputedLogs) return primary;
+				const len = Math.max(primary.length, fallback.length);
+				const out: Array<number | null> = new Array(len);
+				for (let i = 0; i < len; i++) {
+					const v = primary[i];
+					out[i] =
+						typeof v === 'number' && Number.isFinite(v)
+							? v
+							: (fallback[i] ?? null);
+				}
+				return out;
+			};
 			const baseNphiPlot =
-				useEnh && hasFiniteCurve(wellData.curves['NPHI_ENH'])
-					? wellData.curves['NPHI_ENH']!
-					: useHc && hasFiniteCurve(wellData.curves['NPHI_HC'])
-						? wellData.curves['NPHI_HC']!
+				useHc && hasFiniteCurve(wellData.curves['NPHI_HC'])
+					? fillImputedGaps(wellData.curves['NPHI_HC']!, baseNphi)
+					: useEnh && hasFiniteCurve(wellData.curves['NPHI_ENH'])
+						? fillImputedGaps(wellData.curves['NPHI_ENH']!, baseNphi)
 						: baseNphi;
 			const baseRhobPlot =
-				useEnh && hasFiniteCurve(wellData.curves['RHOB_ENH'])
-					? wellData.curves['RHOB_ENH']!
-					: useHc && hasFiniteCurve(wellData.curves['RHOB_HC'])
-						? wellData.curves['RHOB_HC']!
+				useHc && hasFiniteCurve(wellData.curves['RHOB_HC'])
+					? fillImputedGaps(wellData.curves['RHOB_HC']!, baseRhob)
+					: useEnh && hasFiniteCurve(wellData.curves['RHOB_ENH'])
+						? fillImputedGaps(wellData.curves['RHOB_ENH']!, baseRhob)
 						: baseRhob;
 			const useBhReconRhob =
 				workbench.lithoParams.badholeTreatment === 'reconstruct' &&
@@ -2160,7 +2177,9 @@
 			const grArr =
 				workbench.envCorrParams.useEnvCorrected && hasFiniteCurve(wellData.curves['GR_ENV_CORR'])
 					? wellData.curves['GR_ENV_CORR']!
-					: (wellData.curves['GR'] ?? []);
+					: workbench.lithoParams.useImputedLogs && hasFiniteCurve(wellData.curves['GR_IMP'])
+						? wellData.curves['GR_IMP']!
+						: (wellData.curves['GR'] ?? []);
 			const sampleFlags = resolveSampleFlags(wellData.curves, workbench.lithoParams);
 
 			const xs: number[] = [];
@@ -13457,9 +13476,15 @@
 			void wellData.curves['DTS_CORR_FLAG'];
 			void workbench.lithoParams.badholeTreatment;
 			void workbench.lithoParams.badholeNphiScope;
+			void wellData.curves['RHOB_IMP'];
+			void wellData.curves['RHOB_IMP_FLAG'];
+			void wellData.curves['NPHI_IMP'];
+			void wellData.curves['NPHI_IMP_FLAG'];
+			void wellData.curves['GR_IMP'];
 			void workbench.envCorrParams.useEnvCorrected;
 			void workbench.envCorrParams.confidenceWeighting;
 			void workbench.lithoParams.useEditedLogs;
+			void workbench.lithoParams.useImputedLogs;
 			void workbench.lithoParams.useNormalizedLogs;
 			void workbench.enhanceParams.useEnhancedLogs;
 			void workbench.lithoParams.logCorrectionMode;
@@ -13595,6 +13620,7 @@
 			void workbench.lithoParams.fluidRhob;
 			void workbench.envCorrParams.useEnvCorrected;
 			void workbench.enhanceParams.useEnhancedLogs;
+			void workbench.lithoParams.useImputedLogs;
 			void workbench.projectId;
 			void workbench.wellId;
 			void wellData.wellLoadGeneration;
@@ -13647,6 +13673,7 @@
 			void wellData.holeSections;
 			void wellData.header;
 			void workbench.lithoParams.useNormalizedLogs;
+			void workbench.lithoParams.useImputedLogs;
 			void workbench.lithoParams.useEditedLogs;
 			void workbench.projectId;
 			void workbench.wellId;
@@ -13708,6 +13735,7 @@
 			void swCompBasisMode;
 			void wellData.coreSamples;
 			void workbench.enhanceParams.useEnhancedLogs;
+			void workbench.lithoParams.useImputedLogs;
 			void workbench.lithoParams.logCorrectionMode;
 			void workbench.lithoParams.enableHcCorrection;
 			void workbench.lithoParams.useHcCorrected;
@@ -14532,6 +14560,7 @@
 			coalNphiMin: lp.coalNphiMin,
 			useEnvCorrected: workbench.envCorrParams.useEnvCorrected,
 			confidenceWeighting: workbench.envCorrParams.confidenceWeighting,
+			useImputedLogs: lp.useImputedLogs,
 			useNormalizedLogs: lp.useNormalizedLogs,
 			useRawOriLogs: !lp.useEditedLogs,
 			useApparentElecDensity: lp.hcUseApparentDensity,
@@ -14604,6 +14633,7 @@
 			fluidPoint: [lp.fluidNphi, lp.fluidRhob],
 			useEnvCorrected: workbench.envCorrParams.useEnvCorrected,
 			useEnhancedLogs: workbench.enhanceParams.useEnhancedLogs,
+			useImputedLogs: lp.useImputedLogs,
 			bitsizeDefault: workbench.badholeParams.bitsizeDefault
 		};
 	}

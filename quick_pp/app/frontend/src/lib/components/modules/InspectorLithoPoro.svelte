@@ -1886,6 +1886,7 @@
 					model_config: mlModelConfig,
 					alpha: conformalAlpha,
 					water_salinity: workbench.saturationParams.waterSalinity,
+					...workbench.qcInputFlags,
 					min_depth: workbench.depthFilter?.min ?? null,
 					max_depth: workbench.depthFilter?.max ?? null,
 					zones: workbench.selectedZones.length > 0 ? workbench.selectedZones : null,
