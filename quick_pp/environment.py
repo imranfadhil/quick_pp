@@ -63,8 +63,69 @@ def rw_from_salinity(temp_c, salinity_ppm):
 
 
 def rmf_from_rm(rm):
-    """Rule-of-thumb filtrate resistivity from mud resistivity (same temperature)."""
+    """Rule-of-thumb filtrate resistivity from mud resistivity (same temperature).
+
+    ``Rmf = 0.75 * Rm``. A crude approximation; prefer `rmf_rmc_overton_lipson` when the mud
+    weight is known, or measured Rmf/Rmc.
+    """
     return 0.75 * np.asarray(rm, dtype=float)
+
+
+# Overton & Lipson (1958) / Lowe & Dunlap Km coefficient vs. mud weight (lb/gal),
+# as tabulated on Schlumberger chart Gen-7.
+OVERTON_LIPSON_KM_TABLE = (
+    (10.0, 0.847),
+    (11.0, 0.708),
+    (12.0, 0.584),
+    (13.0, 0.488),
+    (14.0, 0.412),
+    (16.0, 0.380),
+    (18.0, 0.350),
+)
+
+
+def rmf_rmc_overton_lipson(rm, mud_weight):
+    """Estimate mud filtrate and mudcake resistivity from Rm and mud weight (Overton & Lipson, 1958).
+
+    .. math::
+
+        R_{mf} = K_m R_m^{1.07}, \\qquad R_{mc} = 0.69 R_{mf} \\left(\\frac{R_m}{R_{mf}}\\right)^{2.65}
+
+    ``Km`` is interpolated linearly in mud weight from ``OVERTON_LIPSON_KM_TABLE``
+    (10-18 lb/gal) and held constant outside that range. All resistivities are at the same
+    (measurement) temperature. Valid for predominantly NaCl water-based muds; not for OBM/SBM.
+    Weighting-material type and lignosulfonate content change Km, so measured Rmf/Rmc should
+    be preferred when available.
+
+    Args:
+        rm (np.ndarray or float): Mud resistivity [ohm.m] (Overton-Lipson calibrated for
+            0.1-2.0 ohm.m at 75 degF).
+        mud_weight (np.ndarray or float): Mud weight, lb/gal (values <= 3 are treated as g/cm³
+            and converted).
+
+    Returns:
+        tuple[np.ndarray | float, np.ndarray | float]: ``(rmf, rmc)`` in ohm.m. NaN where Rm
+        is non-positive or non-finite.
+
+    References:
+        Overton, H.L. and Lipson, L.B. (1958). A Correlation of the Electrical Properties of
+        Drilling Fluids with Solids Content. Trans. AIME, 213, 333-336.
+
+        Schlumberger (2009). Log Interpretation Charts, Chart Gen-7.
+    """
+    rm_a = np.asarray(rm, dtype=float)
+    mw_ppg = np.asarray(mud_weight_to_ppg(mud_weight), dtype=float)
+    mw_tab = np.array([p[0] for p in OVERTON_LIPSON_KM_TABLE])
+    km_tab = np.array([p[1] for p in OVERTON_LIPSON_KM_TABLE])
+    km = np.interp(mw_ppg, mw_tab, km_tab)
+    valid = np.isfinite(rm_a) & (rm_a > 0.0) & np.isfinite(km)
+    safe_rm = np.where(valid, rm_a, 1.0)
+    rmf = np.where(valid, km * np.power(safe_rm, 1.07), np.nan)
+    safe_rmf = np.where(valid, rmf, 1.0)
+    rmc = np.where(valid, 0.69 * safe_rmf * np.power(safe_rm / safe_rmf, 2.65), np.nan)
+    if np.ndim(rmf) == 0:
+        return float(rmf), float(rmc)
+    return rmf, rmc
 
 
 @dataclass

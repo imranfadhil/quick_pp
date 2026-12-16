@@ -6,6 +6,7 @@ blocking.
 """
 
 import random
+from typing import Optional
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -546,6 +547,7 @@ def calc_reservoir_summary_wide(
         fluid_type=df["fluid_type"].to_numpy() if "fluid_type" in df.columns else None,
         perm=df["perm"].to_numpy(dtype=float),
         coal_mask=coal_mask,
+        porosity_basis=basis_norm,
     )
     df["rock_flag"] = r_flag
     df["res_flag"] = res_flag
@@ -683,35 +685,81 @@ def calc_reservoir_summary_wide(
     return out_df
 
 
+def _resolve_basis_cutoff(c_map: dict, kind: str, basis: Optional[str]):
+    """Pick the porosity ('PHI') or saturation ('SW') cutoff matching the evaluation basis.
+
+    Resolution order: the key matching ``basis`` (PHIT/SWT for total, PHIE/SWE for effective),
+    then the basis-neutral key (PHI/SW), then the other-basis key with a warning. With no
+    ``basis`` the legacy order (total key, neutral key, effective key) is used.
+    """
+    total_key, eff_key, neutral_key = (
+        ("PHIT", "PHIE", "PHI") if kind == "PHI" else ("SWT", "SWE", "SW")
+    )
+    basis_norm = None
+    if basis is not None:
+        b = str(basis).strip().upper()
+        basis_norm = "EFFECTIVE" if b.startswith("EFF") else "TOTAL"
+    if basis_norm is None:
+        for key in (total_key, neutral_key, eff_key):
+            if key in c_map:
+                return c_map[key], key
+        return None, None
+    match_key, other_key = (
+        (total_key, eff_key) if basis_norm == "TOTAL" else (eff_key, total_key)
+    )
+    if match_key in c_map:
+        return c_map[match_key], match_key
+    if neutral_key in c_map:
+        return c_map[neutral_key], neutral_key
+    if other_key in c_map:
+        logger.warning(
+            f"Cutoff key '{other_key}' applied to {basis_norm.lower()}-basis curves; "
+            f"key cutoffs on the active basis ('{match_key}')."
+        )
+        return c_map[other_key], other_key
+    return None, None
+
+
 def flag_interval(
-    vshale, phit, swt, cutoffs: dict, fluid_type=None, perm=None, coal_mask=None
+    vshale,
+    phit,
+    swt,
+    cutoffs: dict,
+    fluid_type=None,
+    perm=None,
+    coal_mask=None,
+    porosity_basis: Optional[str] = None,
 ):
     """Flag interval based on cutoffs.
 
     Args:
         vshale (np.ndarray or float): Vshale values.
-        phit (np.ndarray or float): Total porosity values.
-        swt (np.ndarray or float): Water saturation values.
-        cutoffs (dict): A dictionary with 'VSHALE', 'PHIT', and 'SWT' cutoffs,
-                        and an optional 'PERM' cutoff (k_min).
+        phit (np.ndarray or float): Porosity values on the evaluation basis (PHIT or PHIE).
+        swt (np.ndarray or float): Water saturation values on the same basis (SWT or SWE).
+        cutoffs (dict): Cutoffs keyed 'VSHALE', porosity ('PHIT', 'PHIE' or 'PHI') and
+            saturation ('SWT', 'SWE' or 'SW'), plus an optional 'PERM' cutoff (k_min).
         fluid_type (np.ndarray or pd.Series, optional): Categorical fluid types (e.g. 'GAS', 'OIL', 'WATER').
         perm (np.ndarray or float, optional): Permeability values for minimum permeability cutoff.
         coal_mask (np.ndarray or pd.Series, optional): Boolean mask where True marks coal intervals
             (excluded from rock, reservoir, and pay flags even when VCLAY=0).
+        porosity_basis (str, optional): ``'total'`` or ``'effective'``, the basis of ``phit`` and
+            ``swt``. When given, the cutoff keyed on that basis is used first (e.g. PHIE/SWE for
+            effective), and a warning is logged if only the other-basis key is present. When
+            omitted, the legacy order PHIT > PHI > PHIE (SWT > SW > SWE) is used.
 
     Returns:
         tuple[np.ndarray, np.ndarray, np.ndarray]: A tuple containing the rock, reservoir, and pay flags.
     """
     c_map = {str(k).upper(): v for k, v in cutoffs.items()}
     vsh_cut = c_map.get("VSHALE", c_map.get("VSH", c_map.get("VCLAY")))
-    phi_cut = c_map.get("PHIT", c_map.get("PHI", c_map.get("PHIE")))
-    sw_cut = c_map.get("SWT", c_map.get("SW"))
+    phi_cut, _ = _resolve_basis_cutoff(c_map, "PHI", porosity_basis)
+    sw_cut, _ = _resolve_basis_cutoff(c_map, "SW", porosity_basis)
     perm_cut = c_map.get("PERM", c_map.get("K", c_map.get("PERM_MIN")))
 
     if vsh_cut is None or phi_cut is None or sw_cut is None:
         logger.error(f"Invalid cutoffs format: missing required keys in {cutoffs}")
         raise AssertionError(
-            "cutoffs must contain at least: {VSHALE: x, PHIT: y, SWT: z}."
+            "cutoffs must contain at least: {VSHALE: x, PHIT|PHIE: y, SWT|SWE: z}."
         )
 
     logger.debug(

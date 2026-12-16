@@ -314,6 +314,50 @@ def density_porosity(rhob, rho_matrix, rho_fluid: float = 1.0):
     return phi_d
 
 
+def shale_corrected_density_porosity(
+    rhob, rho_matrix, vshale, rho_shale, rho_fluid: float = 1.0
+):
+    """Compute shale-corrected (effective) density porosity.
+
+    Removes the shale contribution from the bulk density before converting to porosity,
+    treating shale as a separate component of density ``rho_shale``:
+
+    .. math::
+
+        \\phi_{e,D} = \\frac{(\\rho_{ma} - \\rho_b) - V_{sh}(\\rho_{ma} - \\rho_{sh})}{\\rho_{ma} - \\rho_{fl}}
+
+    Equivalent to ``phi_D - Vsh * phi_D,sh`` with
+    ``phi_D,sh = (rho_ma - rho_sh) / (rho_ma - rho_fl)`` (the apparent density porosity of
+    shale). The result is an effective porosity; it is not clipped, so negative values remain
+    visible for QC.
+
+    Args:
+        rhob (np.ndarray or float): Bulk density log [g/cm³].
+        rho_matrix (np.ndarray or float): Clean matrix (grain) density [g/cm³].
+        vshale (np.ndarray or float): Shale volume [fraction].
+        rho_shale (np.ndarray or float): Bulk density of nearby pure shale [g/cm³].
+        rho_fluid (float, optional): Pore fluid density [g/cm³]. Defaults to 1.0.
+
+    Returns:
+        np.ndarray or float: Shale-corrected density porosity [fraction]. NaN where
+        ``rho_matrix == rho_fluid``.
+
+    References:
+        Asquith, G. and Krygowski, D. (2004). Basic Well Log Analysis, 2nd ed., AAPG Methods
+        in Exploration 16, Ch. 6 (Shaly sand analysis).
+
+        Bateman, R.M. (2012). Openhole Log Analysis and Formation Evaluation, 2nd ed., SPE.
+    """
+    rhob_a = np.asarray(rhob, dtype=float)
+    rho_ma_a = np.asarray(rho_matrix, dtype=float)
+    vsh_a = np.clip(np.asarray(vshale, dtype=float), 0.0, 1.0)
+    rho_sh_a = np.asarray(rho_shale, dtype=float)
+    rho_fl_a = np.asarray(rho_fluid, dtype=float)
+    denom = np.where(np.abs(rho_ma_a - rho_fl_a) > 1e-6, rho_ma_a - rho_fl_a, np.nan)
+    phi = ((rho_ma_a - rhob_a) - vsh_a * (rho_ma_a - rho_sh_a)) / denom
+    return float(phi) if np.ndim(phi) == 0 else phi
+
+
 def kerogen_corrected_density_porosity(
     rhob,
     rho_ma_inorg,
@@ -670,51 +714,114 @@ def porosity_correction_averaging(
 
 
 def porosity_trend(tvdss, unit="ft"):
-    """Calculate porosity trend based on TVDSS (Schmoker, 1982)
+    """Carbonate porosity-depth compaction trend (Schmoker & Halley, 1982).
+
+    ``phi = 0.4173 * exp(-z / 8197)`` with z in ft (``exp(-z / 2498)`` with z in m). The
+    correlation was derived for South Florida carbonates; use it as a regional compaction
+    reference for carbonates, not as a general sandstone trend.
 
     Args:
-        tvdss (np.ndarray or float): True Vertical Depth Subsea.
+        tvdss (np.ndarray or float): True vertical depth subsea.
         unit (str, optional): Unit of depth, either 'ft' or 'm'. Defaults to 'ft'.
 
     Returns:
-        np.ndarray or float: Porosity trend.
+        np.ndarray or float: Porosity trend [fraction v/v].
+
+    References:
+        Schmoker, J.W. and Halley, R.B. (1982). Carbonate Porosity Versus Depth: A Predictable
+        Relation for South Florida. AAPG Bulletin, 66(12), 2561-2570.
     """
     logger.debug(f"Calculating porosity trend with unit: {unit}")
-    assert unit in ["ft", "m"], "Please specify either ft or m as unit."
-    if unit == "ft":
-        phi_trend = 41.73 * np.exp(-tvdss / 8197)
-    else:
-        phi_trend = 41.73 * np.exp(-tvdss / 2498)
-
-    logger.debug(f"Porosity trend range: {phi_trend.min():.3f} - {phi_trend.max():.3f}")
-    return phi_trend
+    if unit not in ("ft", "m"):
+        raise ValueError("Please specify either ft or m as unit.")
+    z = np.asarray(tvdss, dtype=float)
+    decay = 8197.0 if unit == "ft" else 2498.0
+    phi_trend = 0.4173 * np.exp(-z / decay)
+    return float(phi_trend) if np.ndim(phi_trend) == 0 else phi_trend
 
 
-def nmr_porosity(t2_dist, t2_bins, t2_cutoff=33):
-    """Calculate NMR porosity from T2 distribution.
+def nmr_bin_porosities(t2_dist, t2_bins, cbw_cutoff=3.0, bvi_cutoff=33.0):
+    """Partition an NMR T2 distribution into standard porosity components.
 
-    Total porosity is the sum of all T2 distribution amplitudes.
-    Effective porosity is the sum of T2 distribution amplitudes above the T2 cutoff.
+    Each amplitude in ``t2_dist`` is the incremental porosity of its T2 bin. Bins are assigned
+    by bin T2 value:
+
+    * ``MCBW`` (clay-bound water): T2 < ``cbw_cutoff``
+    * ``MBVI`` (capillary-bound / irreducible water): ``cbw_cutoff`` <= T2 < ``bvi_cutoff``
+    * ``MFFI`` (free fluid index): T2 >= ``bvi_cutoff``
+    * ``TCMR`` (total NMR porosity) = MCBW + MBVI + MFFI
+    * ``MPHI`` (effective NMR porosity) = MBVI + MFFI = TCMR - MCBW
+
+    Typical cutoffs are 3 ms for CBW, and 33 ms (sandstone) or ~92 ms (carbonate) for BVI.
 
     Args:
-        t2_dist (array-like): T2 distribution amplitudes
-        t2_bins (array-like): T2 time bins corresponding to distribution
-        t2_cutoff (float, optional): T2 cutoff time in ms. Defaults to 33ms.
+        t2_dist (array-like): Incremental porosity per bin [v/v]. 1-D (one sample) or 2-D
+            ``(n_depths, n_bins)``.
+        t2_bins (array-like): T2 value of each bin [ms], length ``n_bins``.
+        cbw_cutoff (float, optional): CBW cutoff [ms]. Defaults to 3.0.
+        bvi_cutoff (float, optional): BVI / free-fluid cutoff [ms]. Defaults to 33.0.
 
     Returns:
-        tuple: Total porosity and effective porosity (phit, phie)
+        dict: ``TCMR``, ``MCBW``, ``MBVI``, ``MFFI``, ``MPHI`` (floats for 1-D input, arrays
+        of length ``n_depths`` for 2-D input).
+
+    References:
+        Coates, G.R., Xiao, L. and Prammer, M.G. (1999). NMR Logging: Principles and
+        Applications. Halliburton Energy Services, Ch. 3.
     """
-    logger.debug(f"Calculating NMR porosity with T2 cutoff: {t2_cutoff}ms")
+    if not float(cbw_cutoff) < float(bvi_cutoff):
+        raise ValueError("cbw_cutoff must be smaller than bvi_cutoff.")
+    dist = np.asarray(t2_dist, dtype=float)
+    bins = np.asarray(t2_bins, dtype=float).ravel()
+    if dist.shape[-1] != bins.shape[0]:
+        raise ValueError(
+            f"t2_dist last axis ({dist.shape[-1]}) must match len(t2_bins) ({bins.shape[0]})."
+        )
+    cbw_mask = bins < float(cbw_cutoff)
+    ffi_mask = bins >= float(bvi_cutoff)
+    bvi_mask = ~cbw_mask & ~ffi_mask
+    mcbw = np.sum(dist[..., cbw_mask], axis=-1)
+    mbvi = np.sum(dist[..., bvi_mask], axis=-1)
+    mffi = np.sum(dist[..., ffi_mask], axis=-1)
+    out = {
+        "TCMR": mcbw + mbvi + mffi,
+        "MCBW": mcbw,
+        "MBVI": mbvi,
+        "MFFI": mffi,
+        "MPHI": mbvi + mffi,
+    }
+    if dist.ndim == 1:
+        out = {k: float(v) for k, v in out.items()}
+    return out
 
-    # Total porosity is sum of all T2 amplitudes
-    phit = np.sum(t2_dist)
 
-    # Effective porosity is sum of amplitudes above T2 cutoff
-    phie = np.sum(t2_dist[t2_bins >= t2_cutoff])
+def nmr_porosity(t2_dist, t2_bins, cbw_cutoff=3.0):
+    """Calculate total and effective NMR porosity from a T2 distribution.
 
-    logger.debug(f"NMR total porosity range: {phit.min():.3f} - {phit.max():.3f}")
-    logger.debug(f"NMR effective porosity range: {phie.min():.3f} - {phie.max():.3f}")
+    Total porosity (TCMR) is the sum of all bin amplitudes. Effective porosity (MPHI) excludes
+    clay-bound water, i.e. the bins with T2 below ``cbw_cutoff`` (default 3 ms). For the
+    BVI / FFI split use `nmr_bin_porosities`.
 
+    Args:
+        t2_dist (array-like): Incremental porosity per bin [v/v]. 1-D (one sample) or 2-D
+            ``(n_depths, n_bins)``; bins are summed along the last axis.
+        t2_bins (array-like): T2 value of each bin [ms].
+        cbw_cutoff (float, optional): Clay-bound water T2 cutoff [ms]. Defaults to 3.0.
+
+    Returns:
+        tuple: ``(phit, phie)`` — total (TCMR) and effective (MPHI) porosity.
+    """
+    logger.debug(f"Calculating NMR porosity with CBW cutoff: {cbw_cutoff} ms")
+    dist = np.asarray(t2_dist, dtype=float)
+    bins = np.asarray(t2_bins, dtype=float).ravel()
+    if dist.shape[-1] != bins.shape[0]:
+        raise ValueError(
+            f"t2_dist last axis ({dist.shape[-1]}) must match len(t2_bins) ({bins.shape[0]})."
+        )
+    phit = np.sum(dist, axis=-1)
+    phie = np.sum(dist[..., bins >= float(cbw_cutoff)], axis=-1)
+    if dist.ndim == 1:
+        return float(phit), float(phie)
     return phit, phie
 
 

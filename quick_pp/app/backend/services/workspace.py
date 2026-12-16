@@ -5272,6 +5272,14 @@ class WorkspaceSaturationRequest(WorkspaceFilterBase, QcWeightedInputsMixin):
         gt=0,
         description="Shale resistivity used by Simandoux, Indonesian, and Dual Water 'shale' mode (ohm.m)",
     )
+    simandoux_variant: Literal["original", "bardon_pied", "modified"] = Field(
+        "original",
+        description=(
+            "Simandoux form: 'original' (Simandoux 1963, shale term Vsh/Rsh independent of Sw), "
+            "'bardon_pied' (Bardon & Pied 1969, shale term Vsh*Sw/Rsh), or 'modified' "
+            "(clean-sand term divided by (1 - Vsh), shale term Vsh*Sw/Rsh)"
+        ),
+    )
     swb_mode: Literal["phie_phit", "vsh_phish", "constant"] = Field(
         "phie_phit",
         description=(
@@ -16862,6 +16870,7 @@ def workspace_saturation(
                 a_calc_s[shale_mask].to_numpy(dtype=float),
                 m_calc_phie_s[shale_mask].to_numpy(dtype=float),
                 n=n_calc_s[shale_mask].to_numpy(dtype=float),
+                variant=getattr(req, "simandoux_variant", "original"),
             )
             swe_simandoux = np.clip(
                 np.asarray(swe_simandoux, dtype=float).ravel(), 0.0, 1.0

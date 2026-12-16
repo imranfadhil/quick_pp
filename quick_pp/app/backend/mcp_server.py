@@ -76,7 +76,7 @@ from quick_pp.saturation import (
     estimate_b_waxman_smits,
     estimate_qv,
     estimate_rw_temperature_salinity,
-    estimate_temperature_gradient,
+    formation_temperature_c,
     waxman_smits_saturation,
 )
 
@@ -1288,7 +1288,9 @@ def tool_evaluate_with_conformal_bounds(
                 break
     log_perm_ref = np.log10(perm_ref)
 
-    temp = estimate_temperature_gradient(depths_v, "metric")
+    temp = formation_temperature_c(
+        depths_v, surface_temp=32.0, gradient=25.0, meas_system="metric"
+    )
     rw = estimate_rw_temperature_salinity(temp, water_salinity)
     b_ws = estimate_b_waxman_smits(temp, rw)
     qv_ref = estimate_qv(

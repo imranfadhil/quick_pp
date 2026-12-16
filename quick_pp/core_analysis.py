@@ -1434,6 +1434,269 @@ def sw_shf_cuddy(phit, depth, fwl, gw, ghc, a, b, unit="imperial", clip=True):
     return float(shf) if is_scalar else shf
 
 
+# ---------------------------------------------------------------------------
+# Brooks-Corey, Thomeer and Lambda capillary-pressure saturation-height models.
+# Pc inputs are at reservoir conditions (convert lab Pc with
+# quick_pp.scal.pc_lab_to_reservoir first). Pc and Pd share the same unit (e.g. psi).
+# ---------------------------------------------------------------------------
+
+
+def _height_to_pc(depth, fwl, gw, ghc, unit="imperial"):
+    """Reservoir capillary pressure [psi] from height above FWL: Pc = h * (gw - ghc) * 0.433."""
+    conv = 0.433 * 3.28084 if str(unit).strip().lower() in ("metric", "m") else 0.433
+    h = np.maximum(np.asarray(fwl, dtype=float) - np.asarray(depth, dtype=float), 0.0)
+    return h * (float(gw) - float(ghc)) * conv
+
+
+def brooks_corey_pc_func(pc, swirr, pd, lam):
+    """Water saturation from capillary pressure with the Brooks-Corey (1964) model.
+
+    .. math::
+
+        S_w = S_{wirr} + (1 - S_{wirr}) \\left(\\frac{P_d}{P_c}\\right)^{\\lambda}
+        \\quad (P_c > P_d), \\qquad S_w = 1 \\quad (P_c \\le P_d)
+
+    Args:
+        pc (float or np.ndarray): Capillary pressure (same unit as ``pd``).
+        swirr (float): Irreducible water saturation [fraction].
+        pd (float): Displacement (entry) pressure.
+        lam (float): Pore-size distribution index lambda (> 0).
+
+    Returns:
+        float or np.ndarray: Water saturation [fraction].
+
+    References:
+        Brooks, R.H. and Corey, A.T. (1964). Hydraulic Properties of Porous Media.
+        Hydrology Paper No. 3, Colorado State University.
+    """
+    pc_arr = np.asarray(pc, dtype=float)
+    pd_v = max(float(pd), 1e-9)
+    lam_v = max(float(lam), 1e-6)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        swn = np.where(
+            pc_arr > pd_v, np.power(pd_v / np.maximum(pc_arr, 1e-12), lam_v), 1.0
+        )
+    sw = float(swirr) + (1.0 - float(swirr)) * swn
+    sw = np.where(np.isfinite(pc_arr), sw, np.nan)
+    return float(sw) if np.ndim(sw) == 0 else sw
+
+
+def fit_brooks_corey_pc(sw, pc):
+    """Fit Brooks-Corey (Swirr, Pd, lambda) to core Sw-Pc data by bounded least squares.
+
+    Args:
+        sw (array-like): Core water saturation [fraction].
+        pc (array-like): Capillary pressure (positive).
+
+    Returns:
+        tuple: ``(swirr, pd, lam)``. Raises ``ValueError`` with fewer than 3 valid points.
+    """
+    sw_arr = np.asarray(sw, dtype=float)
+    pc_arr = np.asarray(pc, dtype=float)
+    mask = (
+        np.isfinite(sw_arr)
+        & np.isfinite(pc_arr)
+        & (pc_arr > 0)
+        & (sw_arr >= 0)
+        & (sw_arr <= 1)
+    )
+    sw_arr, pc_arr = sw_arr[mask], pc_arr[mask]
+    if len(sw_arr) < 3:
+        raise ValueError("Brooks-Corey fit needs at least 3 valid (Sw, Pc) points.")
+    swirr0 = float(np.clip(np.min(sw_arr) * 0.9, 0.0, 0.9))
+    pd0 = float(np.min(pc_arr))
+    popt, _ = curve_fit(
+        brooks_corey_pc_func,
+        pc_arr,
+        sw_arr,
+        p0=[swirr0, pd0, 1.0],
+        bounds=([0.0, 1e-6, 0.05], [0.99, float(np.max(pc_arr)), 10.0]),
+        maxfev=8000,
+    )
+    return tuple(float(v) for v in popt)
+
+
+def thomeer_func(pc, bv_inf, pd, g):
+    """Bulk volume occupied by the non-wetting phase from the Thomeer (1960) hyperbola.
+
+    .. math::
+
+        B_v = B_{v\\infty} \\exp\\!\\left(\\frac{-G}{\\log_{10}(P_c / P_d)}\\right)
+        \\quad (P_c > P_d), \\qquad B_v = 0 \\quad (P_c \\le P_d)
+
+    Args:
+        pc (float or np.ndarray): Capillary pressure (same unit as ``pd``).
+        bv_inf (float): Non-wetting bulk volume at infinite Pc [fraction of bulk volume,
+            ~ effective porosity].
+        pd (float): Displacement (entry) pressure.
+        g (float): Pore geometrical factor G (> 0).
+
+    Returns:
+        float or np.ndarray: Non-wetting phase bulk volume [fraction of bulk volume].
+
+    References:
+        Thomeer, J.H.M. (1960). Introduction of a Pore Geometrical Factor Defined by the
+        Capillary Pressure Curve. Journal of Petroleum Technology, 12(3), 73-77.
+    """
+    pc_arr = np.asarray(pc, dtype=float)
+    pd_v = max(float(pd), 1e-9)
+    g_v = max(float(g), 1e-9)
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+        log_ratio = np.log10(np.maximum(pc_arr, 1e-12) / pd_v)
+        bv = np.where(log_ratio > 0.0, float(bv_inf) * np.exp(-g_v / log_ratio), 0.0)
+    bv = np.where(np.isfinite(pc_arr), bv, np.nan)
+    return float(bv) if np.ndim(bv) == 0 else bv
+
+
+def fit_thomeer(bv, pc):
+    """Fit Thomeer (Bv_inf, Pd, G) to non-wetting bulk-volume vs Pc data (e.g. MICP).
+
+    Args:
+        bv (array-like): Non-wetting phase bulk volume [fraction], e.g. ``phi * (1 - Sw)``.
+        pc (array-like): Capillary pressure (positive).
+
+    Returns:
+        tuple: ``(bv_inf, pd, g)``. Raises ``ValueError`` with fewer than 3 valid points.
+    """
+    bv_arr = np.asarray(bv, dtype=float)
+    pc_arr = np.asarray(pc, dtype=float)
+    mask = np.isfinite(bv_arr) & np.isfinite(pc_arr) & (pc_arr > 0) & (bv_arr >= 0)
+    bv_arr, pc_arr = bv_arr[mask], pc_arr[mask]
+    if len(bv_arr) < 3:
+        raise ValueError("Thomeer fit needs at least 3 valid (Bv, Pc) points.")
+    bv_max = float(np.max(bv_arr))
+    if not 0.0 < bv_max < 1.0:
+        raise ValueError("Thomeer fit needs non-wetting bulk volumes in (0, 1).")
+    pos = pc_arr[bv_arr > 0]
+    pd0 = float(np.min(pos)) * 0.9 if len(pos) else float(np.min(pc_arr))
+    popt, _ = curve_fit(
+        thomeer_func,
+        pc_arr,
+        bv_arr,
+        p0=[min(bv_max * 1.05, 0.999), pd0, 0.3],
+        bounds=([bv_max * 0.5 + 1e-9, 1e-6, 1e-3], [1.0, float(np.max(pc_arr)), 10.0]),
+        maxfev=8000,
+    )
+    return tuple(float(v) for v in popt)
+
+
+def lambda_func(pc, a, lam, b):
+    """Water saturation from capillary pressure with the Lambda power-law model.
+
+    .. math:: S_w = A \\cdot P_c^{-\\lambda} + B
+
+    Args:
+        pc (float or np.ndarray): Capillary pressure (positive).
+        a (float): Multiplier A.
+        lam (float): Exponent lambda (> 0).
+        b (float): Asymptotic saturation B (tends to Swirr at high Pc).
+
+    Returns:
+        float or np.ndarray: Water saturation [fraction], not clipped.
+
+    References:
+        Wright, H.T. Jr. and Woody, L.D. Jr. (1955). Formation Evaluation of the Borregos and
+        Seeligson Field. SPE-512-G, Petroleum Transactions AIME.
+
+        Harrison, B. and Jing, X.D. (2001). Saturation Height Methods and Their Impact on
+        Volumetric Hydrocarbon in Place Estimates. SPE-71326.
+    """
+    pc_arr = np.asarray(pc, dtype=float)
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+        sw = float(a) * np.power(np.maximum(pc_arr, 1e-12), -abs(float(lam))) + float(b)
+    sw = np.where(np.isfinite(pc_arr) & (pc_arr > 0), sw, np.nan)
+    return float(sw) if np.ndim(sw) == 0 else sw
+
+
+def fit_lambda_curve(sw, pc):
+    """Fit Lambda (A, lambda, B) to core Sw-Pc data by bounded least squares.
+
+    Args:
+        sw (array-like): Core water saturation [fraction].
+        pc (array-like): Capillary pressure (positive).
+
+    Returns:
+        tuple: ``(a, lam, b)``. Raises ``ValueError`` with fewer than 3 valid points.
+    """
+    sw_arr = np.asarray(sw, dtype=float)
+    pc_arr = np.asarray(pc, dtype=float)
+    mask = (
+        np.isfinite(sw_arr)
+        & np.isfinite(pc_arr)
+        & (pc_arr > 0)
+        & (sw_arr >= 0)
+        & (sw_arr <= 1)
+    )
+    sw_arr, pc_arr = sw_arr[mask], pc_arr[mask]
+    if len(sw_arr) < 3:
+        raise ValueError("Lambda fit needs at least 3 valid (Sw, Pc) points.")
+    b0 = float(np.clip(np.min(sw_arr) * 0.9, 0.0, 0.9))
+    popt, _ = curve_fit(
+        lambda_func,
+        pc_arr,
+        sw_arr,
+        p0=[max(float(np.max(sw_arr)) - b0, 0.05), 0.5, b0],
+        bounds=([0.0, 0.01, 0.0], [10.0, 5.0, 0.99]),
+        maxfev=8000,
+    )
+    return tuple(float(v) for v in popt)
+
+
+def sw_shf_brooks_corey(
+    depth, fwl, gw, ghc, swirr, pd, lam, unit="imperial", clip=True
+):
+    """Water saturation vs height above FWL with the Brooks-Corey model.
+
+    Pc is taken from height: ``Pc[psi] = h * (gw - ghc) * 0.433`` (h in ft; m is converted).
+    ``pd`` must be in psi at reservoir conditions.
+
+    Returns:
+        float or np.ndarray: Water saturation [fraction] (1.0 at or below the FWL).
+    """
+    pc = _height_to_pc(depth, fwl, gw, ghc, unit)
+    sw = np.asarray(brooks_corey_pc_func(pc, swirr, pd, lam), dtype=float)
+    if clip:
+        sw = np.clip(sw, 0.0, 1.0)
+    return float(sw) if np.ndim(sw) == 0 else sw
+
+
+def sw_shf_thomeer(
+    phit, depth, fwl, gw, ghc, bv_inf, pd, g, unit="imperial", clip=True
+):
+    """Water saturation vs height above FWL with the Thomeer model.
+
+    ``Sw = 1 - Bv(Pc) / phit`` with Pc from height (psi, reservoir conditions).
+
+    Returns:
+        float or np.ndarray: Water saturation [fraction] (1.0 at or below the FWL). NaN where
+        ``phit <= 0``.
+    """
+    pc = _height_to_pc(depth, fwl, gw, ghc, unit)
+    bv = np.asarray(thomeer_func(pc, bv_inf, pd, g), dtype=float)
+    phit_a = np.asarray(phit, dtype=float)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        sw = np.where(phit_a > 0.0, 1.0 - bv / phit_a, np.nan)
+    if clip:
+        sw = np.where(np.isfinite(sw), np.clip(sw, 0.0, 1.0), sw)
+    return float(sw) if np.ndim(sw) == 0 else sw
+
+
+def sw_shf_lambda(depth, fwl, gw, ghc, a, lam, b, unit="imperial", clip=True):
+    """Water saturation vs height above FWL with the Lambda model.
+
+    Pc is taken from height (psi, reservoir conditions); Sw = 1.0 at or below the FWL.
+
+    Returns:
+        float or np.ndarray: Water saturation [fraction].
+    """
+    pc = _height_to_pc(depth, fwl, gw, ghc, unit)
+    sw = np.asarray(lambda_func(np.where(pc > 0, pc, np.nan), a, lam, b), dtype=float)
+    sw = np.where(pc > 0, sw, 1.0)
+    if clip:
+        sw = np.clip(sw, 0.0, 1.0)
+    return float(sw) if np.ndim(sw) == 0 else sw
+
+
 def sw_shf_choo(perm, phit, phie, depth, fwl, ift, theta, gw, ghc, b0=0.4):
     """Estimate water saturation based on Choo's saturation height function.
 

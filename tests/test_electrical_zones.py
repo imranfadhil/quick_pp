@@ -214,13 +214,24 @@ def test_vectorized_a_m_n_across_all_five_saturation_models():
     )
     assert np.all(np.isfinite(sw_ind)) and sw_ind[2] > sw_ind[0]
 
-    # Simandoux generalized for arbitrary array n (including n != 2)
-    sw_sim = simandoux_saturation(rt, rw, phi, vsh, 2.0, a_arr, m_arr, n=n_arr)
+    # Bardon-Pied (Sw-dependent shale term) generalized for arbitrary array n (including n != 2)
+    sw_sim = simandoux_saturation(
+        rt, rw, phi, vsh, 2.0, a_arr, m_arr, n=n_arr, variant="bardon_pied"
+    )
     for i in range(3):
         lhs = (phi[i] ** m_arr[i] / (a_arr[i] * rw[i])) * (sw_sim[i] ** n_arr[i]) + (
             vsh[i] / 2.0
         ) * sw_sim[i]
         assert np.isclose(lhs, 1.0 / rt[i], rtol=1e-5)
+
+    # Original Simandoux (1963): shale term independent of Sw
+    sw_orig = simandoux_saturation(rt, rw, phi, vsh, 2.0, a_arr, m_arr, n=n_arr)
+    for i in range(3):
+        if sw_orig[i] > 0:
+            lhs = (phi[i] ** m_arr[i] / (a_arr[i] * rw[i])) * (
+                sw_orig[i] ** n_arr[i]
+            ) + vsh[i] / 2.0
+            assert np.isclose(lhs, 1.0 / rt[i], rtol=1e-5)
 
     sw_dw = dual_water_saturation(
         rt, rw, phi, a_arr, m_arr, n_arr, np.full(3, 0.15), np.full(3, 0.10)

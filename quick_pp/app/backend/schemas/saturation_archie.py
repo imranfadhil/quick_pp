@@ -6,10 +6,14 @@ from pydantic import BaseModel, Field
 class Data(BaseModel):
     """Archie saturation input data for a single sample."""
 
-    rt: float = Field(..., description="True resistivity (ohm-m)")
-    rw: float = Field(..., description="Water resistivity (ohm-m)")
-    phit: float = Field(..., description="Total porosity (fraction)")
-    m: float = Field(2, description="Cementation exponent")
+    rt: float = Field(..., gt=0.0, description="True resistivity (ohm.m)")
+    rw: float = Field(
+        ..., gt=0.0, description="Water resistivity at formation temperature (ohm.m)"
+    )
+    phit: float = Field(..., gt=0.0, le=1.0, description="Total porosity (v/v)")
+    a: float = Field(1.0, gt=0.0, le=5.0, description="Tortuosity factor a")
+    m: float = Field(2.0, ge=1.0, le=5.0, description="Cementation exponent m")
+    n: float = Field(2.0, ge=1.0, le=5.0, description="Saturation exponent n")
 
 
 class InputData(BaseModel):

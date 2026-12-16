@@ -751,7 +751,7 @@
 							Arps Rw(T): Rw(T) = Rw(T_ref) · (T_ref + 21.5) / (T + 21.5)<br />
 							Archie: Swt = (a · Rw / (φ_t^m · Rt))^(1 / n)<br />
 							Waxman-Smits: 1 / Rt = (φ_t^m* · Swt^n* / a*) · (1 / Rw + B · Qv / Swt)<br />
-							Simandoux: 1 / Rt = (V_sh / R_sh)·Sw + (φ_e^m / (a·Rw))·Sw^n<br />
+							Simandoux (1963): 1 / Rt = V_sh / R_sh + (φ_e^m / (a·Rw))·Sw^n &nbsp;|&nbsp; Bardon-Pied (1969): 1 / Rt = (V_sh / R_sh)·Sw + (φ_e^m / (a·Rw))·Sw^n<br />
 							Indonesian: 1 / √Rt = [√(V_sh^(2 - V_sh) / R_sh) + √(φ_e^m / (a·Rw))] · Sw^(n/2)<br />
 							Water-Leg m: m = ln(a·Rw / Rt) / ln(φ) &nbsp;|&nbsp; Sethi (1979): m = 2.05 − φ &nbsp;|&nbsp; Borai (1987): m = 2.2 − 0.035 / (φ + 0.042)<br />
 							Basis: φ_t · (1 − Swt) = φ_e · (1 − Swe) &nbsp;|&nbsp; Swb = 1 − φ_e / φ_t &nbsp;|&nbsp; Swe = (Swt − Swb) / (1 − Swb)

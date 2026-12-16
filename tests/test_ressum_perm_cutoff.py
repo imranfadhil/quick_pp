@@ -1,4 +1,4 @@
-"""Unit tests for optional permeability cutoff in interval flagging and reservoir summary."""
+"""Unit tests for interval-flagging cutoffs (permeability and porosity/saturation basis) and reservoir summary."""
 
 import numpy as np
 import pandas as pd
@@ -41,6 +41,27 @@ def test_flag_interval_with_permeability_cutoff():
     np.testing.assert_array_equal(r1, [1, 1, 1, 1])
     np.testing.assert_array_equal(res1, [1, 1, 0, 0])
     np.testing.assert_array_equal(pay1, [1, 1, 0, 0])
+
+
+def test_flag_interval_prefers_cutoff_on_active_basis():
+    """With porosity_basis set, PHIE/SWE cutoffs apply to effective curves and PHIT/SWT to total."""
+    vsh = np.array([0.1, 0.1])
+    phi = np.array([0.08, 0.12])
+    sw = np.array([0.5, 0.5])
+    cutoffs = {"VSHALE": 0.4, "PHIT": 0.05, "PHIE": 0.10, "SWT": 0.8, "SWE": 0.6}
+    _, res_eff, _ = flag_interval(vsh, phi, sw, cutoffs, porosity_basis="effective")
+    np.testing.assert_array_equal(res_eff, [0, 1])
+    _, res_tot, _ = flag_interval(vsh, phi, sw, cutoffs, porosity_basis="total")
+    np.testing.assert_array_equal(res_tot, [1, 1])
+    # SWE-only cutoffs are accepted
+    _, _, pay = flag_interval(
+        vsh,
+        phi,
+        sw,
+        {"VSHALE": 0.4, "PHIE": 0.05, "SWE": 0.4},
+        porosity_basis="effective",
+    )
+    np.testing.assert_array_equal(pay, [0, 0])
 
 
 def test_calc_reservoir_summary_with_perm_cutoff():

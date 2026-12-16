@@ -322,7 +322,9 @@ flowchart TD
 
     * **Simandoux, Indonesian & Dual Water Shaly Sand Models:**
       
-      $$\text{Simandoux: } \frac{1}{R_t} = \frac{V_{\text{sh}}}{R_{\text{sh}}} S_w + \frac{\phi_e^m}{a \cdot R_w} S_w^n$$
+      $$\text{Simandoux (1963, default): } \frac{1}{R_t} = \frac{V_{\text{sh}}}{R_{\text{sh}}} + \frac{\phi_e^m}{a \cdot R_w} S_w^n \;\Rightarrow\; S_w = \left[\left(\frac{1}{R_t} - \frac{V_{\text{sh}}}{R_{\text{sh}}}\right)\frac{a R_w}{\phi_e^m}\right]^{1/n}$$
+
+      Where $V_{\text{sh}}/R_{\text{sh}} \ge 1/R_t$ the original form has no positive root and $S_w$ is set to 0 (its known shale over-correction). Set `simandoux_variant` to `bardon_pied` (Bardon & Pied 1969: shale term $\frac{V_{\text{sh}}}{R_{\text{sh}}} S_w$) or `modified` (clean-sand term divided by $1 - V_{\text{sh}}$, shale term $\frac{V_{\text{sh}}}{R_{\text{sh}}} S_w$) to use the Sw-dependent forms.
       
       $$\text{Indonesian: } \frac{1}{\sqrt{R_t}} = \left( \sqrt{\frac{V_{\text{sh}}^{2 - V_{\text{sh}}}}{R_{\text{sh}}}} + \sqrt{\frac{\phi_e^m}{a \cdot R_w}} \right) \cdot S_w^{n/2}$$
       

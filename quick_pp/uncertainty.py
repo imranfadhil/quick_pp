@@ -41,7 +41,7 @@ from quick_pp.saturation import (
     estimate_qv,
     estimate_rw_temperature_salinity,
     estimate_rwb,
-    estimate_temperature_gradient,
+    formation_temperature_c,
     swe_from_swt,
 )
 from quick_pp.utils import length_a_b, line_intersection, min_max_line, remove_outliers
@@ -637,7 +637,10 @@ def run_log_uncertainty(
             temp_col = _get_col("ENV_TEMP_C", default_val=np.nan)
         safe_tvd = np.where(np.isfinite(tvd) & (tvd > 0), tvd, 1500.0)
         temp_fallback = np.asarray(
-            estimate_temperature_gradient(safe_tvd, "metric"), dtype=float
+            formation_temperature_c(
+                safe_tvd, surface_temp=32.0, gradient=25.0, meas_system="metric"
+            ),
+            dtype=float,
         )
         temp_arr = np.where(np.isfinite(temp_col), temp_col, temp_fallback)
 

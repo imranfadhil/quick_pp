@@ -409,9 +409,9 @@ def test_dual_water_saturation_physics_limits_and_general_n():
     expected_bound = np.sqrt((1.0 * rwb_high) / (0.20**2 * rt_ultra))
     assert sw_ultra == pytest.approx(expected_bound, rel=1e-6)
 
-    # 6. Invalid inputs return 1.0 safely without crashing on arrays or scalars
-    assert dual_water_saturation(0.0, rw, 0.2, 1.0, 2.0, 2.0, 0.2, 0.05) == 1.0
-    assert dual_water_saturation(10.0, -0.1, 0.2, 1.0, 2.0, 2.0, 0.2, 0.05) == 1.0
+    # 6. Invalid inputs return NaN (not a fabricated Sw = 1.0) without crashing on arrays or scalars
+    assert np.isnan(dual_water_saturation(0.0, rw, 0.2, 1.0, 2.0, 2.0, 0.2, 0.05))
+    assert np.isnan(dual_water_saturation(10.0, -0.1, 0.2, 1.0, 2.0, 2.0, 0.2, 0.05))
     sw_inv = dual_water_saturation(
         np.array([10.0, np.nan, -5.0]),
         rw,
@@ -422,7 +422,7 @@ def test_dual_water_saturation_physics_limits_and_general_n():
         0.2,
         0.05,
     )
-    assert sw_inv[0] < 0.6 and sw_inv[1] == 1.0 and sw_inv[2] == 1.0
+    assert sw_inv[0] < 0.6 and np.isnan(sw_inv[1]) and np.isnan(sw_inv[2])
 
     # 7. Hardened estimate_swb and temperature-shifted estimate_rwb
     assert estimate_swb(0.0, 0.5, 0.2) == 1.0
