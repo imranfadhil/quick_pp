@@ -1518,3 +1518,38 @@ export async function fetchMetaConstants(): Promise<MetaConstantsResponse> {
 	);
 	return res.json();
 }
+
+export interface MetaUnitsRegistryResponse {
+	standard: string;
+	code_version: string;
+	canonical_units: Record<string, string>;
+	dimensions: Record<
+		string,
+		{
+			canonical_unit: string;
+			supported_units: Array<{
+				symbol: string;
+				aliases: string[];
+				linear_scale_to_canonical: number | null;
+			}>;
+		}
+	>;
+	mnemonic_dimensions: Record<string, string>;
+}
+
+/**
+ * Fetch the Energistics UoM registry and canonical internal units from the backend
+ * (`GET /api/v1/meta/units`) for interactive unit-mapping prompts.
+ */
+export async function fetchMetaUnits(): Promise<MetaUnitsRegistryResponse> {
+	const res = await trackedFetch(
+		`${API_BASE}/api/v1/meta/units`,
+		{
+			method: 'GET',
+			credentials: 'include',
+			headers: authHeaders()
+		},
+		'Failed to load Energistics UoM registry'
+	);
+	return res.json();
+}

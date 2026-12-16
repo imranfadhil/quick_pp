@@ -13,7 +13,7 @@ from quick_pp.app.backend.services.report import (
 )
 
 
-def test_phase3_monte_carlo_physics_and_multi_row_table():
+def test_report_monte_carlo_physics_and_multi_row_table():
     """Verify physics-based Monte Carlo engine generates 4 rows per zone with sensitivity drivers."""
     n = 100
     depths = np.linspace(2500, 2600, n)
@@ -108,7 +108,7 @@ def test_phase3_monte_carlo_physics_and_multi_row_table():
     assert "Tornado Sensitivity Drivers" in rend8
 
 
-def test_phase3_upscaling_dynamic_grid_and_dual_scope_tables():
+def test_report_upscaling_dynamic_grid_and_dual_scope_tables():
     """Verify dynamic grid parameters, dual-scope blocked metrics, and Table 9.1 / 9.2 rendering."""
     n = 100
     depths = np.linspace(2000, 2100, n)  # 100 m logged
@@ -212,7 +212,7 @@ def test_phase3_upscaling_dynamic_grid_and_dual_scope_tables():
     assert f"{up_summary['mean_kv_kh']:.3f}" in rend9
 
 
-def test_phase3_volumetrics_fallback_and_readiness_note():
+def test_report_volumetrics_fallback_and_readiness_note():
     """Verify auto-volumetrics when Area/Bg configured, and Readiness Note when Area absent."""
     n = 50
     full_df = pd.DataFrame(

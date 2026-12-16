@@ -1,5 +1,5 @@
 /**
- * Cross-language golden test vectors & Sprint 1 contract verification (Node/TS side).
+ * Cross-language golden test vectors & frontend contract verification (Node/TS side).
  *
  * Reads the exact same deterministic JSON files in `tests/golden/*.json` verified by
  * `tests/test_golden_vectors.py` under `pytest`, locking Python <-> TypeScript R2 parity.
@@ -357,7 +357,7 @@ test('Golden [bulk_volumes.json]: WBM & OBM fluid partitioning preserves exact p
 	assertClose(obmSeries.bvhc[0], obm.expected_bvhc[0], rtol, atol, 'obm.bvhc[0]');
 });
 
-test('Sprint 1 [numericGuards.ts]: strictly rejects null, empty string, boolean, NaN, and Infinity without coercing to 0', () => {
+test('numericGuards.ts: strictly rejects null, empty string, boolean, NaN, and Infinity without coercing to 0', () => {
 	assert.equal(toFiniteOrNull(null), null);
 	assert.equal(toFiniteOrNull(undefined), null);
 	assert.equal(toFiniteOrNull(''), null);

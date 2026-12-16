@@ -16,7 +16,7 @@ from quick_pp.app.backend.services.report import (
 from quick_pp.plotter.report_plots import generate_fpt_pressure_plot
 
 
-def test_phase4_stratigraphic_lexicon_and_capitalization():
+def test_report_stratigraphic_lexicon_and_capitalization():
     """Verify Task 4.2 stratigraphic lexicon corrections and casing preservation."""
     # Split or camel-case artifacts from logs/headers
     assert _normalize_zone_name("West Phalian B") == "Westphalian B"
@@ -41,7 +41,7 @@ def test_phase4_stratigraphic_lexicon_and_capitalization():
     assert _normalize_zone_name(None) == "Unknown"
 
 
-def test_phase4_editorial_polish_and_pluralization():
+def test_report_editorial_polish_and_pluralization():
     """Verify Task 4.3 dynamic pluralization and elimination of static (s) boilerplate."""
     # Pluralization helper
     assert _pluralize(1, "well") == "well"
@@ -147,7 +147,7 @@ def test_phase4_editorial_polish_and_pluralization():
     assert "evaluated 4 wells" in rend9
 
 
-def test_phase4_fpt_gathering_and_gradient_analysis():
+def test_report_fpt_gathering_and_gradient_analysis():
     """Verify Task 4.1 FPT station gathering, fluid gradient regression, and SHF density feedback."""
     # Synthetic FPT stations spanning Gas and Water columns in 2 wells
     # Gas gradient ~ 0.09 psi/ft (0.20 g/cc) from 3600 to 3690 m TVDss
@@ -361,7 +361,7 @@ def test_phase4_fpt_gathering_and_gradient_analysis():
     assert "Figure 6.2: Multi-Well Formation Pressure vs. TVDss" in rend6
 
 
-def test_phase4_fpt_pressure_plot_generation(tmp_path: Path):
+def test_report_fpt_pressure_plot_generation(tmp_path: Path):
     """Verify headless generation of Figure 6.2 two-panel diagnostic plot."""
     fpt_points = [
         {

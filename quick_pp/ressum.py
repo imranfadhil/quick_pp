@@ -154,8 +154,17 @@ def _weighted_zone_metrics(group: pd.DataFrame, omega: float = 0.33) -> pd.Serie
     )
 
 
-def _infer_sample_thickness_1d(values: np.ndarray) -> np.ndarray:
-    """Infer positive per-sample thickness from a depth or TVD array."""
+def _infer_sample_thickness_1d(
+    values: np.ndarray,
+    *,
+    max_gap_factor: float = 1.5,
+) -> np.ndarray:
+    """Infer positive per-sample thickness from a depth or TVD array with gap capping.
+
+    Any step exceeding ``max_gap_factor * dz_median`` (e.g., an unlogged run gap)
+    is capped to ``dz_median`` so unlogged intervals never inflate gross/net pay
+    thickness or HCPV.
+    """
     arr = np.asarray(values, dtype=float)
     n = len(arr)
     if n == 0:
@@ -166,13 +175,13 @@ def _infer_sample_thickness_1d(values: np.ndarray) -> np.ndarray:
     pos_diffs = diffs.abs().dropna()
     pos_diffs = pos_diffs[pos_diffs > 0]
     step = float(pos_diffs.median()) if len(pos_diffs) > 0 else 1.0
-    if (diffs.dropna() > 0).all() and not np.allclose(diffs.dropna(), step):
-        return diffs.bfill().fillna(step).abs().to_numpy(dtype=float)
+    max_dz = float(max_gap_factor) * step
     if (diffs.dropna() >= 0).all() and np.any(diffs.dropna() > 0):
-        # Handles mildly deviated or flat TVD intervals cleanly without negative thickness
+        # Handles variable TVD spacing and unlogged run gaps without inflating thickness
         h_out = diffs.abs().to_numpy(dtype=float, copy=True)
         if np.isnan(h_out[0]):
             h_out[0] = step
+        h_out = np.where(h_out > max_dz, step, h_out)
         return h_out
     return np.full(n, float(step), dtype=float)
 
@@ -250,18 +259,7 @@ def calc_reservoir_summary(
     if h is not None:
         df["h"] = np.asarray(h, dtype=float)
     else:
-        diffs = df[thickness_col].diff()
-        step = diffs.mean()
-        if pd.isna(step) or step <= 0:
-            pos_diffs = diffs.abs().dropna()
-            pos_diffs = pos_diffs[pos_diffs > 0]
-            step = float(pos_diffs.median()) if len(pos_diffs) > 0 else 1.0
-        if (diffs.dropna() >= 0).all() and not np.allclose(
-            diffs.dropna(), step, rtol=1e-4, atol=1e-6
-        ):
-            df["h"] = diffs.bfill().fillna(step).abs()
-        else:
-            df["h"] = float(step)
+        df["h"] = _infer_sample_thickness_1d(df[thickness_col].to_numpy(dtype=float))
 
     df["bvhc"] = df["phit"] * (1 - df["swt"])
     if fluid_type is not None:

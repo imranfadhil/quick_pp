@@ -133,6 +133,57 @@ class FptZoneGroupSpec(BaseModel):
     )
 
 
+class MissingDatumError(ValueError):
+    """Raised when multi-well FPT contact regression includes wells lacking explicit KB/DFE datum or TVDSS."""
+
+    def __init__(self, missing_wells: List[str]) -> None:
+        self.missing_wells = sorted({str(w) for w in missing_wells if str(w).strip()})
+        wells_str = ", ".join(self.missing_wells)
+        super().__init__(
+            f"Multi-well FPT contact regression blocked: missing explicit KB/DFE datum "
+            f"elevation or TVDSS curve for well(s): {wells_str}. "
+            f"Set KB/DF elevation in Well Header or provide TVDSS before regressing contacts."
+        )
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "error_code": "MISSING_DATUM_ELEVATION",
+            "missing_wells": self.missing_wells,
+            "message": str(self),
+        }
+
+
+def validate_fpt_datum_integrity(
+    points: List[Dict[str, Any]],
+    *,
+    require_datum: bool = True,
+) -> List[str]:
+    """Verify all wells participating in multi-well FPT regression have an explicit TVDSS datum.
+
+    Returns a list of warnings (populated only when ``require_datum=False`` or single-well).
+    Raises :class:`MissingDatumError` when multiple wells participate and any well lacks
+    an explicit KB/DFE datum elevation, ``TVDSS`` curve, or station ``tvdss`` override.
+    """
+    participating_wells = sorted(
+        {str(p.get("well_name") or "").strip() for p in points if p.get("well_name")}
+    )
+    missing_wells = sorted(
+        {
+            str(p.get("well_name") or "").strip()
+            for p in points
+            if p.get("well_name") and p.get("datum_source") == "missing"
+        }
+    )
+    if not missing_wells:
+        return []
+    if require_datum and len(participating_wells) > 1:
+        raise MissingDatumError(missing_wells)
+    return [
+        f"Datum elevation (KB/DFE) or TVDSS curve missing for well(s): {', '.join(missing_wells)}; "
+        "TVDSS defaults to TVD with KB = 0. Set KB/DF elevation in Well Header for subsea accuracy."
+    ]
+
+
 class FPTAnalysisRequest(BaseModel):
     """Request payload for formation pressure gradient regression and contact estimation."""
 
@@ -207,6 +258,13 @@ class FPTAnalysisRequest(BaseModel):
     shared_regional_water_by_well: Optional[Dict[str, bool]] = Field(
         None,
         description="Optional per-well shared regional water flags when comparing multiple wells",
+    )
+    require_datum: bool = Field(
+        True,
+        description=(
+            "Block multi-well FPT contact regression (HTTP 422) when any participating well "
+            "lacks an explicit KB/DFE datum elevation, TVDSS curve, or station TVDSS override."
+        ),
     )
 
 
@@ -447,25 +505,30 @@ def _collect_fpt_points(
                 "ft",
                 "feet",
             )
+            raw_df_elev: Optional[float] = None
             try:
                 from quick_pp.las_handler import extract_well_df_elevation
 
-                w_df_elev = float(
-                    extract_well_df_elevation(
-                        getattr(well, "header_data", None),
-                        getattr(getattr(well, "_orm_well", None), "config_data", None),
-                        target_depth_uom=w_uom,
-                    )
-                    or 0.0
+                raw_df_elev = extract_well_df_elevation(
+                    getattr(well, "header_data", None),
+                    getattr(getattr(well, "_orm_well", None), "config_data", None),
+                    target_depth_uom=w_uom,
                 )
             except Exception:
-                w_df_elev = 0.0
+                raw_df_elev = None
+            w_df_elev = float(raw_df_elev) if raw_df_elev is not None else 0.0
 
             md_arr = pd.to_numeric(ptdf["depth"], errors="coerce").to_numpy(dtype=float)
             try:
                 well_df = _get_merged_dataframe_sync(project_id, wn)
             except Exception:
                 well_df = None
+            has_tvdss_curve = bool(
+                well_df is not None
+                and not well_df.empty
+                and "TVDSS" in well_df.columns
+                and pd.to_numeric(well_df["TVDSS"], errors="coerce").notna().any()
+            )
             try:
                 tvd_arr = _resolve_well_tvd_array(
                     md_arr, well_df, surveys_df, df_elev=w_df_elev
@@ -473,31 +536,41 @@ def _collect_fpt_points(
             except Exception:
                 tvd_arr = np.full(len(md_arr), np.nan)
 
+            datum_elev_m = (
+                (float(raw_df_elev) * 0.3048 if is_well_ft else float(raw_df_elev))
+                if raw_df_elev is not None
+                else None
+            )
+
             for i, row in enumerate(ptdf.to_dict(orient="records")):
                 override = row.get("tvdss")
                 if override is not None and np.isfinite(float(override)):
                     tvdss, src = float(override), "override"
+                    datum_source = "station_override"
                 elif i < len(tvd_arr) and np.isfinite(tvd_arr[i]):
                     tvdss, src = float(tvd_arr[i]), "computed"
+                    if has_tvdss_curve:
+                        datum_source = "tvdss_curve"
+                    elif raw_df_elev is not None:
+                        datum_source = "header_kb_df"
+                    else:
+                        datum_source = "missing"
                 else:
                     tvdss, src = None, "missing"
+                    datum_source = "missing"
                 md = float(row["depth"])
 
-                # Storage contract: psi & metres. Normalize MD and TVDSS to metres.
-                # 1. If well is explicitly imperial (depth_uom = ft):
-                if is_well_ft and md > 1000:
+                # Storage contract: psi & metres. Normalize MD and TVDSS deterministically via declared UoM.
+                if is_well_ft:
                     md *= 0.3048
                     if tvdss is not None:
                         tvdss *= 0.3048
 
-                # 2. Physics & unit mismatch check: TVDSS <= MD.
-                # If TVDSS is ~3.28x MD (or MD is ~3.28x TVDSS), one is in feet and one in metres.
-                if tvdss is not None and md > 0:
+                # Guard mixed-unit station overrides where TVDSS was stored in feet vs MD in metres
+                if tvdss is not None and md > 0 and not is_well_ft:
                     ratio = tvdss / md
                     if 2.5 < ratio < 3.8:  # TVDSS in ft, MD in m
                         tvdss *= 0.3048
-                    elif 0.27 < ratio < 0.37 and md > 3500:  # MD in ft, TVDSS in m
-                        md *= 0.3048
 
                 z_name, z_src = _resolve_fpt_point_zone(
                     md, row.get("zone"), well_df, tops
@@ -510,6 +583,9 @@ def _collect_fpt_points(
                         "md": md,
                         "tvdss": tvdss,
                         "tvdss_source": src,
+                        "datum_elevation_m": datum_elev_m,
+                        "datum_source": datum_source,
+                        "has_explicit_datum": datum_source != "missing",
                         "pressure": float(row["pressure"]),
                         "mobility": row.get("mobility"),
                         "permeability": row.get("permeability"),
@@ -668,6 +744,8 @@ def fpt_list_points(
                 "units": {"pressure": "psi", "depth": "m"},
             }
         )
+    except MissingDatumError as e:
+        raise HTTPException(status_code=422, detail=e.to_dict()) from e
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e)) from e
     except Exception as e:
@@ -1986,6 +2064,10 @@ def fpt_analyze(project_id: int, req: FPTAnalysisRequest) -> Dict[str, Any]:
                 "No formation pressure points found for the selected wells / zones."
             )
 
+        datum_warnings = validate_fpt_datum_integrity(
+            pts, require_datum=req.require_datum
+        )
+
         overrides = req.point_overrides or {}
         for p in pts:
             p["fluid_type_stored"] = p["fluid_type"]
@@ -2505,6 +2587,9 @@ def fpt_analyze(project_id: int, req: FPTAnalysisRequest) -> Dict[str, Any]:
                         f"(Δ {cmp['delta_gcc']:+.3f})"
                     )
 
+        if datum_warnings:
+            top_warnings = list(datum_warnings) + list(top_warnings)
+
         return _sanitize_for_json(
             {
                 "points": pts,
@@ -2542,6 +2627,8 @@ def fpt_analyze(project_id: int, req: FPTAnalysisRequest) -> Dict[str, Any]:
                 "fluid_system_qc": fluid_system_qc,
             }
         )
+    except MissingDatumError as e:
+        raise HTTPException(status_code=422, detail=e.to_dict()) from e
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
     except Exception as e:
@@ -2580,6 +2667,8 @@ def fpt_patch_points(project_id: int, req: FPTPointsPatchRequest) -> Dict[str, A
         for wn in by_well:
             invalidate_well_cache(project_id=project_id, well_name=wn)
         return {"updated": updated, "wells": sorted(by_well.keys())}
+    except MissingDatumError as e:
+        raise HTTPException(status_code=422, detail=e.to_dict()) from e
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e)) from e
     except Exception as e:
@@ -2742,6 +2831,8 @@ def fpt_apply_contacts(project_id: int, req: FPTApplyContactsRequest) -> Dict[st
                 "n_wells_written": sum(1 for r in results if r.get("written")),
             }
         )
+    except MissingDatumError as e:
+        raise HTTPException(status_code=422, detail=e.to_dict()) from e
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e)) from e
     except Exception as e:

@@ -492,7 +492,7 @@ def test_workspace_porosity_auto_routes_pre_hc_rhob_for_continuous_rho_fl(monkey
     )
 
 
-def test_phase2_backend_wiring_pef_masking_env_temp_and_sxo_hc(monkeypatch):
+def test_backend_wiring_pef_masking_env_temp_and_sxo_hc(monkeypatch):
     """Verify _apply_qc_weighted_inputs preserves PEF/DT masks, Sxo HC mode works, and saturation uses ENV_TEMP_C."""
     import pandas as pd
 

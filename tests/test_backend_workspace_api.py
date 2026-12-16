@@ -3643,7 +3643,7 @@ def test_multivariate_perm_transform_core_vs_log_and_constraints(client_and_proj
     assert b_man["data"]["perm_pred"][0] == pytest.approx(perm_true[0], rel=1e-3)
 
 
-def test_phase3_env_and_hc_qc_assertions():
+def test_env_and_hc_qc_assertions():
     """Automated env & HC QC assertions detect bounds, barite PEF, vendor double-corr, and water-zone null."""
     import quick_pp.app.backend.services.workspace as ws_service
 
@@ -3714,7 +3714,7 @@ def test_phase3_env_and_hc_qc_assertions():
     assert hc_by_id["sxo_bounds"]["status"] == "pass"
 
 
-def test_phase3_standalone_rest_api_alignment(client_and_project):
+def test_standalone_rest_api_alignment(client_and_project):
     """Standalone /lithology/hc_corr, /qaqc/hc_correction, and /qaqc/environmental_corrections accept Phase 1-3 fields."""
     client, _ = client_and_project
     # 1. /lithology/hc_corr preserves vsh_gr and SSC fluid/silt endpoints

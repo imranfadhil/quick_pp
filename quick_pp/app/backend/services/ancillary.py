@@ -1505,32 +1505,51 @@ def align_and_shift_core_depths(
     depth_col: str = "depth",
     shift_table: Optional[List[Tuple[float, float]]] = None,
     tolerance_m: float = 0.08,
+    strain_warn_pct: float = 10.0,
 ) -> pd.DataFrame:
     """
     Align discrete core plug depths to the well's continuous log depth grid:
-      1. Preserves original unshifted plug depth in `CORE_DEPTH_RAW`.
-      2. Applies piecewise linear depth shift table `[(core_d1, log_d1), (core_d2, log_d2)]` if provided.
+      1. Preserves immutable original driller depth in `CORE_DEPTH_DRILLER` and `CORE_DEPTH_RAW`.
+      2. Validates piecewise linear tie-points for strict monotonicity (`dz_log / dz_core > 0`,
+         raising `DepthInversionError` on crossing/inverted tie-points) and records strain
+         warnings (>10%) in `out.attrs["tie_point_analysis"]`.
       3. Uses `pd.merge_asof(..., direction='nearest', tolerance=tolerance_m)` to snap core samples
          to the nearest continuous log depth index without interpolating across gaps.
     """
+    from quick_pp.depth_alignment import validate_core_tie_points
+
     if core_df.empty or depth_col not in core_df.columns:
         return core_df
 
     out = core_df.copy()
     out[depth_col] = pd.to_numeric(out[depth_col], errors="coerce")
     out = out.dropna(subset=[depth_col]).sort_values(depth_col).reset_index(drop=True)
-    out["CORE_DEPTH_RAW"] = out[depth_col].astype(np.float64)
+    # Never overwrite raw driller depth if already preserved from a prior shift pass
+    if "CORE_DEPTH_DRILLER" not in out.columns:
+        out["CORE_DEPTH_DRILLER"] = out[depth_col].astype(np.float64)
+    if "CORE_DEPTH_RAW" not in out.columns:
+        out["CORE_DEPTH_RAW"] = out["CORE_DEPTH_DRILLER"].astype(np.float64)
 
-    # Apply piecewise linear core-to-log depth shift if provided
+    # Apply validated piecewise linear core-to-log depth shift if provided
+    tie_analysis: Optional[Dict[str, Any]] = None
     if shift_table and len(shift_table) >= 1:
-        pts = sorted(shift_table, key=lambda pair: float(pair[0]))
+        tie_analysis = validate_core_tie_points(
+            shift_table,
+            strain_warn_pct=strain_warn_pct,
+            allow_inversion=False,
+        )
+        pts = tie_analysis["tie_points"]
         core_pts = np.array([float(p[0]) for p in pts], dtype=np.float64)
         log_pts = np.array([float(p[1]) for p in pts], dtype=np.float64)
         shifts = log_pts - core_pts
         interpolated_shifts = np.interp(
-            out["CORE_DEPTH_RAW"].to_numpy(dtype=np.float64), core_pts, shifts
+            out["CORE_DEPTH_DRILLER"].to_numpy(dtype=np.float64), core_pts, shifts
         )
-        out[depth_col] = out["CORE_DEPTH_RAW"] + interpolated_shifts
+        out[depth_col] = out["CORE_DEPTH_DRILLER"] + interpolated_shifts
+        from quick_pp import logger as _qpp_logger
+
+        for w_msg in tie_analysis.get("warnings") or []:
+            _qpp_logger.warning(f"Core depth shift strain warning: {w_msg}")
 
     # Snap to nearest well log depth index within tolerance_m using pd.merge_asof
     if (
@@ -1553,6 +1572,9 @@ def align_and_shift_core_depths(
         merged["SNAPPED_LOG_DEPTH"] = merged["_LOG_DEPTH"]
         merged[depth_col] = merged["_LOG_DEPTH"].combine_first(merged[depth_col])
         out = merged.drop(columns=["_LOG_DEPTH"])
+
+    if tie_analysis is not None:
+        out.attrs["tie_point_analysis"] = tie_analysis
 
     return out
 
@@ -2187,6 +2209,10 @@ def list_core_samples_project(project_id: int, well_name: Optional[str] = None):
             if well_name:
                 well = proj.get_well(well_name)
                 core_data = well.get_core_data()
+                cfg = (
+                    getattr(getattr(well, "_orm_well", None), "config_data", None) or {}
+                )
+                core_basis = cfg.get("core_basis") if isinstance(cfg, dict) else None
                 summaries = [
                     {
                         "sample_name": k,
@@ -2196,7 +2222,7 @@ def list_core_samples_project(project_id: int, well_name: Optional[str] = None):
                     }
                     for k, v in core_data.items()
                 ]
-                return {"core_samples": summaries}
+                return {"core_samples": summaries, "core_basis": core_basis}
             all_rows = []
             for wn in proj.get_well_names():
                 try:
@@ -2247,6 +2273,22 @@ def add_core_sample_project(
             detail="well_name must be provided as query parameter or in payload",
         )
 
+    # Validate optional API RP 40 core basis metadata (stress_state & perm_basis)
+    from quick_pp.core_analysis import (
+        InvalidCoreBasisError,
+        normalize_core_basis_metadata,
+    )
+
+    core_basis_meta: Optional[Dict[str, Any]] = None
+    if "stress_state" in payload or "perm_basis" in payload:
+        try:
+            core_basis_meta = normalize_core_basis_metadata(
+                payload.get("stress_state"),
+                payload.get("perm_basis"),
+            )
+        except InvalidCoreBasisError as e:
+            raise HTTPException(status_code=422, detail=e.to_dict()) from e
+
     # Batch RCA update mode (from InspectorAncillary RCA tab)
     if "samples" in payload and isinstance(payload["samples"], list):
         try:
@@ -2254,10 +2296,23 @@ def add_core_sample_project(
                 proj = db_objects.Project.load(session, project_id=project_id)
                 well = proj.get_well(target_well)
                 well.replace_rca_samples(payload["samples"])
+                if (
+                    core_basis_meta is not None
+                    and getattr(well, "_orm_well", None) is not None
+                ):
+                    cfg = dict(well._orm_well.config_data or {})
+                    existing_basis = dict(cfg.get("core_basis") or {})
+                    for k, v in core_basis_meta.items():
+                        if v is not None:
+                            existing_basis[k] = v
+                    cfg["core_basis"] = existing_basis
+                    well._orm_well.config_data = cfg
+                    session.commit()
             invalidate_well_cache(project_id=project_id, well_name=str(target_well))
             return {
                 "samples_updated": len(payload["samples"]),
                 "status": "replaced_rca",
+                "core_basis": core_basis_meta,
             }
         except ValueError as e:
             raise HTTPException(status_code=404, detail=str(e)) from e

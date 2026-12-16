@@ -9,7 +9,11 @@ from quick_pp.app.backend.services.database import (
     invalidate_well_cache,
 )
 from quick_pp.app.backend.utils.db import get_db
-from quick_pp.core_analysis import fit_poroperm_curve
+from quick_pp.core_analysis import (
+    MixedCoreBasisError,
+    fit_poroperm_curve,
+    validate_core_calibration_basis,
+)
 from quick_pp.database import objects as db_objects
 
 router = APIRouter(prefix="/database/projects/{project_id}", tags=["Perm Transform"])
@@ -20,6 +24,7 @@ async def get_poroperm_fits(
     project_id: int,
     fit_scope: str = "per_rt",
     equation_type: str = "power_law",
+    allow_mixed_core_basis: bool = False,
 ):
     """Return fitted a and b parameters for poro-perm curves per ROCK_FLAG or globally.
 
@@ -32,9 +37,34 @@ async def get_poroperm_fits(
         JSON with fits per rock_flag and global_fit
     """
     try:
+        well_basis_records = []
         with get_db() as session:
             proj = db_objects.Project.load(session, project_id=project_id)
             all_well_names = proj.get_well_names()
+            for wn in all_well_names:
+                try:
+                    w = proj.get_well(wn)
+                    cfg = getattr(getattr(w, "_orm_well", None), "config_data", None)
+                    cb = cfg.get("core_basis") if isinstance(cfg, dict) else None
+                    if isinstance(cb, dict):
+                        well_basis_records.append(
+                            {
+                                "well_name": wn,
+                                "stress_state": cb.get("stress_state"),
+                                "perm_basis": cb.get("perm_basis"),
+                            }
+                        )
+                except Exception:
+                    continue
+
+        if well_basis_records:
+            try:
+                validate_core_calibration_basis(
+                    well_basis_records,
+                    allow_mixed_basis=allow_mixed_core_basis,
+                )
+            except MixedCoreBasisError as exc:
+                raise HTTPException(status_code=422, detail=exc.to_dict()) from exc
 
         if not all_well_names:
             raise HTTPException(

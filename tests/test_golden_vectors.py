@@ -1,8 +1,8 @@
-"""Cross-language golden test vectors & Sprint 1 contract verification (Python side).
+"""Cross-language golden test vectors & backend API contract verification (Python side).
 
 Reads the shared deterministic JSON vectors from ``tests/golden/*.json`` (verified
 identically by ``quick_pp/app/frontend/tests/goldenVectors.test.mjs`` in Node CI)
-and asserts strict numerical parity plus Sprint 1 API / serialization contracts.
+and asserts strict numerical parity plus API / serialization contracts.
 """
 
 from __future__ import annotations
@@ -323,7 +323,7 @@ def test_golden_bulk_volumes():
 
 
 # ---------------------------------------------------------------------------
-# Sprint 1 Backend Contract Tests (Constants Registry, Strict Null JSON, HI_hc)
+# Backend Contract Tests (Constants Registry, Strict Null JSON, HI_hc)
 # ---------------------------------------------------------------------------
 def test_meta_constants_endpoint_payload_is_strictly_json_compliant():
     payload = get_meta_constants()

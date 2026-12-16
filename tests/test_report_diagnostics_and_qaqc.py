@@ -15,7 +15,7 @@ from quick_pp.app.backend.services.report import (
 )
 
 
-def test_phase2_section_registration_and_presets():
+def test_report_section_registration_and_presets():
     """Verify Section 10 gate checks and presets registration."""
     assert "10_gate_checks" in SECTION_TEMPLATE_MAP
     assert "11_appendix_cpi" in SECTION_TEMPLATE_MAP
@@ -25,7 +25,7 @@ def test_phase2_section_registration_and_presets():
     assert "11_appendix_cpi" in REPORT_TYPE_PRESETS["FDP_FULL"]
 
 
-def test_phase2_gate_checks_enrichment_and_rendering():
+def test_report_gate_checks_enrichment_and_rendering():
     """Verify CHK-01 through CHK-08 enrichment and Section 10 template rendering."""
     full_df = pd.DataFrame(
         {
@@ -104,7 +104,7 @@ def test_phase2_gate_checks_enrichment_and_rendering():
     assert "Core Parity Alert" in rendered
 
 
-def test_phase2_well_core_parity_diagnostics():
+def test_report_well_core_parity_diagnostics():
     """Verify per-well core parity calculations and conditional table rendering in Section 4 and 5."""
     # Synthetic well data with 2 wells: W-1 (aligned) and W-2 (misaligned)
     n = 50
@@ -220,7 +220,7 @@ def test_phase2_well_core_parity_diagnostics():
     assert "WELL-01" in rend5
 
 
-def test_phase2_spatial_zone_mapping_and_contact_summary():
+def test_report_spatial_zone_mapping_and_contact_summary():
     """Verify spatial zone mapping maps 'All Zones' contacts to intersecting formations."""
     n = 100
     # Well with known depth window
@@ -314,7 +314,7 @@ def test_phase2_spatial_zone_mapping_and_contact_summary():
     assert any(z in ("Westphalian B", "West Phalian B") for z in zones_in_summary)
 
 
-def test_phase2_multi_curve_badhole_and_norm_shifts():
+def test_report_multi_curve_badhole_and_norm_shifts():
     """Verify multi-curve bad-hole condition evaluation and delta_gr/delta_rhob/delta_nphi calculation."""
     n = 100
     # Construct curves with bad-hole conditions: CALI - BS > 2, abs(DRHO) > 0.15, RHOB < 1.95
@@ -403,7 +403,7 @@ def test_phase2_multi_curve_badhole_and_norm_shifts():
     assert "CALI - BS >" in qp["badhole_criteria_used"]
 
 
-def test_phase2_raw_eval_curves_and_core_status():
+def test_report_raw_eval_curves_and_core_status():
     """Verify Table 2.1 receives separated raw logs vs evaluated curves and RCA/SCAL status."""
     n = 50
     full_df = pd.DataFrame(

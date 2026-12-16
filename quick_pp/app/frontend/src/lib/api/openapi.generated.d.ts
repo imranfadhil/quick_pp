@@ -24,6 +24,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/meta/units": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Energistics UoM Registry and Canonical Internal Units (v1)
+         * @description Canonical v1 endpoint returning the Energistics UoM registry from `quick_pp/core/units.py`.
+         */
+        get: operations["get_meta_units_v1"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/quick_pp/assistant/chat": {
         parameters: {
             query?: never;
@@ -1935,6 +1955,26 @@ export interface paths {
          * @description Returns the single authoritative physical constants registry from `quick_pp/constants.py`, including unit conversion factors, unified geothermal defaults, default cutoffs, mineral endpoints, physical bounding boxes, and literature citations.
          */
         get: operations["get_meta_constants"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/quick_pp/meta/units": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Energistics UoM Registry and Canonical Internal Units
+         * @description Returns the canonical Energistics UoM registry from `quick_pp/core/units.py` used to validate and normalize LAS/DLIS/CSV units at ingestion boundaries.
+         */
+        get: operations["get_meta_units"];
         put?: never;
         post?: never;
         delete?: never;
@@ -6075,6 +6115,12 @@ export interface components {
              * @enum {string}
              */
             regression_method: "ols" | "huber" | "ransac";
+            /**
+             * Require Datum
+             * @description Block multi-well FPT contact regression (HTTP 422) when any participating well lacks an explicit KB/DFE datum elevation, TVDSS curve, or station TVDSS override.
+             * @default true
+             */
+            require_datum: boolean;
             /**
              * Shared Regional Water
              * @description Pool valid WATER points across all compartments into one regional aquifer line while fitting hydrocarbon phases independently per compartment
@@ -19234,6 +19280,28 @@ export interface operations {
             };
         };
     };
+    get_meta_units_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+        };
+    };
     assistant_chat_quick_pp_assistant_chat_post: {
         parameters: {
             query?: never;
@@ -21284,6 +21352,7 @@ export interface operations {
             query?: {
                 fit_scope?: string;
                 equation_type?: string;
+                allow_mixed_core_basis?: boolean;
             };
             header?: never;
             path: {
@@ -22937,6 +23006,28 @@ export interface operations {
         };
     };
     get_meta_constants: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+        };
+    };
+    get_meta_units: {
         parameters: {
             query?: never;
             header?: never;

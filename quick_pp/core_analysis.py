@@ -3664,3 +3664,189 @@ def plot_j_by_prt(core_data, mapped_fzi_params, ymax=10, log_log=False):
     fig.set_facecolor("aliceblue")
     plt.tight_layout()
     plt.show()
+
+
+# ---------------------------------------------------------------------------
+# API RP 40 Core Basis Metadata & Mixed-Basis Calibration Guardrails
+# ---------------------------------------------------------------------------
+
+VALID_STRESS_STATES = ("ambient", "nob_corrected")
+VALID_PERM_BASES = ("k_air", "k_klinkenberg", "k_brine")
+
+_STRESS_STATE_ALIASES = {
+    "ambient": "ambient",
+    "unconfined": "ambient",
+    "room": "ambient",
+    "bench": "ambient",
+    "nob_corrected": "nob_corrected",
+    "nob": "nob_corrected",
+    "stressed": "nob_corrected",
+    "overburden": "nob_corrected",
+    "reservoir": "nob_corrected",
+    "ncs": "nob_corrected",
+    "net_confining_stress": "nob_corrected",
+}
+
+_PERM_BASIS_ALIASES = {
+    "k_air": "k_air",
+    "kair": "k_air",
+    "air": "k_air",
+    "ka": "k_air",
+    "k_klinkenberg": "k_klinkenberg",
+    "klinkenberg": "k_klinkenberg",
+    "kl": "k_klinkenberg",
+    "k_inf": "k_klinkenberg",
+    "kinf": "k_klinkenberg",
+    "k_brine": "k_brine",
+    "kbrine": "k_brine",
+    "brine": "k_brine",
+    "kb": "k_brine",
+    "liquid": "k_brine",
+}
+
+
+class InvalidCoreBasisError(ValueError):
+    """Raised when a core dataset supplies an invalid ``stress_state`` or ``perm_basis`` tag."""
+
+    def __init__(self, field_name: str, raw_value: str, allowed: tuple) -> None:
+        self.field_name = field_name
+        self.raw_value = str(raw_value)
+        self.allowed = list(allowed)
+        super().__init__(
+            f"Invalid core metadata '{field_name}'={self.raw_value!r}. "
+            f"Allowed values: {self.allowed}."
+        )
+
+    def to_dict(self) -> dict:
+        return {
+            "error_code": "INVALID_CORE_BASIS",
+            "field": self.field_name,
+            "raw_value": self.raw_value,
+            "allowed": self.allowed,
+            "message": str(self),
+        }
+
+
+class MixedCoreBasisError(ValueError):
+    """Raised when a multi-well calibration mixes conflicting core stress states or perm bases."""
+
+    def __init__(
+        self,
+        *,
+        stress_states: list,
+        perm_bases: list,
+        wells_by_basis: dict,
+    ) -> None:
+        self.stress_states = sorted(set(stress_states))
+        self.perm_bases = sorted(set(perm_bases))
+        self.wells_by_basis = dict(wells_by_basis)
+        parts = []
+        if len(self.stress_states) > 1:
+            parts.append(f"conflicting stress_state values {self.stress_states}")
+        if len(self.perm_bases) > 1:
+            parts.append(f"conflicting perm_basis values {self.perm_bases}")
+        detail = " and ".join(parts) or "incompatible core measurement bases"
+        super().__init__(
+            f"Core calibration blocked (API RP 40): {detail} across datasets "
+            f"{self.wells_by_basis}. Apply overburden stress / Klinkenberg conversion "
+            "before pooling multi-well core plugs."
+        )
+
+    def to_dict(self) -> dict:
+        return {
+            "error_code": "MIXED_CORE_BASIS",
+            "stress_states": self.stress_states,
+            "perm_bases": self.perm_bases,
+            "wells_by_basis": self.wells_by_basis,
+            "message": str(self),
+        }
+
+
+def normalize_core_basis_metadata(
+    stress_state=None,
+    perm_basis=None,
+    *,
+    require_explicit: bool = False,
+) -> dict:
+    """Normalize and validate ``stress_state`` and ``perm_basis`` metadata for a core dataset."""
+    out_stress = None
+    if stress_state is not None and str(stress_state).strip() != "":
+        key = str(stress_state).strip().lower().replace("-", "_").replace(" ", "_")
+        if key not in _STRESS_STATE_ALIASES:
+            raise InvalidCoreBasisError(
+                "stress_state", str(stress_state), VALID_STRESS_STATES
+            )
+        out_stress = _STRESS_STATE_ALIASES[key]
+    elif require_explicit:
+        raise InvalidCoreBasisError("stress_state", "", VALID_STRESS_STATES)
+
+    out_perm = None
+    if perm_basis is not None and str(perm_basis).strip() != "":
+        key = str(perm_basis).strip().lower().replace("-", "_").replace(" ", "_")
+        if key not in _PERM_BASIS_ALIASES:
+            raise InvalidCoreBasisError("perm_basis", str(perm_basis), VALID_PERM_BASES)
+        out_perm = _PERM_BASIS_ALIASES[key]
+    elif require_explicit:
+        raise InvalidCoreBasisError("perm_basis", "", VALID_PERM_BASES)
+
+    return {
+        "stress_state": out_stress,
+        "perm_basis": out_perm,
+    }
+
+
+def validate_core_calibration_basis(
+    datasets: list,
+    *,
+    require_explicit_tags: bool = False,
+    allow_mixed_basis: bool = False,
+) -> dict:
+    """Validate API RP 40 stress-state and permeability-basis homogeneity across core datasets.
+
+    Each item in ``datasets`` is a dict with optional keys ``well_name``,
+    ``stress_state``, and ``perm_basis``. Raises :class:`MixedCoreBasisError`
+    when multiple datasets declare conflicting ``stress_state`` or ``perm_basis``
+    values unless ``allow_mixed_basis=True``.
+    """
+    stress_states: list = []
+    perm_bases: list = []
+    wells_by_basis: dict = {}
+    warnings: list = []
+
+    for idx, ds in enumerate(datasets or []):
+        wname = str(ds.get("well_name") or f"dataset_{idx}")
+        norm = normalize_core_basis_metadata(
+            ds.get("stress_state"),
+            ds.get("perm_basis"),
+            require_explicit=require_explicit_tags,
+        )
+        st = norm["stress_state"]
+        pb = norm["perm_basis"]
+        if st is not None:
+            stress_states.append(st)
+        if pb is not None:
+            perm_bases.append(pb)
+        if st is not None or pb is not None:
+            tag = f"{st or 'unspecified'}/{pb or 'unspecified'}"
+            wells_by_basis.setdefault(tag, []).append(wname)
+
+    unique_stress = sorted(set(stress_states))
+    unique_perm = sorted(set(perm_bases))
+    is_mixed = len(unique_stress) > 1 or len(unique_perm) > 1
+    if is_mixed:
+        err = MixedCoreBasisError(
+            stress_states=unique_stress,
+            perm_bases=unique_perm,
+            wells_by_basis=wells_by_basis,
+        )
+        if not allow_mixed_basis:
+            raise err
+        warnings.append(str(err))
+
+    return {
+        "stress_states": unique_stress,
+        "perm_bases": unique_perm,
+        "wells_by_basis": wells_by_basis,
+        "is_mixed": is_mixed,
+        "warnings": warnings,
+    }

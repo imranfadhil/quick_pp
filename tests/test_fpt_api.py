@@ -42,7 +42,13 @@ def fpt_client(monkeypatch):
     depths = np.linspace(990.0, 1015.0, 51)
     wells = []
     for wn in ("FPT-1", "FPT-2"):
-        w = Well(db_session=session, project_id=proj.project_id, name=wn, uwi=wn)
+        w = Well(
+            db_session=session,
+            project_id=proj.project_id,
+            name=wn,
+            uwi=wn,
+            header_data={"kb_elev": 0.0, "datum_unit": "m"},
+        )
         w.save()
         wells.append(w)
     df = pd.concat(
@@ -849,8 +855,20 @@ def test_group_by_well_preserves_per_well_systems_and_contacts(fpt_client):
     overrides, and per-well regional water remain isolated side-by-side even if raw zone names
     overlap, while group_by_well=False pools across wells."""
     pid, session = fpt_client
-    wa = Well(db_session=session, project_id=pid, name="CMP-A", uwi="CMP-A")
-    wb = Well(db_session=session, project_id=pid, name="CMP-B", uwi="CMP-B")
+    wa = Well(
+        db_session=session,
+        project_id=pid,
+        name="CMP-A",
+        uwi="CMP-A",
+        header_data={"kb_elev": 0.0, "datum_unit": "m"},
+    )
+    wb = Well(
+        db_session=session,
+        project_id=pid,
+        name="CMP-B",
+        uwi="CMP-B",
+        header_data={"kb_elev": 0.0, "datum_unit": "m"},
+    )
     wa.save()
     wb.save()
     for w in (wa, wb):
@@ -963,7 +981,13 @@ def test_tops_driven_grouping_modes_and_block_aware_custom_groups(fpt_client):
         ("S2", "Block-South", "Upper", 1540.0, 2120.0),
     ]
     for wn, fb, ps, owc_m, p_owc in specs:
-        w = Well(db_session=session, project_id=pid, name=wn, uwi=wn)
+        w = Well(
+            db_session=session,
+            project_id=pid,
+            name=wn,
+            uwi=wn,
+            header_data={"kb_elev": 0.0, "datum_unit": "m"},
+        )
         w.save()
         w.add_well_surveys(
             [
