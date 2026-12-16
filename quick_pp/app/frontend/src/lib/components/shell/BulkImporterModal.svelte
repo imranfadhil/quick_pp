@@ -338,15 +338,15 @@
 	<!-- svelte-ignore a11y_no_static_element_interactions -->
 	<div
 		onclick={() => (workbench.importerOpen = false)}
-		class="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 backdrop-blur-[1px]"
+		class="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4 backdrop-blur-[1px]"
 	>
 		<div
 			onclick={(e) => e.stopPropagation()}
-			class="flex max-h-[88vh] w-[960px] flex-col overflow-hidden rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] shadow-xl"
+			class="flex max-h-[88vh] w-full max-w-[960px] flex-col overflow-hidden rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] shadow-xl"
 		>
 			<!-- Modal Header -->
 			<div
-				class="flex h-9 items-center justify-between border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3"
+				class="flex min-h-9 shrink-0 items-center justify-between gap-2 border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3 py-1.5"
 			>
 				<div class="flex items-center gap-2">
 					<span class="text-xs font-bold text-[var(--text-primary)]">
@@ -376,7 +376,7 @@
 
 			<!-- Modal Sub-Tabs -->
 			<div
-				class="flex h-8 shrink-0 items-center gap-1 border-b border-[var(--border-hairline)] bg-[var(--bg-app)] px-3"
+				class="flex shrink-0 flex-wrap items-center gap-1 border-b border-[var(--border-hairline)] bg-[var(--bg-app)] px-3 py-1.5"
 			>
 				{#each [
 					['las', 'LAS / DLIS / Parquet Logs'],
@@ -398,7 +398,7 @@
 							activeTab = tabKey as any;
 							workbench.importerTab = tabKey as any;
 						}}
-						class="h-6 rounded-sm px-2 text-xs font-medium transition-colors {activeTab === tabKey
+						class="inline-flex h-6 shrink-0 items-center whitespace-nowrap rounded-sm px-2 text-xs font-medium transition-colors {activeTab === tabKey
 							? 'bg-[var(--accent-primary)] text-white'
 							: 'text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]'}"
 					>
@@ -801,7 +801,7 @@
 																/>
 															</label>
 															<label class="flex flex-col gap-0.5">
-																<span class="text-[10px] font-semibold text-[var(--text-secondary)]">BHT ({fileItem.metadata.bht_unit || 'degC'})</span>
+																<span class="text-[10px] font-semibold text-[var(--text-secondary)]">BHT ({fileItem.metadata.bht_unit || '°C'})</span>
 																<input
 																	type="number"
 																	step="0.1"
@@ -819,7 +819,7 @@
 																/>
 															</label>
 															<label class="flex flex-col gap-0.5">
-																<span class="text-[10px] font-semibold text-[var(--text-secondary)]">Rmf (ohm.m)</span>
+																<span class="text-[10px] font-semibold text-[var(--text-secondary)]">Rmf (Ω·m)</span>
 																<input
 																	type="number"
 																	step="0.001"

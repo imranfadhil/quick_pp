@@ -440,7 +440,7 @@
 
 	<!-- Footer summary -->
 	<div
-		class="flex h-6 shrink-0 items-center justify-between border-t border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2.5 text-[10px] text-[var(--text-muted)]"
+		class="flex min-h-6 shrink-0 flex-wrap items-center justify-between gap-x-3 gap-y-0.5 border-t border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2.5 py-0.5 text-[10px] text-[var(--text-muted)]"
 	>
 		<div>
 			<span>{tableEntries.length} saved preset(s) displayed</span>
@@ -451,7 +451,10 @@
 			{/if}
 		</div>
 		<div>
-			<span>Regional Presets: Clastic / Sandstone standard ($m=2.0, n=2.0, \Phi_{`N`}/\rho_B$ SSC endpoints)</span>
+			<span
+				>Regional Presets: Clastic / Sandstone standard (m = 2.0, n = 2.0, Φ<sub>N</sub>/ρ<sub>b</sub>
+				SSC endpoints)</span
+			>
 		</div>
 	</div>
 </div>

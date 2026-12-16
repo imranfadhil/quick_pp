@@ -140,7 +140,7 @@
 	}
 </script>
 
-<div class="flex flex-col gap-4 p-4 text-xs">
+<div class="flex flex-col gap-4 text-xs">
 	<!-- Top Intro Banner -->
 	<div class="rounded-sm border border-blue-200 bg-blue-50/70 p-3 text-[var(--text-secondary)]">
 		<div class="flex items-start gap-2">
@@ -154,8 +154,8 @@
 						class="font-mono text-blue-900">.zip</code
 					>). This restores evaluated LAS well logs, formation tops, fluid contacts,
 					perforations, hole sections &amp; mud program, directional surveys, core RCA
-					plugs, SCAL ($P_c$ &amp; $k_r$), MDT pressure tests, and CPI interpretation
-					parameters.
+					plugs, SCAL (P<sub>c</sub> &amp; k<sub>r</sub>), MDT pressure tests, and CPI
+					interpretation parameters.
 				</p>
 			</div>
 		</div>
@@ -414,7 +414,7 @@
 					<div
 						class="rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-2"
 					>
-						<div class="text-[10px] text-[var(--text-muted)]">SCAL (Pc / RelPerm)</div>
+						<div class="text-[10px] text-[var(--text-muted)]">SCAL (P<sub>c</sub> / k<sub>r</sub>)</div>
 						<div class="mono-num text-sm font-bold text-[var(--text-primary)]">
 							{(inspectionResult.inventory_counts.scal_pc_points ?? 0) +
 								(inspectionResult.inventory_counts.scal_relperm_points ?? 0)}

@@ -9,6 +9,7 @@
 	} from '$lib/state/workbench.svelte';
 	import { wellData } from '$lib/state/wellData.svelte';
 	import { projectData } from '$lib/state/projectData.svelte';
+	import { normalizeAssistantMath } from '$lib/utils/mathFormat';
 
 	interface ProviderInfo {
 		id: string;
@@ -414,20 +415,8 @@
 		return Number.isFinite(val) ? val : undefined;
 	}
 
-	function normalizeMathAndCleanup(raw: string): string {
-		return raw
-			.replace(/\s*\(Project\s+`?None`?\)/gi, '')
-			.replace(/\$\\hat\{q\}_\{1-\\alpha\}\$/g, 'q̂₁₋ₐ')
-			.replace(/\$\\hat\{\\sigma\}\(x\)\$/g, 'σ̂(x)')
-			.replace(
-				/\$\\sum\s*V_\{\\text\{mineral\}\}\s*\+\s*\\text\{PHIT\}\s*=\s*1\.0\$/g,
-				'∑ V_mineral + PHIT = 1.0'
-			)
-			.replace(/\$([^$]+)\$/g, '$1');
-	}
-
 	function parseInlineTokens(text: string): InlineToken[] {
-		const cleaned = normalizeMathAndCleanup(text);
+		const cleaned = normalizeAssistantMath(text);
 		const tokens: InlineToken[] = [];
 		const regex = /(\*\*([^*]+)\*\*|`([^`]+)`|\*([^*]+)\*)/g;
 		let lastIndex = 0;
@@ -517,7 +506,7 @@
 	}
 
 	function parseMarkdownBlocks(rawText: string): MarkdownBlock[] {
-		const lines = normalizeMathAndCleanup(rawText).split(/\r?\n/);
+		const lines = normalizeAssistantMath(rawText).split(/\r?\n/);
 		const blocks: MarkdownBlock[] = [];
 		let i = 0;
 

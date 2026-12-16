@@ -572,7 +572,7 @@
 				<button
 					type="button"
 					onclick={() => (workbench.mwCoreParityChartTab = tKey as any)}
-					class="rounded-xs px-2 py-0.5 font-medium transition-colors {tab === tKey
+					class="whitespace-nowrap rounded-xs px-2 py-0.5 font-medium transition-colors {tab === tKey
 						? 'bg-[var(--bg-surface)] font-semibold text-[var(--accent-primary)] shadow-2xs'
 						: 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'}"
 				>
