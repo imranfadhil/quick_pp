@@ -44,7 +44,7 @@ from __future__ import annotations
 
 import warnings
 from dataclasses import dataclass, field
-from typing import Dict, List, Literal, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Literal, Optional, Sequence, Tuple
 
 import numpy as np
 import pandas as pd
@@ -869,6 +869,44 @@ def check_interlog_depth_alignment(
 # ---------------------------------------------------------------------------
 
 
+_RESISTIVITY_CURVES = frozenset({"RT", "RD", "RDEP", "LLD", "ILD", "AT90", "RESD"})
+
+
+def check_conductivity_conservation(
+    rt_raw: np.ndarray,
+    rt_enh: np.ndarray,
+    *,
+    tol_pct: float = 5.0,
+) -> Dict[str, Any]:
+    """Verify conductivity-domain area conservation (``integral(1/Rt)``) across deconvolution.
+
+    Induction / laterolog resistivity deconvolution must conserve apparent conductivity
+    (``C = 1 / Rt``) rather than linear resistivity; excessive drift signals ringing or
+    improper resistivity-domain sharpening.
+    """
+    raw = np.asarray(rt_raw, dtype=np.float64)
+    enh = np.asarray(rt_enh, dtype=np.float64)
+    valid = np.isfinite(raw) & np.isfinite(enh) & (raw > 0.0) & (enh > 0.0)
+    if not np.any(valid):
+        return {
+            "raw_integral_S": None,
+            "enh_integral_S": None,
+            "rel_error_pct": None,
+            "conserved": True,
+            "n_samples": 0,
+        }
+    c_raw = float(np.sum(1.0 / raw[valid]))
+    c_enh = float(np.sum(1.0 / enh[valid]))
+    rel_err_pct = abs(c_enh - c_raw) / max(abs(c_raw), 1e-12) * 100.0
+    return {
+        "raw_integral_S": round(c_raw, 6),
+        "enh_integral_S": round(c_enh, 6),
+        "rel_error_pct": round(float(rel_err_pct), 4),
+        "conserved": bool(rel_err_pct <= float(tol_pct)),
+        "n_samples": int(np.sum(valid)),
+    }
+
+
 def _detect_depth_uom(dz_raw: float) -> str:
     """Infer metric vs. imperial depth units from the median depth step.
 
@@ -1186,6 +1224,16 @@ def harmonize_nuclear_logs(
         work_df[f"{curve_name}_ENH"] = x_enh
         work_df[f"{curve_name}_RECON"] = y_rec
         diagnostics[curve_name] = diag
+        if curve_name.upper() in _RESISTIVITY_CURVES:
+            cond_qc = check_conductivity_conservation(y, x_enh)
+            if not cond_qc["conserved"]:
+                msg = (
+                    f"{curve_name} conductivity-domain conservation drift is "
+                    f"{cond_qc['rel_error_pct']:.2f}% (> 5.0%): inspect for resistivity "
+                    "deconvolution ringing or conduct deconvolution in conductivity (1/Rt) space."
+                )
+                collected_warnings.append(msg)
+                warnings.warn(msg, UserWarning, stacklevel=2)
         if diag.effective_fwhm_m <= 1e-6:
             msg = (
                 f"{curve_name} intrinsic FWHM ({spec.fwhm_m:.3f} m) is already at or below "

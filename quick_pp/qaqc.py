@@ -5,6 +5,8 @@ environmental corrections, curve normalization, and machine-learning / multi-wel
 synthetic curve reconstruction.
 """
 
+from typing import Any, Dict, Optional, Tuple
+
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
@@ -2989,6 +2991,92 @@ def _reconstruct_nphi_physics_coupled(
     return nphi_syn, [name for name, _ in usable], metrics
 
 
+# Canonical mineral/fluid physical bounding boxes for badhole log reconstruction.
+# Prevents OOD regressions from extrapolating outside physically possible rock/fluid limits.
+PHYSICAL_RECON_BOUNDS: Dict[str, Tuple[float, float]] = {
+    "RHOB": (1.0, 3.2),  # g/cm3 (water/coal to heavy mineral/barite)
+    "NPHI": (-0.05, 0.70),  # v/v (tight gas anhydrite to high-porosity shale/coal)
+    "DTC": (40.0, 200.0),  # us/ft (dolomite/anhydrite to unconsolidated shale/fluid)
+    "DTS": (65.0, 450.0),  # us/ft (tight carbonate to soft shale)
+    "GR": (0.0, 350.0),  # gAPI
+}
+
+# Provenance mask integer codes (0=null, 1=measured, 2=reconstructed, 3=reconstructed_ood_clamped)
+PROVENANCE_NULL = 0
+PROVENANCE_MEASURED = 1
+PROVENANCE_RECONSTRUCTED = 2
+PROVENANCE_RECON_OOD_CLAMPED = 3
+
+
+def build_reconstruction_provenance(
+    raw_curve: np.ndarray,
+    recon_curve: np.ndarray,
+    recon_flag: np.ndarray,
+    *,
+    curve_name: str,
+    good_hole_rmse: Optional[float] = None,
+    baseline_sigma: Optional[float] = None,
+    physical_bounds: Optional[Tuple[float, float]] = None,
+    ood_mask: Optional[np.ndarray] = None,
+) -> Dict[str, Any]:
+    """Clamp OOD reconstructed predictions to physical mineral/fluid bounds and build
+    ``*_PROVENANCE_MASK`` and ``*_RECON_UNCERTAINTY`` curves.
+
+    Provenance mask codes:
+      - ``0``: null / missing
+      - ``1``: original measured log
+      - ``2``: reconstructed across badhole / gap
+      - ``3``: reconstructed & clamped to physical mineral/fluid bounding box (or OOD)
+    """
+    rec = np.asarray(recon_curve, dtype=float).copy()
+    rflag = np.asarray(recon_flag, dtype=float)
+    n = len(rec)
+
+    is_recon = np.isfinite(rflag) & (rflag > 0.5) & np.isfinite(rec)
+    bounds = physical_bounds or PHYSICAL_RECON_BOUNDS.get(curve_name.upper())
+    clamped_mask = np.zeros(n, dtype=bool)
+    if bounds is not None and np.any(is_recon):
+        lo, hi = float(bounds[0]), float(bounds[1])
+        clamped_mask = is_recon & ((rec < lo) | (rec > hi))
+        rec[is_recon] = np.clip(rec[is_recon], lo, hi)
+
+    ood_arr = (
+        np.asarray(ood_mask, dtype=bool)
+        if ood_mask is not None and len(ood_mask) == n
+        else np.zeros(n, dtype=bool)
+    )
+    ood_or_clamped = is_recon & (clamped_mask | ood_arr)
+
+    prov_mask = np.full(n, PROVENANCE_NULL, dtype=np.int8)
+    prov_mask[np.isfinite(rec) & ~is_recon] = PROVENANCE_MEASURED
+    prov_mask[is_recon & ~ood_or_clamped] = PROVENANCE_RECONSTRUCTED
+    prov_mask[ood_or_clamped] = PROVENANCE_RECON_OOD_CLAMPED
+
+    default_sigmas = {"RHOB": 0.015, "NPHI": 0.015, "DTC": 1.5, "DTS": 3.0, "GR": 2.0}
+    base_sig = (
+        float(baseline_sigma)
+        if baseline_sigma is not None and np.isfinite(baseline_sigma)
+        else default_sigmas.get(curve_name.upper(), 0.02)
+    )
+    recon_sig = (
+        max(float(good_hole_rmse), base_sig)
+        if good_hole_rmse is not None and np.isfinite(good_hole_rmse)
+        else base_sig * 2.5
+    )
+    uncert = np.full(n, np.nan, dtype=float)
+    uncert[prov_mask == PROVENANCE_MEASURED] = base_sig
+    uncert[prov_mask == PROVENANCE_RECONSTRUCTED] = recon_sig
+    uncert[prov_mask == PROVENANCE_RECON_OOD_CLAMPED] = recon_sig * 2.0
+
+    return {
+        "curve_clamped": rec,
+        "provenance_mask": prov_mask,
+        "recon_uncertainty": uncert,
+        "physical_clamped_count": int(clamped_mask.sum()),
+        "bounds_applied": bounds,
+    }
+
+
 def reconstruct_badhole_rhob(
     rhob,
     badhole_mask,
@@ -3478,6 +3566,20 @@ def reconstruct_badhole_rhob(
         mean_drhob = 0.0
         mean_abs_drhob = 0.0
 
+    prov = build_reconstruction_provenance(
+        rhob_arr,
+        rhob_corr,
+        recon_flag,
+        curve_name="RHOB",
+        good_hole_rmse=qc_metrics.get("rmse"),
+    )
+    rhob_corr = prov["curve_clamped"]
+    if prov["physical_clamped_count"] > 0:
+        warnings_list.append(
+            f"{prov['physical_clamped_count']} reconstructed RHOB sample(s) exceeded physical "
+            f"mineral/fluid bounds {prov['bounds_applied']} g/cm³ and were clamped."
+        )
+
     summary = {
         "method_requested": method_req,
         "method_used": method_used,
@@ -3502,6 +3604,9 @@ def reconstruct_badhole_rhob(
         "gap_filled_with_den_corr": gap_filled,
         "dtc_cycle_skip_masked": dtc_cycle_skip_count,
         "ood_count": ood_count,
+        "physical_clamped_count": prov["physical_clamped_count"],
+        "RHOB_PROVENANCE_MASK": prov["provenance_mask"],
+        "RHOB_RECON_UNCERTAINTY": prov["recon_uncertainty"],
         "hc_risk_count": hc_risk_count,
         "nphi_washout_risk_count": nphi_washout_risk_count,
         "splice_mode": edge_qc["splice_mode"],

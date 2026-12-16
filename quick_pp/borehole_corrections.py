@@ -1295,18 +1295,25 @@ def apply_environmental_corrections(
             )
 
     pef_col = _first_col(out_df, ("PEF", "PE", "PEFZ", "PEFL"))
-    pef_invalid = barite_arr.copy()
+    heavy_mud_barite = np.isfinite(mw_ppg) & (mw_ppg > 12.0)
+    pef_invalid = barite_arr | heavy_mud_barite
     if pef_col:
         pef_raw = pd.to_numeric(out_df[pef_col], errors="coerce")
         pef_spike_barite = pef_raw.notna().to_numpy() & (
             pef_raw.to_numpy(dtype=float) > float(pef_barite_limit)
         )
-        pef_invalid = barite_arr | pef_spike_barite
+        pef_invalid = barite_arr | heavy_mud_barite | pef_spike_barite
         if "PEF" in skip_set:
             pef_corr = pef_raw
             notes.append("PEF barite masking bypassed (skipped).")
         else:
             pef_corr = pef_raw.where(~pd.Series(pef_invalid, index=idx))
+        if np.any(heavy_mud_barite) and not np.any(barite_arr):
+            max_mw = float(np.nanmax(mw_ppg[heavy_mud_barite]))
+            notes.append(
+                f"Heavy mud weight ({max_mw:.2f} ppg > 12.0 ppg) detected: likely barite-weighted mud; "
+                "PEF masked in PEF_ENV_CORR and flagged unreliable due to barium photoelectric absorption."
+            )
         if np.any(pef_spike_barite) and not np.any(barite_arr):
             notes.append(
                 f"PEF spikes > {float(pef_barite_limit):g} b/e- detected (suspected barite mud): "

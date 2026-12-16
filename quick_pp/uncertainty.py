@@ -23,7 +23,16 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
-from scipy.stats import qmc, spearmanr, truncnorm, uniform
+from scipy.stats import (
+    lognorm,
+    norm,
+    qmc,
+    rankdata,
+    spearmanr,
+    triang,
+    truncnorm,
+    uniform,
+)
 
 from quick_pp import logger
 from quick_pp.config import Config
@@ -57,17 +66,76 @@ DEFAULT_LOG_PARAM_BOUNDS: Dict[str, Tuple[float, ...]] = {
 
 
 def _map_qmc_column(
-    u: np.ndarray, bound: Union[Tuple[float, ...], List[float], float, int]
+    u: np.ndarray,
+    bound: Union[Tuple[float, ...], List[float], Dict[str, Any], float, int],
 ) -> np.ndarray:
     """Map a 1D unit-hypercube sample `u` in [0, 1] to a target distribution defined by `bound`.
 
     Supported `bound` formats:
       - float or int, or 1-tuple `(val,)`: deterministic constant `val`
       - 2-tuple `(min, max)`: uniform distribution on `[min, max]` (if `min == max`, constant)
+      - 3-tuple `(min, mode, max)`: triangular distribution on `[min, max]` peaking at `mode`
       - 4-tuple `(min, max, mean, std)`: truncated normal distribution on `[min, max]`
+      - dict with `"dist"` in `{"uniform", "normal", "triangular", "lognormal", "constant"}`:
+        * `{"dist": "triangular", "min": lo, "mode": mode, "max": hi}`
+        * `{"dist": "lognormal", "mean": mu, "std": sigma, "min": lo?, "max": hi?}`
+        * `{"dist": "normal", "min": lo, "max": hi, "mean": mu, "std": sigma}`
+        * `{"dist": "uniform", "min": lo, "max": hi}`
     """
     if isinstance(bound, (int, float, np.number)):
         return np.full_like(u, float(bound), dtype=float)
+
+    if isinstance(bound, dict):
+        dist_kind = str(bound.get("dist", "uniform")).strip().lower()
+        if dist_kind == "constant":
+            return np.full_like(u, float(bound["value"]), dtype=float)
+        if dist_kind == "uniform":
+            lo, hi = float(bound["min"]), float(bound["max"])
+            if hi <= lo:
+                return np.full_like(u, lo, dtype=float)
+            return uniform.ppf(u, loc=lo, scale=hi - lo)
+        if dist_kind == "triangular":
+            lo = float(bound["min"])
+            hi = float(bound["max"])
+            mode = float(bound.get("mode", 0.5 * (lo + hi)))
+            if hi <= lo:
+                return np.full_like(u, lo, dtype=float)
+            c = float(np.clip((mode - lo) / (hi - lo), 0.0, 1.0))
+            return triang.ppf(u, c, loc=lo, scale=hi - lo)
+        if dist_kind == "lognormal":
+            mean = float(bound["mean"])
+            std = float(bound["std"])
+            if mean <= 0:
+                raise ValueError(
+                    f"Lognormal distribution requires mean > 0, got {mean}."
+                )
+            if std <= 0:
+                vals = np.full_like(u, mean, dtype=float)
+            else:
+                sigma2 = float(np.log(1.0 + (std / mean) ** 2))
+                sigma = float(np.sqrt(sigma2))
+                mu_log = float(np.log(mean) - 0.5 * sigma2)
+                vals = lognorm.ppf(u, s=sigma, scale=np.exp(mu_log))
+            lo_opt = bound.get("min")
+            hi_opt = bound.get("max")
+            if lo_opt is not None or hi_opt is not None:
+                vals = np.clip(
+                    vals,
+                    float(lo_opt) if lo_opt is not None else -np.inf,
+                    float(hi_opt) if hi_opt is not None else np.inf,
+                )
+            return vals
+        if dist_kind in ("normal", "truncnorm"):
+            lo, hi = float(bound["min"]), float(bound["max"])
+            mean, std = float(bound["mean"]), float(bound["std"])
+            if hi <= lo or std <= 0:
+                return np.full_like(u, np.clip(mean, lo, hi), dtype=float)
+            return truncnorm.ppf(
+                u, (lo - mean) / std, (hi - mean) / std, loc=mean, scale=std
+            )
+        raise ValueError(
+            f"Unsupported distribution kind {dist_kind!r} in bound spec {bound!r}."
+        )
 
     b = tuple(float(x) for x in bound)
     if len(b) == 1:
@@ -77,6 +145,12 @@ def _map_qmc_column(
         if high <= low:
             return np.full_like(u, low, dtype=float)
         return uniform.ppf(u, loc=low, scale=high - low)
+    if len(b) == 3:
+        low, mode, high = b
+        if high <= low:
+            return np.full_like(u, low, dtype=float)
+        c = float(np.clip((mode - low) / (high - low), 0.0, 1.0))
+        return triang.ppf(u, c, loc=low, scale=high - low)
     if len(b) == 4:
         low, high, mean, std = b
         if high <= low or std <= 0:
@@ -86,27 +160,87 @@ def _map_qmc_column(
         return truncnorm.ppf(u, a_trans, b_trans, loc=mean, scale=std)
 
     raise ValueError(
-        f"Invalid parameter bound format {bound!r}. Expected scalar, (min, max), or (min, max, mean, std)."
+        f"Invalid parameter bound format {bound!r}. Expected scalar, (min, max), "
+        "(min, mode, max), (min, max, mean, std), or distribution dict."
     )
 
 
-def sample_lhs_parameters(
-    param_bounds: Dict[str, Union[Tuple[float, ...], List[float], float]],
-    n_samples: int = 100,
+def apply_iman_conover_correlation(
+    samples_df: pd.DataFrame,
+    correlations: Dict[Tuple[str, str], float],
     seed: Optional[int] = 42,
 ) -> pd.DataFrame:
-    """Generate Latin Hypercube samples for a dictionary of parameter bounds.
+    """Induce target Spearman rank correlations across columns using Iman & Conover (1982).
 
-    Args:
-        param_bounds (dict): Mapping of parameter name to bound specification:
-            - `(min, max, mean, std)` for truncated normal distribution
-            - `(min, max)` for uniform distribution
-            - `float` for fixed constant parameter
-        n_samples (int, optional): Number of Latin Hypercube realizations. Defaults to 100.
-        seed (int, optional): Random seed for reproducibility. Defaults to 42.
+    Preserves each column's exact marginal distribution by reordering values to match
+    the ranks of Cholesky-correlated van der Waerden normal scores.
+    """
+    if samples_df.empty or not correlations:
+        return samples_df
 
-    Returns:
-        pd.DataFrame: DataFrame of shape `(n_samples, len(param_bounds))` with sampled parameters.
+    cols = list(samples_df.columns)
+    d = len(cols)
+    n = len(samples_df)
+    if d < 2 or n < 3:
+        return samples_df
+
+    col_idx = {c: i for i, c in enumerate(cols)}
+    target_C = np.eye(d, dtype=float)
+    active = False
+    for (c1, c2), rho in correlations.items():
+        if c1 in col_idx and c2 in col_idx and c1 != c2:
+            r_val = float(np.clip(rho, -0.999, 0.999))
+            i, j = col_idx[c1], col_idx[c2]
+            target_C[i, j] = r_val
+            target_C[j, i] = r_val
+            active = True
+    if not active:
+        return samples_df
+
+    eigvals, eigvecs = np.linalg.eigh(target_C)
+    if np.min(eigvals) <= 1e-8:
+        eigvals = np.maximum(eigvals, 1e-6)
+        target_C = eigvecs @ np.diag(eigvals) @ eigvecs.T
+        inv_d = 1.0 / np.sqrt(np.diag(target_C))
+        target_C = target_C * np.outer(inv_d, inv_d)
+        np.fill_diagonal(target_C, 1.0)
+
+    P = np.linalg.cholesky(target_C)
+
+    rng = np.random.default_rng(seed)
+    base_scores = norm.ppf(np.arange(1, n + 1, dtype=float) / (n + 1.0))
+    R_mat = np.empty((n, d), dtype=float)
+    for j in range(d):
+        R_mat[:, j] = rng.permutation(base_scores)
+
+    T_emp = np.corrcoef(R_mat, rowvar=False)
+    try:
+        Q = np.linalg.cholesky(T_emp)
+        R_star = R_mat @ np.linalg.solve(Q.T, P.T)
+    except np.linalg.LinAlgError:
+        R_star = R_mat @ P.T
+
+    out = samples_df.copy()
+    for j, c in enumerate(cols):
+        vals = out[c].to_numpy(dtype=float)
+        if np.all(vals == vals[0]):
+            continue
+        sorted_vals = np.sort(vals)
+        target_ranks = rankdata(R_star[:, j], method="ordinal").astype(int) - 1
+        out[c] = sorted_vals[target_ranks]
+    return out
+
+
+def sample_lhs_parameters(
+    param_bounds: Dict[
+        str, Union[Tuple[float, ...], List[float], Dict[str, Any], float]
+    ],
+    n_samples: int = 100,
+    seed: Optional[int] = 42,
+    correlations: Optional[Dict[Tuple[str, str], float]] = None,
+) -> pd.DataFrame:
+    """Generate Latin Hypercube samples for a dictionary of parameter bounds,
+    with optional Iman-Conover (1982) rank correlation across parameters.
     """
     names = list(param_bounds.keys())
     d = len(names)
@@ -115,65 +249,59 @@ def sample_lhs_parameters(
 
     sampler = qmc.LatinHypercube(d=d, seed=seed)
     u_matrix = sampler.random(n=n_samples)
-    # Clip away from exact 0 or 1 to avoid infinite ppf tails
     u_matrix = np.clip(u_matrix, 1e-9, 1.0 - 1e-9)
 
     samples = {}
     for idx, name in enumerate(names):
         samples[name] = _map_qmc_column(u_matrix[:, idx], param_bounds[name])
 
-    return pd.DataFrame(samples)
+    df = pd.DataFrame(samples)
+    if correlations:
+        df = apply_iman_conover_correlation(df, correlations, seed=seed)
+    return df
 
 
 def mc_volumetric_uncertainty(
-    area_bound: Tuple[float, ...],
-    thickness_bound: Tuple[float, ...],
-    porosity_bound: Tuple[float, ...],
-    water_saturation_bound: Tuple[float, ...],
-    volume_factor_bound: Tuple[float, ...],
-    recovery_factor_bound: Optional[Tuple[float, ...]] = None,
+    area_bound: Union[Tuple[float, ...], Dict[str, Any], float],
+    thickness_bound: Union[Tuple[float, ...], Dict[str, Any], float],
+    porosity_bound: Union[Tuple[float, ...], Dict[str, Any], float],
+    water_saturation_bound: Union[Tuple[float, ...], Dict[str, Any], float],
+    volume_factor_bound: Union[Tuple[float, ...], Dict[str, Any], float],
+    recovery_factor_bound: Optional[
+        Union[Tuple[float, ...], Dict[str, Any], float]
+    ] = None,
     n_try: int = 10000,
     percentile: Optional[List[float]] = None,
     seed: Optional[int] = 42,
     plot: bool = False,
+    *,
+    fluid_type: str = "oil",
+    ntg_bound: Optional[Union[Tuple[float, ...], Dict[str, Any], float]] = None,
+    contact_depth_bound: Optional[
+        Union[Tuple[float, ...], Dict[str, Any], float]
+    ] = None,
+    top_structure_depth_ft: Optional[float] = None,
+    correlations: Optional[Dict[Tuple[str, str], float]] = None,
 ) -> Dict[str, Any]:
-    """Latin Hypercube Monte Carlo simulation for volumetric hydrocarbon in-place uncertainty.
+    """Latin Hypercube Monte Carlo simulation for STOIIP (MMbbl) or GIIP (Bscf) uncertainty.
 
-    Uses `scipy.stats.qmc.LatinHypercube` on area, thickness, porosity, water saturation,
-    formation volume factor, and optional recovery factor to estimate STOIIP / recoverable
-    hydrocarbon volume distributions in MMbbl:
-        $$V = 7758 \\times A \\times h \\times \\phi \\times (1 - S_w) / B_o \\times RF \\times 10^{-6}$$
-    where $43560 \\times 0.1781 \\approx 7758.37$ bbl / acre-ft.
-
-    Args:
-        area_bound (tuple): `(min, max, mean, std)` or `(min, max)` for area in acres.
-        thickness_bound (tuple): `(min, max, mean, std)` or `(min, max)` for net pay thickness in feet.
-        porosity_bound (tuple): `(min, max, mean, std)` or `(min, max)` for porosity in fraction.
-        water_saturation_bound (tuple): `(min, max, mean, std)` or `(min, max)` for water saturation in fraction.
-        volume_factor_bound (tuple): `(min, max)` or `(min, max, mean, std)` for oil formation volume factor $B_o$.
-        recovery_factor_bound (tuple, optional): `(min, max, mean, std)` or `(min, max)` for recovery factor.
-        n_try (int, optional): Number of Latin Hypercube realizations. Defaults to 10000.
-        percentile (list, optional): Percentiles to compute. Defaults to `[10, 50, 90]`.
-        seed (int, optional): Random seed for LatinHypercube sampler. Defaults to 42.
-        plot (bool, optional): Whether to display diagnostic RainCloud/histogram plots. Defaults to False.
-
-    Returns:
-        dict: Dictionary containing:
-            - `volumes`: np.ndarray of simulated volumes (MMbbl)
-            - `area`: np.ndarray of sampled areas (acres)
-            - `thickness`: np.ndarray of sampled thicknesses (ft)
-            - `porosity`: np.ndarray of sampled porosities (v/v)
-            - `water_saturation`: np.ndarray of sampled water saturations (v/v)
-            - `volume_factor`: np.ndarray of sampled formation volume factors
-            - `recovery_factor`: np.ndarray of sampled recovery factors
-            - `percentiles`: dict mapping `'P10'`, `'P50'`, `'P90'` (or custom percentiles) to float values
-            - `mean`: float mean volume (MMbbl)
-            - `std`: float standard deviation of volume (MMbbl)
+    Supports:
+      - Uniform, triangular, truncated-normal, and lognormal marginal distributions
+      - Iman-Conover (1982) rank correlation (e.g., negative ``porosity``–``water_saturation`` correlation)
+      - Net-to-Gross (``ntg_bound``) scaling
+      - Fluid contact depth uncertainty (``contact_depth_bound`` + ``top_structure_depth_ft``)
+      - Oil STOIIP (``7758 * A * h * NTG * phi * (1 - Sw) / Bo * RF * 1e-6`` MMbbl) and
+        Gas GIIP (``43560 * A * h * NTG * phi * (1 - Sw) / Bg * RF * 1e-9`` Bscf)
     """
     percentile = percentile or [10, 50, 90]
-    param_spec: Dict[str, Union[Tuple[float, ...], float]] = {
+    ftype = str(fluid_type or "oil").strip().lower()
+    if ftype not in ("oil", "gas"):
+        raise ValueError(f"fluid_type must be 'oil' or 'gas', got {fluid_type!r}.")
+
+    param_spec: Dict[str, Any] = {
         "area": area_bound,
         "thickness": thickness_bound,
+        "ntg": ntg_bound if ntg_bound is not None else 1.0,
         "porosity": porosity_bound,
         "water_saturation": water_saturation_bound,
         "volume_factor": volume_factor_bound,
@@ -181,10 +309,25 @@ def mc_volumetric_uncertainty(
         if recovery_factor_bound is not None
         else 1.0,
     }
+    if contact_depth_bound is not None:
+        param_spec["contact_depth"] = contact_depth_bound
 
-    samples_df = sample_lhs_parameters(param_spec, n_samples=n_try, seed=seed)
+    samples_df = sample_lhs_parameters(
+        param_spec, n_samples=n_try, seed=seed, correlations=correlations
+    )
     area = np.maximum(0.0, samples_df["area"].to_numpy(dtype=float))
     thickness = np.maximum(0.0, samples_df["thickness"].to_numpy(dtype=float))
+    ntg = np.clip(samples_df["ntg"].to_numpy(dtype=float), 0.0, 1.0)
+    if contact_depth_bound is not None:
+        contact_d = samples_df["contact_depth"].to_numpy(dtype=float)
+        if top_structure_depth_ft is not None:
+            column_h = np.maximum(0.0, contact_d - float(top_structure_depth_ft))
+            thickness = np.minimum(thickness, column_h)
+        else:
+            thickness = np.maximum(
+                0.0, thickness + (contact_d - float(np.median(contact_d)))
+            )
+
     porosity = np.clip(samples_df["porosity"].to_numpy(dtype=float), 0.0, 1.0)
     water_saturation = np.clip(
         samples_df["water_saturation"].to_numpy(dtype=float), 0.0, 1.0
@@ -194,16 +337,40 @@ def mc_volumetric_uncertainty(
         samples_df["recovery_factor"].to_numpy(dtype=float), 0.0, 1.0
     )
 
-    volumes = (
-        (43560.0 * 0.1781)
-        * area
-        * thickness
-        * porosity
-        * (1.0 - water_saturation)
-        / volume_factor
-        * recovery_factor
-        * 1e-6
-    )
+    if ftype == "gas":
+        volumes = (
+            43560.0
+            * area
+            * thickness
+            * ntg
+            * porosity
+            * (1.0 - water_saturation)
+            / volume_factor
+            * recovery_factor
+            * 1e-9
+        )
+        unit_label = "Bscf"
+    else:
+        volumes = (
+            (43560.0 * 0.1781)
+            * area
+            * thickness
+            * ntg
+            * porosity
+            * (1.0 - water_saturation)
+            / volume_factor
+            * recovery_factor
+            * 1e-6
+        )
+        unit_label = "MMbbl"
+
+    achieved_corrs: Dict[str, float] = {}
+    if correlations:
+        for c1, c2 in correlations:
+            if c1 in samples_df.columns and c2 in samples_df.columns:
+                r_sp, _ = spearmanr(samples_df[c1], samples_df[c2])
+                if np.isfinite(r_sp):
+                    achieved_corrs[f"{c1}__{c2}"] = round(float(r_sp), 4)
 
     pct_values = np.percentile(volumes, percentile)
     pct_dict = {
@@ -211,8 +378,8 @@ def mc_volumetric_uncertainty(
     }
 
     logger.info(
-        f"LHS Monte Carlo volumetric simulation ({n_try} trials) - "
-        f"Mean: {np.mean(volumes):.2f} MMbbl, Std: {np.std(volumes):.2f} MMbbl, "
+        f"LHS Monte Carlo volumetric simulation ({n_try} trials, {ftype.upper()}) - "
+        f"Mean: {np.mean(volumes):.2f} {unit_label}, Std: {np.std(volumes):.2f} {unit_label}, "
         f"Percentiles: {pct_dict}"
     )
 
@@ -226,14 +393,14 @@ def mc_volumetric_uncertainty(
             color="steelblue",
             edgecolor="black",
         )
-        ax.set_title(f"LHS Volume Estimation ({n_try} realizations)")
-        ax.set_xlabel("Volume (MM bbl)")
+        ax.set_title(f"LHS {ftype.upper()} Volume Estimation ({n_try} realizations)")
+        ax.set_xlabel(f"Volume ({unit_label})")
         for p, val in zip(percentile, pct_values, strict=True):
             ax.axvline(
                 x=val,
                 color="r",
                 linestyle="dashed",
-                label=f"P{int(p)}: {val:.2f} MM bbl",
+                label=f"P{int(p)}: {val:.2f} {unit_label}",
             )
         ax.legend(bbox_to_anchor=(1.04, 1), loc="upper left")
         fig.tight_layout()
@@ -241,12 +408,16 @@ def mc_volumetric_uncertainty(
 
     return {
         "volumes": volumes,
+        "fluid_type": ftype,
+        "unit": unit_label,
         "area": area,
         "thickness": thickness,
+        "ntg": ntg,
         "porosity": porosity,
         "water_saturation": water_saturation,
         "volume_factor": volume_factor,
         "recovery_factor": recovery_factor,
+        "achieved_correlations": achieved_corrs,
         "percentiles": pct_dict,
         "mean": float(np.mean(volumes)),
         "std": float(np.std(volumes)),

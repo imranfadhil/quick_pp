@@ -129,6 +129,16 @@ export function describeApiEndpoint(method: string, rawUrl: string): EndpointSta
 	if (path.endsWith('/assistant/providers')) {
 		return { active: 'Checking AI providers...', done: 'Providers loaded', silent: true };
 	}
+	if (path.includes('/provenance/') && path.endsWith('/stale')) {
+		return {
+			active: 'Checking curve lineage status...',
+			done: 'Lineage status checked',
+			silent: true
+		};
+	}
+	if (path.includes('/meta/')) {
+		return { active: 'Loading metadata registry...', done: 'Metadata loaded', silent: true };
+	}
 	if (path.endsWith('/assistant/chat')) {
 		return {
 			active: 'Running Petrophysical MCP Assistant...',
@@ -1504,11 +1514,11 @@ export interface MetaConstantsResponse {
 
 /**
  * Fetch the canonical physical constants, unified geothermal defaults, cutoffs,
- * and literature citations from the backend registry (`GET /api/v1/meta/constants`).
+ * and literature citations from the backend registry (`GET /quick_pp/meta/constants`).
  */
 export async function fetchMetaConstants(): Promise<MetaConstantsResponse> {
 	const res = await trackedFetch(
-		`${API_BASE}/api/v1/meta/constants`,
+		`${API_BASE}/quick_pp/meta/constants`,
 		{
 			method: 'GET',
 			credentials: 'include',
@@ -1539,11 +1549,11 @@ export interface MetaUnitsRegistryResponse {
 
 /**
  * Fetch the Energistics UoM registry and canonical internal units from the backend
- * (`GET /api/v1/meta/units`) for interactive unit-mapping prompts.
+ * (`GET /quick_pp/meta/units`) for interactive unit-mapping prompts.
  */
 export async function fetchMetaUnits(): Promise<MetaUnitsRegistryResponse> {
 	const res = await trackedFetch(
-		`${API_BASE}/api/v1/meta/units`,
+		`${API_BASE}/quick_pp/meta/units`,
 		{
 			method: 'GET',
 			credentials: 'include',
@@ -1567,15 +1577,19 @@ export async function fetchWellStaleCurves(
 	projectId: string | number,
 	wellName: string
 ): Promise<WellStaleCurvesResponse> {
-	const res = await trackedFetch(
-		`${API_BASE}/api/v1/provenance/projects/${encodeURIComponent(String(projectId))}/wells/${encodeURIComponent(wellName)}/stale`,
+	// Background telemetry probe: use silent fetch so transient/legacy 404s never
+	// overwrite the main StatusBar with a blocking error banner.
+	const res = await fetch(
+		`${API_BASE}/quick_pp/provenance/projects/${encodeURIComponent(String(projectId))}/wells/${encodeURIComponent(wellName)}/stale`,
 		{
 			method: 'GET',
 			credentials: 'include',
 			headers: authHeaders()
-		},
-		'Failed to load curve staleness status'
+		}
 	);
+	if (!res.ok) {
+		throw new Error(`HTTP ${res.status}`);
+	}
 	return res.json();
 }
 
@@ -1586,7 +1600,7 @@ export async function fetchWellCalcRuns(
 ): Promise<{ runs: Array<Record<string, any>> }> {
 	const q = module ? `?module=${encodeURIComponent(module)}` : '';
 	const res = await trackedFetch(
-		`${API_BASE}/api/v1/provenance/projects/${encodeURIComponent(String(projectId))}/wells/${encodeURIComponent(wellName)}/runs${q}`,
+		`${API_BASE}/quick_pp/provenance/projects/${encodeURIComponent(String(projectId))}/wells/${encodeURIComponent(wellName)}/runs${q}`,
 		{
 			method: 'GET',
 			credentials: 'include',
@@ -1603,7 +1617,7 @@ export async function recordManualIntervalOverride(
 	payload: Record<string, any>
 ): Promise<Record<string, any>> {
 	return postJson<Record<string, any>>(
-		`/api/v1/provenance/projects/${encodeURIComponent(String(projectId))}/wells/${encodeURIComponent(wellName)}/manual_override`,
+		`/quick_pp/provenance/projects/${encodeURIComponent(String(projectId))}/wells/${encodeURIComponent(wellName)}/manual_override`,
 		payload
 	);
 }

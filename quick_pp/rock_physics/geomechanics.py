@@ -114,32 +114,73 @@ def estimate_hydrostatic_pressure(tvd, rhob_water=1.0, g=9.81):
     return float(pressure) if pressure.ndim == 0 else pressure
 
 
-def estimate_overburden_pressure(rhob, tvd, rhob_water=1.0, water_depth=0, g=9.81):
+def estimate_overburden_pressure(
+    rhob,
+    tvd,
+    rhob_water=1.03,
+    water_depth=0,
+    g=9.81,
+    *,
+    air_gap_m: float = 0.0,
+    water_depth_m: float | None = None,
+    shallow_density_profile: str = "constant",
+    mudline_rhob: float = 1.95,
+    compaction_exponent: float = 0.6,
+    tvd_reference: str = "mudline",
+):
     """Estimate overburden (vertical) stress by integrating bulk density over depth.
 
-    ``Sv = rho_w * g * water_depth + g * integral(rhob dz)``. The density integral uses
-    the trapezoidal rule from ``tvd = 0`` (the mudline); density above the first sample
-    is assumed equal to the first valid sample, so supply a composite shallow density
-    profile when the log starts deep.
+    ``Sv = rho_w * g * water_depth + g * integral_0^{z_bml} rhob(z) dz``.
+
+    Supports:
+      - Offshore water-column hydrostatic weight (``water_depth_m`` / ``water_depth``)
+      - Optional Kelly Bushing / rig air gap (``air_gap_m``) when ``tvd_reference='kb'``
+      - Shallow unlogged sediment compaction extrapolation from mudline to top-of-log:
+          * ``'constant'`` (default, backwards-compatible): constant ``rhob[0]`` above top-of-log
+          * ``'amoco'``: power-law shallow compaction ``rho(z) = rho_ml + (rho_top - rho_ml) * (z / z_top)^alpha``
+            where ``rho_ml`` defaults to ``1.95 g/cm3`` (or ``mudline_rhob``).
 
     Args:
         rhob (np.ndarray or float): Bulk density log [g/cm³].
-        tvd (np.ndarray or float): True vertical depth below the mudline [m],
-            same shape as ``rhob``.
-        rhob_water (float, optional): Seawater density [g/cm³]. Defaults to 1.0.
+        tvd (np.ndarray or float): True vertical depth [m] (below mudline by default, or below KB when ``tvd_reference='kb'``).
+        rhob_water (float, optional): Seawater density [g/cm³]. Defaults to 1.03.
         water_depth (float, optional): Water column thickness above the mudline [m]. Defaults to 0.
         g (float, optional): Acceleration due to gravity [m/s²]. Defaults to 9.81.
+        air_gap_m (float, optional): Rig air gap above MSL [m] (used when ``tvd_reference='kb'``).
+        water_depth_m (float, optional): Explicit alias for ``water_depth`` [m].
+        shallow_density_profile (str, optional): ``'constant'`` or ``'amoco'`` shallow sediment trend.
+        mudline_rhob (float, optional): Seabed / mudline sediment density [g/cm³] for ``'amoco'`` mode.
+        compaction_exponent (float, optional): Compaction exponent ``alpha`` for ``'amoco'`` mode.
+        tvd_reference (str, optional): ``'mudline'`` (default) or ``'kb'`` (subtracts ``air_gap_m + wd``).
 
     Returns:
         np.ndarray or float: Overburden stress [MPa].
     """
-    logger.debug(f"Calculating overburden pressure with water depth={water_depth} m")
+    wd = float(water_depth_m) if water_depth_m is not None else float(water_depth)
+    if wd < 0 or float(air_gap_m) < 0:
+        raise ValueError("water_depth_m and air_gap_m must be non-negative.")
+    logger.debug(
+        f"Calculating overburden pressure with water_depth={wd} m, air_gap={air_gap_m} m, "
+        f"shallow_profile={shallow_density_profile}"
+    )
     rhob_arr = np.atleast_1d(np.asarray(rhob, dtype=float))
     tvd_arr = np.atleast_1d(np.asarray(tvd, dtype=float))
     if rhob_arr.size == 1 and tvd_arr.size > 1:
         rhob_arr = np.full(tvd_arr.shape, rhob_arr[0])
-    sediment = _integrate_overburden_mpa(rhob_arr, tvd_arr) * (g / 9.80665)
-    water = 1000.0 * rhob_water * g * float(water_depth) / 1e6
+
+    if str(tvd_reference).strip().lower() == "kb":
+        tvd_bml = np.maximum(tvd_arr - float(air_gap_m) - wd, 0.0)
+    else:
+        tvd_bml = tvd_arr
+
+    sediment = _integrate_overburden_mpa(
+        rhob_arr,
+        tvd_bml,
+        shallow_density_profile=shallow_density_profile,
+        mudline_rhob=mudline_rhob,
+        compaction_exponent=compaction_exponent,
+    ) * (g / 9.80665)
+    water = 1000.0 * float(rhob_water) * float(g) * wd / 1e6
     pressure = water + sediment
     logger.debug(
         f"Overburden pressure range: {np.nanmin(pressure):.2f} - {np.nanmax(pressure):.2f} MPa"
@@ -147,7 +188,14 @@ def estimate_overburden_pressure(rhob, tvd, rhob_water=1.0, water_depth=0, g=9.8
     return float(pressure[0]) if np.ndim(tvd) == 0 else pressure
 
 
-def _integrate_overburden_mpa(rhob, tvd_m):
+def _integrate_overburden_mpa(
+    rhob,
+    tvd_m,
+    *,
+    shallow_density_profile: str = "constant",
+    mudline_rhob: float = 1.95,
+    compaction_exponent: float = 0.6,
+):
     density = np.asarray(rhob, dtype=float)
     depth = np.asarray(tvd_m, dtype=float)
     if density.shape != depth.shape or density.ndim != 1:
@@ -171,8 +219,22 @@ def _integrate_overburden_mpa(rhob, tvd_m):
     integration_depth = unique_depth
     integration_density = unique_density
     if unique_depth[0] > 0:
-        integration_depth = np.insert(integration_depth, 0, 0.0)
-        integration_density = np.insert(integration_density, 0, unique_density[0])
+        profile_mode = str(shallow_density_profile or "constant").strip().lower()
+        if profile_mode == "amoco":
+            # Power-law Amoco shallow sediment compaction from mudline (0 m) to top of RHOB log
+            z_top = float(unique_depth[0])
+            rho_top = float(unique_density[0])
+            rho_ml = min(float(mudline_rhob), rho_top)
+            alpha = max(float(compaction_exponent), 0.05)
+            z_shallow = np.linspace(0.0, z_top, 32, endpoint=False)
+            rho_shallow = rho_ml + (rho_top - rho_ml) * np.power(
+                z_shallow / max(z_top, 1e-6), alpha
+            )
+            integration_depth = np.concatenate((z_shallow, integration_depth))
+            integration_density = np.concatenate((rho_shallow, integration_density))
+        else:
+            integration_depth = np.insert(integration_depth, 0, 0.0)
+            integration_density = np.insert(integration_density, 0, unique_density[0])
     max_depth = np.nanmax(depth[np.isfinite(depth) & (depth >= 0)])
     if max_depth > integration_depth[-1]:
         integration_depth = np.append(integration_depth, max_depth)

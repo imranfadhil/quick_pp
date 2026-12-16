@@ -1,6 +1,7 @@
 import importlib.util
 import os
 from pathlib import Path
+from typing import Optional
 
 import joblib
 import numpy as np
@@ -83,6 +84,57 @@ def preprocess_data(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
+def build_blind_well_groups(
+    df: pd.DataFrame,
+    *,
+    group_col: str = "WELL_NAME",
+    depth_col: str = "DEPTH",
+    min_block_span_m: float = 15.0,
+    n_blocks: int = 5,
+) -> tuple[np.ndarray, str, Optional[str]]:
+    """Construct spatial-leakage-safe group labels for blind-well cross-validation.
+
+    Precedence:
+      1. Multi-well grouping by ``group_col`` (or ``WELL_ID`` / ``WELL``) when >= 2 unique wells exist.
+      2. Single-well contiguous spatial depth chunks of at least ``min_block_span_m`` metres
+         (with an explicit warning) so adjacent 0.15 m wireline samples never leak across folds.
+    """
+    n = len(df)
+    candidate_cols = [group_col, "WELL_NAME", "WELL_ID", "WELL"]
+    for col in candidate_cols:
+        if col in df.columns and df[col].nunique(dropna=True) >= 2:
+            return df[col].astype(str).to_numpy(), "blind_well_group_kfold", None
+
+    # Single-well fallback: contiguous spatial blocks (>= min_block_span_m when depth is available)
+    warn_msg = (
+        f"Single-well dataset detected (n={n}); falling back to contiguous spatial depth blocks "
+        f"(>= {min_block_span_m:g} m) instead of multi-well blind GroupKFold."
+    )
+    if depth_col in df.columns:
+        d_vals = pd.to_numeric(df[depth_col], errors="coerce").to_numpy(dtype=float)
+        fin = np.isfinite(d_vals)
+        if np.any(fin):
+            d_min = float(np.nanmin(d_vals))
+            d_max = float(np.nanmax(d_vals))
+            span = d_max - d_min
+            eff_blocks = max(
+                2, min(int(n_blocks), int(span // max(min_block_span_m, 1.0)))
+            )
+            if eff_blocks >= 2 and span >= 2.0 * min_block_span_m:
+                edges = np.linspace(d_min, d_max + 1e-6, eff_blocks + 1)
+                blk = np.clip(
+                    np.digitize(np.where(fin, d_vals, d_min), edges) - 1,
+                    0,
+                    eff_blocks - 1,
+                )
+                if len(np.unique(blk)) >= 2:
+                    return blk.astype(int), "single_well_spatial_blocks", warn_msg
+
+    eff_k = max(2, min(int(n_blocks), max(2, n // 2)))
+    blk = np.floor(np.linspace(0, eff_k, n, endpoint=False)).astype(int)
+    return blk, "single_well_spatial_blocks", warn_msg
+
+
 def split_data(
     df: pd.DataFrame,
     target_column: list[str],
@@ -90,83 +142,47 @@ def split_data(
     test_size: float = 0.2,
     random_state: int = 42,
     group_col: str = "WELL_NAME",
-    splitter: str = "group_shuffle",
+    splitter: str = "group_kfold",
     n_splits: int = 5,
 ) -> list:
-    """Split the data into training and testing sets using group-aware splitting.
+    """Split the data into training and testing sets using mandatory blind-well GroupKFold.
 
-    Uses `GroupShuffleSplit` (or `GroupKFold`) grouped by `group_col` (default `'WELL_NAME'`)
-    so entire wells are held out together, preventing depth-adjacent spatial autocorrelation
-    leakage between train and test sets. If fewer than 2 unique wells exist in `df`,
-    automatically falls back to grouping by `'ZONES'` or contiguous depth blocks.
-
-    Args:
-        df (pd.DataFrame): The DataFrame to be split.
-        target_column (list[str]): List of target column names.
-        features (list[str]): List of feature column names.
-        test_size (float, optional): Proportion of groups/data to include in the test split. Defaults to 0.2.
-        random_state (int, optional): Random seed for reproducibility. Defaults to 42.
-        group_col (str, optional): Column name used to define groups. Defaults to 'WELL_NAME'.
-        splitter (str, optional): Splitting strategy: 'group_shuffle' (`GroupShuffleSplit`) or
-                                  'group_kfold' (`GroupKFold`). Defaults to 'group_shuffle'.
-        n_splits (int, optional): Number of folds when using `GroupKFold` or constructing
-                                  contiguous depth blocks. Defaults to 5.
-
-    Returns:
-        list: A list containing `[X_train, X_test, y_train, y_test]`.
+    Groups by ``group_col`` (default ``'WELL_NAME'``, or ``'WELL_ID'``) so entire wells are
+    held out together, eliminating depth-adjacent spatial autocorrelation leakage. When only
+    a single well is present, constructs contiguous spatial depth blocks (>= 15 m) with a
+    warning rather than random row-wise splitting.
     """
-    # Drop rows with NaN in target or features
     return_df = df.dropna(subset=target_column + features).copy()
     X = return_df[features].astype("float")
     y = return_df[target_column].astype("float")
 
-    # Determine group labels to prevent spatial / well leakage
-    if (
-        group_col in return_df.columns
-        and return_df[group_col].nunique(dropna=True) >= 2
-    ):
-        groups = return_df[group_col].astype(str).to_numpy()
-        logger.info(
-            f"Splitting data by '{group_col}' ({return_df[group_col].nunique()} unique groups) using {splitter}"
-        )
-    elif "ZONES" in return_df.columns and return_df["ZONES"].nunique(dropna=True) >= 2:
-        groups = return_df["ZONES"].astype(str).to_numpy()
-        logger.info(
-            f"Single well detected; splitting data by 'ZONES' ({return_df['ZONES'].nunique()} zones) using {splitter}"
-        )
+    if len(return_df) < 4:
+        return train_test_split(X, y, test_size=test_size, random_state=random_state)
+
+    groups, strategy, warn_msg = build_blind_well_groups(
+        return_df,
+        group_col=group_col,
+        n_blocks=max(n_splits, int(round(1.0 / max(test_size, 0.05)))),
+    )
+    if warn_msg:
+        logger.warning(warn_msg)
     else:
-        # Construct contiguous depth-interval blocks so adjacent samples do not leak across train/test
-        n_blocks = max(
-            2,
-            min(
-                max(n_splits, int(round(1.0 / max(test_size, 0.05)))),
-                len(return_df) // 2,
-            ),
+        logger.info(
+            f"Splitting data via {strategy} ({len(np.unique(groups))} unique wells) using {splitter}"
         )
-        if len(return_df) >= 4 and n_blocks >= 2:
-            groups = np.floor(
-                np.linspace(0, n_blocks, len(return_df), endpoint=False)
-            ).astype(int)
-            logger.info(
-                f"Single well without multiple zones; splitting by {n_blocks} contiguous depth blocks using {splitter}"
-            )
-        else:
-            return train_test_split(
-                X, y, test_size=test_size, random_state=random_state
-            )
 
     n_unique_groups = len(np.unique(groups))
     splitter_key = splitter.lower().strip()
 
-    if splitter_key in ("group_kfold", "groupkfold", "gkf") and n_unique_groups >= 2:
-        eff_splits = min(max(2, n_splits), n_unique_groups)
-        gkf = GroupKFold(n_splits=eff_splits)
-        train_idx, test_idx = next(gkf.split(X, y, groups=groups))
-    else:
+    if splitter_key in ("group_shuffle", "groupshufflesplit") and n_unique_groups >= 2:
         gss = GroupShuffleSplit(
             n_splits=1, test_size=test_size, random_state=random_state
         )
         train_idx, test_idx = next(gss.split(X, y, groups=groups))
+    else:
+        eff_splits = min(max(2, n_splits), n_unique_groups)
+        gkf = GroupKFold(n_splits=eff_splits)
+        train_idx, test_idx = next(gkf.split(X, y, groups=groups))
 
     return [
         X.iloc[train_idx],

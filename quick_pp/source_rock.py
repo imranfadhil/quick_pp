@@ -10,6 +10,8 @@ from typing import Any, Dict, Optional, Union
 import numpy as np
 import pandas as pd
 
+from quick_pp import logger
+
 # Default Passey scaling coefficients
 # Sonic: 50 us/ft per resistivity decade -> coeff = 1 / 50 = 0.02
 DEFAULT_SONIC_COEFF = 0.02
@@ -58,7 +60,7 @@ def hood_ro_to_lom(
     ro_safe = np.clip(ro_arr, 0.2, 5.0)
     # Natural logarithmic fit accurate across Hood's chart (R^2 > 0.99)
     lom_calc = 10.59 + 4.54 * np.log(ro_safe)
-    lom_clamped = np.clip(lom_calc, 4.0, 16.0)
+    lom_clamped = np.clip(lom_calc, 6.0, 18.0)
 
     if np.isscalar(ro):
         return float(lom_clamped)
@@ -77,7 +79,7 @@ def hood_lom_to_ro(
         Vitrinite reflectance (Ro in %).
     """
     lom_arr = np.asarray(lom, dtype=float)
-    lom_safe = np.clip(lom_arr, 4.0, 16.0)
+    lom_safe = np.clip(lom_arr, 6.0, 18.0)
     ro_calc = np.exp((lom_safe - 10.59) / 4.54)
 
     if np.isscalar(lom):
@@ -118,29 +120,23 @@ def passey_delta_log_r(
     poro_baseline: float,
     porosity_type: str = "sonic",
     scaling_coeff: Optional[float] = None,
+    porosity_unit: Optional[str] = None,
 ) -> Union[float, np.ndarray, pd.Series]:
     """Calculate Delta Log R (ΔlogR) from deep resistivity and a porosity log.
 
     Following Passey et al. (1990):
     ΔlogR = log10(R / R_baseline) + coeff * (Poro_log - Poro_baseline)
 
-    Args:
-        resistivity: Deep resistivity log (ohm.m).
-        porosity_log: Porosity log (DT in us/ft, RHOB in g/cm3, or NPHI in v/v).
-        r_baseline: Shale baseline resistivity in lean, water-saturated shale (ohm.m).
-        poro_baseline: Shale baseline porosity value in lean, water-saturated shale.
-        porosity_type: 'sonic', 'density', or 'neutron'.
-        scaling_coeff: Optional custom scaling coefficient. If None, uses defaults.
-
-    Returns:
-        Delta Log R (dimensionless log10 separation).
+    Strictly enforces canonical Passey units:
+      - ``sonic``: ``us/ft`` (converts via ``quick_pp.core.units`` when ``porosity_unit`` is supplied;
+        rejects unannotated metric ``us/m`` logs > 250 us/ft)
+      - ``density``: ``g/cm3`` (converts ``kg/m3`` when ``porosity_unit`` is supplied)
+      - ``neutron``: fractional ``v/v`` (converts ``%`` / ``p.u.`` when ``porosity_unit`` is supplied)
     """
+    from quick_pp.core.units import convert_unit
+
     if r_baseline <= 0:
         raise ValueError(f"r_baseline must be positive, got {r_baseline}")
-
-    if scaling_coeff is None:
-        p_sample = np.asarray(porosity_log) if not np.isscalar(porosity_log) else None
-        scaling_coeff = get_default_scaling_coeff(porosity_type, p_sample)
 
     is_series = isinstance(resistivity, pd.Series) or isinstance(
         porosity_log, pd.Series
@@ -149,13 +145,43 @@ def passey_delta_log_r(
 
     r_arr = np.asarray(resistivity, dtype=float)
     p_arr = np.asarray(porosity_log, dtype=float)
+    p_base = float(poro_baseline)
+    ptype = str(porosity_type or "sonic").strip().lower()
+
+    if porosity_unit is not None:
+        if "son" in ptype or "dt" in ptype:
+            p_arr = convert_unit(p_arr, porosity_unit, "us/ft", dimension="slowness")
+            p_base = float(
+                convert_unit(p_base, porosity_unit, "us/ft", dimension="slowness")
+            )
+        elif "den" in ptype or "rho" in ptype:
+            p_arr = convert_unit(p_arr, porosity_unit, "g/cm3", dimension="density")
+            p_base = float(
+                convert_unit(p_base, porosity_unit, "g/cm3", dimension="density")
+            )
+        elif "neu" in ptype or "nphi" in ptype:
+            p_arr = convert_unit(p_arr, porosity_unit, "v/v", dimension="porosity")
+            p_base = float(
+                convert_unit(p_base, porosity_unit, "v/v", dimension="porosity")
+            )
+    elif ("son" in ptype or "dt" in ptype) and scaling_coeff is None:
+        fin_p = p_arr[np.isfinite(p_arr)]
+        if fin_p.size > 0 and float(np.median(fin_p)) > 250.0:
+            raise ValueError(
+                f"Passey sonic input appears to be metric us/m (median={float(np.median(fin_p)):.1f} > 250); "
+                "pass porosity_unit='us/m' or convert to canonical us/ft prior to calling passey_delta_log_r."
+            )
+
+    if scaling_coeff is None:
+        p_sample = p_arr if not is_scalar else None
+        scaling_coeff = get_default_scaling_coeff(porosity_type, p_sample)
 
     # Resistivity must be strictly positive for log10
     with np.errstate(invalid="ignore", divide="ignore"):
         r_safe = np.where(r_arr > 0, r_arr, np.nan)
         res_ratio = r_safe / r_baseline
         log_res_term = np.log10(res_ratio)
-        poro_term = scaling_coeff * (p_arr - poro_baseline)
+        poro_term = scaling_coeff * (p_arr - p_base)
         delta_log_r = log_res_term + poro_term
 
     if is_scalar:
@@ -199,6 +225,15 @@ def estimate_toc_passey(
             lom = float(hood_ro_to_lom(ro))
         else:
             lom = 10.5  # Standard default: peak oil window
+    else:
+        raw_lom = float(lom)
+        if raw_lom < 6.0 or raw_lom > 18.0:
+            logger.warning(
+                f"LOM={raw_lom:.2f} outside valid Passey/Hood maturity window [6.0, 18.0]; clamping."
+            )
+            lom = float(np.clip(raw_lom, 6.0, 18.0))
+        else:
+            lom = raw_lom
 
     is_series = isinstance(delta_log_r, pd.Series)
     is_scalar = np.isscalar(delta_log_r)

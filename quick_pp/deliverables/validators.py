@@ -16,6 +16,7 @@ Implements senior petrophysicist handover checks:
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -605,6 +606,276 @@ def compute_static_dynamic_reconciliation(
     return pd.DataFrame(rows)
 
 
+def _parse_eclipse_tables(deck_text: str, keyword: str) -> List[List[List[float]]]:
+    """Extract numeric row tables under an Eclipse/CMG keyword (``SWOF`` or ``SGOF``).
+
+    Strips ``--`` comments and splits tables on ``/``. Each returned table is a list
+    of float rows; a table terminator ``/`` with zero rows is preserved so empty
+    tables are flagged.
+    """
+    lines = deck_text.splitlines()
+    in_kw = False
+    tables: List[List[List[float]]] = []
+    cur_rows: List[List[float]] = []
+    kw_up = keyword.strip().upper()
+    kw_pattern = re.compile(r"^[A-Z][A-Z0-9_]{1,15}$")
+
+    for raw_line in lines:
+        line = raw_line.split("--", 1)[0].strip()
+        if not line:
+            continue
+        first_tok = line.split()[0].upper()
+        if not in_kw:
+            if first_tok == kw_up:
+                in_kw = True
+                cur_rows = []
+            continue
+
+        # A new Eclipse keyword ends the current keyword block
+        if kw_pattern.match(first_tok) and first_tok != kw_up:
+            if cur_rows:
+                tables.append(cur_rows)
+                cur_rows = []
+            in_kw = False
+            continue
+
+        # Handle one or more '/' terminators on a line
+        parts = line.split("/")
+        for idx, part in enumerate(parts):
+            toks = part.strip().split()
+            if toks:
+                try:
+                    row = [float(t) for t in toks]
+                    cur_rows.append(row)
+                except ValueError:
+                    # Non-numeric token ends keyword block
+                    in_kw = False
+                    break
+            if idx < len(parts) - 1:
+                # Encountered '/'
+                if cur_rows:
+                    tables.append(cur_rows)
+                    cur_rows = []
+                else:
+                    # Standalone '/' after previous table closes the keyword
+                    in_kw = False
+                    break
+    if in_kw and cur_rows:
+        tables.append(cur_rows)
+    return tables
+
+
+def validate_simulator_deck_ascii(
+    deck_text: str,
+    *,
+    eps_monotone: float = 1e-12,
+    stone_tol: float = 1e-3,
+) -> GateCheck:
+    """Post-formatting ASCII Simulator Deck Compiler Gate for Eclipse/CMG keywords.
+
+    Validates rendered ASCII ``SWOF``, ``SGOF``, and ``JFUNC`` blocks *after* text
+    formatting so rounding collisions (e.g., two adjacent rows rounding to identical
+    4-decimal ``Sw``) are caught prior to simulator ingestion.
+
+    Checks:
+      - ``SWOF``: strict monotonic increasing ``Sw`` in ``[0, 1]``, ``Swc + Sor < 1``,
+        ``krw(Swc) == 0``, ``krow(Sw_max) == 0``, non-decreasing ``krw``, non-increasing
+        ``krow`` and ``Pcow``, ``0 <= kr <= 1``.
+      - ``SGOF``: strict monotonic increasing ``Sg`` starting at ``0``, non-decreasing
+        ``krg`` and ``Pcog``, non-increasing ``krog``, ``0 <= kr <= 1``.
+      - Stone I/II 3-phase consistency (when both ``SWOF`` and ``SGOF`` are present):
+        ``|krow(Swc) - krog(Sg=0)| <= stone_tol`` and ``Swc + Sg_max <= 1 + 1e-4``.
+      - ``JFUNC``: valid phase flag (``WATER``/``OIL``/``GAS``/``BOTH``) and positive IFT.
+    """
+    errors: List[str] = []
+    warnings_list: List[str] = []
+
+    swof_tables = _parse_eclipse_tables(deck_text, "SWOF")
+    sgof_tables = _parse_eclipse_tables(deck_text, "SGOF")
+
+    # Validate SWOF tables
+    for t_idx, rows in enumerate(swof_tables, start=1):
+        if len(rows) < 2:
+            errors.append(f"SWOF table {t_idx}: fewer than 2 rows ({len(rows)}).")
+            continue
+        bad_cols = [r_i + 1 for r_i, r in enumerate(rows) if len(r) < 4]
+        if bad_cols:
+            errors.append(
+                f"SWOF table {t_idx}: rows {bad_cols[:5]} have fewer than 4 columns (Sw krw krow Pcow)."
+            )
+            continue
+        arr = np.asarray([r[:4] for r in rows], dtype=float)
+        sw, krw, krow, pcow = arr[:, 0], arr[:, 1], arr[:, 2], arr[:, 3]
+        if not np.all(np.isfinite(arr)):
+            errors.append(f"SWOF table {t_idx}: contains NaN or Inf values.")
+            continue
+        if np.any(sw < -1e-6) or np.any(sw > 1.0 + 1e-6):
+            errors.append(
+                f"SWOF table {t_idx}: Sw outside [0, 1] ({sw.min():.4f}..{sw.max():.4f})."
+            )
+        if np.any(np.diff(sw) <= eps_monotone):
+            dup_idx = int(np.where(np.diff(sw) <= eps_monotone)[0][0]) + 1
+            errors.append(
+                f"SWOF table {t_idx}: Sw is not strictly increasing at row {dup_idx + 1} "
+                f"({sw[dup_idx - 1]:.5f} -> {sw[dup_idx]:.5f})."
+            )
+        if np.any((krw < -1e-6) | (krw > 1.0 + 1e-6)) or np.any(
+            (krow < -1e-6) | (krow > 1.0 + 1e-6)
+        ):
+            errors.append(f"SWOF table {t_idx}: relative permeability outside [0, 1].")
+        if np.any(np.diff(krw) < -1e-6):
+            errors.append(
+                f"SWOF table {t_idx}: krw is not monotonically non-decreasing."
+            )
+        if np.any(np.diff(krow) > 1e-6):
+            errors.append(
+                f"SWOF table {t_idx}: krow is not monotonically non-increasing."
+            )
+        if np.any(np.diff(pcow) > 1e-6):
+            errors.append(
+                f"SWOF table {t_idx}: Pcow is not monotonically non-increasing."
+            )
+        if krw[0] > 1e-6:
+            errors.append(
+                f"SWOF table {t_idx}: krw(Swc={sw[0]:.4f}) = {krw[0]:.4f} must be 0.0."
+            )
+        if krow[-1] > 1e-6:
+            errors.append(
+                f"SWOF table {t_idx}: krow(Sw_max={sw[-1]:.4f}) = {krow[-1]:.4f} must be 0.0."
+            )
+        # Mobile oil span: Swc + Sor < 1.0 (equivalently Sw_at_kro0 > Swc)
+        zero_kro = np.where(krow <= 1e-6)[0]
+        sw_max_oil = float(sw[zero_kro[0]]) if len(zero_kro) > 0 else float(sw[-1])
+        sor = max(0.0, 1.0 - sw_max_oil)
+        if float(sw[0]) + sor >= 1.0 - 1e-6:
+            errors.append(
+                f"SWOF table {t_idx}: Swc ({sw[0]:.4f}) + Sor ({sor:.4f}) >= 1.0 (zero mobile oil span)."
+            )
+
+    # Validate SGOF tables
+    for t_idx, rows in enumerate(sgof_tables, start=1):
+        if len(rows) < 2:
+            errors.append(f"SGOF table {t_idx}: fewer than 2 rows ({len(rows)}).")
+            continue
+        bad_cols = [r_i + 1 for r_i, r in enumerate(rows) if len(r) < 4]
+        if bad_cols:
+            errors.append(
+                f"SGOF table {t_idx}: rows {bad_cols[:5]} have fewer than 4 columns (Sg krg krog Pcog)."
+            )
+            continue
+        arr = np.asarray([r[:4] for r in rows], dtype=float)
+        sg, krg, krog, pcog = arr[:, 0], arr[:, 1], arr[:, 2], arr[:, 3]
+        if not np.all(np.isfinite(arr)):
+            errors.append(f"SGOF table {t_idx}: contains NaN or Inf values.")
+            continue
+        if abs(sg[0]) > 1e-6:
+            errors.append(
+                f"SGOF table {t_idx}: first Sg row must be 0.0 (got {sg[0]:.5f})."
+            )
+        if np.any(np.diff(sg) <= eps_monotone):
+            dup_idx = int(np.where(np.diff(sg) <= eps_monotone)[0][0]) + 1
+            errors.append(
+                f"SGOF table {t_idx}: Sg is not strictly increasing at row {dup_idx + 1}."
+            )
+        if np.any((krg < -1e-6) | (krg > 1.0 + 1e-6)) or np.any(
+            (krog < -1e-6) | (krog > 1.0 + 1e-6)
+        ):
+            errors.append(f"SGOF table {t_idx}: relative permeability outside [0, 1].")
+        if np.any(np.diff(krg) < -1e-6):
+            errors.append(
+                f"SGOF table {t_idx}: krg is not monotonically non-decreasing."
+            )
+        if np.any(np.diff(krog) > 1e-6):
+            errors.append(
+                f"SGOF table {t_idx}: krog is not monotonically non-increasing."
+            )
+        if np.any(np.diff(pcog) < -1e-6):
+            errors.append(
+                f"SGOF table {t_idx}: Pcog is not monotonically non-decreasing."
+            )
+
+    # Stone I / II 3-phase endpoint compatibility check across paired SWOF & SGOF tables
+    for t_idx in range(min(len(swof_tables), len(sgof_tables))):
+        sw_rows = swof_tables[t_idx]
+        sg_rows = sgof_tables[t_idx]
+        if (
+            len(sw_rows) >= 2
+            and len(sg_rows) >= 2
+            and len(sw_rows[0]) >= 3
+            and len(sg_rows[0]) >= 3
+        ):
+            swc = float(sw_rows[0][0])
+            krow_at_swc = float(sw_rows[0][2])
+            sg_max = float(sg_rows[-1][0])
+            krog_at_sg0 = float(sg_rows[0][2])
+            if abs(krow_at_swc - krog_at_sg0) > stone_tol:
+                errors.append(
+                    f"SATNUM {t_idx + 1} Stone I/II incompatibility: krow(Swc)={krow_at_swc:.4f} "
+                    f"!= krog(Sg=0)={krog_at_sg0:.4f} (tol={stone_tol})."
+                )
+            if swc + sg_max > 1.0 + 1e-4:
+                errors.append(
+                    f"SATNUM {t_idx + 1}: Swc ({swc:.4f}) + Sg_max ({sg_max:.4f}) > 1.0."
+                )
+
+    # Validate JFUNC keyword line if present
+    jfunc_match = re.search(r"(?im)^\s*JFUNC\s*$\n([^\n/]+)/", deck_text)
+    jfunc_checked = False
+    if jfunc_match:
+        jfunc_checked = True
+        j_toks = jfunc_match.group(1).split("--", 1)[0].strip().split()
+        if not j_toks or j_toks[0].strip("'\"").upper() not in {
+            "WATER",
+            "OIL",
+            "GAS",
+            "BOTH",
+        }:
+            errors.append(
+                f"JFUNC: invalid phase flag {j_toks[0] if j_toks else '(empty)'!r}; "
+                "expected WATER, OIL, GAS, or BOTH."
+            )
+        else:
+            for num_idx in (1, 2):
+                if num_idx < len(j_toks) and j_toks[num_idx] != "1*":
+                    try:
+                        ift_v = float(j_toks[num_idx])
+                        if ift_v <= 0.0:
+                            errors.append(
+                                f"JFUNC: interfacial tension must be > 0 (got {ift_v})."
+                            )
+                    except ValueError:
+                        errors.append(
+                            f"JFUNC: non-numeric IFT token {j_toks[num_idx]!r}."
+                        )
+
+    status = "FAIL" if errors else "WARN" if warnings_list else "PASS"
+    return GateCheck(
+        code="GATE-11",
+        category="Simulator Deck ASCII Compiler Gate",
+        status=status,
+        message=(
+            f"Simulator ASCII deck failed compiler validation with {len(errors)} error(s): {errors[0]}"
+            if errors
+            else (
+                f"ASCII simulator deck passed ({len(swof_tables)} SWOF, {len(sgof_tables)} SGOF"
+                f"{', JFUNC' if jfunc_checked else ''})."
+            )
+        ),
+        mitigation=(
+            "Fix saturation table rounding/monotonicity or Stone I/II endpoints before exporting to Eclipse/CMG."
+            if errors
+            else ""
+        ),
+        metrics={
+            "swof_tables": len(swof_tables),
+            "sgof_tables": len(sgof_tables),
+            "jfunc_checked": jfunc_checked,
+            "error_count": len(errors),
+            "errors": errors,
+        },
+    )
+
+
 def _check_interpretation_freshness(ctx: DeliverablesContext) -> GateCheck:
     """GATE-09: warn when exported interpretation may not reflect the current inputs.
 
@@ -1168,6 +1439,15 @@ def run_preflight_validation(
     checks.append(_check_interpretation_freshness(ctx))
     # GATE-10: Export Scope (project vs selected wells)
     checks.append(_check_export_scope(ctx))
+    # GATE-11: Post-Formatting ASCII Simulator Deck Compiler Gate
+    if dynamic_bundle is not None:
+        deck_chunks = [
+            str(getattr(dynamic_bundle, attr, "") or "")
+            for attr in ("swof_inc", "sgof_inc", "jfunc_inc", "deck_text")
+        ]
+        combined_deck = "\n".join(ch for ch in deck_chunks if ch.strip())
+        if combined_deck:
+            checks.append(validate_simulator_deck_ascii(combined_deck))
 
     statuses = {c.status for c in checks}
     overall = "FAIL" if "FAIL" in statuses else "WARN" if "WARN" in statuses else "PASS"

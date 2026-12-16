@@ -889,11 +889,27 @@ def train_classification_model(
 
     random_seed = 123
     X = data[input_features]
-    y = data[target_feature]
-    y = y.astype(int)
-    X_train, X_test, y_train, y_test = train_test_split(
-        X, y, test_size=0.2, random_state=random_seed, stratify=stratifier
+    y = data[target_feature].astype(int)
+    well_col = next(
+        (
+            c
+            for c in ("WELL_NAME", "WELL_ID", "WELL")
+            if c in data.columns and data[c].nunique(dropna=True) >= 2
+        ),
+        None,
     )
+    if well_col is not None:
+        from sklearn.model_selection import GroupKFold
+
+        groups = data[well_col].astype(str).to_numpy()
+        n_gkf = min(5, len(np.unique(groups)))
+        tr_idx, te_idx = next(GroupKFold(n_splits=n_gkf).split(X, y, groups=groups))
+        X_train, X_test = X.iloc[tr_idx], X.iloc[te_idx]
+        y_train, y_test = y.iloc[tr_idx], y.iloc[te_idx]
+    else:
+        X_train, X_test, y_train, y_test = train_test_split(
+            X, y, test_size=0.2, random_state=random_seed, stratify=stratifier
+        )
 
     # Hyperparameter tuning
     param_dist = {
@@ -971,9 +987,26 @@ def train_regression_model(
     random_seed = 123
     X = data[input_features]
     y = data[target_feature]
-    X_train, X_test, y_train, y_test = train_test_split(
-        X, y, test_size=0.2, random_state=random_seed, stratify=stratifier
+    well_col = next(
+        (
+            c
+            for c in ("WELL_NAME", "WELL_ID", "WELL")
+            if c in data.columns and data[c].nunique(dropna=True) >= 2
+        ),
+        None,
     )
+    if well_col is not None:
+        from sklearn.model_selection import GroupKFold
+
+        groups = data[well_col].astype(str).to_numpy()
+        n_gkf = min(5, len(np.unique(groups)))
+        tr_idx, te_idx = next(GroupKFold(n_splits=n_gkf).split(X, y, groups=groups))
+        X_train, X_test = X.iloc[tr_idx], X.iloc[te_idx]
+        y_train, y_test = y.iloc[tr_idx], y.iloc[te_idx]
+    else:
+        X_train, X_test, y_train, y_test = train_test_split(
+            X, y, test_size=0.2, random_state=random_seed, stratify=stratifier
+        )
 
     # Hyperparameter tuning
     param_dist = {
@@ -2629,7 +2662,7 @@ def train_and_validate_rock_type_classifier(
         f1_score,
         precision_recall_fscore_support,
     )
-    from sklearn.model_selection import train_test_split
+    from sklearn.model_selection import GroupKFold, train_test_split
 
     work = df.copy()
     n_rows = len(work)
@@ -2704,20 +2737,82 @@ def train_and_validate_rock_type_classifier(
         )
 
     val_frac = float(np.clip(test_size, 0.10, 0.50))
-    _, class_counts = np.unique(y_all_labeled, return_counts=True)
-    can_stratify = bool(
-        np.min(class_counts) >= 2 and int(len(y_all_labeled) * val_frac) >= len(labels)
-    )
-
     labeled_row_positions = np.where(train_mask.to_numpy(dtype=bool))[0]
-    X_train, X_val, y_train, y_val, _idx_train, idx_val = train_test_split(
-        X_all_labeled,
-        y_all_labeled,
-        labeled_row_positions,
-        test_size=val_frac,
-        random_state=random_state,
-        stratify=y_all_labeled if can_stratify else None,
+
+    # Enforce blind-well GroupKFold whenever multiple wells exist in `work` to prevent
+    # spatial autocorrelation leakage between adjacent 0.15 m wireline samples.
+    labeled_df = work.loc[train_mask]
+    well_group_col = next(
+        (
+            c
+            for c in ("WELL_NAME", "WELL_ID", "WELL")
+            if c in labeled_df.columns and labeled_df[c].nunique(dropna=True) >= 2
+        ),
+        None,
     )
+    if well_group_col is not None:
+        groups_labeled = labeled_df[well_group_col].astype(str).to_numpy()
+        n_groups = len(np.unique(groups_labeled))
+        n_gkf = min(max(2, int(round(1.0 / val_frac))), n_groups)
+        gkf = GroupKFold(n_splits=n_gkf)
+        tr_rel, va_rel = next(
+            gkf.split(X_all_labeled, y_all_labeled, groups=groups_labeled)
+        )
+        X_train, X_val = X_all_labeled[tr_rel], X_all_labeled[va_rel]
+        y_train, y_val = y_all_labeled[tr_rel], y_all_labeled[va_rel]
+        idx_val = labeled_row_positions[va_rel]
+        validation_strategy = "blind_well_group_kfold"
+    else:
+        # Single-well fallback: contiguous spatial depth blocks (>= 15 m when DEPTH exists)
+        from quick_pp.machine_learning.train_pipeline import build_blind_well_groups
+
+        blk_groups, validation_strategy, warn_msg = build_blind_well_groups(
+            labeled_df,
+            n_blocks=max(2, int(round(1.0 / val_frac))),
+        )
+        if warn_msg:
+            logger.warning(warn_msg)
+        n_blk = len(np.unique(blk_groups))
+        if n_blk >= 2:
+            gkf = GroupKFold(n_splits=n_blk)
+            tr_rel, va_rel = next(
+                gkf.split(X_all_labeled, y_all_labeled, groups=blk_groups)
+            )
+            # Ensure training fold contains at least 2 classes; otherwise fall back to stratified split
+            if len(np.unique(y_all_labeled[tr_rel])) >= 2:
+                X_train, X_val = X_all_labeled[tr_rel], X_all_labeled[va_rel]
+                y_train, y_val = y_all_labeled[tr_rel], y_all_labeled[va_rel]
+                idx_val = labeled_row_positions[va_rel]
+            else:
+                _, class_counts = np.unique(y_all_labeled, return_counts=True)
+                can_stratify = bool(
+                    np.min(class_counts) >= 2
+                    and int(len(y_all_labeled) * val_frac) >= len(labels)
+                )
+                X_train, X_val, y_train, y_val, _idx_train, idx_val = train_test_split(
+                    X_all_labeled,
+                    y_all_labeled,
+                    labeled_row_positions,
+                    test_size=val_frac,
+                    random_state=random_state,
+                    stratify=y_all_labeled if can_stratify else None,
+                )
+                validation_strategy = "single_well_stratified_fallback"
+        else:
+            _, class_counts = np.unique(y_all_labeled, return_counts=True)
+            can_stratify = bool(
+                np.min(class_counts) >= 2
+                and int(len(y_all_labeled) * val_frac) >= len(labels)
+            )
+            X_train, X_val, y_train, y_val, _idx_train, idx_val = train_test_split(
+                X_all_labeled,
+                y_all_labeled,
+                labeled_row_positions,
+                test_size=val_frac,
+                random_state=random_state,
+                stratify=y_all_labeled if can_stratify else None,
+            )
+            validation_strategy = "single_well_stratified_fallback"
 
     m_type = str(model_type or "random_forest").strip().lower()
 
@@ -2849,6 +2944,7 @@ def train_and_validate_rock_type_classifier(
         "val_samples": int(len(y_val)),
         "labeled_samples": int(len(y_all_labeled)),
         "total_predicted": int(valid_indices.size),
+        "validation_strategy": validation_strategy,
     }
     trained_at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     wells_used = (

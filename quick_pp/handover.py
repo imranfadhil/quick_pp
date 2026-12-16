@@ -18,7 +18,7 @@ import json
 import os
 import re
 import zipfile
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence
 
 import numpy as np
 import pandas as pd
@@ -69,6 +69,51 @@ from quick_pp.las_handler import (
 from quick_pp.ressum import calc_reservoir_summary
 from quick_pp.scal import generate_swof_table
 from quick_pp.utils import interpolate_tvd_on_md, survey_tvd_stations
+
+
+def build_osdu_provenance_manifest(
+    manifest_data: Dict[str, Any],
+    *,
+    calc_runs: Optional[Sequence[Dict[str, Any]]] = None,
+    artifact_hashes: Optional[Dict[str, str]] = None,
+) -> Dict[str, Any]:
+    """Build an OSDU-compatible provenance & SHA-256 checksum manifest block
+    embedding ``CalcRun`` lineage IDs and parameter hashes for handover auditing.
+    """
+    import hashlib
+
+    canonical_json = json.dumps(
+        {k: v for k, v in manifest_data.items() if k != "osdu_provenance"},
+        sort_keys=True,
+        default=str,
+    ).encode("utf-8")
+    manifest_sha256 = hashlib.sha256(canonical_json).hexdigest()
+
+    run_refs: List[Dict[str, Any]] = []
+    for r in calc_runs or ():
+        if not isinstance(r, dict):
+            continue
+        run_refs.append(
+            {
+                "run_id": r.get("run_id"),
+                "module": r.get("module"),
+                "method": r.get("method"),
+                "triggered_by": r.get("triggered_by"),
+                "ts_utc": r.get("ts_utc"),
+                "code_version": r.get("code_version"),
+                "git_sha": r.get("git_sha"),
+                "input_curve_hashes": r.get("input_curve_hashes") or {},
+                "output_curve_names": r.get("output_curve_names") or [],
+            }
+        )
+
+    return {
+        "schema_kind": "osdu:wks:dataset--File.Generic:1.0.0",
+        "manifest_sha256": manifest_sha256,
+        "calc_run_count": len(run_refs),
+        "calc_runs": run_refs,
+        "artifact_hashes": dict(artifact_hashes or {}),
+    }
 
 
 def _sanitize_name(name: str) -> str:
@@ -2646,6 +2691,12 @@ def build_handover_archive_bytes(
             "project_parameters": _sanitize_json_value(dict(project_config or {})),
             "wells": params_manifest_wells,
         }
+        manifest_data["osdu_provenance"] = build_osdu_provenance_manifest(
+            manifest_data,
+            calc_runs=project_config.get("calc_runs")
+            if isinstance(project_config, dict)
+            else None,
+        )
         zf.writestr(
             f"{root_prefix}/06_summaries_and_audit/CPI_Parameters_Manifest.json",
             json.dumps(manifest_data, indent=2, default=str),

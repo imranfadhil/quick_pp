@@ -439,8 +439,10 @@ def gr_index(
             out[valid] = np.clip((work - lo) / span, 0.0, 1.0)
     else:
         if detrend_signal and work.size >= 2:
-            work = detrend(work, axis=0) + float(np.mean(work))
-        scaled = minmax_scale(work.reshape(-1, 1)).ravel()
+            work = np.asarray(detrend(work, axis=0), dtype=float) + float(np.mean(work))
+        scaled = np.asarray(
+            minmax_scale(np.asarray(work, dtype=float).reshape(-1, 1)), dtype=float
+        ).ravel()
         out[valid] = np.clip(scaled, 0.0, 1.0)
 
     logger.debug(f"Gamma ray index range: {np.nanmin(out):.3f} - {np.nanmax(out):.3f}")

@@ -702,6 +702,28 @@ def fit_cloud_transform(
     return model
 
 
+def compute_stratigraphic_normalized_depth(
+    depth: np.ndarray,
+    top_depth: float,
+    bottom_depth: float,
+) -> np.ndarray:
+    """Flatten well depth into dimensionless stratigraphic normalized coordinates
+    ``Z_STRAT_NORM in [0, 1]`` between correlated formation top and base.
+
+    Prevents dipping beds across offset wells from distorting multi-well experimental
+    variograms.
+    """
+    z = np.asarray(depth, dtype=float)
+    top = float(top_depth)
+    bot = float(bottom_depth)
+    span = bot - top
+    if not np.isfinite(span) or span <= 1e-9:
+        raise ValueError(
+            f"Invalid stratigraphic interval [{top}, {bot}]: bottom_depth must exceed top_depth."
+        )
+    return np.clip((z - top) / span, 0.0, 1.0)
+
+
 def fit_vertical_variogram(
     well_series: Sequence[Tuple[np.ndarray, np.ndarray]],
     model: str = "exponential",
@@ -709,6 +731,9 @@ def fit_vertical_variogram(
     n_lags: int = 12,
     default_range: float = 3.0,
     default_nugget: float = 0.1,
+    *,
+    depth_frame: str = "stratigraphic_norm",
+    require_stratigraphic_for_multiwell: bool = False,
 ) -> Dict[str, Any]:
     """Estimate pooled 1D experimental vertical semivariogram and fit a variogram model.
 
@@ -727,6 +752,22 @@ def fit_vertical_variogram(
     m_norm = str(model or "exponential").strip().lower()
     if m_norm not in VARIOGRAM_MODELS:
         m_norm = "exponential"
+    frame_norm = str(depth_frame or "stratigraphic_norm").strip().lower()
+    if (
+        require_stratigraphic_for_multiwell
+        and len(well_series) > 1
+        and frame_norm != "stratigraphic_norm"
+    ):
+        raise ValueError(
+            f"Multi-well variogram estimation ({len(well_series)} wells) requires stratigraphic "
+            f"normalized depth (Z_STRAT_NORM in [0, 1]); got depth_frame={depth_frame!r}."
+        )
+    multiwell_frame_warning: Optional[str] = None
+    if len(well_series) > 1 and frame_norm != "stratigraphic_norm":
+        multiwell_frame_warning = (
+            f"Multi-well variogram pooled across {len(well_series)} wells using '{frame_norm}' "
+            "instead of stratigraphic normalized depth (Z_STRAT_NORM); dipping beds may distort correlation range."
+        )
 
     cleaned: List[Tuple[np.ndarray, np.ndarray]] = []
     spans: List[float] = []
@@ -882,9 +923,16 @@ def fit_vertical_variogram(
             f"Median plug spacing ({med_step:.2f}) exceeds fitted vertical range ({fit_range:.2f}); "
             "short-range vertical correlation may be under-resolved."
         )
+    if multiwell_frame_warning:
+        warning_msg = (
+            f"{warning_msg} {multiwell_frame_warning}"
+            if warning_msg
+            else multiwell_frame_warning
+        )
 
     return {
         "model": m_norm,
+        "depth_frame": frame_norm,
         "nugget": round(fit_nugget, 4),
         "sill": round(fit_sill, 4),
         "vertical_range": round(fit_range, 3),
