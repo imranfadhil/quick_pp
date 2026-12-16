@@ -3,7 +3,7 @@ import test from 'node:test';
 import { createServer } from 'vite';
 
 test('mergeComputedCurves and saveModuleComputed preserve FLUID_TYPE text curves', async () => {
-	const server = await createServer({ server: { middlewareMode: true }, appType: 'custom' });
+	const server = await createServer({ server: { middlewareMode: true, hmr: false }, appType: 'custom' });
 	const originalFetch = globalThis.fetch;
 	try {
 		const { wellData } = await server.ssrLoadModule('/src/lib/state/wellData.svelte.ts');
@@ -64,7 +64,7 @@ test('mergeComputedCurves and saveModuleComputed preserve FLUID_TYPE text curves
 });
 
 test('manual overrides in saturation are isolated per well and do not leak across wells', async () => {
-	const server = await createServer({ server: { middlewareMode: true }, appType: 'custom' });
+	const server = await createServer({ server: { middlewareMode: true, hmr: false }, appType: 'custom' });
 	try {
 		const { wellData } = await server.ssrLoadModule('/src/lib/state/wellData.svelte.ts');
 		const { workbench } = await server.ssrLoadModule('/src/lib/state/workbench.svelte.ts');

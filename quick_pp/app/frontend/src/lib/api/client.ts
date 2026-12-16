@@ -1478,3 +1478,43 @@ export async function commitHandoverPackage(
 	);
 	return res.json();
 }
+
+export interface MetaConstantsResponse {
+	schema_version: string;
+	code_version: string;
+	units: Record<string, number>;
+	electrical: Record<string, number>;
+	geothermal: {
+		default_surface_temp_c: number;
+		default_surface_temp_f: number;
+		default_seabed_temp_c: number;
+		default_gradient_c_per_km: number;
+		default_gradient_f_per_100ft: number;
+		temp_clamp_min_c: number;
+		temp_clamp_max_c: number;
+	};
+	hydrostatic: Record<string, any>;
+	petrophysics_defaults: Record<string, any>;
+	hc_hydrogen_index: Record<string, number>;
+	mineral_matrix_densities_gcc: Record<string, number>;
+	endpoints: Record<string, Record<string, any>>;
+	physical_bounds: Record<string, { min: number; max: number }>;
+	citations: Record<string, string>;
+}
+
+/**
+ * Fetch the canonical physical constants, unified geothermal defaults, cutoffs,
+ * and literature citations from the backend registry (`GET /api/v1/meta/constants`).
+ */
+export async function fetchMetaConstants(): Promise<MetaConstantsResponse> {
+	const res = await trackedFetch(
+		`${API_BASE}/api/v1/meta/constants`,
+		{
+			method: 'GET',
+			credentials: 'include',
+			headers: authHeaders()
+		},
+		'Failed to load canonical physical constants'
+	);
+	return res.json();
+}

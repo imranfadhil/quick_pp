@@ -3,7 +3,7 @@ import test from 'node:test';
 import { createServer } from 'vite';
 
 test('QAQC curve reset restores *_ORI backups and comparisonRequest forwards bypass flags', async () => {
-	const server = await createServer({ server: { middlewareMode: true }, appType: 'custom' });
+	const server = await createServer({ server: { middlewareMode: true, hmr: false }, appType: 'custom' });
 	const originalFetch = globalThis.fetch;
 	try {
 		const { wellData } = await server.ssrLoadModule('/src/lib/state/wellData.svelte.ts');

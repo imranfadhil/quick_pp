@@ -5,7 +5,7 @@ import { createServer } from 'vite';
 const vite = await createServer({
 	root: process.cwd(),
 	logLevel: 'error',
-	server: { middlewareMode: true }
+	server: { middlewareMode: true, hmr: false }
 });
 
 test.after(async () => {

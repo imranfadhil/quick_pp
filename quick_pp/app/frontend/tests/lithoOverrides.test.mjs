@@ -3,7 +3,7 @@ import test from 'node:test';
 import { createServer } from 'vite';
 
 test('mergeComputedCurves and saveModuleComputed preserve COAL_FLAG and BADHOLE computed curves', async () => {
-	const server = await createServer({ server: { middlewareMode: true }, appType: 'custom' });
+	const server = await createServer({ server: { middlewareMode: true, hmr: false }, appType: 'custom' });
 	const originalFetch = globalThis.fetch;
 	try {
 		const { wellData } = await server.ssrLoadModule('/src/lib/state/wellData.svelte.ts');
@@ -70,7 +70,7 @@ test('mergeComputedCurves and saveModuleComputed preserve COAL_FLAG and BADHOLE 
 });
 
 test('manual overrides in lithology & porosity are isolated per well and do not leak across wells', async () => {
-	const server = await createServer({ server: { middlewareMode: true }, appType: 'custom' });
+	const server = await createServer({ server: { middlewareMode: true, hmr: false }, appType: 'custom' });
 	try {
 		const { wellData } = await server.ssrLoadModule('/src/lib/state/wellData.svelte.ts');
 		const { workbench } = await server.ssrLoadModule('/src/lib/state/workbench.svelte.ts');
@@ -269,7 +269,7 @@ test('litho manual overrides persist directly at well level and survive zone cha
 });
 
 test('depth-filtered saveModuleComputed only posts evaluated depths and preserves out-of-filter rows', async () => {
-	const server = await createServer({ server: { middlewareMode: true }, appType: 'custom' });
+	const server = await createServer({ server: { middlewareMode: true, hmr: false }, appType: 'custom' });
 	const originalFetch = globalThis.fetch;
 	try {
 		const { wellData } = await server.ssrLoadModule('/src/lib/state/wellData.svelte.ts');

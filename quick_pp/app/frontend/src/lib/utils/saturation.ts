@@ -221,6 +221,8 @@ export interface TopPressureSystemInput {
 	pressure_system?: string | null;
 }
 
+import { toFiniteOrNull } from './numericGuards.ts';
+
 /**
  * Resolve the active pressure system name at depthM (meters) from formation tops
  * (matching backend merge_asof backward lookup on depth).
@@ -233,8 +235,8 @@ export function resolvePressureSystemAtDepth(
 	let bestDepth = -Infinity;
 	let bestSystem: string | null = null;
 	for (const t of tops) {
-		const d = Number(t.depth);
-		if (!Number.isFinite(d) || d > depthM) continue;
+		const d = toFiniteOrNull(t.depth);
+		if (d === null || d > depthM) continue;
 		if (d >= bestDepth) {
 			bestDepth = d;
 			const ps = String(t.pressure_system ?? '').trim();
@@ -337,11 +339,11 @@ export function resolveFluidSystemWaterAtDepth(
 		// Mirror backend ffill-then-bfill across tops with defined water salinity/Rw_ref
 		const validTops = tops
 			.map((t) => {
-				const d = Number(t.depth);
+				const d = toFiniteOrNull(t.depth);
 				const ps = String(t.pressure_system ?? '').trim() || null;
 				const fs = findFs(ps);
 				const w = fs ? extractWater(fs, true) : null;
-				return Number.isFinite(d) && w ? { depth: d, water: w } : null;
+				return d !== null && w ? { depth: d, water: w } : null;
 			})
 			.filter((x): x is { depth: number; water: NonNullable<ReturnType<typeof extractWater>> } => x !== null)
 			.sort((a, b) => a.depth - b.depth);

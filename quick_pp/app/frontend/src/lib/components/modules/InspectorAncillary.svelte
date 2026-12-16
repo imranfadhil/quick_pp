@@ -1681,6 +1681,7 @@
 	]);
 
 	let isRecalculating = $state(false);
+	let surveyCalcError = $state<string | null>(null);
 
 	function recomputeSurveyTrajectoryLocally() {
 		if (!wellData.survey || wellData.survey.length === 0) return;
@@ -1690,28 +1691,75 @@
 		wellData.survey = computeMinimumCurvature(wellData.survey, elevMeters);
 	}
 
+	/** Apply backend-authoritative minimum-curvature TVD/TVDSS results to well state. */
+	function applyAuthoritativeBackendTvd(res: any) {
+		if (Array.isArray(res?.surveys) && res.surveys.length > 0) {
+			wellData.survey = res.surveys;
+		}
+		const dept = wellData.curves['DEPT'] ?? wellData.curves['DEPTH'];
+		const tvdCurve = res?.tvd_curve;
+		const tvdssCurve = res?.tvdss_curve;
+		if (
+			dept &&
+			dept.length > 0 &&
+			tvdCurve &&
+			tvdssCurve &&
+			typeof tvdCurve === 'object' &&
+			typeof tvdssCurve === 'object'
+		) {
+			const tvdArr: number[] = new Array(dept.length);
+			const tvdssArr: number[] = new Array(dept.length);
+			let matched = 0;
+			for (let i = 0; i < dept.length; i++) {
+				const d = dept[i];
+				const key = d != null && Number.isFinite(d) ? String(d) : '';
+				const tv = key ? tvdCurve[key] : undefined;
+				const tss = key ? tvdssCurve[key] : undefined;
+				if (typeof tv === 'number' && Number.isFinite(tv)) {
+					tvdArr[i] = tv;
+					tvdssArr[i] = typeof tss === 'number' && Number.isFinite(tss) ? tss : Number.NaN;
+					matched++;
+				} else {
+					tvdArr[i] = Number.NaN;
+					tvdssArr[i] = Number.NaN;
+				}
+			}
+			if (matched > 0) {
+				wellData.curves = {
+					...wellData.curves,
+					TVD: tvdArr,
+					TVDSS: tvdssArr
+				};
+				return;
+			}
+		}
+		// If backend stored TVD/TVDSS at station MDs without a log depth grid, keep unsaved preview grid
+		if (dept && dept.length > 0 && wellData.survey.length > 0) {
+			const elevMeters =
+				typeof res?.df_elev === 'number' && Number.isFinite(res.df_elev)
+					? res.df_elev
+					: wellData.datumElevationInfo.hasElevation
+						? wellData.datumElevationInfo.elevationMeters
+						: 0;
+			const trajCurves = interpolateTrajectoryOnGrid(dept, wellData.survey, elevMeters);
+			if (trajCurves) {
+				wellData.curves = {
+					...wellData.curves,
+					TVD: trajCurves.tvd,
+					TVDSS: trajCurves.tvdss
+				};
+			}
+		}
+	}
+
 	async function recalculateSurvey() {
 		if (!workbench.projectId || !workbench.wellId) return;
 		isRecalculating = true;
 		statusMsg = null;
+		surveyCalcError = null;
 		try {
+			// Preview locally before persisting; backend calculate_tvd is authoritative on save
 			recomputeSurveyTrajectoryLocally();
-
-			// Interpolate continuous TVD / TVDSS curves if depth grid is present
-			const dept = wellData.curves['DEPT'] ?? wellData.curves['DEPTH'];
-			const elevMeters = wellData.datumElevationInfo.hasElevation
-				? wellData.datumElevationInfo.elevationMeters
-				: 0;
-			if (dept && dept.length > 0) {
-				const trajCurves = interpolateTrajectoryOnGrid(dept, wellData.survey, elevMeters);
-				if (trajCurves) {
-					wellData.curves = {
-						...wellData.curves,
-						TVD: trajCurves.tvd,
-						TVDSS: trajCurves.tvdss
-					};
-				}
-			}
 
 			// Persist surveys to backend
 			await saveAncillaryItems(
@@ -1722,18 +1770,17 @@
 				wellData.survey
 			);
 
-			// Call backend calculate_tvd endpoint if available
-			try {
-				await calculateSurveyTvd(workbench.projectId, workbench.wellId);
-			} catch (err) {
-				console.warn('Backend calculate_tvd notice:', err);
-			}
+			// Authoritative backend minimum-curvature TVD / TVDSS computation
+			const tvdRes = await calculateSurveyTvd(workbench.projectId, workbench.wellId);
+			applyAuthoritativeBackendTvd(tvdRes);
 
 			statusMsg = wellData.datumElevationInfo.hasElevation
-				? `Survey & TVDSS recalculated (${wellData.datumElevationInfo.label}) ✓`
-				: 'Survey & TVDDF recalculated (No DF/KB Datum) ✓';
+				? `Survey & TVDSS recalculated on server (${wellData.datumElevationInfo.label}) ✓`
+				: 'Survey & TVDDF recalculated on server (No DF/KB Datum) ✓';
 		} catch (e: any) {
-			statusMsg = `Recalculation error: ${e?.message || 'Failed'}`;
+			const msg = e?.message || 'Backend TVD calculation failed';
+			surveyCalcError = `Authoritative TVD calculation failed: ${msg}`;
+			statusMsg = `Recalculation error: ${msg}`;
 		} finally {
 			isRecalculating = false;
 		}
@@ -2870,25 +2917,8 @@
 					wellData.pressureTests
 				);
 			} else if (activeTab === 'survey') {
+				surveyCalcError = null;
 				recomputeSurveyTrajectoryLocally();
-				const dept = wellData.curves['DEPT'] ?? wellData.curves['DEPTH'];
-				const elevMeters = wellData.datumElevationInfo.hasElevation
-					? wellData.datumElevationInfo.elevationMeters
-					: 0;
-				if (dept && dept.length > 0) {
-					const trajCurves = interpolateTrajectoryOnGrid(
-						dept,
-						wellData.survey,
-						elevMeters
-					);
-					if (trajCurves) {
-						wellData.curves = {
-							...wellData.curves,
-							TVD: trajCurves.tvd,
-							TVDSS: trajCurves.tvdss
-						};
-					}
-				}
 				await saveAncillaryItems(
 					workbench.projectId,
 					workbench.wellId,
@@ -2896,6 +2926,16 @@
 					'surveys',
 					wellData.survey
 				);
+				if (wellData.survey.length > 0) {
+					try {
+						const tvdRes = await calculateSurveyTvd(workbench.projectId, workbench.wellId);
+						applyAuthoritativeBackendTvd(tvdRes);
+					} catch (tvdErr: any) {
+						const msg = tvdErr?.message || 'Backend TVD calculation failed';
+						surveyCalcError = `Survey rows saved, but authoritative TVD/TVDSS calculation failed: ${msg}`;
+						throw new Error(surveyCalcError);
+					}
+				}
 			}
 			if (wellData.getPendingCascadingCurves('qaqc-env').length > 0) {
 				await wellData.saveModuleComputed('qaqc-env', 'QAQC Curves Saved ✓');
@@ -5146,6 +5186,21 @@
 				ondeleteRows={handleDeleteRows}
 			/>
 		{:else}
+			{#if surveyCalcError}
+				<div
+					role="alert"
+					class="mb-2 flex items-center justify-between gap-2 rounded-xs border border-red-300 bg-red-50 px-2.5 py-1.5 text-[11px] font-medium text-red-800"
+				>
+					<span>{surveyCalcError}</span>
+					<button
+						type="button"
+						onclick={() => (surveyCalcError = null)}
+						class="shrink-0 text-[10px] font-semibold text-red-700 underline hover:text-red-900"
+					>
+						Dismiss
+					</button>
+				</div>
+			{/if}
 			<CompactDataGrid
 				columns={surveyColumns}
 				bind:rows={wellData.survey}

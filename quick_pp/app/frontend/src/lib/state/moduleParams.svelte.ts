@@ -86,8 +86,8 @@ export const SINGLE_WELL_REGIONAL_DEFAULTS: Record<ParamModuleKey, Record<string
 		useHoleSections: true,
 		bitsizeDefault: 8.5,
 		mudWeight: 9.5,
-		surfaceTemp: 75.0,
-		tempGradient: 1.5,
+		surfaceTemp: 77.0,
+		tempGradient: 1.64592,
 		salinityPpm: 30000.0
 	},
 	'qaqc-enhance': {

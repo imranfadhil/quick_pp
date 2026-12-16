@@ -3,7 +3,7 @@ import test from 'node:test';
 import { createServer } from 'vite';
 
 test('splitBrushedIndicesToIntervals splits discontinuous crossplot lasso into per-bed runs', async () => {
-	const server = await createServer({ server: { middlewareMode: true }, appType: 'custom' });
+	const server = await createServer({ server: { middlewareMode: true, hmr: false }, appType: 'custom' });
 	try {
 		const { splitBrushedIndicesToIntervals } = await server.ssrLoadModule(
 			'/src/lib/utils/manualOverrides.ts'
@@ -32,7 +32,7 @@ test('splitBrushedIndicesToIntervals splits discontinuous crossplot lasso into p
 });
 
 test('crossplotFlags classifies tight streaks with coal > tight > badhole precedence', async () => {
-	const server = await createServer({ server: { middlewareMode: true }, appType: 'custom' });
+	const server = await createServer({ server: { middlewareMode: true, hmr: false }, appType: 'custom' });
 	try {
 		const {
 			resolveSampleFlags,

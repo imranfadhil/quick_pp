@@ -24,12 +24,15 @@ from typing import Any, Dict, Iterable, List, Optional
 
 import numpy as np
 
-FT_PER_M = 3.28084
-M_PER_FT = 0.3048
-SEAWATER_PSI_PER_FT = 0.4446  # 1.025 SG
-BRINE_PSI_PER_FT = 0.465  # typical formation water hydrostatic gradient
-PPG_PER_GCC = 8.3454
-MUD_TYPES = ("WBM", "OBM", "SBM")
+from quick_pp.constants import (
+    ARPS_OFFSET_C,
+    BRINE_PSI_PER_FT,
+    FT_PER_M,
+    M_PER_FT,
+    MUD_TYPES,
+    PPG_PER_GCC,
+    SEAWATER_PSI_PER_FT,
+)
 
 
 def f_to_c(temp_f):
@@ -50,8 +53,8 @@ def arps_resistivity(r1, t1_c, t2_c):
     """Convert a resistivity from temperature ``t1_c`` to ``t2_c`` (Arps, degC form)."""
     return (
         np.asarray(r1, dtype=float)
-        * (np.asarray(t1_c, dtype=float) + 21.5)
-        / (np.asarray(t2_c, dtype=float) + 21.5)
+        * (np.asarray(t1_c, dtype=float) + ARPS_OFFSET_C)
+        / (np.asarray(t2_c, dtype=float) + ARPS_OFFSET_C)
     )
 
 

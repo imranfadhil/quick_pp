@@ -1,0 +1,91 @@
+{
+  "description": "Cross-language golden vectors for WBM and OBM bulk-volume fluid partitioning and strict pore-space mass balance.",
+  "rtol": 1e-06,
+  "atol": 1e-06,
+  "wbm_case": {
+    "phit": [
+      0.24,
+      0.2,
+      0.18
+    ],
+    "phie": [
+      0.2,
+      0.16,
+      0.18
+    ],
+    "swt": [
+      0.25,
+      0.4,
+      1.0
+    ],
+    "swe": [
+      0.1,
+      0.25,
+      1.0
+    ],
+    "sxot": [
+      0.75,
+      0.7,
+      1.0
+    ],
+    "expected_bvw": [
+      0.06,
+      0.08,
+      0.18
+    ],
+    "expected_cbw": [
+      0.04,
+      0.04,
+      0.0
+    ],
+    "expected_bvwe": [
+      0.02,
+      0.04,
+      0.18
+    ],
+    "expected_bvhc": [
+      0.18,
+      0.12,
+      0.0
+    ],
+    "expected_bv_res_hc": [
+      0.06,
+      0.06,
+      0.0
+    ],
+    "expected_bv_mov_hc": [
+      0.12,
+      0.06,
+      0.0
+    ]
+  },
+  "obm_case": {
+    "phit": [
+      0.24
+    ],
+    "phie": [
+      0.2
+    ],
+    "swt": [
+      0.25
+    ],
+    "swe": [
+      0.1
+    ],
+    "sxot": [
+      0.75
+    ],
+    "expected_bvw": [
+      0.06
+    ],
+    "expected_bvhc": [
+      0.18
+    ],
+    "expected_bv_res_hc": [
+      0.0
+    ],
+    "expected_bv_mov_hc": [
+      0.0
+    ]
+  }
+}

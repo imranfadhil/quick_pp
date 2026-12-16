@@ -6,7 +6,7 @@ test('inspection boxes show available HC-corrected values only when the overlay 
 	const previousCancelAnimationFrame = globalThis.cancelAnimationFrame;
 	globalThis.cancelAnimationFrame = () => {};
 	const server = await createServer({
-		server: { middlewareMode: true },
+		server: { middlewareMode: true, hmr: false },
 		appType: 'custom',
 		plugins: [
 			{

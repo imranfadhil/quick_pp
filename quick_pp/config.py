@@ -9,6 +9,13 @@ Centralizing configuration here allows for easier management and modification
 of default values without altering the core logic of the functions.
 """
 
+from quick_pp.constants import CARB_DEN_PEF_ENDPOINTS as _CARB_DEN_PEF_ENDPOINTS
+from quick_pp.constants import CARB_NEU_DEN_ENDPOINTS as _CARB_NEU_DEN_ENDPOINTS
+from quick_pp.constants import LEVERETT_J_CONST as _LEVERETT_J_CONST
+from quick_pp.constants import RESSUM_CUTOFFS as _RESSUM_CUTOFFS
+from quick_pp.constants import SSC_ENDPOINTS as _SSC_ENDPOINTS
+from quick_pp.constants import TS_ENDPOINTS as _TS_ENDPOINTS
+
 
 class Config:
     """A class to hold static configuration data for the quick_pp library."""
@@ -17,10 +24,10 @@ class Config:
     #   J = LEVERETT_J_CONST * Pc[psi] / (sigma[dyne/cm] * |cos(theta)|) * sqrt(k[mD] / phi[frac])
     # Derived from 1 psi = 68947.57 dyne/cm^2 and sqrt(1 mD) = sqrt(9.869233e-12 cm^2) = 3.14157e-6 cm.
     # It already contains the RQI 0.0314 (sqrt(mD) -> um) factor; do NOT apply 0.0314 on top of it.
-    LEVERETT_J_CONST = 0.2166
+    LEVERETT_J_CONST = _LEVERETT_J_CONST
 
     # Default cutoffs for reservoir summary calculations
-    RESSUM_CUTOFFS = {"VSHALE": 0.4, "PHIT": 0.05, "SWT": 0.95}
+    RESSUM_CUTOFFS = dict(_RESSUM_CUTOFFS)
 
     # Defines properties for common well log variables, including names, units, and typical ranges.
     VARS = {
@@ -648,39 +655,16 @@ class Config:
     }
 
     # Default endpoints for the Sand-Silt-Clay lithology model.
-    SSC_ENDPOINTS = {
-        "FLUID_POINT": (1.0, 1.0),
-        "DRY_SAND_POINT": (-0.02, 2.65),
-        "DRY_SILT_POINT": (None, 2.68),  # None means it will be calculated
-        "DRY_CLAY_POINT": (None, 2.71),  # None means it will be calculated
-        "WET_CLAY_POINT": (None, None),  # None means it will be calculated
-        "SILT_LINE_ANGLE": 119,  # Deg angle from horizontal
-    }
+    SSC_ENDPOINTS = dict(_SSC_ENDPOINTS)
 
     # Default endpoints for the Thin-Beds lithology model.
-    TS_ENDPOINTS = {
-        "FLUID_POINT": (1.0, 1.0),
-        "DRY_SAND_POINT": (-0.02, 2.65),
-        "DRY_SHALE_POINT": (0.44, 2.71),
-        "DRY_SAND_PORO": 0.26,
-        "DRY_SHALE_PORO": 0.1,
-    }
+    TS_ENDPOINTS = dict(_TS_ENDPOINTS)
 
     # Default endpoints for the Carbonate Neutron-Density crossplot model.
-    CARB_NEU_DEN_ENDPOINTS = {
-        "FLUID_POINT": (1.0, 1.0),
-        "DRY_CALC_POINT": (0.0, 2.71),
-        "DRY_DOLO_POINT": (0.01, 2.87),
-        "DRY_CLAY_POINT": (0.24, 2.78),
-    }
+    CARB_NEU_DEN_ENDPOINTS = dict(_CARB_NEU_DEN_ENDPOINTS)
 
     # Default endpoints for the Carbonate Density-PEF crossplot model.
-    CARB_DEN_PEF_ENDPOINTS = {
-        "FLUID_POINT": (0.36, 1.0),
-        "DRY_CALC_POINT": (5.08, 2.71),
-        "DRY_DOLO_POINT": (3.14, 2.87),
-        "DRY_CLAY_POINT": (2.2, 2.78),
-    }
+    CARB_DEN_PEF_ENDPOINTS = dict(_CARB_DEN_PEF_ENDPOINTS)
 
     # Typical log responses for various pure minerals.
     MINERALS_LOG_VALUE = {

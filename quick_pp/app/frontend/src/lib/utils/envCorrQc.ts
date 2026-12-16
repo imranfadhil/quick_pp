@@ -9,6 +9,12 @@
 export type EnvQcViewMode = 'overlay' | 'delta' | 'invasion';
 export type EnvQcTrackFilter = 'all' | 'GR' | 'RT' | 'NPHI_RHOB' | 'DT';
 
+import {
+	DEFAULT_GEOTHERMAL_GRADIENT_F_PER_100FT,
+	DEFAULT_SURFACE_TEMP_F,
+	resolveGeothermalModel
+} from './geothermal.ts';
+
 export interface EnvQcParamsInput {
 	bitsizeDefault: number;
 	mudWeight: number;
@@ -264,15 +270,18 @@ export function resolveFluidResistivities(
 	const hasRmf = Boolean(envRmf && envRmf.some(isFiniteNum));
 	const hasRm = Boolean(envRm && envRm.some(isFiniteNum));
 
-	const gradCPerKm =
-		(isFiniteNum(envParams.tempGrad) ? envParams.tempGrad : 1.5) * (5.0 / 9.0) * (1000.0 / 30.48);
-	const surfTempC = ((isFiniteNum(envParams.surfaceTemp) ? envParams.surfaceTemp : 75.0) - 32.0) * (5.0 / 9.0);
-	const waterDepthM = envParams.offshore ? Math.max(0, envParams.waterDepth || 0) : 0;
-	const topTempC = envParams.offshore
-		? isFiniteNum(envParams.seabedTempC)
-			? envParams.seabedTempC
-			: 4.0
-		: surfTempC;
+	const geo = resolveGeothermalModel({
+		surfaceTempF: isFiniteNum(envParams.surfaceTemp) ? envParams.surfaceTemp : DEFAULT_SURFACE_TEMP_F,
+		gradientFPer100Ft: isFiniteNum(envParams.tempGrad)
+			? envParams.tempGrad
+			: DEFAULT_GEOTHERMAL_GRADIENT_F_PER_100FT,
+		offshore: Boolean(envParams.offshore),
+		waterDepthM: envParams.offshore ? Math.max(0, envParams.waterDepth || 0) : 0,
+		seabedTempC: isFiniteNum(envParams.seabedTempC) ? envParams.seabedTempC : null
+	});
+	const gradCPerKm = geo.gradientCPerKm;
+	const waterDepthM = geo.waterDepthM;
+	const topTempC = geo.topTempC;
 	const isOil = envParams.mudType !== 'WBM';
 
 	const rw: Array<number | null> = new Array(n).fill(null);

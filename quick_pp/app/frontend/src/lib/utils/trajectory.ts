@@ -3,6 +3,8 @@
  * Computes TVD (True Vertical Depth from drill floor) and TVDSS (True Vertical Depth SubSea).
  */
 
+import { toFiniteOrNull } from './numericGuards.ts';
+
 export interface SurveyRow {
 	md?: number;
 	inc?: number;
@@ -24,18 +26,33 @@ export function computeMinimumCurvature<T extends Record<string, any>>(
 ): T[] {
 	if (!surveys || surveys.length === 0) return [];
 
-	const valid = surveys
+	const parsed = surveys
 		.map((s, origIdx) => ({
 			origIdx,
-			md: Number(s.md),
-			inc: Number(s.inc ?? 0),
-			azim: Number(s.azim ?? 0),
+			md: toFiniteOrNull(s.md),
+			inc: toFiniteOrNull(s.inc) ?? 0,
+			azim: toFiniteOrNull(s.azim) ?? 0,
 			raw: s
 		}))
-		.filter((s) => Number.isFinite(s.md))
-		.sort((a, b) => a.md - b.md);
+		.filter((s): s is { origIdx: number; md: number; inc: number; azim: number; raw: T } => s.md !== null)
+		.sort((a, b) => a.md - b.md || a.origIdx - b.origIdx);
 
-	if (valid.length === 0) return surveys;
+	if (parsed.length === 0) return surveys;
+
+	// Deduplicate identical MD stations keeping the last entry (matches backend
+	// `df.sort_values("md").drop_duplicates(subset=["md"], keep="last")`).
+	const valid: Array<{ origIdx: number; md: number; inc: number; azim: number; raw: T; duplicateOrigIdxs: number[] }> = [];
+	for (const st of parsed) {
+		if (valid.length > 0 && valid[valid.length - 1].md === st.md) {
+			const prev = valid[valid.length - 1];
+			valid[valid.length - 1] = {
+				...st,
+				duplicateOrigIdxs: [...prev.duplicateOrigIdxs, prev.origIdx]
+			};
+		} else {
+			valid.push({ ...st, duplicateOrigIdxs: [] });
+		}
+	}
 
 	const deg2rad = Math.PI / 180;
 	let prevMd = 0;
@@ -92,6 +109,7 @@ export function computeMinimumCurvature<T extends Record<string, any>>(
 
 		return {
 			origIdx: st.origIdx,
+			duplicateOrigIdxs: st.duplicateOrigIdxs,
 			tvd,
 			tvdss
 		};
@@ -100,6 +118,9 @@ export function computeMinimumCurvature<T extends Record<string, any>>(
 	const tvdMap = new Map<number, { tvd: number; tvdss: number }>();
 	for (const c of calculated) {
 		tvdMap.set(c.origIdx, { tvd: c.tvd, tvdss: c.tvdss });
+		for (const dupIdx of c.duplicateOrigIdxs) {
+			tvdMap.set(dupIdx, { tvd: c.tvd, tvdss: c.tvdss });
+		}
 	}
 
 	return surveys.map((s, idx) => {
@@ -119,15 +140,28 @@ export function computeMinimumCurvature<T extends Record<string, any>>(
  * Interpolates TVD and TVDSS arrays along a measured depth grid (e.g. wellData.curves['DEPT']).
  */
 export function interpolateTrajectoryOnGrid<T extends Record<string, any>>(
-	mdGrid: number[],
+	mdGrid: Array<number | null>,
 	surveys: T[],
 	datumElevationMeters: number = 0
 ): { tvd: number[]; tvdss: number[] } | null {
 	if (!mdGrid || mdGrid.length === 0 || !surveys || surveys.length === 0) return null;
 	const computed = computeMinimumCurvature(surveys, datumElevationMeters);
-	const validStations = computed
-		.filter((s) => Number.isFinite(s.md) && Number.isFinite(s.tvd))
+	const sortedStations = computed
+		.map((s) => ({
+			md: toFiniteOrNull(s.md),
+			tvd: toFiniteOrNull(s.tvd),
+			inc: toFiniteOrNull(s.inc) ?? 0
+		}))
+		.filter((s): s is { md: number; tvd: number; inc: number } => s.md !== null && s.tvd !== null)
 		.sort((a, b) => a.md - b.md);
+	const validStations: Array<{ md: number; tvd: number; inc: number }> = [];
+	for (const st of sortedStations) {
+		if (validStations.length > 0 && validStations[validStations.length - 1].md === st.md) {
+			validStations[validStations.length - 1] = st;
+		} else {
+			validStations.push(st);
+		}
+	}
 	if (validStations.length === 0) return null;
 
 	const n = mdGrid.length;
@@ -135,8 +169,8 @@ export function interpolateTrajectoryOnGrid<T extends Record<string, any>>(
 	const tvdssArr: number[] = new Array(n);
 
 	for (let i = 0; i < n; i++) {
-		const md = mdGrid[i];
-		if (!Number.isFinite(md)) {
+		const md = toFiniteOrNull(mdGrid[i]);
+		if (md === null) {
 			tvdArr[i] = Number.NaN;
 			tvdssArr[i] = Number.NaN;
 			continue;

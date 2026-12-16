@@ -1309,7 +1309,7 @@
 						model: lp.model,
 						rho_water: lp.rhoWater,
 						rho_hc: lp.rhoHc,
-						hi_hc: effectiveHcHydrogenIndex(lp),
+						hi_hc_override: lp.hcHiAuto === false ? lp.hiHc : null,
 						hc_fluid_type: lp.hcFluidType ?? 'auto',
 						mode: lp.hcFluidMode,
 						use_apparent_elec_density: lp.hcUseApparentDensity,

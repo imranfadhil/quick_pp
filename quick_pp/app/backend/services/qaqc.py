@@ -16,6 +16,10 @@ import pandas as pd
 from fastapi import APIRouter
 from pydantic import BaseModel, Field
 
+from quick_pp.constants import (
+    DEFAULT_GEOTHERMAL_GRADIENT_F_PER_100FT,
+    DEFAULT_SURFACE_TEMP_F,
+)
 from quick_pp.environment import environment_from_config
 from quick_pp.qaqc import (
     apply_environmental_corrections,
@@ -110,8 +114,14 @@ class StratigraphicNormalizationInput(BaseModel):
 class EnvironmentalCorrectionInput(BaseModel):
     bitsize_default: float = Field(8.5, description="Default bit size (inches)")
     mud_weight: float = Field(9.0, description="Drilling mud weight (ppg)")
-    surface_temp: float = Field(75.0, description="Surface temperature (deg F)")
-    temp_grad: float = Field(1.5, description="Geothermal gradient (deg F / 100 ft)")
+    surface_temp: float = Field(
+        DEFAULT_SURFACE_TEMP_F,
+        description="Surface temperature (deg F); canonical default 77.0 degF (25.0 degC)",
+    )
+    temp_grad: float = Field(
+        DEFAULT_GEOTHERMAL_GRADIENT_F_PER_100FT,
+        description="Geothermal gradient (deg F / 100 ft); canonical default 1.64592 degF/100ft (30.0 degC/km)",
+    )
     salinity_ppm: float = Field(0.0, description="Borehole mud salinity (ppm NaCl)")
     rho_mudcake: float = Field(1.5, description="Mudcake bulk density (g/cm^3)")
     tool_type: Literal["WL", "LWD"] = Field("WL", description="Generic tool profile")

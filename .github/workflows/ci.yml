@@ -75,19 +75,62 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
-      - name: Set up Node.js 20
+      - name: Set up Node.js 22
         uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
           cache: "npm"
           cache-dependency-path: quick_pp/app/frontend/package-lock.json
 
       - name: Install npm dependencies
         run: npm ci
 
+      - name: Run Frontend Unit & Golden Parity Tests
+        run: npm test
+
       - name: SvelteKit Type & Sync Check
         run: npm run check
 
       - name: Frontend Production Build
         run: npm run build
+
+  openapi-contract:
+    name: OpenAPI TypeScript Contract Check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          version: "latest"
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: "npm"
+          cache-dependency-path: quick_pp/app/frontend/package-lock.json
+
+      - name: Install Python app dependencies
+        run: uv pip install --system -e ".[core,app]"
+
+      - name: Install Frontend dependencies
+        working-directory: quick_pp/app/frontend
+        run: npm ci
+
+      - name: Export FastAPI OpenAPI Schema & Regenerate TS Types
+        run: |
+          python scripts/export_openapi.py --output /tmp/quick_pp_openapi.json
+          npx --prefix quick_pp/app/frontend openapi-typescript /tmp/quick_pp_openapi.json -o quick_pp/app/frontend/src/lib/api/openapi.generated.d.ts
+
+      - name: Fail if OpenAPI TypeScript Contract Drifted
+        run: git diff --exit-code quick_pp/app/frontend/src/lib/api/openapi.generated.d.ts
 

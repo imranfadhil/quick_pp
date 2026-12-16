@@ -1,0 +1,60 @@
+{
+  "description": "Cross-language golden vectors for unified SI/imperial geothermal profile anchored to quick_pp/constants.py.",
+  "rtol": 1e-06,
+  "atol": 1e-06,
+  "defaults": {
+    "surface_temp_c": 25.0,
+    "surface_temp_f": 77.0,
+    "seabed_temp_c": 4.0,
+    "gradient_c_per_km": 30.0,
+    "gradient_f_per_100ft": 1.64592
+  },
+  "cases": [
+    {
+      "tvd_m": 0.0,
+      "surface_temp_c": 25.0,
+      "gradient_c_per_km": 30.0,
+      "surface_temp_f": 77.0,
+      "gradient_f_per_1000ft": 16.4592,
+      "expected_temp_c": 25.0,
+      "expected_temp_c_from_imperial": 25.0
+    },
+    {
+      "tvd_m": 1500.0,
+      "surface_temp_c": 25.0,
+      "gradient_c_per_km": 30.0,
+      "surface_temp_f": 77.0,
+      "gradient_f_per_1000ft": 16.4592,
+      "expected_temp_c": 70.0,
+      "expected_temp_c_from_imperial": 70.00000143999999
+    },
+    {
+      "tvd_m": 3000.0,
+      "surface_temp_c": 25.0,
+      "gradient_c_per_km": 30.0,
+      "surface_temp_f": 77.0,
+      "gradient_f_per_1000ft": 16.4592,
+      "expected_temp_c": 115.0,
+      "expected_temp_c_from_imperial": 115.00000288000001
+    },
+    {
+      "tvd_m": 2500.0,
+      "surface_temp_c": 20.0,
+      "gradient_c_per_km": 32.0,
+      "surface_temp_f": 68.0,
+      "gradient_f_per_1000ft": 17.55648,
+      "expected_temp_c": 100.0,
+      "expected_temp_c_from_imperial": 100.00000256000001
+    }
+  ],
+  "offshore_cases": [
+    {
+      "tvd_m": 2000.0,
+      "water_depth_m": 500.0,
+      "kb_elevation_m": 25.0,
+      "seabed_temp_c": 4.0,
+      "gradient_c_per_km": 30.0,
+      "expected_temp_c": 48.25
+    }
+  ]
+}

@@ -214,7 +214,8 @@ test('LogTrackCanvas SSR renders Bulk Volumes track header & inspection readout 
 	const previousCancelAnimationFrame = globalThis.cancelAnimationFrame;
 	globalThis.cancelAnimationFrame = () => {};
 	const server = await createServer({
-		server: { middlewareMode: true },
+		server: { middlewareMode: true, hmr: false },
+		optimizeDeps: { noDiscovery: true },
 		appType: 'custom',
 		plugins: [
 			{

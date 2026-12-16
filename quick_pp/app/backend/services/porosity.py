@@ -1,10 +1,11 @@
-from typing import Dict, List
+from typing import Dict, List, Optional
 
 import numpy as np
 from fastapi import APIRouter, HTTPException
 
 from quick_pp.app.backend.schemas.porosity import InputData
 from quick_pp.app.backend.schemas.porosity_shale import InputData as ShalePorosityInput
+from quick_pp.app.backend.utils.json_sanitize import safe_float_or_none
 from quick_pp.lithology.sand_silt_clay import SandSiltClay
 from quick_pp.porosity import (
     density_porosity,
@@ -24,18 +25,9 @@ def _validate_points(input_dict: dict, required_points: List[str]):
             )
 
 
-def _safe_float(val):
-    """
-    Safely convert a value to float for API output.
-    If the value is complex, returns the real part as float.
-    If conversion fails, returns 0.0 to maintain API contract.
-    """
-    try:
-        if isinstance(val, complex):
-            return float(val.real)
-        return float(val)
-    except Exception:
-        return 0.0  # fallback to 0.0 for API contract
+def _safe_float(val) -> Optional[float]:
+    """Convert ``val`` to a finite float or ``None`` (JSON ``null``); never coerces to ``0.0``."""
+    return safe_float_or_none(val)
 
 
 @router.post(
@@ -60,7 +52,7 @@ def _safe_float(val):
     ),
     operation_id="estimate_density_porosity",
 )
-async def estimate_phit_den(inputs: InputData) -> List[Dict[str, float]]:
+async def estimate_phit_den(inputs: InputData) -> List[Dict[str, Optional[float]]]:
     """
     Estimates density porosity (PHID) for a set of input data using a sand-silt-clay (SSC) model.
     This asynchronous function receives input containing neutron porosity (nphi) and bulk density (rhob) measurements,
@@ -113,7 +105,7 @@ async def estimate_phit_den(inputs: InputData) -> List[Dict[str, float]]:
         density_porosity(rhb, rhma, inputs.fluid_point[1])
         for rhb, rhma in zip(rhob, rho_ma, strict=True)
     ]
-    return [{"PHID": float(val)} for val in phid]
+    return [{"PHID": _safe_float(val)} for val in phid]
 
 
 @router.post(
@@ -138,7 +130,7 @@ async def estimate_phit_den(inputs: InputData) -> List[Dict[str, float]]:
     ),
     operation_id="estimate_total_porosity",
 )
-async def estimate_phit_neu_den(inputs: InputData) -> List[Dict[str, float]]:
+async def estimate_phit_neu_den(inputs: InputData) -> List[Dict[str, Optional[float]]]:
     """
     This asynchronous endpoint receives input data containing neutron porosity (NPHI) and bulk density (RHOB)
     measurements, along with reference points for dry sand, silt, clay, and fluid, and applies a crossplot
@@ -216,7 +208,7 @@ async def estimate_phit_neu_den(inputs: InputData) -> List[Dict[str, float]]:
     phie = np.clip(phit - vclb, 0.0, np.clip(phit, 0.0, 1.0))
 
     return [
-        {"PHIT": float(val), "PHIE": float(e)}
+        {"PHIT": _safe_float(val), "PHIE": _safe_float(e)}
         for val, e in zip(phit, phie, strict=True)
     ]
 
@@ -246,7 +238,7 @@ async def estimate_phit_neu_den(inputs: InputData) -> List[Dict[str, float]]:
 )
 async def estimate_shale_porosity_(
     inputs: ShalePorosityInput,
-) -> List[Dict[str, float]]:
+) -> List[Dict[str, Optional[float]]]:
     """
     Estimate shale porosity for each input record.
 

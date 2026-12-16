@@ -15,6 +15,7 @@ from quick_pp.app.backend.schemas.saturation_temp_grad import InputData as TempG
 from quick_pp.app.backend.schemas.saturation_waxman_smits import (
     InputData as WaxmanSmitsInput,
 )
+from quick_pp.app.backend.utils.json_sanitize import safe_float_or_none
 from quick_pp.saturation import (
     LEGACY_GEOTHERMAL_DEFAULTS,
     archie_saturation,
@@ -32,18 +33,9 @@ from quick_pp.saturation import (
 router = APIRouter(prefix="/saturation", tags=["Saturation"])
 
 
-def _safe_float(val):
-    """
-    Safely convert a value to float for API output.
-    If the value is complex, returns the real part as float.
-    If conversion fails, returns 0.0 to maintain API contract.
-    """
-    try:
-        if isinstance(val, complex):
-            return float(val.real)
-        return float(val)
-    except Exception:
-        return 0.0  # fallback to 0.0 for API contract
+def _safe_float(val) -> Optional[float]:
+    """Convert ``val`` to a finite float or ``None`` (JSON ``null``); never coerces to ``0.0``."""
+    return safe_float_or_none(val)
 
 
 def _parse_and_respond(
@@ -53,7 +45,7 @@ def _parse_and_respond(
     result_key: str,
     extra_args: Optional[Dict[str, Any]] = None,
     dtypes: Optional[Dict[str, Any]] = None,
-) -> List[Dict[str, float]]:
+) -> List[Dict[str, Optional[float]]]:
     """
     Helper to parse input, call calculation, and format response for batch endpoints.
 
@@ -125,7 +117,7 @@ def _parse_and_respond(
 )
 async def estimate_temperature_gradient_(
     inputs: TempGradInput,
-) -> List[Dict[str, float]]:
+) -> List[Dict[str, Optional[float]]]:
     """Return formation temperature [degC] for each input record (legacy fixed geothermal defaults)."""
     input_dict = inputs.model_dump()
     meas_system = input_dict["meas_system"]
@@ -176,7 +168,7 @@ async def estimate_temperature_gradient_(
     ),
     operation_id="estimate_formation_water_resistivity",
 )
-async def estimate_rw(inputs: RwInput) -> List[Dict[str, float]]:
+async def estimate_rw(inputs: RwInput) -> List[Dict[str, Optional[float]]]:
     """Return Rw [ohm.m] for each formation temperature [degC] record."""
     input_dict = inputs.model_dump()
     water_salinity = input_dict["water_salinity"]
@@ -204,7 +196,9 @@ async def estimate_rw(inputs: RwInput) -> List[Dict[str, float]]:
     ),
     operation_id="estimate_rw_at_depth",
 )
-async def estimate_rw_at_depth_(inputs: RwDepthInput) -> List[Dict[str, float]]:
+async def estimate_rw_at_depth_(
+    inputs: RwDepthInput,
+) -> List[Dict[str, Optional[float]]]:
     """Return formation temperature (degC) and Rw (ohm.m) for each TVD sample."""
     from quick_pp.saturation import estimate_rw_at_depth, formation_temperature_c
 
@@ -349,7 +343,7 @@ async def convert_water_chemistry_endpoint(
     ),
     operation_id="estimate_b_parameter_waxman_smits",
 )
-async def estimate_b_waxman_smits_(inputs: BInput) -> List[Dict[str, float]]:
+async def estimate_b_waxman_smits_(inputs: BInput) -> List[Dict[str, Optional[float]]]:
     """
     Estimate the B parameter using the Waxman-Smits model for each input record.
 
@@ -393,7 +387,7 @@ async def estimate_b_waxman_smits_(inputs: BInput) -> List[Dict[str, float]]:
     ),
     operation_id="estimate_cation_exchange_capacity",
 )
-async def estimate_qv_(inputs: QvInput) -> List[Dict[str, float]]:
+async def estimate_qv_(inputs: QvInput) -> List[Dict[str, Optional[float]]]:
     """
     Estimate the cation exchange capacity per unit pore volume (Qv) for each input record.
 
@@ -456,7 +450,7 @@ async def estimate_qv_(inputs: QvInput) -> List[Dict[str, float]]:
     ),
     operation_id="estimate_normalized_qv",
 )
-async def estimate_qvn_(inputs: QvnInput) -> List[Dict[str, float]]:
+async def estimate_qvn_(inputs: QvnInput) -> List[Dict[str, Optional[float]]]:
     """
     Estimate the normalized Qv (Qvn) for the Juhasz (1981) model for each input record.
 
@@ -517,7 +511,9 @@ async def estimate_qvn_(inputs: QvnInput) -> List[Dict[str, float]]:
     ),
     operation_id="estimate_waxman_smits_water_saturation",
 )
-async def estimate_swt_waxman_smits(inputs: WaxmanSmitsInput) -> List[Dict[str, float]]:
+async def estimate_swt_waxman_smits(
+    inputs: WaxmanSmitsInput,
+) -> List[Dict[str, Optional[float]]]:
     """
     Estimate water saturation (SWT) using the Waxman-Smits model for each input record.
 
@@ -583,7 +579,7 @@ async def estimate_swt_waxman_smits(inputs: WaxmanSmitsInput) -> List[Dict[str, 
     ),
     operation_id="estimate_archie_water_saturation",
 )
-async def estimate_swt_archie(inputs: ArchieInput) -> List[Dict[str, float]]:
+async def estimate_swt_archie(inputs: ArchieInput) -> List[Dict[str, Optional[float]]]:
     """Return Archie SWT per record, with the a, m and n used for each record."""
     input_dict = inputs.model_dump()
     try:

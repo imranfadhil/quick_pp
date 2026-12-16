@@ -201,7 +201,7 @@ test('LogTrackCanvas SSR renders Layers control, context-aware HC/Blocked toggle
 	const previousCancelAnimationFrame = globalThis.cancelAnimationFrame;
 	globalThis.cancelAnimationFrame = () => {};
 	const server = await createServer({
-		server: { middlewareMode: true },
+		server: { middlewareMode: true, hmr: false },
 		appType: 'custom',
 		plugins: [
 			{

@@ -7229,6 +7229,23 @@ def build_report_context(
                 ).sum()
             )
 
+    from quick_pp.qaqc import estimate_hc_hydrogen_index as _est_hi_hc
+
+    _cfg_rho_hc = _safe_float(merged_configs.get("rho_hc"), 0.80)
+    _cfg_hi_override = merged_configs.get("hi_hc_override")
+    if _cfg_hi_override is None:
+        _cfg_hi_override = merged_configs.get("hi_hc")
+    _cfg_hi_hc = (
+        _safe_float(_cfg_hi_override, 0.90)
+        if _cfg_hi_override is not None
+        else float(
+            _est_hi_hc(
+                _cfg_rho_hc,
+                str(merged_configs.get("hc_fluid_type") or "auto"),
+            )
+        )
+    )
+
     hc_corr_summary: Dict[str, Any] = {
         "applied": bool(has_hc_curves),
         "used_for_porosity": bool(
@@ -7237,8 +7254,8 @@ def build_report_context(
         "method": raw_hc_method,
         "method_label": _HC_METHOD_LABELS.get(raw_hc_method, raw_hc_method),
         "shale_cutoff": round(hc_shale_cut_val, 2),
-        "rho_hc": _safe_float(merged_configs.get("rho_hc"), 0.80),
-        "hi_hc": _safe_float(merged_configs.get("hi_hc"), 0.90),
+        "rho_hc": _cfg_rho_hc,
+        "hi_hc": _cfg_hi_hc,
         "flagged_count": hc_flagged_count,
         "flagged_pct": hc_flagged_pct,
         "coal_skipped_count": hc_coal_skipped,
@@ -7558,8 +7575,8 @@ def build_report_context(
         "cali_deriv_threshold": cali_deriv_lim,
         "badhole_treatment": bh_treat_display,
         "badhole_criteria_used": ", ".join(bh_crit_parts),
-        "rho_hc": _safe_float(merged_configs.get("rho_hc"), 0.80),
-        "hi_hc": _safe_float(merged_configs.get("hi_hc"), 0.90),
+        "rho_hc": _cfg_rho_hc,
+        "hi_hc": _cfg_hi_hc,
         "hc_applied": hc_corr_summary["applied"],
         "hc_method": hc_corr_summary["method"],
         "hc_method_label": hc_corr_summary["method_label"],

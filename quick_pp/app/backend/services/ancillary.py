@@ -1429,7 +1429,18 @@ def _apply_survey_minimum_curvature_to_well(
 
     traj_df = compute_survey_minimum_curvature(surveys, kb_elevation=df_elev)
     if traj_df.empty:
-        return {"tvd_points": 0, "tvdss_points": 0, "df_elev": df_elev}
+        return {
+            "tvd_points": 0,
+            "tvdss_points": 0,
+            "df_elev": df_elev,
+            "surveys": [],
+        }
+
+    from quick_pp.app.backend.utils.json_sanitize import dataframe_to_json_records
+
+    computed_surveys = dataframe_to_json_records(
+        traj_df[["md", "inc", "azim", "tvd", "tvdss", "dx", "dy", "dls"]]
+    )
 
     try:
         curve_df = well.get_curve_data(["WELL_NAME"])
@@ -1463,6 +1474,9 @@ def _apply_survey_minimum_curvature_to_well(
                 "tvd_points": len(tvd_dict),
                 "tvdss_points": len(tvdss_dict),
                 "df_elev": df_elev,
+                "surveys": computed_surveys,
+                "tvd_curve": tvd_dict,
+                "tvdss_curve": tvdss_dict,
             }
 
     # Fallback: save both TVD and TVDSS at survey MD stations if well has no log depth grid yet
@@ -1474,6 +1488,9 @@ def _apply_survey_minimum_curvature_to_well(
         "tvd_points": len(tvd_dict),
         "tvdss_points": len(tvdss_dict),
         "df_elev": df_elev,
+        "surveys": computed_surveys,
+        "tvd_curve": tvd_dict,
+        "tvdss_curve": tvdss_dict,
     }
 
 
@@ -3054,12 +3071,17 @@ def calculate_tvd_project(project_id: int, well_name: Optional[str] = None):
 
                 surveys = surveys_df[["md", "inc", "azim"]].to_dict(orient="records")
                 res = _apply_survey_minimum_curvature_to_well(well, surveys)
+                invalidate_well_cache(project_id=project_id, well_name=str(well_name))
 
                 return {
                     "success": True,
                     "tvd_points_saved": res.get("tvd_points", 0),
                     "wells_processed": 1,
                     "wells": [well_name],
+                    "df_elev": res.get("df_elev", 0.0),
+                    "surveys": res.get("surveys", []),
+                    "tvd_curve": res.get("tvd_curve", {}),
+                    "tvdss_curve": res.get("tvdss_curve", {}),
                 }
 
             total_tvd_points = 0

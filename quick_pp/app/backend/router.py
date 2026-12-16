@@ -10,6 +10,7 @@ from .services.fpt import router as fpt_router
 from .services.las_handler import import_logs_router
 from .services.las_handler import router as las_router
 from .services.lithology import router as lithology_router
+from .services.meta import router as meta_router
 from .services.perm_transform import router as perm_transform_router
 from .services.permeability import router as permeability_router
 from .services.plotter import router as plotter_router
@@ -54,3 +55,4 @@ api_router.include_router(workspace_router)
 api_router.include_router(fpt_router)
 api_router.include_router(report_router)
 api_router.include_router(reference_router)
+api_router.include_router(meta_router)

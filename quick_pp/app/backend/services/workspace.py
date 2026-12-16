@@ -3904,7 +3904,14 @@ class GammaParameters(BaseModel):
 
 
 def _resolve_constant_hi_hc(req: "WorkspaceHCCorrectionRequest") -> float:
-    """Return the constant-mode HC hydrogen index: explicit override or density-based estimate."""
+    """Return authoritative constant-mode HC hydrogen index.
+
+    Computes ``estimate_hc_hydrogen_index(rho_hc, hc_fluid_type)`` authoritatively on
+    the backend unless the caller provides an explicit ``hi_hc_override`` (or legacy
+    explicit ``hi_hc``).
+    """
+    if req.hi_hc_override is not None:
+        return float(req.hi_hc_override)
     if req.hi_hc is not None:
         return float(req.hi_hc)
     return float(estimate_hc_hydrogen_index(float(req.rho_hc), req.hc_fluid_type))
@@ -3992,12 +3999,21 @@ class WorkspaceHCCorrectionRequest(
     )
     rho_water: float = Field(1.0, description="Water density (g/cc)")
     rho_hc: float = Field(0.8, description="Hydrocarbon density (g/cc)")
+    hi_hc_override: Optional[float] = Field(
+        None,
+        ge=0.0,
+        description=(
+            "Explicit user override for hydrocarbon hydrogen index (v/v). "
+            "When omitted, HI_hc is computed authoritatively on the backend "
+            "from rho_hc and hc_fluid_type."
+        ),
+    )
     hi_hc: Optional[float] = Field(
         None,
         ge=0.0,
         description=(
-            "Hydrocarbon hydrogen index override (v/v). If omitted, it is estimated "
-            "from rho_hc and hc_fluid_type (constant mode)."
+            "Deprecated alias for hi_hc_override. Prefer omitting hi_hc so the "
+            "backend computes HI_hc authoritatively from rho_hc and hc_fluid_type."
         ),
     )
     hc_fluid_type: Literal["auto", "gas", "oil"] = Field(
@@ -8105,10 +8121,15 @@ def workspace_hc_correction(
                 if req.mode == "dynamic"
                 else np.full(int(valid_mask.sum()), req.rho_hc, dtype=float)
             )
+            explicit_hi_override = (
+                float(req.hi_hc_override)
+                if req.hi_hc_override is not None
+                else (float(req.hi_hc) if req.hi_hc is not None else None)
+            )
             hi_hc_for_valid = (
                 fluid_curves["HI_H"][valid_mask.to_numpy()]
                 if req.mode == "dynamic"
-                else (float(req.hi_hc) if req.hi_hc is not None else None)
+                else explicit_hi_override
             )
             rho_mf_for_valid: Any = eff_mf_density
             hi_mf_for_valid: Any = req.hi_mf

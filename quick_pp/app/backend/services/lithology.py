@@ -33,6 +33,10 @@ from quick_pp.app.backend.schemas.lithology_sand_shale import (
 )
 from quick_pp.app.backend.schemas.lithology_ssc import LithologySSCInput
 from quick_pp.app.backend.schemas.lithology_vsh_gr import LithologyVshGRInput
+from quick_pp.app.backend.utils.json_sanitize import (
+    dataframe_to_json_records,
+    sanitize_json_value,
+)
 from quick_pp.config import Config
 from quick_pp.lithology import (
     apply_vsh_gr_transform,
@@ -68,10 +72,7 @@ def _validate_points(input_dict, required_points):
 
 def _clean_for_json(value):
     """Convert NaN and Inf values to None for JSON serialization."""
-    if isinstance(value, float):
-        if np.isnan(value) or np.isinf(value):
-            return None
-    return value
+    return sanitize_json_value(value)
 
 
 def _to_dataframe(data, columns=None):
@@ -170,9 +171,9 @@ async def estimate_ssc(inputs: LithologySSCInput):
         silt_line_angle=input_dict["silt_line_angle"],
     )
     vsand, vsilt, vcld, _ = ssc_model.estimate_lithology(df["nphi"], df["rhob"])
-    return pd.DataFrame(
-        {"VSAND": vsand, "VSILT": vsilt, "VCLAY": vcld}, index=df.index
-    ).to_dict(orient="records")
+    return dataframe_to_json_records(
+        pd.DataFrame({"VSAND": vsand, "VSILT": vsilt, "VCLAY": vcld}, index=df.index)
+    )
 
 
 @router.post(
@@ -199,9 +200,9 @@ async def estimate_sand_shale(inputs: LithologySandShaleInput):
         wet_clay_point=input_dict["wet_clay_point"],
     )
     vsand, vcld, _ = ss_model.estimate_lithology(df["nphi"], df["rhob"])
-    return pd.DataFrame(
-        {"VSAND": vsand, "VCLAY": vcld, "VSHALE": vcld}, index=df.index
-    ).to_dict(orient="records")
+    return dataframe_to_json_records(
+        pd.DataFrame({"VSAND": vsand, "VCLAY": vcld, "VSHALE": vcld}, index=df.index)
+    )
 
 
 @router.post(
@@ -511,9 +512,9 @@ async def estimate_hc_correction(inputs: LithologyHCCorrectionInput):
     vsand, vsilt, vcld, _ = ssc_model.estimate_lithology(
         df_corr["NPHI"], df_corr["RHOB"]
     )
-    return pd.DataFrame(
-        {"VSAND": vsand, "VSILT": vsilt, "VCLAY": vcld}, index=df.index
-    ).to_dict(orient="records")
+    return dataframe_to_json_records(
+        pd.DataFrame({"VSAND": vsand, "VSILT": vsilt, "VCLAY": vcld}, index=df.index)
+    )
 
 
 @router.post(
