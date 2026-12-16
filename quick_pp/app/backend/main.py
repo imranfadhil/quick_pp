@@ -16,7 +16,17 @@ except Exception:
     FastApiMCP = None
 
 from quick_pp import __version__
+from quick_pp.core.errors import (
+    CoreBasisMismatchError,
+    DepthAlignmentError,
+    PetrophysicsDomainError,
+    UnitConversionError,
+)
+from quick_pp.core.units import UnrecognizedUnitError
+from quick_pp.core_analysis import InvalidCoreBasisError, MixedCoreBasisError
+from quick_pp.depth_alignment import DepthInversionError
 
+from .api.v1.routers import api_v1_router
 from .exceptions import return_exception_message
 from .router import api_router
 from .services.ancillary import import_ancillary_router
@@ -24,6 +34,7 @@ from .services.las_handler import import_logs_router
 from .services.meta import v1_router as meta_v1_router
 from .services.provenance import v1_router as provenance_v1_router
 from .services.report import router as report_v1_router
+from .services.report_worker import shutdown_report_pool
 
 # Robust per-process DBConnector singleton
 _db_connector_instance = None
@@ -94,6 +105,12 @@ async def lifespan(app: "FastAPI"):
                 await cleanup_task
             except asyncio.CancelledError:
                 pass
+        try:
+            shutdown_report_pool(wait=False)
+        except Exception:
+            logging.getLogger(__name__).exception(
+                "Failed to shut down report worker pool during shutdown"
+            )
         global _db_connector_instance
         try:
             if _db_connector_instance is not None:
@@ -147,6 +164,7 @@ app.add_middleware(
 )
 
 app.include_router(api_router)
+app.include_router(api_v1_router, prefix="/api/v1")
 app.include_router(meta_v1_router, prefix="/api/v1")
 app.include_router(provenance_v1_router, prefix="/api/v1")
 app.include_router(report_v1_router, prefix="/api/v1", include_in_schema=False)
@@ -251,6 +269,41 @@ async def qpp_assistant(request: Request):
     return templates.TemplateResponse(
         request=request, name="chat.html", context=context
     )
+
+
+def _problem_json_response(
+    request: Request, exc: PetrophysicsDomainError
+) -> JSONResponse:
+    return JSONResponse(
+        status_code=exc.status_code,
+        content=exc.to_problem_json(instance=str(request.url.path)),
+        media_type="application/problem+json",
+    )
+
+
+@app.exception_handler(PetrophysicsDomainError)
+async def petrophysics_domain_exception_handler(
+    request: Request, exc: PetrophysicsDomainError
+):
+    return _problem_json_response(request, exc)
+
+
+@app.exception_handler(UnrecognizedUnitError)
+async def unrecognized_unit_exception_handler(
+    request: Request, exc: UnrecognizedUnitError
+):
+    return _problem_json_response(request, UnitConversionError(str(exc)))
+
+
+@app.exception_handler(DepthInversionError)
+async def depth_inversion_exception_handler(request: Request, exc: DepthInversionError):
+    return _problem_json_response(request, DepthAlignmentError(str(exc)))
+
+
+@app.exception_handler(InvalidCoreBasisError)
+@app.exception_handler(MixedCoreBasisError)
+async def core_basis_exception_handler(request: Request, exc: ValueError):
+    return _problem_json_response(request, CoreBasisMismatchError(str(exc)))
 
 
 @app.exception_handler(Exception)

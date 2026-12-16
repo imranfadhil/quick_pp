@@ -26,7 +26,6 @@ import numpy as np
 import pandas as pd
 
 from quick_pp import logger
-from quick_pp.ressum import flag_interval
 
 __all__ = [
     "arith_upscale",
@@ -650,6 +649,8 @@ def upscale_logs(
         (vsh_c is not None) and (flag_phi_c is not None) and (flag_sw_c is not None)
     )
     if has_flag_inputs:
+        from quick_pp.ressum import flag_interval
+
         r_flag, res_flag, p_flag = flag_interval(
             work[vsh_c].to_numpy(dtype=float),
             work[flag_phi_c].to_numpy(dtype=float),

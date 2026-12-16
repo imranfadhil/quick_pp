@@ -1,0 +1,18 @@
+"""Modular v1 Domain Router Registry."""
+
+from fastapi import APIRouter
+
+from quick_pp.app.backend.api.v1.routers.fpt_shf_scal import router as scal_v1_router
+from quick_pp.app.backend.api.v1.routers.reports import router as reports_v1_router
+from quick_pp.app.backend.api.v1.routers.ressum_volumetrics import (
+    router as ressum_volumetrics_v1_router,
+)
+from quick_pp.app.backend.api.v1.routers.wells import router as wells_v1_router
+
+api_v1_router = APIRouter()
+api_v1_router.include_router(wells_v1_router)
+api_v1_router.include_router(scal_v1_router)
+api_v1_router.include_router(ressum_volumetrics_v1_router)
+api_v1_router.include_router(reports_v1_router)
+
+__all__ = ["api_v1_router"]

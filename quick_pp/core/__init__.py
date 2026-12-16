@@ -1,5 +1,17 @@
 """Pure, stateless petrophysical core kernels (zero DB/HTTP/plotting dependencies)."""
 
+from quick_pp.core.errors import (
+    ConvergenceError,
+    CoreBasisMismatchError,
+    DeckValidationError,
+    DepthAlignmentError,
+    InsufficientDataError,
+    MissingDatumError,
+    PetrophysicsDomainError,
+    PhysicalBoundsError,
+    TenantAccessDeniedError,
+    UnitConversionError,
+)
 from quick_pp.core.lineage_dag import (
     STAGE_EDGES,
     STAGE_ORDER,

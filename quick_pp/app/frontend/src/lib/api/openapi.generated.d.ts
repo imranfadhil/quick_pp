@@ -112,6 +112,97 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/reports/render-figure": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Render Figure Offloaded
+         * @description Render a Matplotlib PNG inside the isolated ``spawn`` ``ProcessPoolExecutor``.
+         */
+        post: operations["render_figure_offloaded_api_v1_reports_render_figure_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/ressum/uncertainty/volumetrics": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Run Volumetric Uncertainty
+         * @description Run Iman-Conover correlated LHS Monte Carlo STOIIP (MMbbl) or GIIP (Bscf).
+         */
+        post: operations["run_volumetric_uncertainty_api_v1_ressum_uncertainty_volumetrics_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/scal/validate-deck-ascii": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Run GATE-11 Post-Formatting ASCII Simulator Deck Compiler Validation */
+        post: operations["validate_simulator_deck_ascii_v1"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/wells/projects/{project_id}/wells/{well_name}/parquet": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Read well curves from columnar Apache Parquet storage with selective column pushdown */
+        get: operations["read_well_parquet_v1"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/wells/projects/{project_id}/wells/{well_name}/parquet/snapshot": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Snapshot a well's bulk log curves into versioned Apache Parquet storage */
+        post: operations["snapshot_well_parquet_v1"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/quick_pp/assistant/apply-preview": {
         parameters: {
             query?: never;
@@ -5858,6 +5949,15 @@ export interface components {
              */
             replace_ori: boolean;
         };
+        /** CorrelationPair */
+        CorrelationPair: {
+            /** Param A */
+            param_a: string;
+            /** Param B */
+            param_b: string;
+            /** Spearman Rho */
+            spearman_rho: number;
+        };
         /** CurveInspectionItem */
         CurveInspectionItem: {
             /** Auto Conversion */
@@ -5935,6 +6035,20 @@ export interface components {
              * @description Calibrated Vshale from Gamma Ray (fraction)
              */
             vsh_gr?: number | null;
+        };
+        /** DeckValidationRequest */
+        DeckValidationRequest: {
+            /**
+             * Deck Text
+             * @description Rendered Eclipse/CMG ASCII deck text
+             */
+            deck_text: string;
+            /**
+             * Strict
+             * @description If true, raises HTTP 422 RFC 7807 DeckValidationError when GATE-11 fails
+             * @default false
+             */
+            strict: boolean;
         };
         /** DemoHeartbeatRequest */
         DemoHeartbeatRequest: {
@@ -7944,6 +8058,23 @@ export interface components {
              * @description New permanent password
              */
             new_password: string;
+        };
+        /** OffloadedFigureRequest */
+        OffloadedFigureRequest: {
+            /**
+             * Dpi
+             * @default 120
+             */
+            dpi: number;
+            /**
+             * Title
+             * @default quick_pp Figure
+             */
+            title: string;
+            /** X Values */
+            x_values: number[];
+            /** Y Values */
+            y_values: number[];
         };
         /** OptimizeFWLInput */
         OptimizeFWLInput: {
@@ -10010,6 +10141,63 @@ export interface components {
              * @description Water saturation bound (min, max) or (min, max, mean, std) in fraction
              */
             water_saturation_bound?: number[];
+        };
+        /** VolumetricUncertaintyRequest */
+        VolumetricUncertaintyRequest: {
+            /** Area Bound */
+            area_bound: number | number[] | {
+                [key: string]: unknown;
+            };
+            /** Contact Depth Bound */
+            contact_depth_bound?: number | number[] | {
+                [key: string]: unknown;
+            } | null;
+            /** Correlations */
+            correlations?: components["schemas"]["CorrelationPair"][];
+            /**
+             * Fluid Type
+             * @default oil
+             * @enum {string}
+             */
+            fluid_type: "oil" | "gas";
+            /**
+             * N Try
+             * @default 5000
+             */
+            n_try: number;
+            /** Ntg Bound */
+            ntg_bound?: number | number[] | {
+                [key: string]: unknown;
+            } | null;
+            /** Percentiles */
+            percentiles?: number[];
+            /** Porosity Bound */
+            porosity_bound: number | number[] | {
+                [key: string]: unknown;
+            };
+            /** Recovery Factor Bound */
+            recovery_factor_bound?: number | number[] | {
+                [key: string]: unknown;
+            } | null;
+            /**
+             * Seed
+             * @default 42
+             */
+            seed: number | null;
+            /** Thickness Bound */
+            thickness_bound: number | number[] | {
+                [key: string]: unknown;
+            };
+            /** Top Structure Depth Ft */
+            top_structure_depth_ft?: number | null;
+            /** Volume Factor Bound */
+            volume_factor_bound: number | number[] | {
+                [key: string]: unknown;
+            };
+            /** Water Saturation Bound */
+            water_saturation_bound: number | number[] | {
+                [key: string]: unknown;
+            };
         };
         /** VshBaselineInterval */
         VshBaselineInterval: {
@@ -19651,6 +19839,187 @@ export interface operations {
             path: {
                 project_id: number;
                 well_name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    render_figure_offloaded_api_v1_reports_render_figure_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["OffloadedFigureRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                    "image/png": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    run_volumetric_uncertainty_api_v1_ressum_uncertainty_volumetrics_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["VolumetricUncertaintyRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    validate_simulator_deck_ascii_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DeckValidationRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    read_well_parquet_v1: {
+        parameters: {
+            query?: {
+                /** @description Optional column subset for Parquet pushdown */
+                columns?: string[] | null;
+                /** @description Optional snapshot version (latest by default) */
+                version?: number | null;
+            };
+            header?: never;
+            path: {
+                /** @description Target well name */
+                well_name: string;
+                /** @description Target project ID */
+                project_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    snapshot_well_parquet_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Target well name */
+                well_name: string;
+                /** @description Target project ID */
+                project_id: number;
             };
             cookie?: never;
         };
