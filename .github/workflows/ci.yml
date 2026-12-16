@@ -61,6 +61,9 @@ jobs:
           uv pip install --system -e ".[core,ml,app,test]"
 
       - name: Run Pytest suite
+        env:
+          QPP_HYPOTHESIS_PROFILE: ci
+          QPP_DATABASE_URL: sqlite:///:memory:
         run: |
           pytest -q tests/
 

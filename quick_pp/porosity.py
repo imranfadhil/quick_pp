@@ -522,7 +522,9 @@ def sonic_porosity_wyllie(dt, dt_matrix, dt_fluid):
         f"Calculating Wyllie sonic porosity with fluid transit time: {dt_fluid} us/ft"
     )
     phi_s = (dt - dt_matrix) / (dt_fluid - dt_matrix)
-    logger.debug(f"Wyllie sonic porosity range: {phi_s.min():.3f} - {phi_s.max():.3f}")
+    logger.debug(
+        f"Wyllie sonic porosity range: {float(np.nanmin(phi_s)):.3f} - {float(np.nanmax(phi_s)):.3f}"
+    )
     return phi_s
 
 
@@ -544,7 +546,7 @@ def sonic_porosity_hunt_raymer(dt, dt_matrix, dt_fluid):
     c = (dt_matrix / (2 * dt_fluid)) - 1
     phi_s = -c - (c**2 + (dt_matrix / dt) - 1) ** 0.5
     logger.debug(
-        f"Hunt-Raymer sonic porosity range: {phi_s.min():.3f} - {phi_s.max():.3f}"
+        f"Hunt-Raymer sonic porosity range: {float(np.nanmin(phi_s)):.3f} - {float(np.nanmax(phi_s)):.3f}"
     )
     return phi_s
 

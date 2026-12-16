@@ -122,6 +122,10 @@ def verify_hcpv_conservation(
         h_u = pd.to_numeric(upscaled_df[net_h_col], errors="coerce").to_numpy(
             dtype=float
         )
+    elif "VALID_H" in upscaled_df.columns:
+        h_u = pd.to_numeric(upscaled_df["VALID_H"], errors="coerce").to_numpy(
+            dtype=float
+        )
     elif "GROSS" in upscaled_df.columns:
         h_u = pd.to_numeric(upscaled_df["GROSS"], errors="coerce").to_numpy(dtype=float)
     else:
@@ -178,6 +182,10 @@ def _infer_sample_thickness(
     if n > 2:
         dh[1:-1] = 0.5 * np.abs(depth_arr[2:] - depth_arr[:-2])
     dh = np.where(np.isfinite(dh) & (dh > 0), dh, median_step)
+    # Cap sample thickness across unlogged run gaps at <= 1.5 * median_step so
+    # unlogged intervals never inflate cellular gross/net thickness or HCPV.
+    if median_step > 0:
+        dh = np.minimum(dh, 1.5 * median_step)
     return dh
 
 
@@ -881,12 +889,19 @@ def upscale_logs(
         h_act = h_full[act_idx] if has_act else np.empty(0, dtype=float)
 
         mid_d = 0.5 * (top_d + bot_d)
+        valid_h = gross_h
+        if phi_full is not None and sw_full is not None and has_act:
+            v_h_mask = np.isfinite(phi_full[act_idx]) & np.isfinite(sw_full[act_idx])
+            valid_h = float(np.nansum(h_act[v_h_mask]))
+        elif phi_full is not None and has_act:
+            valid_h = float(np.nansum(h_act[np.isfinite(phi_full[act_idx])]))
         row: Dict[str, Any] = {
             "CELL_ID": cid,
             "TOP": round(top_d, 4),
             "BOTTOM": round(bot_d, 4),
             d_col: round(mid_d, 4),
             "GROSS": round(gross_h, 4),
+            "VALID_H": round(valid_h, 4),
             "NET": round(net_res_h, 4),
             "NET_PAY": round(net_pay_h, 4),
             "NTG": round(ntg_res, 4) if np.isfinite(ntg_res) else np.nan,
