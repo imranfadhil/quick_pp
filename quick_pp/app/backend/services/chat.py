@@ -1183,7 +1183,13 @@ def _run_openai_compatible_agent(
                     json.loads(raw_args) if isinstance(raw_args, str) else raw_args
                 )
                 try:
-                    tool_out = petro_mcp_server.call_tool(fn_name, fn_args)
+                    tool_out = petro_mcp_server.call_tool(
+                        fn_name,
+                        fn_args,
+                        triggered_by="mcp_agent",
+                        agent_tool_call_id=tc.get("id"),
+                        require_confirmation_for_writes=True,
+                    )
                 except Exception as e:
                     tool_out = {"error": str(e)}
                 executed_tools.append(
@@ -1384,8 +1390,54 @@ async def assistant_chat(req: AgentChatRequest):
         "stats": merged_stats,
         "report_data": latest_report_data,
         "ui_actions": ui_actions,
+        "pending_apply_actions": [
+            tc["result"]["pending_apply_action"]
+            for tc in executed_tools
+            if isinstance(tc.get("result"), dict)
+            and tc["result"].get("requires_human_confirmation")
+            and tc["result"].get("pending_apply_action")
+        ],
         "quick_actions": PRESET_QUICK_ACTIONS if not executed_tools else [],
     }
+
+
+class ApplyAgentPreviewRequest(BaseModel):
+    tool_name: str = Field(..., description="Confirmed MCP tool name to persist")
+    arguments: Dict[str, Any] = Field(
+        default_factory=dict, description="Validated arguments for persistence"
+    )
+    agent_tool_call_id: Optional[str] = Field(
+        None,
+        description="Originating AI assistant tool call ID for CalcRun audit trail",
+    )
+    user_id: Optional[int] = Field(None, description="Confirming analyst user ID")
+
+
+@router.post(
+    "/assistant/apply-preview",
+    summary="Apply a human-confirmed AI Assistant R1 curve preview to the well database",
+)
+async def apply_agent_preview_endpoint(req: ApplyAgentPreviewRequest):
+    """Persist an AI-previewed calculation after explicit analyst confirmation, stamping CalcRun provenance."""
+    try:
+        args = {**req.arguments, "save": True}
+        return petro_mcp_server.call_tool(
+            req.tool_name,
+            args,
+            user_id=req.user_id,
+            triggered_by="mcp_agent",
+            agent_tool_call_id=req.agent_tool_call_id,
+            require_confirmation_for_writes=False,
+            check_rbac=req.user_id is not None,
+        )
+    except PermissionError as e:
+        raise HTTPException(status_code=403, detail=str(e)) from e
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    except Exception as e:
+        raise HTTPException(
+            status_code=500, detail=f"Failed to apply AI preview: {e}"
+        ) from e
 
 
 @router.get("/mcp/tools", summary="List registered Petrophysical MCP tools")
@@ -1398,7 +1450,11 @@ async def list_mcp_tools():
 async def call_mcp_tool_endpoint(req: DirectToolCallRequest):
     """Execute a specific MCP tool by name and return structured results + computed curves."""
     try:
-        return petro_mcp_server.call_tool(req.name, req.arguments)
+        return petro_mcp_server.call_tool(
+            req.name, req.arguments, triggered_by="mcp_agent"
+        )
+    except PermissionError as e:
+        raise HTTPException(status_code=403, detail=str(e)) from e
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
     except Exception as e:

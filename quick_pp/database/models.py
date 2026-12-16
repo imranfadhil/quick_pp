@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 from sqlalchemy import (
@@ -6,6 +6,7 @@ from sqlalchemy import (
     REAL,
     Boolean,
     CheckConstraint,
+    DateTime,
     ForeignKey,
     Integer,
     String,
@@ -13,6 +14,11 @@ from sqlalchemy import (
     UniqueConstraint,
 )
 from sqlalchemy.orm import Mapped, declarative_base, mapped_column, relationship
+
+
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
 
 Base = declarative_base()
 
@@ -570,6 +576,13 @@ class Curve(Base):
     data_type: Mapped[str] = mapped_column(
         String(50), nullable=False, default="numeric"
     )
+    version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    last_calc_run_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    content_sha256: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    is_stale: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    updated_at_utc: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True, default=_utcnow
+    )
 
     __table_args__ = (
         UniqueConstraint("well_id", "mnemonic", name="uq_well_id_mnemonic"),
@@ -871,3 +884,102 @@ class WellSurvey(Base):
 
     def __repr__(self):
         return f"<WellSurvey(well_id={self.well_id}, md={self.md}, inc={self.inc}, azim={self.azim})>"
+
+
+class CalcRun(Base):
+    """Immutable calculation & override provenance ledger (SPE-PRMS / OSDU auditability)."""
+
+    __tablename__ = "calc_runs"
+
+    run_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    project_id: Mapped[Optional[int]] = mapped_column(
+        ForeignKey("projects.project_id", ondelete="CASCADE"), nullable=True
+    )
+    well_id: Mapped[Optional[int]] = mapped_column(
+        ForeignKey("wells.well_id", ondelete="CASCADE"), nullable=True
+    )
+    user_id: Mapped[Optional[int]] = mapped_column(
+        ForeignKey("users.user_id", ondelete="SET NULL"), nullable=True
+    )
+    triggered_by: Mapped[str] = mapped_column(
+        String(20), nullable=False, default="api"
+    )  # ui | api | cli | mcp_agent
+    agent_tool_call_id: Mapped[Optional[str]] = mapped_column(
+        String(128), nullable=True
+    )
+    ts_utc: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow
+    )
+    module: Mapped[str] = mapped_column(String(64), nullable=False)
+    method: Mapped[str] = mapped_column(String(128), nullable=False)
+    ssot_anchor: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
+    params_resolved: Mapped[Optional[Dict[str, Any]]] = mapped_column(
+        JSON, nullable=True
+    )
+    input_curve_hashes: Mapped[Optional[Dict[str, str]]] = mapped_column(
+        JSON, nullable=True
+    )
+    output_curve_names: Mapped[Optional[List[str]]] = mapped_column(JSON, nullable=True)
+    output_curve_ids: Mapped[Optional[List[int]]] = mapped_column(JSON, nullable=True)
+    seed: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    code_version: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="0.0.0"
+    )
+    git_sha: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    qc_summary: Mapped[Optional[Dict[str, Any]]] = mapped_column(JSON, nullable=True)
+    warnings: Mapped[Optional[List[str]]] = mapped_column(JSON, nullable=True)
+    override_metadata: Mapped[Optional[Dict[str, Any]]] = mapped_column(
+        JSON, nullable=True
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            triggered_by.in_(["ui", "api", "cli", "mcp_agent"]),
+            name="calc_runs_triggered_by_check",
+        ),
+    )
+
+    def __repr__(self):
+        return (
+            f"<CalcRun(run_id='{self.run_id}', module='{self.module}', "
+            f"method='{self.method}', triggered_by='{self.triggered_by}')>"
+        )
+
+
+class ParameterSet(Base):
+    """Append-only versioned parameter history per well/module (never overwrites history)."""
+
+    __tablename__ = "parameter_sets"
+
+    param_set_id: Mapped[int] = mapped_column(
+        Integer, primary_key=True, autoincrement=True
+    )
+    project_id: Mapped[Optional[int]] = mapped_column(
+        ForeignKey("projects.project_id", ondelete="CASCADE"), nullable=True
+    )
+    well_id: Mapped[Optional[int]] = mapped_column(
+        ForeignKey("wells.well_id", ondelete="CASCADE"), nullable=True
+    )
+    module: Mapped[str] = mapped_column(String(64), nullable=False)
+    version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    params_json: Mapped[Dict[str, Any]] = mapped_column(JSON, nullable=False)
+    origin: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="user"
+    )  # user | zone | calibrated | project | default | mcp_agent
+    user_id: Mapped[Optional[int]] = mapped_column(
+        ForeignKey("users.user_id", ondelete="SET NULL"), nullable=True
+    )
+    triggered_by: Mapped[str] = mapped_column(String(20), nullable=False, default="api")
+    calc_run_id: Mapped[Optional[str]] = mapped_column(
+        ForeignKey("calc_runs.run_id", ondelete="SET NULL"), nullable=True
+    )
+    ts_utc: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow
+    )
+    comment: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+
+    def __repr__(self):
+        return (
+            f"<ParameterSet(id={self.param_set_id}, well_id={self.well_id}, "
+            f"module='{self.module}', v={self.version})>"
+        )

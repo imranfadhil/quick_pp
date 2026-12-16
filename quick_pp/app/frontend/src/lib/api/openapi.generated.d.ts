@@ -44,6 +44,94 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/provenance/projects/{project_id}/wells/{well_name}/manual_override": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Record an audited manual depth-interval override as a CalcRun */
+        post: operations["record_manual_interval_override_v1"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/provenance/projects/{project_id}/wells/{well_name}/parameter_sets": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List append-only ParameterSet history for a well */
+        get: operations["list_well_parameter_sets_v1"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/provenance/projects/{project_id}/wells/{well_name}/runs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List immutable CalcRun provenance history for a well */
+        get: operations["list_well_calc_runs_v1"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/provenance/projects/{project_id}/wells/{well_name}/stale": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get curve dependency DAG staleness report for a well */
+        get: operations["get_well_stale_curves_v1"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/quick_pp/assistant/apply-preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Apply a human-confirmed AI Assistant R1 curve preview to the well database
+         * @description Persist an AI-previewed calculation after explicit analyst confirmation, stamping CalcRun provenance.
+         */
+        post: operations["apply_agent_preview_endpoint_quick_pp_assistant_apply_preview_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/quick_pp/assistant/chat": {
         parameters: {
             query?: never;
@@ -2426,6 +2514,74 @@ export interface paths {
          * @description Update a single section's Markdown content and re-compile the master Markdown document.
          */
         patch: operations["api_update_report_section_quick_pp_projects__project_id__reports__report_id__sections__section_id__patch"];
+        trace?: never;
+    };
+    "/quick_pp/provenance/projects/{project_id}/wells/{well_name}/manual_override": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Record an audited manual depth-interval override as a CalcRun */
+        post: operations["record_manual_interval_override"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/quick_pp/provenance/projects/{project_id}/wells/{well_name}/parameter_sets": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List append-only ParameterSet history for a well */
+        get: operations["list_well_parameter_sets"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/quick_pp/provenance/projects/{project_id}/wells/{well_name}/runs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List immutable CalcRun provenance history for a well */
+        get: operations["list_well_calc_runs"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/quick_pp/provenance/projects/{project_id}/wells/{well_name}/stale": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get curve dependency DAG staleness report for a well */
+        get: operations["get_well_stale_curves"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
         trace?: never;
     };
     "/quick_pp/qaqc/environmental_corrections": {
@@ -5420,6 +5576,31 @@ export interface components {
              */
             total_rows: number;
         };
+        /** ApplyAgentPreviewRequest */
+        ApplyAgentPreviewRequest: {
+            /**
+             * Agent Tool Call Id
+             * @description Originating AI assistant tool call ID for CalcRun audit trail
+             */
+            agent_tool_call_id?: string | null;
+            /**
+             * Arguments
+             * @description Validated arguments for persistence
+             */
+            arguments?: {
+                [key: string]: unknown;
+            };
+            /**
+             * Tool Name
+             * @description Confirmed MCP tool name to persist
+             */
+            tool_name: string;
+            /**
+             * User Id
+             * @description Confirming analyst user ID
+             */
+            user_id?: number | null;
+        };
         /**
          * AutoClassifyOptions
          * @description Configuration options for automatic mobility/supercharge quality flagging and phase clustering.
@@ -7654,6 +7835,56 @@ export interface components {
              * @default 0
              */
             std_err_gradient: number | null;
+        };
+        /** ManualIntervalOverrideRequest */
+        ManualIntervalOverrideRequest: {
+            /**
+             * Curve Name
+             * @description Target curve mnemonic
+             */
+            curve_name: string;
+            /**
+             * Md Bottom
+             * @description Bottom measured depth of override interval (m)
+             */
+            md_bottom: number;
+            /**
+             * Md Top
+             * @description Top measured depth of override interval (m)
+             */
+            md_top: number;
+            /**
+             * Operation
+             * @description Type of interval override applied
+             * @default constant
+             * @enum {string}
+             */
+            operation: "constant" | "multiplier" | "offset" | "splice" | "flag_override";
+            /**
+             * Post Curve Hash
+             * @description Optional SHA-256 hash of the curve after the manual override
+             */
+            post_curve_hash?: string | null;
+            /**
+             * Prior Curve Hash
+             * @description SHA-256 hash of the curve prior to applying the manual override
+             */
+            prior_curve_hash: string;
+            /**
+             * Reason Comment
+             * @description Mandatory analyst rationale explaining the manual interval override
+             */
+            reason_comment: string;
+            /**
+             * User Id
+             * @description Optional authenticated user ID
+             */
+            user_id?: number | null;
+            /**
+             * Value
+             * @description Scalar value / multiplier / offset applied
+             */
+            value?: number | null;
         };
         /** MfaVerifyChallengeRequest */
         MfaVerifyChallengeRequest: {
@@ -19302,6 +19533,184 @@ export interface operations {
             };
         };
     };
+    record_manual_interval_override_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: number;
+                well_name: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ManualIntervalOverrideRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_well_parameter_sets_v1: {
+        parameters: {
+            query?: {
+                module?: string | null;
+            };
+            header?: never;
+            path: {
+                project_id: number;
+                well_name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_well_calc_runs_v1: {
+        parameters: {
+            query?: {
+                module?: string | null;
+                limit?: number;
+            };
+            header?: never;
+            path: {
+                project_id: number;
+                well_name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_well_stale_curves_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: number;
+                well_name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    apply_agent_preview_endpoint_quick_pp_assistant_apply_preview_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ApplyAgentPreviewRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     assistant_chat_quick_pp_assistant_chat_post: {
         parameters: {
             query?: never;
@@ -23806,6 +24215,151 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ReportGenerationResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    record_manual_interval_override: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: number;
+                well_name: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ManualIntervalOverrideRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_well_parameter_sets: {
+        parameters: {
+            query?: {
+                module?: string | null;
+            };
+            header?: never;
+            path: {
+                project_id: number;
+                well_name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_well_calc_runs: {
+        parameters: {
+            query?: {
+                module?: string | null;
+                limit?: number;
+            };
+            header?: never;
+            path: {
+                project_id: number;
+                well_name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_well_stale_curves: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: number;
+                well_name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
                 };
             };
             /** @description Validation Error */

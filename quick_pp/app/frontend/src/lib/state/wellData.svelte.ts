@@ -1,4 +1,10 @@
-import { api, getJson, postJson, saveAncillaryItems } from '$lib/api/client';
+import {
+	api,
+	fetchWellStaleCurves,
+	getJson,
+	postJson,
+	saveAncillaryItems
+} from '$lib/api/client';
 import type { CoreComparisonMetrics, CurveSummaryStats } from '$lib/api/schema';
 import { appStatus } from './status.svelte';
 import {
@@ -629,6 +635,8 @@ class WellDataState {
 	wellLoadGeneration = $state<number>(0);
 	lastError = $state<string | null>(null);
 	lastSavedMessage = $state<string | null>(null);
+	staleCurveNames = $state<string[]>([]);
+	staleCurvesMeta = $state.raw<Record<string, any>>({});
 
 	private _activeWellLoadTask: {
 		taskId: string;
@@ -2894,6 +2902,7 @@ class WellDataState {
 					detail
 				});
 			}
+			void this.refreshStaleCurves(projectId, wellName);
 		} catch (e: any) {
 			const errMsg = e?.message || 'Error loading well data';
 			this.lastError = errMsg;
@@ -3385,12 +3394,39 @@ class WellDataState {
 			} else {
 				this.lastSavedMessage = `${finalLabel.replace(/\s*✓$/, '')} (curves saved; parameters failed)`;
 			}
+			void this.refreshStaleCurves(pid, wid);
 			return true;
 		} catch (e: any) {
 			this.lastError = e?.message || 'Failed to save computed curves';
 			return false;
 		} finally {
 			this.isSaving = false;
+		}
+	}
+
+	/**
+	 * Refresh the list of downstream curves currently flagged STALE in the backend
+	 * CalcRun dependency DAG for the active well.
+	 */
+	async refreshStaleCurves(
+		projectId?: string | number | null,
+		wellName?: string | null
+	): Promise<string[]> {
+		const pid = projectId ?? workbench.projectId;
+		const wid = wellName ?? workbench.wellId;
+		if (!pid || !wid) {
+			this.staleCurveNames = [];
+			this.staleCurvesMeta = {};
+			return [];
+		}
+		try {
+			const res = await fetchWellStaleCurves(pid, wid);
+			const names = Array.isArray(res?.stale_curve_names) ? res.stale_curve_names : [];
+			this.staleCurveNames = names;
+			this.staleCurvesMeta = res?.stale_curves ?? {};
+			return names;
+		} catch {
+			return this.staleCurveNames;
 		}
 	}
 

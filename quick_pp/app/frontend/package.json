@@ -12,7 +12,7 @@
 		"check:watch": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json --watch",
 		"format": "prettier --write .",
 		"lint": "prettier --check .",
-		"test": "node --test tests/*.test.mjs",
+		"test": "node --test --test-concurrency=1 tests/*.test.mjs",
 		"gen:api": "openapi-typescript http://localhost:8000/openapi.json -o src/lib/api/openapi.generated.d.ts",
 		"gen:api:file": "openapi-typescript src/lib/api/openapi.generated.json -o src/lib/api/openapi.generated.d.ts"
 	},

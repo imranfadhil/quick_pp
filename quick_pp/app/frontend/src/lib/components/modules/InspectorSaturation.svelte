@@ -13,6 +13,9 @@
 	import InputConditioningBar from '$lib/components/workbench/InputConditioningBar.svelte';
 	import ParameterSection from '$lib/components/workbench/ParameterSection.svelte';
 	import SavedParamsIndicator from '$lib/components/workbench/SavedParamsIndicator.svelte';
+	import CalculationProvenanceDrawer, {
+		type CalculationProvenanceEnvelope
+	} from '$lib/components/workbench/CalculationProvenanceDrawer.svelte';
 	import { depthDisplay } from '$lib/state/depthDisplay.svelte';
 	import { depthFromMeters, depthToMeters } from '$lib/utils/depthUnits';
 	import {
@@ -85,6 +88,47 @@
 	let spSaveSystemTarget = $state<string>('');
 	let spSaveSystemBusy = $state(false);
 	let spSaveSystemMsg = $state<string | null>(null);
+
+	let saturationProvenanceEnvelope = $derived.by((): CalculationProvenanceEnvelope => {
+		const sp = workbench.saturationParams;
+		const swArr = wellData.curves['SWT'] ?? wellData.curves['SWE'] ?? [];
+		let nValid = 0;
+		let nNan = 0;
+		for (const v of swArr) {
+			if (typeof v === 'number' && Number.isFinite(v)) nValid += 1;
+			else nNan += 1;
+		}
+		const hasElecZones = Boolean(
+			sp.useZoneElectrical && Array.isArray(projectData.electricalZones) && projectData.electricalZones.length > 0
+		);
+		const hasFluidSystems = Boolean(
+			sp.useFluidSystems && Array.isArray(projectData.fluidSystems) && projectData.fluidSystems.length > 0
+		);
+		const electricalOrigin = hasElecZones ? 'electrical_zone' : 'user';
+		const rwOrigin = hasFluidSystems ? 'fluid_system' : 'user';
+		return {
+			method: sp.method ?? 'waxman_smits',
+			ssot_anchor: 'water-saturation',
+			triggered_by: 'ui',
+			params_used: {
+				method: { value: sp.method ?? 'waxman_smits', origin: 'user' },
+				a: { value: sp.a, origin: electricalOrigin },
+				m: { value: sp.m, origin: electricalOrigin },
+				n: { value: sp.n, origin: electricalOrigin },
+				rw_mode: { value: sp.rwMode, origin: rwOrigin },
+				rw_pickett: { value: sp.rwPickett, origin: rwOrigin },
+				water_salinity_ppm: { value: sp.waterSalinity, origin: rwOrigin },
+				cec_clay: { value: sp.cecClay, origin: 'user' }
+			},
+			qc: {
+				n_total: swArr.length,
+				n_valid: nValid,
+				n_nan: nNan,
+				n_clipped: 0
+			},
+			stale_downstream: wellData.staleCurveNames
+		};
+	});
 
 	let satFluidSystemsApplied = $state<{
 		water_salinity?: {
@@ -3719,6 +3763,13 @@
 				</div>
 			</ParameterSection>
 		{/if}
+
+		<div class="m-2">
+			<CalculationProvenanceDrawer
+				envelope={saturationProvenanceEnvelope}
+				title="Saturation Equation & Provenance"
+			/>
+		</div>
 
 		{#if wellData.lastError}
 			<div

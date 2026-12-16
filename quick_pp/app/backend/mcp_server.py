@@ -89,6 +89,7 @@ class MCPToolDefinition(BaseModel):
     name: str
     description: str
     input_schema: Dict[str, Any]
+    input_model: Any = Field(default=None, exclude=True)
     fn: Callable[..., Dict[str, Any]] = Field(exclude=True)
 
 
@@ -120,6 +121,7 @@ class PetrophysicalMCPServer:
             name=name,
             description=description,
             input_schema=clean_schema,
+            input_model=schema_model,
             fn=fn,
         )
 
@@ -195,16 +197,162 @@ class PetrophysicalMCPServer:
             )
         return [{"function_declarations": declarations}]
 
-    def call_tool(
-        self, name: str, arguments: Optional[Dict[str, Any]] = None
+    MUTATING_TOOLS = frozenset(
+        {
+            "run_well_qaqc",
+            "run_multi_mineral",
+            "run_shf_evaluation",
+            "evaluate_with_conformal_bounds",
+            "update_report_section",
+        }
+    )
+
+    def _validate_and_authorize(
+        self,
+        name: str,
+        tool: MCPToolDefinition,
+        arguments: Dict[str, Any],
+        *,
+        user_id: Optional[int],
+        check_rbac: bool,
     ) -> Dict[str, Any]:
+        # Validate arguments strictly through the tool's Pydantic schema (shared bounds/types)
+        validated = tool.input_model.model_validate(arguments)
+        clean_args = validated.model_dump()
+
+        # Enforce project-level RBAC for mutating tool calls when user context is supplied
+        if check_rbac and user_id is not None and name in self.MUTATING_TOOLS:
+            pid = clean_args.get("project_id")
+            if pid is not None:
+                from quick_pp.app.backend.utils.db import get_db as _get_db
+                from quick_pp.database.models import ProjectMember, User
+
+                with _get_db() as session:
+                    user = (
+                        session.query(User).filter(User.user_id == int(user_id)).first()
+                    )
+                    is_admin = bool(user and str(user.role).lower() == "admin")
+                    if not is_admin:
+                        member = (
+                            session.query(ProjectMember)
+                            .filter(
+                                ProjectMember.project_id == int(pid),
+                                ProjectMember.user_id == int(user_id),
+                            )
+                            .first()
+                        )
+                        if member is None or str(member.role).lower() not in (
+                            "owner",
+                            "editor",
+                        ):
+                            raise PermissionError(
+                                f"User {user_id} lacks write permission on project {pid} "
+                                f"for MCP tool '{name}'."
+                            )
+        return clean_args
+
+    def call_tool(
+        self,
+        name: str,
+        arguments: Optional[Dict[str, Any]] = None,
+        *,
+        user_id: Optional[int] = None,
+        triggered_by: str = "mcp_agent",
+        agent_tool_call_id: Optional[str] = None,
+        require_confirmation_for_writes: bool = False,
+        check_rbac: bool = False,
+    ) -> Dict[str, Any]:
+        import uuid as _uuid
+
         if name not in self._tools:
             raise ValueError(
                 f"Unknown MCP tool: '{name}'. Available: {list(self._tools.keys())}"
             )
         tool = self._tools[name]
-        args = arguments or {}
-        return tool.fn(**args)
+        raw_args = dict(arguments or {})
+        clean_args = self._validate_and_authorize(
+            name, tool, raw_args, user_id=user_id, check_rbac=check_rbac
+        )
+        call_id = agent_tool_call_id or f"mcp-{_uuid.uuid4().hex[:12]}"
+
+        # Preview-first human confirmation gate for R1 curve writes triggered by AI agents
+        pending_apply: Optional[Dict[str, Any]] = None
+        if (
+            require_confirmation_for_writes
+            and name in self.MUTATING_TOOLS
+            and clean_args.get("save") is True
+        ):
+            pending_apply = {
+                "tool_name": name,
+                "arguments": {**clean_args, "save": True},
+                "agent_tool_call_id": call_id,
+                "project_id": clean_args.get("project_id"),
+                "well_name": clean_args.get("well_name"),
+            }
+            clean_args["save"] = False
+
+        out = tool.fn(**clean_args)
+        if not isinstance(out, dict):
+            return out
+
+        out["triggered_by"] = triggered_by
+        out["agent_tool_call_id"] = call_id
+
+        if pending_apply is not None:
+            out["requires_human_confirmation"] = True
+            out["pending_apply_action"] = pending_apply
+            return out
+
+        # Record immutable CalcRun provenance whenever a mutating MCP tool saves to DB
+        if name in self.MUTATING_TOOLS and clean_args.get("save") is True:
+            try:
+                from quick_pp.app.backend.services.provenance import record_calc_run
+                from quick_pp.app.backend.utils.db import get_db as _get_db
+                from quick_pp.database import objects as _db_objects
+
+                pid = clean_args.get("project_id")
+                wname = clean_args.get("well_name")
+                wid: Optional[int] = None
+                out_curves = list(out.get("saved_curves") or [])
+                if not out_curves and isinstance(out.get("computed_curves"), dict):
+                    out_curves = [
+                        k
+                        for k in out["computed_curves"].keys()
+                        if str(k).upper() != "DEPTH"
+                    ]
+                with _get_db() as session:
+                    if pid is not None and wname:
+                        try:
+                            proj = _db_objects.Project.load(
+                                session, project_id=int(pid)
+                            )
+                            well = proj.get_well(str(wname))
+                            wid = int(well.well_id)
+                        except Exception:
+                            wid = None
+                    rec = record_calc_run(
+                        session,
+                        project_id=int(pid) if pid is not None else None,
+                        well_id=wid,
+                        module=name,
+                        method=str(clean_args.get("model") or name),
+                        params_resolved=clean_args,
+                        output_curve_names=out_curves,
+                        user_id=user_id,
+                        triggered_by=triggered_by
+                        if triggered_by in ("ui", "api", "cli", "mcp_agent")
+                        else "mcp_agent",
+                        agent_tool_call_id=call_id,
+                        param_origin="mcp_agent",
+                    )
+                    out["calc_run_id"] = rec["run_id"]
+                    out["stale_downstream"] = rec["stale_downstream"]
+            except Exception as prov_exc:
+                logger.warning(
+                    f"MCP provenance logging skipped for '{name}': {prov_exc}"
+                )
+
+        return out
 
     def handle_jsonrpc(self, payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         """Process a standard MCP JSON-RPC 2.0 request."""
@@ -320,8 +468,18 @@ class RunQaqcArgs(BaseModel):
     rho_hc: float = Field(
         0.8, description="Hydrocarbon density (g/cc) for HC correction"
     )
-    hi_hc: float = Field(
-        0.9, description="Hydrocarbon hydrogen index for HC correction"
+    hi_hc: Optional[float] = Field(
+        None,
+        ge=0.0,
+        description=(
+            "Deprecated legacy HI_hc parameter. Prefer `hi_hc_override`; when omitted, "
+            "HI_hc is computed authoritatively on the backend from `rho_hc`."
+        ),
+    )
+    hi_hc_override: Optional[float] = Field(
+        None,
+        ge=0.0,
+        description="Explicit hydrocarbon hydrogen index override (v/v).",
     )
     min_depth: Optional[float] = Field(
         None, description="Optional minimum depth filter"
@@ -688,7 +846,8 @@ def tool_run_well_qaqc(
     run_hc_correction: bool = True,
     run_env_correction: bool = False,
     rho_hc: float = 0.8,
-    hi_hc: float = 0.9,
+    hi_hc: Optional[float] = None,
+    hi_hc_override: Optional[float] = None,
     min_depth: Optional[float] = None,
     max_depth: Optional[float] = None,
     zones: Optional[List[str]] = None,
@@ -787,6 +946,7 @@ def tool_run_well_qaqc(
             rho_water=1.0,
             rho_hc=rho_hc,
             hi_hc=hi_hc,
+            hi_hc_override=hi_hc_override,
             min_depth=min_depth,
             max_depth=max_depth,
             zones=zones,

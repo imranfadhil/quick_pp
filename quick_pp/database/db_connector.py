@@ -184,6 +184,7 @@ class DBConnector:
                         self._migrate_relperm_columns()
                         self._migrate_fluid_system_columns()
                         self._migrate_electrical_zone_columns()
+                        self._migrate_provenance_schema()
                         self._migrate_unique_indices()
                     finally:
                         try:
@@ -204,6 +205,7 @@ class DBConnector:
                 self._migrate_relperm_columns()
                 self._migrate_fluid_system_columns()
                 self._migrate_electrical_zone_columns()
+                self._migrate_provenance_schema()
                 self._migrate_unique_indices()
         except Exception as exc:
             if "readonly" in str(exc).lower() or os.environ.get(
@@ -212,6 +214,42 @@ class DBConnector:
                 pass
             else:
                 raise
+
+    def _migrate_provenance_schema(self):
+        """Ensure provenance tables (calc_runs, parameter_sets) and curve lineage columns exist."""
+        if DBConnector._engine is None:
+            return
+        from sqlalchemy import inspect as sa_inspect
+        from sqlalchemy import text
+
+        from quick_pp.database.models import CalcRun, ParameterSet
+
+        try:
+            CalcRun.__table__.create(bind=DBConnector._engine, checkfirst=True)
+            ParameterSet.__table__.create(bind=DBConnector._engine, checkfirst=True)
+            inspector = sa_inspect(DBConnector._engine)
+            if inspector.has_table("curves"):
+                existing_cols = {c["name"] for c in inspector.get_columns("curves")}
+                is_pg = DBConnector._engine.dialect.name == "postgresql"
+                bool_default = "FALSE" if is_pg else "0"
+                ts_type = "TIMESTAMPTZ" if is_pg else "TEXT"
+                migrations = [
+                    ("version", "INTEGER NOT NULL DEFAULT 1"),
+                    ("last_calc_run_id", "VARCHAR(64)"),
+                    ("content_sha256", "VARCHAR(64)"),
+                    ("is_stale", f"BOOLEAN NOT NULL DEFAULT {bool_default}"),
+                    ("updated_at_utc", ts_type),
+                ]
+                with DBConnector._engine.begin() as conn:
+                    for col_name, col_def in migrations:
+                        if col_name not in existing_cols:
+                            conn.execute(
+                                text(
+                                    f'ALTER TABLE "curves" ADD COLUMN "{col_name}" {col_def}'
+                                )
+                            )
+        except Exception:
+            pass
 
     def _migrate_uam_columns(self):
         """Ensure existing `users` tables have all Cognito-style UAM columns."""

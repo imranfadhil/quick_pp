@@ -15,6 +15,7 @@ from .services.perm_transform import router as perm_transform_router
 from .services.permeability import router as permeability_router
 from .services.plotter import router as plotter_router
 from .services.porosity import router as porosity_router
+from .services.provenance import router as provenance_router
 from .services.qaqc import router as qaqc_router
 from .services.report import router as report_router
 from .services.reservoir_summary import router as ressum_router
@@ -56,3 +57,4 @@ api_router.include_router(fpt_router)
 api_router.include_router(report_router)
 api_router.include_router(reference_router)
 api_router.include_router(meta_router)
+api_router.include_router(provenance_router)

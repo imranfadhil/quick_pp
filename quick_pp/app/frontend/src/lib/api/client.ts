@@ -1553,3 +1553,66 @@ export async function fetchMetaUnits(): Promise<MetaUnitsRegistryResponse> {
 	);
 	return res.json();
 }
+
+export interface WellStaleCurvesResponse {
+	project_id: number;
+	well_name: string;
+	stale_count: number;
+	stale_curve_names: string[];
+	stale_curves: Record<string, any>;
+	dag_stages: string[];
+}
+
+export async function fetchWellStaleCurves(
+	projectId: string | number,
+	wellName: string
+): Promise<WellStaleCurvesResponse> {
+	const res = await trackedFetch(
+		`${API_BASE}/api/v1/provenance/projects/${encodeURIComponent(String(projectId))}/wells/${encodeURIComponent(wellName)}/stale`,
+		{
+			method: 'GET',
+			credentials: 'include',
+			headers: authHeaders()
+		},
+		'Failed to load curve staleness status'
+	);
+	return res.json();
+}
+
+export async function fetchWellCalcRuns(
+	projectId: string | number,
+	wellName: string,
+	module?: string
+): Promise<{ runs: Array<Record<string, any>> }> {
+	const q = module ? `?module=${encodeURIComponent(module)}` : '';
+	const res = await trackedFetch(
+		`${API_BASE}/api/v1/provenance/projects/${encodeURIComponent(String(projectId))}/wells/${encodeURIComponent(wellName)}/runs${q}`,
+		{
+			method: 'GET',
+			credentials: 'include',
+			headers: authHeaders()
+		},
+		'Failed to load CalcRun provenance history'
+	);
+	return res.json();
+}
+
+export async function recordManualIntervalOverride(
+	projectId: string | number,
+	wellName: string,
+	payload: Record<string, any>
+): Promise<Record<string, any>> {
+	return postJson<Record<string, any>>(
+		`/api/v1/provenance/projects/${encodeURIComponent(String(projectId))}/wells/${encodeURIComponent(wellName)}/manual_override`,
+		payload
+	);
+}
+
+export async function applyAssistantPreview(payload: {
+	tool_name: string;
+	arguments: Record<string, any>;
+	agent_tool_call_id?: string | null;
+	user_id?: number | null;
+}): Promise<Record<string, any>> {
+	return postJson<Record<string, any>>('/quick_pp/assistant/apply-preview', payload);
+}
