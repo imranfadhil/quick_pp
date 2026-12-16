@@ -6488,6 +6488,55 @@ class WellDataState {
 
 		return out;
 	}
+
+	clearWell() {
+		this.curves = {};
+		this.originalCurves = {};
+		this.committedBaseCurves = {};
+		this.zonesColumn = [];
+		this.stats = {};
+		this.tops = [];
+		this.contacts = [];
+		this.perforations = [];
+		this.holeSections = [];
+		this.flushedZoneQc = null;
+		this.mudGasPeaks = [];
+		this.coreSamples = [];
+		this.originalCoreSamples = [];
+		this.originalScalPc = [];
+		this.scalPc = [];
+		this.scalKr = [];
+		this.scalKrQc = [];
+		this.scalKrConditions = [];
+		this.projectScalKr = [];
+		this.projectScalKrQc = [];
+		this.projectScalKrConditions = [];
+		this.pressureTests = [];
+		this.survey = [];
+		this.header = {};
+		this.config = {};
+		this.renamedCurves = {};
+		this.porosityComparison = null;
+		this.permeabilityComparison = null;
+		this.porosityComparisonKey = '';
+		this.permeabilityComparisonKey = '';
+		this.porosityComparisonError = null;
+		this.permeabilityComparisonError = null;
+		this.staleCurveNames = [];
+		this.staleCurvesMeta = {};
+		this.lastError = null;
+		this.lastSavedMessage = null;
+		this.pendingModuleCurves = {};
+		this.pendingModuleRowIndices = {};
+		this.pendingParamSnapshots = {};
+		this.coreShiftDelta = 0;
+		this.coreStretchFactor = 1.0;
+		this.corePivotDepth = null;
+		this.coreTiePoints = [];
+		this.coreShiftDirty = false;
+		this.coreShiftApplied = false;
+		moduleParams.reset();
+	}
 }
 
 export const wellData = new WellDataState();

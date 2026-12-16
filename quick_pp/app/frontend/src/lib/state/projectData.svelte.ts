@@ -6221,7 +6221,11 @@ class ProjectDataState {
 				if (error) {
 					this.error = String((error as any)?.detail ?? 'Failed to load projects');
 				}
-				if (this.summary?.project_id != null) {
+				if (
+					this.summary?.project_id != null &&
+					workbench.projectId != null &&
+					String(this.summary.project_id) === String(workbench.projectId)
+				) {
 					this.upsertProject({
 						project_id: Number(this.summary.project_id),
 						name: this.summary.name,
@@ -6251,7 +6255,11 @@ class ProjectDataState {
 			return this.projects;
 		} catch (e: any) {
 			this.error = e?.message || 'Failed to load projects';
-			if (this.summary?.project_id != null) {
+			if (
+				this.summary?.project_id != null &&
+				workbench.projectId != null &&
+				String(this.summary.project_id) === String(workbench.projectId)
+			) {
 				this.upsertProject({
 					project_id: Number(this.summary.project_id),
 					name: this.summary.name,
@@ -6265,7 +6273,17 @@ class ProjectDataState {
 	clearProject() {
 		workbench.projectId = null;
 		workbench.wellId = null;
+		workbench.clearFilters();
+		workbench.singleWellReport = null;
+		workbench.multiWellReport = null;
+		workbench.stickPlotCustomOrder = [];
 		this.summary = null;
+		this.error = null;
+		this.fluidSystems = [];
+		this.fluidSystemsProjectId = null;
+		this.electricalZones = [];
+		this.electricalZonesProjectId = null;
+		this.inventorySelectedZone = '';
 		this.selectedWellNames = [];
 		this.pendingMultiWellModules = {};
 		this.resetProjectParamState();
@@ -6291,10 +6309,7 @@ class ProjectDataState {
 		this.sectionHasUserSelection = false;
 		this.invalidateWellSectionCache();
 		workbench.expandedSectionWell = null;
-		wellData.curves = {};
-		wellData.tops = [];
-		wellData.contacts = [];
-		wellData.coreSamples = [];
+		wellData.clearWell();
 	}
 
 	async refreshSummary(projectId?: string | number | null) {
@@ -6427,6 +6442,9 @@ class ProjectDataState {
 			}
 		} catch (e: any) {
 			const errMsg = e?.message || 'Failed to load project summary';
+			if (!this.summary || String(this.summary.project_id) !== pidStr) {
+				this.clearProject();
+			}
 			this.error = errMsg;
 			appStatus.error(errMsg);
 		} finally {
@@ -6535,22 +6553,15 @@ class ProjectDataState {
 		const res = await deleteJson<{ project_id: number; name: string; deleted: boolean }>(
 			`/quick_pp/database/projects/${encodeURIComponent(pidStr)}`
 		);
-		const remaining = await this.loadProjects();
-		appStatus.success(`Deleted project "${res.name || pidStr}"`);
-		if (String(workbench.projectId) === pidStr) {
-			if (remaining.length > 0) {
-				await this.selectProject(remaining[0].project_id);
-			} else {
-				workbench.projectId = null;
-				workbench.wellId = null;
-				this.summary = null;
-				this.selectedWellNames = [];
-				wellData.curves = {};
-				wellData.tops = [];
-				wellData.contacts = [];
-				wellData.coreSamples = [];
-			}
+		this.projects = this.projects.filter((p) => String(p.project_id) !== pidStr);
+		if (
+			String(workbench.projectId) === pidStr ||
+			String(this.summary?.project_id) === pidStr
+		) {
+			this.clearProject();
 		}
+		await this.loadProjects();
+		appStatus.success(`Deleted project "${res.name || pidStr}"`);
 		return res;
 	}
 

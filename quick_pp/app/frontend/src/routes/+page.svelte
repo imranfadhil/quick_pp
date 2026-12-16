@@ -193,8 +193,12 @@
 			}
 		}
 
-		await projectData.loadProjects();
-		if (urlProj) {
+		const projects = await projectData.loadProjects();
+		if (
+			urlProj &&
+			(projectData.error !== null ||
+				projects.some((p) => String(p.project_id) === String(urlProj)))
+		) {
 			await projectData.selectProject(urlProj, urlWell);
 		}
 		initialized = true;
