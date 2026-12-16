@@ -15353,8 +15353,7 @@
 							type="button"
 							onclick={() => {
 								workbench.hcQcSummaryTab = tKey as 'curves' | 'regimes';
-									workbench.rightPaneTab = 'split';
-								}
+								workbench.rightPaneTab = 'split';
 							}}
 							class="h-5 border-r border-[var(--border-hairline)] px-1.5 text-[10px] font-medium whitespace-nowrap transition-colors last:border-r-0 {workbench.hcQcSummaryTab ===
 							tKey

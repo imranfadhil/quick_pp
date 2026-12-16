@@ -1502,6 +1502,81 @@ def _normalize_depth_unit(raw: Any) -> Optional[str]:
     return None
 
 
+def _extract_stored_curve_units(header: Optional[Dict[str, Any]]) -> Dict[str, str]:
+    """Extract upper-cased stored curve units from a well header dictionary.
+
+    Combines ``header["curve_units"]`` with ``header["curve_lineage"]`` entries,
+    giving ``curve_lineage[*]["stored_unit"]`` priority over raw LAS curve units
+    because LAS ingest converts ``DEPTH`` (e.g. ``ft -> m``) while retaining the
+    original source unit in ``header["depth_unit"]`` / ``datum_unit``.
+    """
+    units: Dict[str, str] = {}
+    if not isinstance(header, dict):
+        return units
+    raw_cu = header.get("curve_units")
+    if isinstance(raw_cu, dict):
+        for k, v in raw_cu.items():
+            if v:
+                units[str(k).upper()] = str(v).strip()
+    lineage = header.get("curve_lineage")
+    if isinstance(lineage, list):
+        for entry in lineage:
+            if not isinstance(entry, dict):
+                continue
+            curve_name = entry.get("stored_curve") or entry.get("source_mnemonic")
+            stored_u = entry.get("stored_unit")
+            if curve_name and stored_u:
+                units[str(curve_name).upper()] = str(stored_u).strip()
+    return units
+
+
+def _resolve_stored_depth_unit(
+    depth_vals: np.ndarray,
+    *,
+    header: Optional[Dict[str, Any]] = None,
+    curve_units: Optional[Dict[str, str]] = None,
+    well_depth_unit: Optional[str] = None,
+) -> Optional[str]:
+    """Determine the actual unit (``'m'`` or ``'ft'``) of stored ``df['DEPTH']``.
+
+    Prevents double-converting canonical meter-stored ``DEPTH`` by ``0.3048``
+    when a LAS header still carries ``depth_unit='ft'`` / ``datum_unit='ft'``.
+    Precedence:
+      1. Explicit ``curve_lineage`` ``stored_unit`` / ``curve_units`` for ``DEPTH``/``DEPT``.
+      2. ``header["stored_depth_unit"]`` / ``header["depth_uom"]`` when canonicalized to ``'m'``.
+      3. Ratio check against LAS ``stop_depth`` (in ft) when ``well_depth_unit == 'ft'``.
+      4. Fallback to ``well_depth_unit``.
+    """
+    cu = curve_units if curve_units is not None else _extract_stored_curve_units(header)
+    explicit = _normalize_depth_unit(cu.get("DEPTH") or cu.get("DEPT"))
+    if explicit is not None:
+        return explicit
+    if isinstance(header, dict):
+        stored_du = _normalize_depth_unit(header.get("stored_depth_unit"))
+        if stored_du is not None:
+            return stored_du
+        orm_du = _normalize_depth_unit(header.get("depth_uom"))
+        if orm_du == "m":
+            return "m"
+        if _normalize_depth_unit(well_depth_unit) == "ft":
+            stop_candidates = [header.get("stop_depth")]
+            raw_hdr = header.get("raw_well_header")
+            if isinstance(raw_hdr, dict):
+                stop_candidates.append(raw_hdr.get("STOP"))
+                stop_candidates.append(raw_hdr.get("STOP_DEPTH"))
+            finite_d = depth_vals[np.isfinite(depth_vals)]
+            d_max = float(np.max(finite_d)) if finite_d.size > 0 else 0.0
+            if d_max > 0:
+                for cand in stop_candidates:
+                    try:
+                        stop_v = float(cand)
+                    except (TypeError, ValueError):
+                        continue
+                    if stop_v > 0 and 2.7 < (stop_v / d_max) < 3.7:
+                        return "m"
+    return _normalize_depth_unit(well_depth_unit)
+
+
 def _load_well_depth_and_curve_units(
     project_id: int, well_name: str
 ) -> Tuple[Optional[str], Dict[str, str]]:
@@ -1539,6 +1614,11 @@ def _load_well_depth_and_curve_units(
                             for c in (getattr(orm, "curves", None) or [])
                             if getattr(c, "unit", None)
                         }
+                        if isinstance(orm.header_data, dict):
+                            for k, v in _extract_stored_curve_units(
+                                orm.header_data
+                            ).items():
+                                curve_units[k] = v
         except Exception as exc:
             logger.debug(
                 f"[depth_unit] could not load depth/curve units for {well_name}: {exc}"
@@ -1557,10 +1637,8 @@ def _load_well_depth_and_curve_units(
             )
             or depth_unit
         )
-        if isinstance(eph_hdr.get("curve_units"), dict):
-            for k, v in eph_hdr["curve_units"].items():
-                if v:
-                    curve_units[str(k).upper()] = str(v).strip()
+        for k, v in _extract_stored_curve_units(eph_hdr).items():
+            curve_units[k] = v
     return depth_unit, curve_units
 
 
@@ -1600,6 +1678,7 @@ def _compute_continuous_rho_fluid(
     hole_sections: Optional[List[Dict[str, Any]]] = None,
     vshale: Optional[np.ndarray] = None,
     project_id: Optional[int] = None,
+    tvd_m_override: Optional[np.ndarray] = None,
 ) -> Dict[str, np.ndarray]:
     """Run the continuous RHO_FL engine for the valid samples of a well.
 
@@ -1618,7 +1697,9 @@ def _compute_continuous_rho_fluid(
     mud_type = str(cfg.mud_type).upper()
     force_tier = RHO_FL_TIER_ZONAL if str(cfg.mode).lower() == "zonal_coupled" else None
 
-    # Depth reference for the P-T profile: prefer TVDSS/TVD, else measured depth.
+    # Depth reference for the P-T profile: prefer explicit tvd_m_override
+    # (e.g. directional survey TVD already resolved in meters), else TVDSS/TVD
+    # curves, else canonicalized measured depth.
     tvd_col = next(
         (
             c
@@ -1627,21 +1708,22 @@ def _compute_continuous_rho_fluid(
         ),
         None,
     )
-    header_curve_units = (
-        {
-            str(k).upper(): str(v).strip()
-            for k, v in header.get("curve_units", {}).items()
-            if v
-        }
-        if isinstance(header.get("curve_units"), dict)
-        else {}
-    )
+    header_curve_units = _extract_stored_curve_units(header)
+    # Prefer canonical DB depth_uom when present; raw LAS header depth_unit/datum_unit
+    # often records the original 'ft' source unit even after DEPTH was stored in 'm'.
     well_depth_unit = _normalize_depth_unit(
-        header.get("depth_unit") or header.get("depth_uom") or header.get("datum_unit")
+        header.get("depth_uom") or header.get("depth_unit") or header.get("datum_unit")
+    )
+    depth_vals = depth.to_numpy(dtype=float)
+    depth_unit_resolved = _resolve_stored_depth_unit(
+        depth_vals,
+        header=header,
+        curve_units=header_curve_units,
+        well_depth_unit=well_depth_unit,
     )
     depth_m, _ = _tvd_array_to_meters(
-        depth.to_numpy(dtype=float),
-        tvd_unit=header_curve_units.get("DEPTH") or header_curve_units.get("DEPT"),
+        depth_vals,
+        tvd_unit=depth_unit_resolved,
         well_depth_unit=well_depth_unit,
         is_subsea=False,
     )
@@ -1657,6 +1739,10 @@ def _compute_continuous_rho_fluid(
         tvd_m = np.where(np.isfinite(tvd_col_m), tvd_col_m, depth_m)
     else:
         tvd_m = depth_m
+    if tvd_m_override is not None:
+        tvd_ov = np.asarray(tvd_m_override, dtype=float).ravel()
+        if tvd_ov.size == n and np.isfinite(tvd_ov).any():
+            tvd_m = np.where(np.isfinite(tvd_ov), tvd_ov, tvd_m)
 
     temp_curve = None
     pres_curve = None
@@ -7097,6 +7183,19 @@ def workspace_hc_correction(
                     hdr_well._orm_well.header_data, dict
                 ):
                     well_header_hc = dict(hdr_well._orm_well.header_data)
+                if hdr_well._orm_well:
+                    if hdr_well._orm_well.depth_uom:
+                        well_header_hc["depth_uom"] = hdr_well._orm_well.depth_uom
+                        if not well_header_hc.get("depth_unit"):
+                            well_header_hc["depth_unit"] = hdr_well._orm_well.depth_uom
+                    well_header_hc.setdefault(
+                        "curve_units",
+                        {
+                            str(c.mnemonic).upper(): str(c.unit or "").strip()
+                            for c in (getattr(hdr_well._orm_well, "curves", None) or [])
+                            if getattr(c, "unit", None)
+                        },
+                    )
         except Exception:
             well_header_hc = {}
         eph_hdr_hc = _ephemeral_well_headers.get((project_id, well_name))
@@ -7304,10 +7403,16 @@ def workspace_hc_correction(
                 md_fallback = pd.to_numeric(df["DEPTH"], errors="coerce").to_numpy(
                     dtype=float
                 )
+                md_unit_hint = _resolve_stored_depth_unit(
+                    md_fallback,
+                    header=well_header_hc,
+                    curve_units=curve_units_upper,
+                    well_depth_unit=well_depth_unit,
+                )
                 _merge_tvd_candidate(
                     md_fallback,
                     "md_vertical_fallback",
-                    curve_units_upper.get("DEPTH") or curve_units_upper.get("DEPT"),
+                    md_unit_hint,
                     False,
                 )
 
@@ -7957,16 +8062,19 @@ def workspace_hc_correction(
             sxo_arr = None
             try:
                 contacts_sxo: List[Dict[str, Any]] = []
-                with get_db() as c_sxo_sess:
-                    c_sxo_proj = db_objects.Project.load(
-                        c_sxo_sess, project_id=project_id
-                    )
-                    c_sxo_well = c_sxo_proj.get_well(
-                        resolve_db_well_name(project_id, well_name)
-                    )
-                    cdf_sxo = c_sxo_well.get_fluid_contacts()
-                    if isinstance(cdf_sxo, pd.DataFrame) and not cdf_sxo.empty:
-                        contacts_sxo = cdf_sxo.to_dict(orient="records")
+                try:
+                    with get_db() as c_sxo_sess:
+                        c_sxo_proj = db_objects.Project.load(
+                            c_sxo_sess, project_id=project_id
+                        )
+                        c_sxo_well = c_sxo_proj.get_well(
+                            resolve_db_well_name(project_id, well_name)
+                        )
+                        cdf_sxo = c_sxo_well.get_fluid_contacts()
+                        if isinstance(cdf_sxo, pd.DataFrame) and not cdf_sxo.empty:
+                            contacts_sxo = cdf_sxo.to_dict(orient="records")
+                except Exception:
+                    contacts_sxo = []
                 fd_cfg_sxo = (
                     req.fluid_density
                     if (
@@ -8015,6 +8123,9 @@ def workspace_hc_correction(
                     hole_sections=hs_hc_shared,
                     vshale=vsh_gr_arr,
                     project_id=project_id,
+                    tvd_m_override=(
+                        tvd_m[valid_mask.to_numpy()] if tvd_m is not None else None
+                    ),
                 )
                 cand_sxo_fresh = np.asarray(sxo_rho_res["SXO_EST"], dtype=float)
                 if np.isfinite(cand_sxo_fresh).any():
@@ -13514,10 +13625,10 @@ def workspace_porosity(
                     ):
                         well_header = dict(well_obj._orm_well.header_data)
                     if well_obj._orm_well:
-                        if well_obj._orm_well.depth_uom and not well_header.get(
-                            "depth_unit"
-                        ):
-                            well_header["depth_unit"] = well_obj._orm_well.depth_uom
+                        if well_obj._orm_well.depth_uom:
+                            well_header["depth_uom"] = well_obj._orm_well.depth_uom
+                            if not well_header.get("depth_unit"):
+                                well_header["depth_unit"] = well_obj._orm_well.depth_uom
                         well_header.setdefault(
                             "curve_units",
                             {
