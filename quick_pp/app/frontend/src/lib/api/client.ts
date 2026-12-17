@@ -1661,6 +1661,47 @@ export async function recordWellCalcRun(
 	return res.json();
 }
 
+export async function fetchProjectCalcRunsSilent(
+	projectId: string | number,
+	module?: string
+): Promise<{ runs: Array<Record<string, any>> }> {
+	const q = module ? `?module=${encodeURIComponent(module)}` : '';
+	const res = await fetch(
+		`${API_BASE}/quick_pp/provenance/projects/${encodeURIComponent(String(projectId))}/runs${q}`,
+		{
+			method: 'GET',
+			credentials: 'include',
+			headers: authHeaders()
+		}
+	);
+	if (!res.ok) {
+		throw new Error(`HTTP ${res.status}`);
+	}
+	return res.json();
+}
+
+export async function recordProjectCalcRun(
+	projectId: string | number,
+	payload: Record<string, any>
+): Promise<Record<string, any>> {
+	const res = await fetch(
+		`${API_BASE}/quick_pp/provenance/projects/${encodeURIComponent(String(projectId))}/runs`,
+		{
+			method: 'POST',
+			credentials: 'include',
+			headers: {
+				'Content-Type': 'application/json',
+				...authHeaders()
+			},
+			body: JSON.stringify(payload)
+		}
+	);
+	if (!res.ok) {
+		throw new Error(`HTTP ${res.status}`);
+	}
+	return res.json();
+}
+
 export async function recordManualIntervalOverride(
 	projectId: string | number,
 	wellName: string,

@@ -1474,6 +1474,9 @@ class FptState {
 				this.statusMsg = `Auto-classify suggested changes for ${n} point(s) — review, then Save Assignments`;
 			}
 			this.result = res;
+			if ((res as any)?.provenance) {
+				projectData.setModuleProvenance('fpt', (res as any).provenance);
+			}
 			if (
 				this.activeZone !== 'ALL' &&
 				res.by_zone &&

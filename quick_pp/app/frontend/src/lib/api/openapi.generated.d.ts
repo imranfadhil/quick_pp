@@ -44,6 +44,24 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/provenance/projects/{project_id}/runs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List immutable project-level (multi-well) CalcRun provenance history */
+        get: operations["list_project_calc_runs_v1"];
+        put?: never;
+        /** Persist an immutable project-level CalcRun provenance envelope */
+        post: operations["record_project_calc_run_v1"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/provenance/projects/{project_id}/wells/{well_name}/manual_override": {
         parameters: {
             query?: never;
@@ -2606,6 +2624,24 @@ export interface paths {
          * @description Update a single section's Markdown content and re-compile the master Markdown document.
          */
         patch: operations["api_update_report_section_quick_pp_projects__project_id__reports__report_id__sections__section_id__patch"];
+        trace?: never;
+    };
+    "/quick_pp/provenance/projects/{project_id}/runs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List immutable project-level (multi-well) CalcRun provenance history */
+        get: operations["list_project_calc_runs"];
+        put?: never;
+        /** Persist an immutable project-level CalcRun provenance envelope */
+        post: operations["record_project_calc_run"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
         trace?: never;
     };
     "/quick_pp/provenance/projects/{project_id}/wells/{well_name}/manual_override": {
@@ -19826,6 +19862,80 @@ export interface operations {
             };
         };
     };
+    list_project_calc_runs_v1: {
+        parameters: {
+            query?: {
+                module?: string | null;
+                include_wells?: boolean;
+                limit?: number;
+            };
+            header?: never;
+            path: {
+                project_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    record_project_calc_run_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RecordCalcRunRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     record_manual_interval_override_v1: {
         parameters: {
             query?: never;
@@ -24727,6 +24837,80 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ReportGenerationResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_project_calc_runs: {
+        parameters: {
+            query?: {
+                module?: string | null;
+                include_wells?: boolean;
+                limit?: number;
+            };
+            header?: never;
+            path: {
+                project_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    record_project_calc_run: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RecordCalcRunRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
                 };
             };
             /** @description Validation Error */

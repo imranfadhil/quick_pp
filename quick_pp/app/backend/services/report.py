@@ -8716,25 +8716,30 @@ def _collect_calc_run_provenance(
                 for w in wells
                 if str(w.name).strip().lower() in target_set
             }
-            if not well_id_to_name:
-                return []
-            runs = (
-                session.query(CalcRun)
-                .filter(CalcRun.well_id.in_(list(well_id_to_name.keys())))
-                .order_by(CalcRun.ts_utc.desc())
-                .limit(200)
-                .all()
-            )
-            seen: set[tuple[int, str]] = set()
+            q = session.query(CalcRun).filter(CalcRun.project_id == int(project_id))
+            runs = q.order_by(CalcRun.ts_utc.desc()).limit(300).all()
+            seen: set[tuple[Optional[int], str]] = set()
             for r in runs:
-                key = (int(r.well_id or 0), str(r.module or "").lower())
+                if r.well_id is not None and int(r.well_id) not in well_id_to_name:
+                    continue
+                key = (int(r.well_id) if r.well_id is not None else None, str(r.module or "").lower())
                 if key in seen:
                     continue
                 seen.add(key)
                 ser = _serialize_calc_run(r)
-                ser["well_name"] = well_id_to_name.get(int(r.well_id or 0), "—")
+                ser["well_name"] = (
+                    well_id_to_name.get(int(r.well_id), "—")
+                    if r.well_id is not None
+                    else "PROJECT"
+                )
                 rows_out.append(ser)
-        rows_out.sort(key=lambda x: (str(x.get("well_name") or ""), str(x.get("module") or "")))
+        rows_out.sort(
+            key=lambda x: (
+                0 if x.get("well_name") == "PROJECT" else 1,
+                str(x.get("well_name") or ""),
+                str(x.get("module") or ""),
+            )
+        )
         return rows_out
     except Exception:
         return []

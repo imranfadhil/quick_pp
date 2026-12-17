@@ -110,6 +110,11 @@ export function normalizeProvenanceModuleKey(key: string): string {
 	const k = String(key || '').trim().toLowerCase();
 	if (k === 'perm') return 'permeability';
 	if (k === 'toc') return 'source_rock';
+	if (k === 'rock-typing') return 'rock_typing';
+	if (k === 'perm-transform') return 'perm_transform';
+	if (k === 'swirr-corr') return 'swirr_corr';
+	if (k === 'ml-training') return 'ml_training';
+	if (k === 'rt-classifier') return 'rt_classifier';
 	return k;
 }
 

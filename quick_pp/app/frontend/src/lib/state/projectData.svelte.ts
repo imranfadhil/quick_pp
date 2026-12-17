@@ -1,4 +1,8 @@
-import { API_BASE, api, authHeaders, deleteFluidContacts, deleteJson, deleteProjectModuleParams, getElectricalZones, getFluidSystems, getJson, patchJson, postJson, updateProjectBasis, type ElectricalZone, type FluidSystem } from '$lib/api/client';
+import { API_BASE, api, authHeaders, deleteFluidContacts, deleteJson, deleteProjectModuleParams, fetchProjectCalcRunsSilent, getElectricalZones, getFluidSystems, getJson, patchJson, postJson, recordProjectCalcRun, updateProjectBasis, type ElectricalZone, type FluidSystem } from '$lib/api/client';
+import {
+	normalizeProvenanceModuleKey,
+	type CalculationProvenanceEnvelope
+} from '$lib/utils/provenanceHelpers';
 import { normalizeSatBasis, satBasisCurves, type SatBasis } from '$lib/utils/satBasis';
 import type { ProjectSummaryResponse, WellSummaryItem } from '$lib/api/schema';
 import { appStatus } from './status.svelte';
@@ -1720,6 +1724,65 @@ class ProjectDataState {
 	/** Project-level Fluids (salinity, Rw_ref, oil API, GOR, gas SG) keyed by pressure system. */
 	fluidSystems = $state<FluidSystem[]>([]);
 	fluidSystemsProjectId = $state<string | null>(null);
+	/** Project-level (multi-well) CalcRun provenance envelopes & immutable history. */
+	latestProvenanceByModule = $state.raw<Record<string, CalculationProvenanceEnvelope>>({});
+	projectCalcRunHistory = $state.raw<CalculationProvenanceEnvelope[]>([]);
+
+	setModuleProvenance(
+		moduleKey: string,
+		envelope: CalculationProvenanceEnvelope | null | undefined
+	): void {
+		if (!envelope || typeof envelope !== 'object') return;
+		const norm = normalizeProvenanceModuleKey(moduleKey);
+		this.latestProvenanceByModule = {
+			...this.latestProvenanceByModule,
+			[norm]: { ...envelope, module: norm }
+		};
+	}
+
+	getModuleProvenance(moduleKey: string): CalculationProvenanceEnvelope | null {
+		const norm = normalizeProvenanceModuleKey(moduleKey);
+		return this.latestProvenanceByModule[norm] ?? null;
+	}
+
+	getModuleRunHistory(moduleKeys: string | string[]): CalculationProvenanceEnvelope[] {
+		const keys = new Set(
+			(Array.isArray(moduleKeys) ? moduleKeys : [moduleKeys]).map(normalizeProvenanceModuleKey)
+		);
+		return this.projectCalcRunHistory.filter((r) =>
+			keys.has(normalizeProvenanceModuleKey(String(r.module ?? '')))
+		);
+	}
+
+	async refreshCalcRunHistory(
+		projectId?: string | number | null
+	): Promise<CalculationProvenanceEnvelope[]> {
+		const pid = projectId ?? workbench.projectId;
+		if (!pid) {
+			this.projectCalcRunHistory = [];
+			this.latestProvenanceByModule = {};
+			return [];
+		}
+		try {
+			const res = await fetchProjectCalcRunsSilent(pid);
+			const runs = Array.isArray(res?.runs) ? (res.runs as CalculationProvenanceEnvelope[]) : [];
+			this.projectCalcRunHistory = runs;
+			const nextMap = { ...this.latestProvenanceByModule };
+			for (const run of runs) {
+				const norm = normalizeProvenanceModuleKey(String(run.module ?? ''));
+				if (!norm) continue;
+				const existing = nextMap[norm];
+				if (existing && existing.saved === false) continue;
+				if (!existing) {
+					nextMap[norm] = { ...run, module: norm, saved: true };
+				}
+			}
+			this.latestProvenanceByModule = nextMap;
+			return runs;
+		} catch {
+			return this.projectCalcRunHistory;
+		}
+	}
 
 	async loadFluidSystems(projectId?: string | number | null, force = false): Promise<FluidSystem[]> {
 		const pid = projectId ?? workbench.projectId;
@@ -2830,10 +2893,42 @@ class ProjectDataState {
 
 		// Persist parameters for all saved pipeline modules
 		await this.persistProjectParams(modulesToSave);
+		for (const mk of modulesToSave) {
+			const norm = normalizeProvenanceModuleKey(mk);
+			const prevEnv = this.latestProvenanceByModule[norm];
+			if (prevEnv && prevEnv.saved === false) {
+				try {
+					const persisted = await recordProjectCalcRun(pid, {
+						module: norm,
+						method: prevEnv.method || norm,
+						ssot_anchor: prevEnv.ssot_anchor ?? null,
+						ssot_anchors: prevEnv.ssot_anchors ?? [],
+						params_used: prevEnv.params_used ?? {},
+						output_curves: prevEnv.output_curves ?? [],
+						input_curve_hashes: prevEnv.inputs ?? {},
+						inputs_used: prevEnv.inputs_used ?? [],
+						units: prevEnv.units ?? {},
+						qc: prevEnv.qc ?? {},
+						warnings: prevEnv.warnings ?? [],
+						basis: prevEnv.basis ?? null,
+						scope: prevEnv.scope ?? null,
+						closure_checks: prevEnv.closure_checks ?? [],
+						core_parity: prevEnv.core_parity ?? null,
+						datum: prevEnv.datum ?? null,
+						triggered_by: 'ui',
+						param_origin: 'project'
+					});
+					this.setModuleProvenance(norm, persisted as CalculationProvenanceEnvelope);
+				} catch {
+					// Non-fatal provenance persistence error
+				}
+			}
+		}
 		const msg = `Saved ${savedLabels.join(', ')} (${lastWellsCount} wells) ✓`;
 		wellData.lastSavedMessage = msg;
 		appStatus.success(msg);
 		void this.refreshSummary(pid);
+		void this.refreshCalcRunHistory(pid);
 		return true;
 	}
 
@@ -6346,6 +6441,8 @@ class ProjectDataState {
 			this.fluidSystemsProjectId = null;
 			this.electricalZones = [];
 			this.electricalZonesProjectId = null;
+			this.latestProvenanceByModule = {};
+			this.projectCalcRunHistory = [];
 			this.inventorySelectedZone = '';
 			this.pendingMultiWellModules = {};
 			this.resetProjectParamState();
@@ -6382,6 +6479,7 @@ class ProjectDataState {
 				throw new Error(String((error as any)?.detail ?? 'Failed to load project summary'));
 			}
 			void this.loadFluidSystems(pidStr, true);
+			void this.refreshCalcRunHistory(pidStr);
 			const sortedAvailableWells = [...(data.wells || [])].sort((a, b) =>
 				(a.name || '').localeCompare(b.name || '', undefined, { numeric: true, sensitivity: 'base' })
 			);

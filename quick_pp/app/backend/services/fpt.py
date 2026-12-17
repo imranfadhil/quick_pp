@@ -2590,6 +2590,50 @@ def fpt_analyze(project_id: int, req: FPTAnalysisRequest) -> Dict[str, Any]:
         if datum_warnings:
             top_warnings = list(datum_warnings) + list(top_warnings)
 
+        from quick_pp.app.backend.services.provenance import (
+            record_project_calc_provenance,
+        )
+
+        fpt_provenance = record_project_calc_provenance(
+            project_id=project_id,
+            module="fpt",
+            method=f"fpt_{req.regression_method}",
+            persist=False,
+            ssot_anchor="mw-standalone-fpt",
+            ssot_anchors=[
+                "mw-standalone-fpt",
+                "method-fpt-compartments",
+                "method-fpt-remarks-qc",
+            ],
+            params_used={
+                "regression_method": {"value": req.regression_method, "origin": "user"},
+                "group_mode": {"value": effective_group_mode, "origin": "user"},
+                "excess_reference_mode": {"value": req.excess_reference_mode, "origin": "user"},
+                "shared_regional_water": {"value": bool(req.shared_regional_water), "origin": "user"},
+                "points_analyzed": {"value": len(pts), "origin": "calibrated"},
+                "missing_tvdss_points": {"value": n_missing, "origin": "calibrated"},
+                "contacts_estimated": {"value": len(top_contacts or {}), "origin": "calibrated"},
+            },
+            units={
+                "pressure": req.pressure_unit,
+                "depth": req.depth_unit,
+                "gradient": f"{req.pressure_unit}/{req.depth_unit}",
+            },
+            qc={
+                "n_total": len(pts),
+                "n_valid": max(0, len(pts) - n_missing),
+                "n_nan": n_missing,
+                "n_clipped": 0,
+            },
+            warnings=list(top_warnings or []),
+            scope={
+                "mode": "zones" if req.zones else "full_well",
+                "zones": list(req.zones or []),
+                "n_rows": len(pts),
+            },
+            datum={"tvd_source": "TVDSS (KB/DFE + offshore water depth)"},
+        )
+
         return _sanitize_for_json(
             {
                 "points": pts,
@@ -2625,6 +2669,7 @@ def fpt_analyze(project_id: int, req: FPTAnalysisRequest) -> Dict[str, Any]:
                     {p["pressure_system"] for p in pts if p.get("pressure_system")}
                 ),
                 "fluid_system_qc": fluid_system_qc,
+                "provenance": fpt_provenance,
             }
         )
     except MissingDatumError as e:

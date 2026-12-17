@@ -742,6 +742,34 @@
 								</div>
 							{/if}
 						</div>
+					{:else}
+						<div class="space-y-1 pt-1">
+							<div class="text-[10px] font-semibold text-[var(--text-muted)] uppercase">
+								Project Multi-Well CalcRun Ledger ({projectData.projectCalcRunHistory.length})
+							</div>
+							{#if projectData.projectCalcRunHistory.length === 0}
+								<div class="rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] px-2 py-1 text-[10px] text-[var(--text-muted)]">
+									No persisted project-level CalcRuns yet — save Rock Typing, Perm Transform, SHF, or Volumetrics to embed field provenance in the FDP report.
+								</div>
+							{:else}
+								<div class="max-h-36 space-y-1 overflow-y-auto pr-0.5">
+									{#each projectData.projectCalcRunHistory.slice(0, 10) as run (run.run_id ?? run.ts_utc)}
+										<div class="flex items-center justify-between gap-2 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] px-2 py-1 text-[10px]">
+											<div class="min-w-0 truncate">
+												<span class="mono-num font-semibold text-[var(--text-primary)]">{run.module}</span>
+												<span class="mono-num ml-1 text-[9.5px] text-[var(--text-secondary)]">({run.method})</span>
+												{#if run.basis}
+													<span class="ml-1 rounded-xs bg-teal-50 px-1 text-[8.5px] font-semibold uppercase text-teal-800">{run.basis}</span>
+												{/if}
+											</div>
+											<span class="mono-num shrink-0 text-[9px] text-[var(--text-muted)]">
+												#{String(run.run_id ?? '').slice(0, 8)}
+											</span>
+										</div>
+									{/each}
+								</div>
+							{/if}
+						</div>
 					{/if}
 				{/if}
 			</div>

@@ -587,3 +587,56 @@ def test_workspace_calc_provenance_preview_vs_persist_and_clipping_qc(monkeypatc
     assert body["saved"] is True
     assert body["run_id"]
     assert body["module"] == "permeability"
+
+    # 4. Project-level (multi-well) provenance preview, persist, and GET/POST /projects/{id}/runs
+    mw_preview = prov_service.record_project_calc_provenance(
+        project_id=proj.project_id,
+        module="shf",
+        method="leverett_j_scal",
+        persist=False,
+        ssot_anchor="mw-step-5-shf",
+        ssot_anchors=["mw-step-5-shf", "method-shf-scal-models"],
+        params_used={"fwl_tvdss": {"value": 2450.0, "origin": "calibrated"}},
+        units={"fwl_tvdss": "m TVDSS"},
+        basis="total",
+    )
+    assert mw_preview["saved"] is False
+    assert mw_preview["run_id"] is None
+
+    mw_saved = prov_service.record_project_calc_provenance(
+        project_id=proj.project_id,
+        module="shf",
+        method="leverett_j_scal",
+        persist=True,
+        ssot_anchor="mw-step-5-shf",
+        ssot_anchors=["mw-step-5-shf", "method-shf-scal-models"],
+        params_used={"fwl_tvdss": {"value": 2450.0, "origin": "calibrated"}},
+        units={"fwl_tvdss": "m TVDSS"},
+        basis="total",
+    )
+    assert mw_saved["saved"] is True
+    assert mw_saved["run_id"]
+
+    proj_runs_resp = client.get(
+        f"/api/v1/provenance/projects/{proj.project_id}/runs"
+    )
+    assert proj_runs_resp.status_code == 200
+    proj_runs = proj_runs_resp.json()["runs"]
+    assert len(proj_runs) == 1
+    assert proj_runs[0]["module"] == "shf"
+    assert proj_runs[0]["well_id"] is None
+
+    proj_post_resp = client.post(
+        f"/api/v1/provenance/projects/{proj.project_id}/runs",
+        json={
+            "module": "volumetrics",
+            "method": "lhs_volumetrics_monte_carlo",
+            "ssot_anchor": "mw-step-6-volumetrics",
+            "params_used": {"n_samples": {"value": 1000, "origin": "user"}},
+            "units": {"STOIIP": "MMbbl", "GIIP": "Bscf"},
+            "basis": "total",
+        },
+    )
+    assert proj_post_resp.status_code == 200
+    assert proj_post_resp.json()["saved"] is True
+    assert proj_post_resp.json()["module"] == "volumetrics"

@@ -2,6 +2,9 @@
 	import { deleteJson, getJson, postJson } from '$lib/api/client';
 	import NumericScrubber from '$lib/components/workbench/NumericScrubber.svelte';
 	import ParameterSection from '$lib/components/workbench/ParameterSection.svelte';
+	import CalculationProvenanceDrawer, {
+		type CalculationProvenanceEnvelope
+	} from '$lib/components/workbench/CalculationProvenanceDrawer.svelte';
 	import SavedParamsIndicator from '$lib/components/workbench/SavedParamsIndicator.svelte';
 	import ZoneFilterPicker from '$lib/components/ZoneFilterPicker.svelte';
 	import { authState } from '$lib/state/auth.svelte';
@@ -157,6 +160,9 @@
 				}
 			);
 			projectData.mlTrainingResult = res;
+			if (res?.provenance) {
+				projectData.setModuleProvenance('ml_training', res.provenance);
+			}
 			projectData.pendingProjectParamSnapshots['ml-training'] =
 				projectData.snapshotProjectParams('ml-training');
 			if (res.models_status) {
@@ -192,6 +198,10 @@
 			if (res.models_status) {
 				bundleStatus = res.models_status;
 			}
+			if (res.provenance) {
+				projectData.setModuleProvenance('ml_training', res.provenance);
+				void projectData.refreshCalcRunHistory(workbench.projectId);
+			}
 			wellData.lastSavedMessage = `Saved ML Suite '${res.suite_key}' to Global Bundle ✓`;
 			// Persist training configuration (captured at train time) keyed by zone selection
 			await projectData.persistProjectParams(['ml-training'], ['ml-training']);
@@ -201,6 +211,33 @@
 			isSavingModel = false;
 		}
 	}
+
+	let mlDraftParams = $derived.by(() => ({
+		architecture: mp.architecture,
+		alpha: mp.conformalAlpha,
+		n_estimators: Math.round(mp.nEstimators)
+	}));
+
+	let mlProvenanceEnvelope = $derived.by((): CalculationProvenanceEnvelope => {
+		const backendEnv = projectData.getModuleProvenance('ml_training');
+		if (backendEnv) return backendEnv;
+		return {
+			module: 'ml_training',
+			method: `conformal_piml_${mp.architecture}`,
+			ssot_anchor: 'mw-standalone-ml-training',
+			ssot_anchors: ['mw-standalone-ml-training', 'method-conformal-piml'],
+			triggered_by: 'ui',
+			saved: null,
+			params_used: {
+				architecture: { value: mp.architecture, origin: 'user' },
+				suite_key: { value: mp.suiteKey, origin: 'user' },
+				cv_scheme: { value: 'Blind-Well GroupKFold', origin: 'calibrated' },
+				alpha: { value: mp.conformalAlpha, origin: 'user' },
+				n_estimators: { value: Math.round(mp.nEstimators), origin: 'user' },
+				max_depth: { value: Math.round(mp.maxDepth), origin: 'user' }
+			}
+		};
+	});
 
 	async function handleDeleteSuite(key: string) {
 		if (!workbench.projectId) return;
@@ -656,6 +693,17 @@
 				</div>
 			{/if}
 		</ParameterSection>
+
+		<div class="m-2">
+			<CalculationProvenanceDrawer
+				envelope={mlProvenanceEnvelope}
+				title="Conformal PIML & CV Provenance"
+				scopeLevel="project"
+				draftParams={mlDraftParams}
+				runHistory={projectData.getModuleRunHistory(['ml_training', 'ml-training'])}
+				onRerun={() => void executeTrainModel()}
+			/>
+		</div>
 
 		{#if projectData.error}
 			<div class="m-2 rounded-sm border border-red-200 bg-red-50 p-2 text-xs text-[var(--status-error)]">

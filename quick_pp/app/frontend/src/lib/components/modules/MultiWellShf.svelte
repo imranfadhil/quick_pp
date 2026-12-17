@@ -3,6 +3,9 @@
 	import { postJson } from '$lib/api/client';
 	import NumericScrubber from '$lib/components/workbench/NumericScrubber.svelte';
 	import ParameterSection from '$lib/components/workbench/ParameterSection.svelte';
+	import CalculationProvenanceDrawer, {
+		type CalculationProvenanceEnvelope
+	} from '$lib/components/workbench/CalculationProvenanceDrawer.svelte';
 	import SavedParamsIndicator from '$lib/components/workbench/SavedParamsIndicator.svelte';
 	import { depthDisplay } from '$lib/state/depthDisplay.svelte';
 	import { appStatus } from '$lib/state/status.svelte';
@@ -623,6 +626,9 @@
 					save: false
 				}
 			);
+			if (data.provenance) {
+				projectData.setModuleProvenance('shf', data.provenance);
+			}
 			const mergedFits = {
 				...(customFits ?? {}),
 				...(data.fits ?? {})
@@ -701,6 +707,42 @@
 			projectData.isComputingMultiWell = false;
 		}
 	}
+
+	let shfDraftParams = $derived.by(() => ({
+		model: projectData.shfParams.model,
+		calibration_source: projectData.shfParams.calibrationSource ?? 'scal',
+		fit_scope: projectData.shfParams.fitScope ?? 'per_rt'
+	}));
+
+	let shfProvenanceEnvelope = $derived.by((): CalculationProvenanceEnvelope => {
+		const backendEnv = projectData.getModuleProvenance('shf');
+		if (backendEnv) return backendEnv;
+		const sp = projectData.shfParams;
+		const calSrc = sp.calibrationSource ?? 'scal';
+		return {
+			module: 'shf',
+			method: `${sp.model}_${calSrc}`,
+			basis: projectData.poroSatBasis ?? 'total',
+			ssot_anchor: 'mw-step-5-shf',
+			ssot_anchors: [
+				'mw-step-5-shf',
+				calSrc === 'pseudo_j' ? 'method-shf-pseudo-j' : 'method-shf-scal-models',
+				'method-fwl-contact-optimizer'
+			],
+			triggered_by: 'ui',
+			saved: null,
+			params_used: {
+				model: { value: sp.model, origin: 'user' },
+				calibration_source: { value: calSrc, origin: 'user' },
+				fit_scope: { value: sp.fitScope ?? 'per_rt', origin: 'user' },
+				fwl_tvdss: { value: sp.fwl, origin: 'user' },
+				ift: { value: sp.ift, origin: 'user' },
+				contact_angle: { value: sp.theta, origin: 'user' }
+			},
+			units: { fwl_tvdss: 'm TVDSS', ift: 'dyn/cm', contact_angle: 'deg', SW_SHF: 'v/v' },
+			datum: { tvd_source: 'TVDSS (directional survey / TVD curve required)' }
+		};
+	});
 
 	async function saveShf() {
 		await projectData.saveMultiWellComputed('shf');
@@ -2512,6 +2554,17 @@
 				{/if}
 			</ParameterSection>
 		{/if}
+
+		<div class="m-2">
+			<CalculationProvenanceDrawer
+				envelope={shfProvenanceEnvelope}
+				title="Saturation Height (SHF) Equation & Provenance"
+				scopeLevel="project"
+				draftParams={shfDraftParams}
+				runHistory={projectData.getModuleRunHistory('shf')}
+				onRerun={() => void executeShf(false)}
+			/>
+		</div>
 
 		{#if projectData.error}
 			<div

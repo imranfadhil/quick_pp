@@ -3,6 +3,9 @@
 	import { API_BASE, api, authHeaders } from '$lib/api/client';
 	import NumericScrubber from '$lib/components/workbench/NumericScrubber.svelte';
 	import ParameterSection from '$lib/components/workbench/ParameterSection.svelte';
+	import CalculationProvenanceDrawer, {
+		type CalculationProvenanceEnvelope
+	} from '$lib/components/workbench/CalculationProvenanceDrawer.svelte';
 	import SavedParamsIndicator from '$lib/components/workbench/SavedParamsIndicator.svelte';
 	import ZoneFilterPicker from '$lib/components/ZoneFilterPicker.svelte';
 	import { appStatus } from '$lib/state/status.svelte';
@@ -704,6 +707,9 @@
 					Number(Number(c).toFixed(3))
 				);
 			}
+			if ((data as any).provenance) {
+				projectData.setModuleProvenance('rock_typing', (data as any).provenance);
+			}
 			if ((data as any).diagnostics?.models_status) {
 				projectData.rtSavedModelsStatus = (data as any).diagnostics.models_status;
 			}
@@ -908,6 +914,51 @@
 		projectData.faciesRankMap = {};
 		recomputeWithActiveState();
 	}
+
+	let rockTypingDraftParams = $derived.by(() => ({
+		method: projectData.drtMethod,
+		data_source: projectData.drtDataSource,
+		non_reservoir_gate: Boolean(projectData.drtIncludeNonReservoir)
+	}));
+
+	let rockTypingProvenanceEnvelope = $derived.by((): CalculationProvenanceEnvelope => {
+		const backendEnv = projectData.getModuleProvenance('rock_typing');
+		if (backendEnv) return backendEnv;
+		const res = projectData.rockTypingResult as any;
+		const diag = res?.diagnostics;
+		const fc = diag?.facies_comparison;
+		return {
+			module: 'rock_typing',
+			method: projectData.drtMethod,
+			basis: projectData.poroSatBasis ?? 'total',
+			ssot_anchor: 'mw-step-3-rock-typing',
+			ssot_anchors: [
+				'mw-step-3-rock-typing',
+				'method-rock-typing-methods',
+				'method-rock-typing-cutoffs'
+			],
+			triggered_by: 'ui',
+			saved: null,
+			params_used: {
+				method: { value: projectData.drtMethod, origin: 'user' },
+				data_source: { value: projectData.drtDataSource, origin: 'user' },
+				cutoff_method: { value: projectData.drtCutoffMethod, origin: 'user' },
+				cutoffs: { value: projectData.activeDrtCutoffs, origin: 'user' },
+				non_reservoir_gate: { value: Boolean(projectData.drtIncludeNonReservoir), origin: 'user' },
+				...(fc?.spearman_rho != null
+					? { facies_spearman_rho: { value: fc.spearman_rho, origin: 'calibrated' } }
+					: {})
+			},
+			qc: res?.data?.rock_flags
+				? {
+						n_total: res.data.rock_flags.length,
+						n_valid: res.data.rock_flags.filter((v: any) => v != null).length,
+						n_nan: res.data.rock_flags.filter((v: any) => v == null).length,
+						n_clipped: 0
+					}
+				: undefined
+		};
+	});
 
 	async function saveRockTyping() {
 		await projectData.saveMultiWellComputed('rock-typing');
@@ -2292,6 +2343,17 @@
 				</div>
 			</ParameterSection>
 		{/if}
+
+		<div class="m-2">
+			<CalculationProvenanceDrawer
+				envelope={rockTypingProvenanceEnvelope}
+				title="Rock Typing (DRT) Equation & Provenance"
+				scopeLevel="project"
+				draftParams={rockTypingDraftParams}
+				runHistory={projectData.getModuleRunHistory(['rock_typing', 'rock-typing'])}
+				onRerun={() => void executeRockTyping(false)}
+			/>
+		</div>
 
 		{#if projectData.error}
 			<div

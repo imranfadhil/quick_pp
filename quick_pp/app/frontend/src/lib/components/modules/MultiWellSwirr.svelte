@@ -3,6 +3,9 @@
 	import { postJson } from '$lib/api/client';
 	import NumericScrubber from '$lib/components/workbench/NumericScrubber.svelte';
 	import ParameterSection from '$lib/components/workbench/ParameterSection.svelte';
+	import CalculationProvenanceDrawer, {
+		type CalculationProvenanceEnvelope
+	} from '$lib/components/workbench/CalculationProvenanceDrawer.svelte';
 	import SavedParamsIndicator from '$lib/components/workbench/SavedParamsIndicator.svelte';
 	import {
 		projectData,
@@ -1133,6 +1136,9 @@
 			);
 			if (!projectData.isLatestSwirrRequest(token)) return; // superseded
 			if (res.rules) projectData.swirrConfig.rules = res.rules;
+			if ((res as any).provenance) {
+				projectData.setModuleProvenance('swirr_corr', (res as any).provenance);
+			}
 			projectData.applySwirrFitResponse(res, pid, autoFit);
 			void projectData.persistProjectParams([], ['swirr-corr', 'shf']);
 		} catch (e: any) {
@@ -1178,6 +1184,9 @@
 				}
 			);
 			projectData.swirrApplyResult = applyRes;
+			if ((applyRes as any).provenance) {
+				projectData.setModuleProvenance('swirr_corr', (applyRes as any).provenance);
+			}
 			projectData.markMultiWellComputed('swirr-corr');
 			void projectData.persistProjectParams([], ['swirr-corr', 'shf']);
 			applyActiveWellSwirrCurve(applyRes);
@@ -1188,6 +1197,42 @@
 			projectData.isComputingMultiWell = false;
 		}
 	}
+
+	let scalRelpermProvenanceEnvelope = $derived.by((): CalculationProvenanceEnvelope => {
+		const isDynamic = workbench.scalSubMode !== 'static';
+		const backendEnv = projectData.getModuleProvenance('swirr_corr');
+		if (!isDynamic && backendEnv) return backendEnv;
+		const cfg = projectData.swirrConfig;
+		const relModel = workbench.scalParams.model ?? 'corey';
+		return {
+			module: 'swirr_corr',
+			method: isDynamic ? `relperm_${relModel}` : `swirr_${cfg.equationType}`,
+			basis: projectData.poroSatBasis ?? 'total',
+			ssot_anchor: 'mw-standalone-scal-relperm',
+			ssot_anchors: [
+				'mw-standalone-scal-relperm',
+				'method-scal-pc-swirr',
+				'method-relperm-and-swof'
+			],
+			triggered_by: 'ui',
+			saved: null,
+			params_used: isDynamic
+				? {
+						relperm_model: { value: relModel, origin: 'user' },
+						swirr_endpoint: { value: workbench.scalParams.swirr, origin: 'user' },
+						sor_endpoint: { value: workbench.scalParams.sor, origin: 'user' },
+						deck_validation: { value: 'GATE-11 ASCII monotonic check', origin: 'default' }
+					}
+				: {
+						equation_type: { value: cfg.equationType, origin: 'user' },
+						extraction_mode: { value: cfg.extractionMode, origin: 'user' },
+						pc_domain: { value: cfg.pcDomain ?? 'lab', origin: 'user' },
+						reference_pc_psi: { value: cfg.referencePcPsi, origin: 'user' },
+						fit_scope: { value: cfg.fitScope, origin: 'user' }
+					},
+			units: { reference_pc_psi: 'psi', SWIRR: 'v/v' }
+		};
+	});
 
 	async function saveAllWells() {
 		if (!workbench.projectId || !projectData.hasPendingMultiWell('swirr-corr')) return;
@@ -3998,6 +4043,18 @@
 			</ParameterSection>
 			{/if}
 		{/if}
+
+		<div class="m-2">
+			<CalculationProvenanceDrawer
+				envelope={scalRelpermProvenanceEnvelope}
+				title="SCAL & Rel-Perm Equation & Provenance"
+				scopeLevel="project"
+				runHistory={projectData.getModuleRunHistory(['swirr_corr', 'swirr-corr'])}
+				onRerun={() =>
+					workbench.scalSubMode === 'static' ? void computeSwirrAndPc() : void computeScal()
+				}
+			/>
+		</div>
 
 		{#if projectData.error}
 			<div

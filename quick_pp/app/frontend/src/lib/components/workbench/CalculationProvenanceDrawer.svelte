@@ -21,6 +21,7 @@
 		defaultOpen = false,
 		draftParams = null,
 		runHistory = [],
+		scopeLevel = 'well',
 		onRerun = undefined
 	}: {
 		envelope: CalculationProvenanceEnvelope | null;
@@ -28,6 +29,7 @@
 		defaultOpen?: boolean;
 		draftParams?: Record<string, any> | null;
 		runHistory?: CalculationProvenanceEnvelope[];
+		scopeLevel?: 'well' | 'project';
 		onRerun?: (() => void) | undefined;
 	} = $props();
 
@@ -115,7 +117,9 @@
 	let hasUpstreamStale = $derived((envelope?.stale_upstream?.length ?? 0) > 0);
 	let highClipping = $derived((envelope?.qc?.clipped_pct ?? 0) > 5);
 	let activeManualOverrides = $derived.by(() =>
-		extractActiveManualOverrides(wellData.calcRunHistory, envelope?.output_curves ?? [])
+		scopeLevel === 'well'
+			? extractActiveManualOverrides(wellData.calcRunHistory, envelope?.output_curves ?? [])
+			: []
 	);
 	let mixedScopeAdvisory = $derived.by(() => detectMixedScopeRuns(runHistory));
 	let renderedSsotHtml = $derived.by(() =>

@@ -450,6 +450,113 @@ def record_workspace_calc_provenance(
     )
 
 
+def record_project_calc_provenance(
+    *,
+    project_id: int,
+    module: str,
+    method: str,
+    persist: bool,
+    ssot_anchor: Optional[str] = None,
+    ssot_anchors: Optional[List[str]] = None,
+    params_used: Optional[Dict[str, Any]] = None,
+    inputs_used: Optional[List[Dict[str, Any]]] = None,
+    output_curve_names: Optional[List[str]] = None,
+    units: Optional[Dict[str, str]] = None,
+    qc: Optional[Dict[str, Any]] = None,
+    warnings: Optional[List[str]] = None,
+    basis: Optional[str] = None,
+    scope: Optional[Dict[str, Any]] = None,
+    closure_checks: Optional[List[Dict[str, Any]]] = None,
+    core_parity: Optional[Dict[str, Any]] = None,
+    datum: Optional[Dict[str, Any]] = None,
+    seed: Optional[int] = None,
+    triggered_by: TriggeredBy = "ui",
+    param_origin: ParamOrigin = "project",
+) -> Dict[str, Any]:
+    """Build a project-scoped multi-well provenance envelope and persist a ``CalcRun`` when ``persist=True``."""
+    anchors_clean = [str(a).strip() for a in (ssot_anchors or []) if str(a).strip()]
+    primary_anchor = ssot_anchor or (anchors_clean[0] if anchors_clean else None)
+    if primary_anchor and primary_anchor not in anchors_clean:
+        anchors_clean.insert(0, primary_anchor)
+
+    out_names = [
+        str(c).strip().upper() for c in (output_curve_names or []) if str(c).strip()
+    ]
+    run_id: Optional[str] = None
+    ts_utc: Optional[str] = None
+    param_set_version: Optional[int] = None
+    saved_flag = False
+
+    if persist:
+        qc_with_meta: Dict[str, Any] = dict(qc or {})
+        qc_with_meta["_meta"] = sanitize_json_value(
+            {
+                "ssot_anchors": anchors_clean,
+                "basis": basis,
+                "scope": scope,
+                "inputs_used": list(inputs_used or []),
+                "units": units or {},
+                "closure_checks": list(closure_checks or []),
+                "core_parity": core_parity,
+                "datum": datum,
+            }
+        )
+        try:
+            with get_db() as session:
+                rec = record_calc_run(
+                    session,
+                    project_id=int(project_id),
+                    well_id=None,
+                    module=module,
+                    method=method,
+                    params_resolved=params_used or {},
+                    output_curve_names=out_names,
+                    ssot_anchor=primary_anchor,
+                    triggered_by=triggered_by,
+                    seed=seed,
+                    qc_summary=qc_with_meta,
+                    warnings=warnings or [],
+                    param_origin=param_origin,
+                )
+                run_id = rec.get("run_id")
+                ts_utc = rec.get("ts_utc")
+                param_set_version = rec.get("parameter_set_version")
+                saved_flag = True
+        except Exception as exc:
+            logger.debug(
+                "Non-fatal project CalcRun provenance persistence skipped for project %s (%s): %s",
+                project_id,
+                module,
+                exc,
+            )
+
+    return build_calculation_envelope(
+        values={},
+        module=module,
+        method=method,
+        ssot_anchor=primary_anchor,
+        ssot_anchors=anchors_clean,
+        params_used=params_used or {},
+        inputs={},
+        inputs_used=list(inputs_used or []),
+        output_curves=out_names,
+        units=units or {},
+        qc=qc or {},
+        warnings=warnings or [],
+        run_id=run_id,
+        triggered_by=triggered_by,
+        stale_downstream=[],
+        saved=saved_flag,
+        basis=basis,
+        scope=scope,
+        closure_checks=closure_checks or [],
+        core_parity=core_parity,
+        datum=datum,
+        parameter_set_version=param_set_version,
+        ts_utc=ts_utc,
+    )
+
+
 def record_calc_run(
     session: Any,
     *,
@@ -691,6 +798,115 @@ class ManualIntervalOverrideRequest(BaseModel):
 
 def _build_provenance_router(*, operation_suffix: str = "") -> APIRouter:
     r = APIRouter(prefix="/provenance", tags=["Provenance"])
+
+    @r.get(
+        "/projects/{project_id}/runs",
+        summary="List immutable project-level (multi-well) CalcRun provenance history",
+        operation_id=f"list_project_calc_runs{operation_suffix}",
+    )
+    def list_project_calc_runs(
+        project_id: int,
+        module: Optional[str] = None,
+        include_wells: bool = False,
+        limit: int = 100,
+    ) -> Dict[str, Any]:
+        try:
+            with get_db() as session:
+                db_objects.Project.load(session, project_id=project_id)
+                q = session.query(CalcRun).filter(CalcRun.project_id == int(project_id))
+                if not include_wells:
+                    q = q.filter(CalcRun.well_id.is_(None))
+                if module:
+                    q = q.filter(CalcRun.module == module)
+                rows = (
+                    q.order_by(CalcRun.ts_utc.desc())
+                    .limit(max(1, min(limit, 500)))
+                    .all()
+                )
+                return {
+                    "project_id": project_id,
+                    "runs": [_serialize_calc_run(row) for row in rows],
+                }
+        except ValueError as e:
+            raise HTTPException(status_code=404, detail=str(e)) from e
+
+    @r.post(
+        "/projects/{project_id}/runs",
+        summary="Persist an immutable project-level CalcRun provenance envelope",
+        operation_id=f"record_project_calc_run{operation_suffix}",
+    )
+    def post_project_calc_run(
+        project_id: int,
+        req: RecordCalcRunRequest,
+    ) -> Dict[str, Any]:
+        try:
+            anchors_clean = [
+                str(a).strip() for a in (req.ssot_anchors or []) if str(a).strip()
+            ]
+            primary_anchor = req.ssot_anchor or (
+                anchors_clean[0] if anchors_clean else None
+            )
+            if primary_anchor and primary_anchor not in anchors_clean:
+                anchors_clean.insert(0, primary_anchor)
+            qc_with_meta: Dict[str, Any] = dict(req.qc or {})
+            qc_with_meta["_meta"] = sanitize_json_value(
+                {
+                    "ssot_anchors": anchors_clean,
+                    "basis": req.basis,
+                    "scope": req.scope,
+                    "inputs_used": req.inputs_used,
+                    "units": req.units,
+                    "closure_checks": req.closure_checks,
+                    "core_parity": req.core_parity,
+                    "datum": req.datum,
+                }
+            )
+            with get_db() as session:
+                db_objects.Project.load(session, project_id=project_id)
+                rec = record_calc_run(
+                    session,
+                    project_id=int(project_id),
+                    well_id=None,
+                    module=req.module,
+                    method=req.method,
+                    params_resolved=req.params_used,
+                    output_curve_names=req.output_curves,
+                    input_curve_hashes=req.input_curve_hashes,
+                    ssot_anchor=primary_anchor,
+                    triggered_by=req.triggered_by,
+                    seed=req.seed,
+                    qc_summary=qc_with_meta,
+                    warnings=req.warnings,
+                    param_origin=req.param_origin,
+                    param_comment=req.param_comment,
+                )
+                return build_calculation_envelope(
+                    values={},
+                    module=req.module,
+                    method=req.method,
+                    ssot_anchor=primary_anchor,
+                    ssot_anchors=anchors_clean,
+                    params_used=req.params_used,
+                    inputs=req.input_curve_hashes,
+                    inputs_used=req.inputs_used,
+                    output_curves=rec.get("output_curve_names") or req.output_curves,
+                    units=req.units,
+                    qc=req.qc,
+                    warnings=req.warnings,
+                    run_id=rec.get("run_id"),
+                    triggered_by=req.triggered_by,
+                    stale_downstream=[],
+                    saved=True,
+                    basis=req.basis,
+                    scope=req.scope,
+                    closure_checks=req.closure_checks,
+                    core_parity=req.core_parity,
+                    datum=req.datum,
+                    parameter_set_version=rec.get("parameter_set_version"),
+                    ts_utc=rec.get("ts_utc"),
+                )
+        except ValueError as e:
+            raise HTTPException(status_code=404, detail=str(e)) from e
 
     @r.get(
         "/projects/{project_id}/wells/{well_name}/runs",
@@ -960,6 +1176,7 @@ __all__ = [
     "get_git_sha",
     "hash_curve_array",
     "record_calc_run",
+    "record_project_calc_provenance",
     "record_workspace_calc_provenance",
     "ManualIntervalOverrideRequest",
     "RecordCalcRunRequest",
