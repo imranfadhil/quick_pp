@@ -9,7 +9,7 @@ description = "Comprehensive Python package and web platform for deterministic a
 readme = { file = "README.md", content-type = "text/markdown" }
 license = "MIT"
 license-files = ["LICENSE"]
-requires-python = ">=3.11"
+requires-python = ">=3.11.5"
 authors = [
     { name = "Imran Fadhil", email = "imranfadhil@gmail.com" },
 ]
@@ -94,11 +94,11 @@ ml = [
     "fastparquet",
     "imbalanced-learn",
     "mapie>=1.0.0",
-    "mlflow",
+    "mlflow>=3.18.0",
     "pyarrow",
     "scikit-learn",
     "seaborn>=0.12",
-    "protobuf<5.0.0"
+    "protobuf>=5.29.6"
 ]
 app = [
     "email-validator",
