@@ -222,3 +222,151 @@ def test_well_db_roundtrip_consolidates_legacy_offgrid_core_curves():
             assert df_res["GR"].isna().sum() == 0
             assert df_res["CPOR"].notna().sum() == len(core)
             assert df_res["CKHL"].notna().sum() == len(core)
+
+
+def test_consolidate_handles_offgrid_core_rows_when_tvd_tvdss_and_flags_present():
+    wl = _wireline_frame(start=3230.0, n=50)
+    core = _shifted_core_frame(start=3230.5, n=12)
+    union_df = (
+        pd.concat([wl, core], ignore_index=True)
+        .sort_values("DEPTH")
+        .reset_index(drop=True)
+    )
+    # Simulate Survey TVD/TVDSS, BS, and BADHOLE populated on every row (including off-grid core rows)
+    union_df["TVD"] = union_df["DEPTH"] * 0.96
+    union_df["TVDSS"] = union_df["TVD"] - 47.85
+    union_df["BS"] = 12.25
+    union_df["BADHOLE"] = 0.0
+
+    cleaned = consolidate_offgrid_sparse_rows(union_df, depth_col="DEPTH")
+
+    assert len(cleaned) == len(wl)
+    assert cleaned["GR"].isna().sum() == 0
+    assert cleaned["RHOB"].isna().sum() == 0
+    assert cleaned["CPOR"].notna().sum() == len(core)
+    assert cleaned["TVD"].notna().sum() == len(wl)
+    assert cleaned["TVDSS"].notna().sum() == len(wl)
+
+
+def test_consolidate_drops_orphan_tvd_ghost_rows_while_preserving_real_gaps():
+    wl = _wireline_frame(start=3230.0, n=50)
+    # Create a real 1-sample gap (index 15) and a real 3-sample gap (indices 30..32)
+    wl.loc[15, ["GR", "RHOB", "NPHI", "CALI", "RT"]] = np.nan
+    wl.loc[30:32, ["GR", "RHOB", "NPHI", "CALI", "RT"]] = np.nan
+
+    # Inject 5 off-grid ghost TVD/TVDSS-only rows strictly between contiguous wireline samples
+    # (simulating deleted core curves after Survey TVD/TVDSS was written on the union grid)
+    ghost_depths = [
+        round(float(wl["DEPTH"].iloc[i]) + 0.055, 4) for i in (5, 8, 10, 22, 40)
+    ]
+    ghost_df = pd.DataFrame(
+        {
+            "DEPTH": ghost_depths,
+            "WELL_NAME": "2-5-H1",
+            "GR": np.nan,
+            "RHOB": np.nan,
+            "NPHI": np.nan,
+            "CALI": np.nan,
+            "RT": np.nan,
+        }
+    )
+    combined = (
+        pd.concat([wl, ghost_df], ignore_index=True)
+        .sort_values("DEPTH")
+        .reset_index(drop=True)
+    )
+    combined["TVD"] = combined["DEPTH"] * 0.96
+    combined["TVDSS"] = combined["TVD"] - 47.85
+
+    cleaned = consolidate_offgrid_sparse_rows(combined, depth_col="DEPTH")
+
+    # All 5 off-grid ghost rows dropped; all 50 original wireline rows (including the 4 real gap rows) preserved!
+    assert len(cleaned) == len(wl)
+    assert cleaned["GR"].isna().sum() == 4
+    # No ghost depth remains
+    for gd in ghost_depths:
+        assert not np.any(np.isclose(cleaned["DEPTH"].to_numpy(), gd, atol=1e-4))
+
+
+def test_survey_minimum_curvature_writes_tvd_on_wireline_grid_not_offgrid_stations():
+    from quick_pp.app.backend.services.ancillary import (
+        _apply_survey_minimum_curvature_to_well,
+    )
+
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(engine)
+    Session = sessionmaker(bind=engine)
+
+    wl = _wireline_frame(start=3230.0, n=40)
+    # Off-grid survey station MDs that do not align with the 0.1524 m wireline grid
+    surveys = [
+        {"md": 3229.11, "inc": 10.0, "azim": 45.0},
+        {"md": 3232.33, "inc": 12.0, "azim": 46.0},
+        {"md": 3235.77, "inc": 14.0, "azim": 47.0},
+        {"md": 3238.91, "inc": 15.0, "azim": 48.0},
+    ]
+
+    with Session() as session:
+        proj = Project(session, name="SurveyGridAlignmentTest")
+        session.flush()
+        well = Well(
+            session, project_id=proj.project_id, name="2-5-H1", uwi="2-5-H01-SURV"
+        )
+        session.add(well._orm_well)
+        session.flush()
+        # Import via update_data_from_las_parse (which strips WELL_NAME curve from DB)
+        well.update_data_from_las_parse(wl, pd.DataFrame())
+        session.flush()
+
+        res = _apply_survey_minimum_curvature_to_well(
+            well, surveys, df_elevation_override=47.85
+        )
+        session.commit()
+
+        assert res["tvd_points"] == len(wl)
+        df_after = well.get_data_optimized()
+        assert len(df_after) == len(wl)
+        assert df_after["GR"].isna().sum() == 0
+        assert df_after["TVD"].notna().sum() == len(wl)
+        assert df_after["TVDSS"].notna().sum() == len(wl)
+
+
+def test_add_curve_data_float32_endpoint_and_replace_all_no_unique_violation():
+    """Regression for PostgreSQL REAL (float32) endpoint UniqueViolation at 3316.224 m."""
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(engine)
+    Session = sessionmaker(bind=engine)
+
+    # > 800 points ending at 3316.224 (where float32 rounds up to 3316.22412109375 > 3316.224 + 1e-4)
+    n = 920
+    depths = np.round(3316.224 - np.arange(n - 1, -1, -1) * 0.1524, 4)
+    assert float(depths[-1]) == 3316.224
+
+    with Session() as session:
+        proj = Project(session, name="Float32EndpointTest")
+        session.flush()
+        well = Well(
+            session, project_id=proj.project_id, name="2-5-H1", uwi="2-5-H01-F32"
+        )
+        session.add(well._orm_well)
+        session.flush()
+
+        # Pre-seed curve_data with float32-rounded depths + an out-of-range stale depth
+        existing_map = {float(np.float32(d)): float(d * 0.97) for d in depths}
+        existing_map[0.0] = 0.0
+        well.add_curve_data("TVD", existing_map, unit="m")
+        session.flush()
+
+        # 1. Partial range replacement (replace_all=False) with >800 float64 keys ending at 3316.224
+        update_map = {float(d): float(d * 0.96) for d in depths}
+        well.add_curve_data("TVD", update_map, unit="m", replace_all=False)
+        session.flush()
+
+        # 2. Full curve replacement (replace_all=True) purges stale 0.0 row cleanly
+        well.add_curve_data("TVD", update_map, unit="m", replace_all=True)
+        session.commit()
+
+        tvd_curve = next(c for c in well._orm_well.curves if c.mnemonic == "TVD")
+        saved_depths = [float(r.depth) for r in tvd_curve.data]
+        assert len(saved_depths) == n
+        assert 0.0 not in saved_depths

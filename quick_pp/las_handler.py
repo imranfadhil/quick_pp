@@ -2761,7 +2761,6 @@ _STANDARD_CONTINUOUS_LOG_MNEMONICS = frozenset(
         "CGR",
         "SGR",
         "CALI",
-        "BS",
         "SP",
         "SPL",
         "RHOB",
@@ -2792,12 +2791,46 @@ _STANDARD_CONTINUOUS_LOG_MNEMONICS = frozenset(
         "SWT",
         "SWE",
         "PERM",
+    }
+)
+
+# Derived coordinate, bit-size, zone, and flag columns that can be interpolated or
+# filled onto every row in a well DataFrame. They must never be treated as primary
+# measured wireline logs when detecting off-grid sparse core or ghost rows.
+_DERIVED_COORD_OR_FLAG_COLS = frozenset(
+    {
         "TVD",
         "TVDSS",
+        "DEPT_TVD",
+        "DEPTH_TVD",
+        "DEPT_TVDSS",
+        "DEPTH_TVDSS",
+        "TVD_SS",
+        "TVDSCS",
+        "BS",
+        "BIT_SIZE",
         "BADHOLE",
+        "BADHOLE_BASE",
         "HC_FLAG",
         "COAL_FLAG",
+        "COAL_FLAG_BASE",
         "TIGHT_FLAG",
+        "TIGHT_FLAG_BASE",
+        "GAS_FLAG",
+        "OIL_FLAG",
+        "UNC_FLAG",
+        "ZONE_ID",
+        "ZONES",
+        "ZONE",
+        "TOP_FAULT_BLOCK",
+        "FAULT_BLOCK",
+        "PRESSURE_SYSTEM",
+        "CORE_SAMPLE_NAME",
+        "CORE_FACIES",
+        "TEMP_C",
+        "TEMP_FL",
+        "TEMP_GRAD",
+        "PRES_FL",
     }
 )
 
@@ -3014,29 +3047,20 @@ def consolidate_offgrid_sparse_rows(
     if not np.isfinite(depths).all():
         return df
 
-    # Exclude index/metadata/ancillary overlay columns from dense/sparse classification
+    # Exclude index, metadata, ancillary overlay, and derived coordinate/flag columns
+    # so interpolated TVD/TVDSS/flags never mask off-grid core or ghost rows.
     ancillary_skip_prefixes = ("TOP_", "CONTACT_", "PRESSURE_")
-    ancillary_skip_names = frozenset(
-        {
-            "ZONES",
-            "ZONE",
-            "CORE_SAMPLE_NAME",
-            "CORE_FACIES",
-            "FAULT_BLOCK",
-            "PRESSURE_SYSTEM",
-        }
-    )
     data_cols = [
         c
         for c in df.columns
         if c != d_col
         and str(c).strip().upper() not in _MERGE_META_COLS
-        and str(c).strip().upper() not in ancillary_skip_names
+        and str(c).strip().upper() not in _DERIVED_COORD_OR_FLAG_COLS
         and not any(
             str(c).strip().upper().startswith(p) for p in ancillary_skip_prefixes
         )
     ]
-    if len(data_cols) < 2:
+    if not data_cols:
         return df
 
     # Pass 1: Measure each column's own non-null sampling density (immune to interleaved rows)
@@ -3099,13 +3123,18 @@ def consolidate_offgrid_sparse_rows(
         else:
             dense_cols.append(c)
 
-    if not dense_cols or not sparse_cols:
+    if not dense_cols:
         return df
 
     has_dense = df[dense_cols].notna().any(axis=1).to_numpy()
-    has_sparse = df[sparse_cols].notna().any(axis=1).to_numpy()
+    has_sparse = (
+        df[sparse_cols].notna().any(axis=1).to_numpy()
+        if sparse_cols
+        else np.zeros(len(df), dtype=bool)
+    )
     sparse_only_indices = np.flatnonzero((~has_dense) & has_sparse)
-    if len(sparse_only_indices) == 0:
+    ghost_only_indices = np.flatnonzero((~has_dense) & (~has_sparse))
+    if len(sparse_only_indices) == 0 and len(ghost_only_indices) == 0:
         return df
 
     dense_row_indices = np.flatnonzero(has_dense)
@@ -3125,7 +3154,7 @@ def consolidate_offgrid_sparse_rows(
     max_bracket = 1.5 * log_step
     n_dense = len(dense_depths)
 
-    # Sort sparse-only rows by ascending distance to nearest dense row (closest wins collisions)
+    # 1. Consolidate off-grid sparse-only rows (e.g. shifted core plugs) onto nearest contiguous dense row
     candidates: List[Tuple[float, int, int]] = []
     for r_idx in sparse_only_indices:
         d_val = float(depths[r_idx])
@@ -3148,13 +3177,31 @@ def consolidate_offgrid_sparse_rows(
         if best_pos >= 0 and best_dist <= snap_tol:
             candidates.append((best_dist, int(r_idx), int(dense_row_indices[best_pos])))
 
-    if not candidates:
+    # 2. Identify strictly-bracketed off-grid ghost rows where ALL measured logs & sparse curves
+    # are NaN (only derived coordinates/flags like TVD/TVDSS remain after deleting core curves
+    # or from off-grid survey station writes). Because interior bracketing requires adjacent
+    # dense samples <= 1.5 * log_step, real unlogged gaps (even 1-sample = 2.0 * log_step)
+    # are never dropped.
+    ghost_drop_rows: List[int] = []
+    for r_idx in ghost_only_indices:
+        d_val = float(depths[r_idx])
+        pos = int(np.searchsorted(dense_depths, d_val))
+        if 0 < pos < n_dense:
+            if (dense_depths[pos] - dense_depths[pos - 1]) <= max_bracket:
+                min_dist = min(
+                    abs(float(dense_depths[pos - 1]) - d_val),
+                    abs(float(dense_depths[pos]) - d_val),
+                )
+                if min_dist <= snap_tol:
+                    ghost_drop_rows.append(int(r_idx))
+
+    if not candidates and not ghost_drop_rows:
         return df
 
     candidates.sort(key=lambda item: item[0])
     out = df.copy()
     col_loc = {c: out.columns.get_loc(c) for c in sparse_cols}
-    drop_rows: List[int] = []
+    drop_rows: List[int] = list(ghost_drop_rows)
 
     for _, r_idx, t_idx in candidates:
         populated: List[Tuple[int, Any]] = []

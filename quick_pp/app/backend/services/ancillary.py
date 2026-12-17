@@ -1442,15 +1442,27 @@ def _apply_survey_minimum_curvature_to_well(
         traj_df[["md", "inc", "azim", "tvd", "tvdss", "dx", "dy", "dls"]]
     )
 
+    # Use the well's consolidated wireline depth grid (not WELL_NAME, which is stripped on
+    # LAS import, and never raw off-grid core/survey depths) so TVD/TVDSS curves align 1:1
+    # with continuous wireline logs without injecting off-grid ghost rows into curve_data.
+    well_depth = np.array([], dtype=np.float64)
     try:
-        curve_df = well.get_curve_data(["WELL_NAME"])
-        well_depth = (
-            curve_df["depth"].to_numpy(dtype=np.float64)
-            if "depth" in curve_df.columns and not curve_df.empty
-            else np.array([])
-        )
+        full_df = well.get_data_optimized()
+        if not full_df.empty and "DEPTH" in full_df.columns:
+            well_depth = (
+                pd.to_numeric(full_df["DEPTH"], errors="coerce")
+                .dropna()
+                .to_numpy(dtype=np.float64)
+            )
     except Exception:
-        well_depth = np.array([])
+        well_depth = np.array([], dtype=np.float64)
+    if len(well_depth) == 0:
+        try:
+            curve_df = well.get_curve_data(["WELL_NAME"])
+            if "depth" in curve_df.columns and not curve_df.empty:
+                well_depth = curve_df["depth"].to_numpy(dtype=np.float64)
+        except Exception:
+            well_depth = np.array([], dtype=np.float64)
 
     mds = traj_df["md"].to_numpy(dtype=np.float64)
     tvds = traj_df["tvd"].to_numpy(dtype=np.float64)
@@ -1468,8 +1480,8 @@ def _apply_survey_minimum_curvature_to_well(
             tvdss_dict = dict(
                 zip(target_depths.tolist(), interp_tvdss.tolist(), strict=False)
             )
-            well.add_curve_data("TVD", tvd_dict, unit=w_uom)
-            well.add_curve_data("TVDSS", tvdss_dict, unit=w_uom)
+            well.add_curve_data("TVD", tvd_dict, unit=w_uom, replace_all=True)
+            well.add_curve_data("TVDSS", tvdss_dict, unit=w_uom, replace_all=True)
             return {
                 "tvd_points": len(tvd_dict),
                 "tvdss_points": len(tvdss_dict),
@@ -1482,8 +1494,8 @@ def _apply_survey_minimum_curvature_to_well(
     # Fallback: save both TVD and TVDSS at survey MD stations if well has no log depth grid yet
     tvd_dict = dict(zip(mds.tolist(), tvds.tolist(), strict=False))
     tvdss_dict = dict(zip(mds.tolist(), (tvds - df_elev).tolist(), strict=False))
-    well.add_curve_data("TVD", tvd_dict, unit=w_uom)
-    well.add_curve_data("TVDSS", tvdss_dict, unit=w_uom)
+    well.add_curve_data("TVD", tvd_dict, unit=w_uom, replace_all=True)
+    well.add_curve_data("TVDSS", tvdss_dict, unit=w_uom, replace_all=True)
     return {
         "tvd_points": len(tvd_dict),
         "tvdss_points": len(tvdss_dict),
@@ -3081,10 +3093,44 @@ def upload_well_surveys_project(
                     )
                     or 0.0
                 )
-                well.add_curve_data("TVD", tvd_data, unit=w_uom)
-                tvdss_data = {d: v - df_elev for d, v in tvd_data.items()}
-                well.add_curve_data("TVDSS", tvdss_data, unit=w_uom)
-                tvd_points_stored = len(tvd_data)
+                # Interpolate onto the consolidated wireline log grid when present so raw
+                # off-grid survey station MDs do not inject wireline-NaN ghost rows.
+                target_tvd_data = tvd_data
+                try:
+                    full_df = well.get_data_optimized()
+                    if (
+                        not full_df.empty
+                        and "DEPTH" in full_df.columns
+                        and len(tvd_data) >= 2
+                    ):
+                        wl_depths = (
+                            pd.to_numeric(full_df["DEPTH"], errors="coerce")
+                            .dropna()
+                            .to_numpy(dtype=np.float64)
+                        )
+                        wl_depths = wl_depths[
+                            np.isfinite(wl_depths) & (wl_depths >= 0.0)
+                        ]
+                        if len(wl_depths) > 0:
+                            s_items = sorted(tvd_data.items())
+                            s_mds = np.array([k for k, _ in s_items], dtype=np.float64)
+                            s_tvds = np.array([v for _, v in s_items], dtype=np.float64)
+                            interp_vals = np.interp(wl_depths, s_mds, s_tvds)
+                            target_tvd_data = dict(
+                                zip(
+                                    wl_depths.tolist(),
+                                    interp_vals.tolist(),
+                                    strict=False,
+                                )
+                            )
+                except Exception:
+                    target_tvd_data = tvd_data
+                well.add_curve_data(
+                    "TVD", target_tvd_data, unit=w_uom, replace_all=True
+                )
+                tvdss_data = {d: v - df_elev for d, v in target_tvd_data.items()}
+                well.add_curve_data("TVDSS", tvdss_data, unit=w_uom, replace_all=True)
+                tvd_points_stored = len(target_tvd_data)
 
             invalidate_well_cache(project_id=project_id, well_name=str(target_well))
 

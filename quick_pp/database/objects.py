@@ -2164,6 +2164,7 @@ class Well(object):
         mnemonic: str,
         depth_value_map: Dict[float, Any],
         unit: Optional[str] = None,
+        replace_all: bool = False,
     ):
         """Adds or updates curve data from a dictionary mapping depths to values.
 
@@ -2175,6 +2176,8 @@ class Well(object):
             mnemonic (str): The curve mnemonic (e.g., 'TVD', 'RES_DEPTH')
             depth_value_map (Dict[float, Any]): Dictionary mapping depths to values
             unit (Optional[str]): The unit for this curve (e.g., 'm', 'ft')
+            replace_all (bool): When True, delete all existing rows for this curve
+                before inserting so stale off-grid depths are fully purged.
         """
         if not depth_value_map:
             logger.warning(f"No data provided for curve '{mnemonic}'")
@@ -2190,6 +2193,28 @@ class Well(object):
             sample_value, bool
         )
         data_type = "numeric" if is_numeric else "text"
+
+        bind = self.db_session.get_bind()
+        is_postgres = bool(bind is not None and bind.dialect.name == "postgresql")
+
+        # Deduplicate depths at PostgreSQL REAL (float32) precision so two close float64
+        # depths cannot collide on uq_curve_id_depth during bulk insert.
+        dedup_map: Dict[float, Any] = {}
+        for raw_d, val in depth_value_map.items():
+            if raw_d is None:
+                continue
+            try:
+                d_f64 = float(raw_d)
+            except (TypeError, ValueError):
+                continue
+            if not math.isfinite(d_f64):
+                continue
+            d_key = float(np.float32(d_f64)) if is_postgres else d_f64
+            dedup_map[d_key] = val
+
+        if not dedup_map:
+            logger.warning(f"No valid finite depths provided for curve '{mnemonic}'")
+            return
 
         # Find or create the curve
         orm_curve = next(
@@ -2208,13 +2233,26 @@ class Well(object):
                 orm_curve.unit = unit
             orm_curve.data_type = data_type
             if orm_curve.curve_id is not None:
-                depths_to_update = [
-                    float(d) for d in depth_value_map.keys() if d is not None
-                ]
-                if len(depths_to_update) > 800:
-                    # Fast full-curve replacement or range delete to avoid SQLite 999 variable limit
-                    min_d = min(depths_to_update) - 1e-4
-                    max_d = max(depths_to_update) + 1e-4
+                depths_to_update = list(dedup_map.keys())
+                if replace_all:
+                    self.db_session.execute(
+                        text("DELETE FROM curve_data WHERE curve_id = :cid"),
+                        {"cid": orm_curve.curve_id},
+                    )
+                elif len(depths_to_update) > 800:
+                    # Use a float32-safe margin (> 4 ULPs at max depth) so REAL column
+                    # endpoints like 3316.224 (float32 -> 3316.224121) are never missed.
+                    min_raw = min(depths_to_update)
+                    max_raw = max(depths_to_update)
+                    ulp_pad = max(
+                        1e-3,
+                        float(
+                            np.spacing(np.float32(max(abs(min_raw), abs(max_raw), 1.0)))
+                        )
+                        * 4.0,
+                    )
+                    min_d = min_raw - ulp_pad
+                    max_d = max_raw + ulp_pad
                     self.db_session.execute(
                         text(
                             "DELETE FROM curve_data WHERE curve_id = :cid AND depth >= :min_d AND depth <= :max_d"
@@ -2237,22 +2275,22 @@ class Well(object):
                 mappings = [
                     {
                         "curve_id": orm_curve.curve_id,
-                        "depth": float(depth),
+                        "depth": depth,
                         "value_numeric": float(value),
                         "value_text": None,
                     }
-                    for depth, value in depth_value_map.items()
+                    for depth, value in dedup_map.items()
                     if value is not None and pd.notna(value)
                 ]
             else:
                 mappings = [
                     {
                         "curve_id": orm_curve.curve_id,
-                        "depth": float(depth),
+                        "depth": depth,
                         "value_numeric": None,
                         "value_text": str(value),
                     }
-                    for depth, value in depth_value_map.items()
+                    for depth, value in dedup_map.items()
                     if value is not None
                 ]
             if mappings:
@@ -2264,13 +2302,13 @@ class Well(object):
         if is_numeric:
             curve_data_points = [
                 ORMCurveData(depth=depth, value_numeric=value)
-                for depth, value in depth_value_map.items()
+                for depth, value in dedup_map.items()
                 if value is not None
             ]
         else:
             curve_data_points = [
                 ORMCurveData(depth=depth, value_text=str(value))
-                for depth, value in depth_value_map.items()
+                for depth, value in dedup_map.items()
                 if value is not None
             ]
         orm_curve.data.extend(curve_data_points)
