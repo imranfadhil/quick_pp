@@ -2608,11 +2608,20 @@ def fpt_analyze(project_id: int, req: FPTAnalysisRequest) -> Dict[str, Any]:
             params_used={
                 "regression_method": {"value": req.regression_method, "origin": "user"},
                 "group_mode": {"value": effective_group_mode, "origin": "user"},
-                "excess_reference_mode": {"value": req.excess_reference_mode, "origin": "user"},
-                "shared_regional_water": {"value": bool(req.shared_regional_water), "origin": "user"},
+                "excess_reference_mode": {
+                    "value": req.excess_reference_mode,
+                    "origin": "user",
+                },
+                "shared_regional_water": {
+                    "value": bool(req.shared_regional_water),
+                    "origin": "user",
+                },
                 "points_analyzed": {"value": len(pts), "origin": "calibrated"},
                 "missing_tvdss_points": {"value": n_missing, "origin": "calibrated"},
-                "contacts_estimated": {"value": len(top_contacts or {}), "origin": "calibrated"},
+                "contacts_estimated": {
+                    "value": len(top_contacts or {}),
+                    "origin": "calibrated",
+                },
             },
             units={
                 "pressure": req.pressure_unit,

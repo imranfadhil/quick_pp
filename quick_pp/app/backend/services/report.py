@@ -8722,7 +8722,10 @@ def _collect_calc_run_provenance(
             for r in runs:
                 if r.well_id is not None and int(r.well_id) not in well_id_to_name:
                     continue
-                key = (int(r.well_id) if r.well_id is not None else None, str(r.module or "").lower())
+                key = (
+                    int(r.well_id) if r.well_id is not None else None,
+                    str(r.module or "").lower(),
+                )
                 if key in seen:
                     continue
                 seen.add(key)

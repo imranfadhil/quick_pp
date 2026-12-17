@@ -50,9 +50,7 @@ UNSAFE_DESERIALIZER_CALLS: Set[tuple[str, str]] = {
 def _iter_python_files(directory: Path) -> List[Path]:
     if not directory.is_dir():
         return []
-    return sorted(
-        p for p in directory.rglob("*.py") if "__pycache__" not in p.parts
-    )
+    return sorted(p for p in directory.rglob("*.py") if "__pycache__" not in p.parts)
 
 
 def _extract_top_level_imports(tree: ast.AST) -> Set[str]:
@@ -224,7 +222,9 @@ def test_golden_vectors_have_bidirectional_python_and_frontend_coverage():
     golden_files = sorted(p.name for p in GOLDEN_DIR.glob("*.json"))
     assert golden_files, "Expected shared golden parity vectors under tests/golden/"
 
-    py_src = (REPO_ROOT / "tests" / "test_golden_vectors.py").read_text(encoding="utf-8")
+    py_src = (REPO_ROOT / "tests" / "test_golden_vectors.py").read_text(
+        encoding="utf-8"
+    )
     ts_src = (
         REPO_ROOT / "quick_pp" / "app" / "frontend" / "tests" / "goldenVectors.test.mjs"
     ).read_text(encoding="utf-8")
@@ -284,5 +284,9 @@ def test_governance_docs_present_and_non_empty():
         REPO_ROOT / ".github" / "PULL_REQUEST_TEMPLATE.md",
         REPO_ROOT / ".pre-commit-config.yaml",
     ]
-    missing = [str(p.relative_to(REPO_ROOT)) for p in required if not p.is_file() or p.stat().st_size == 0]
+    missing = [
+        str(p.relative_to(REPO_ROOT))
+        for p in required
+        if not p.is_file() or p.stat().st_size == 0
+    ]
     assert not missing, f"Missing or empty governance documentation files: {missing}"

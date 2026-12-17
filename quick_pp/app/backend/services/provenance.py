@@ -274,7 +274,11 @@ def build_calculation_envelope(
     ts_utc: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Construct the standardized self-describing calculation JSON envelope."""
-    rid = run_id if run_id is not None else (str(uuid.uuid4()) if saved is not False else None)
+    rid = (
+        run_id
+        if run_id is not None
+        else (str(uuid.uuid4()) if saved is not False else None)
+    )
     computed_qc = dict(qc or {})
     if not computed_qc and values:
         first_curve = next(iter(values.values()))
@@ -1037,8 +1041,12 @@ def _build_provenance_router(*, operation_suffix: str = "") -> APIRouter:
         req: RecordCalcRunRequest,
     ) -> Dict[str, Any]:
         try:
-            anchors_clean = [str(a).strip() for a in (req.ssot_anchors or []) if str(a).strip()]
-            primary_anchor = req.ssot_anchor or (anchors_clean[0] if anchors_clean else None)
+            anchors_clean = [
+                str(a).strip() for a in (req.ssot_anchors or []) if str(a).strip()
+            ]
+            primary_anchor = req.ssot_anchor or (
+                anchors_clean[0] if anchors_clean else None
+            )
             if primary_anchor and primary_anchor not in anchors_clean:
                 anchors_clean.insert(0, primary_anchor)
             qc_with_meta: Dict[str, Any] = dict(req.qc or {})

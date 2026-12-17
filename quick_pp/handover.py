@@ -3758,9 +3758,7 @@ def import_handover_archive(
                         else wn_clean
                     )
                     raw_uom = (
-                        w_manifest.get("depth_uom")
-                        or hdr_row_d.get("DEPTH_UOM")
-                        or "m"
+                        w_manifest.get("depth_uom") or hdr_row_d.get("DEPTH_UOM") or "m"
                     )
                     uom_val = (
                         str(raw_uom).strip()
@@ -4407,19 +4405,13 @@ def import_handover_archive(
                         None,
                     )
                     bht_col = next(
-                        (
-                            c
-                            for c in hs_df.columns
-                            if c.upper() in ("BHT", "BHT_C")
-                        ),
+                        (c for c in hs_df.columns if c.upper() in ("BHT", "BHT_C")),
                         None,
                     )
                     bhtd_col = next(
                         (c for c in hs_df.columns if c.upper() == "BHT_DEPTH"), None
                     )
-                    rm_col = next(
-                        (c for c in hs_df.columns if c.upper() == "RM"), None
-                    )
+                    rm_col = next((c for c in hs_df.columns if c.upper() == "RM"), None)
                     rmt_col = next(
                         (
                             c
@@ -4965,9 +4957,11 @@ def import_handover_archive(
                                         s_entry
                                     )
 
-                    for (wn_str, s_name, d_k), m_items in (
-                        long_by_well_sample_depth.items()
-                    ):
+                    for (
+                        wn_str,
+                        s_name,
+                        d_k,
+                    ), m_items in long_by_well_sample_depth.items():
                         if (wn_str, s_name, d_k) not in seen_wsd:
                             samples_by_well.setdefault(wn_str, []).append(
                                 {

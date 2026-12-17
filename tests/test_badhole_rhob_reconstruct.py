@@ -1773,4 +1773,3 @@ def test_workspace_lithology_and_porosity_sanitize_rhob_provenance_arrays(
     assert "RHOB_RECON_UNCERTAINTY" not in poro_body["badhole_rhob_summary"]
     assert "RHOB_PROVENANCE_MASK" not in poro_body["badhole_nd_summary"]["rhob"]
     assert "RHOB_RECON_UNCERTAINTY" not in poro_body["badhole_nd_summary"]["rhob"]
-

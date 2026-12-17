@@ -8713,7 +8713,12 @@ def workspace_hc_correction(
             stats_out[curve_name] = _curve_summary_stats(out_df[curve_name])
 
         hc_inputs: Dict[str, tuple[str, Any]] = {}
-        for role, col in (("density", "RHOB"), ("neutron", "NPHI"), ("gamma_ray", "GR"), ("resistivity", "RT")):
+        for role, col in (
+            ("density", "RHOB"),
+            ("neutron", "NPHI"),
+            ("gamma_ray", "GR"),
+            ("resistivity", "RT"),
+        ):
             if col in df.columns:
                 hc_inputs[role] = (col, df[col])
         hc_warnings: List[str] = []
@@ -8734,12 +8739,27 @@ def workspace_hc_correction(
             ],
             params_used={
                 "correction_method": {"value": req.correction_method, "origin": "user"},
-                "mean_corr_angle_deg": {"value": round(mean_corr_angle, 2), "origin": "calibrated"},
-                "hc_flag_mode": {"value": getattr(req, "flag_mode", "strict"), "origin": "user"},
-                "use_fluid_systems": {"value": bool(getattr(req, "use_fluid_systems", False)), "origin": "fluid_system" if getattr(req, "use_fluid_systems", False) else "user"},
+                "mean_corr_angle_deg": {
+                    "value": round(mean_corr_angle, 2),
+                    "origin": "calibrated",
+                },
+                "hc_flag_mode": {
+                    "value": getattr(req, "flag_mode", "strict"),
+                    "origin": "user",
+                },
+                "use_fluid_systems": {
+                    "value": bool(getattr(req, "use_fluid_systems", False)),
+                    "origin": "fluid_system"
+                    if getattr(req, "use_fluid_systems", False)
+                    else "user",
+                },
             },
             input_series=hc_inputs,
-            output_series={"RHOB_HC": rhob_hc_full, "NPHI_HC": nphi_hc_full, "HC_FLAG": hc_flag_full},
+            output_series={
+                "RHOB_HC": rhob_hc_full,
+                "NPHI_HC": nphi_hc_full,
+                "HC_FLAG": hc_flag_full,
+            },
             output_curve_names=list(save_cols),
             units={"mean_corr_angle_deg": "deg", "RHOB_HC": "g/cm3", "NPHI_HC": "v/v"},
             qc=compute_qc_counts(hc_flag_full),
@@ -10000,11 +10020,19 @@ def workspace_badhole_rhob_reconstruct(
 
         stats_out = {col: _curve_summary_stats(out_df[col]) for col in save_cols}
         recon_inputs = {}
-        for role, col in (("density", "RHOB"), ("neutron", "NPHI"), ("sonic", "DTC"), ("badhole", "BADHOLE")):
+        for role, col in (
+            ("density", "RHOB"),
+            ("neutron", "NPHI"),
+            ("sonic", "DTC"),
+            ("badhole", "BADHOLE"),
+        ):
             if col in df.columns:
                 recon_inputs[role] = (col, df[col])
         recon_warnings: List[str] = []
-        if summary.get("good_hole_r2") is not None and float(summary["good_hole_r2"]) < 0.5:
+        if (
+            summary.get("good_hole_r2") is not None
+            and float(summary["good_hole_r2"]) < 0.5
+        ):
             recon_warnings.append(
                 f"Low RHOB reconstruction good-hole R² ({summary['good_hole_r2']:.2f}); review reconstructed intervals."
             )
@@ -10017,15 +10045,33 @@ def workspace_badhole_rhob_reconstruct(
             ssot_anchor="method-badhole-reconstruction",
             ssot_anchors=["method-badhole-reconstruction", "sw-step-2-qaqc"],
             params_used={
-                "rhob_method": {"value": summary.get("method_used") or req.method, "origin": "user"},
-                "nphi_method": {"value": nphi_summary.get("method_used") or req.nphi_method, "origin": "user"},
-                "dtc_method": {"value": dtc_summary.get("method_used") or req.dtc_method, "origin": "user"},
+                "rhob_method": {
+                    "value": summary.get("method_used") or req.method,
+                    "origin": "user",
+                },
+                "nphi_method": {
+                    "value": nphi_summary.get("method_used") or req.nphi_method,
+                    "origin": "user",
+                },
+                "dtc_method": {
+                    "value": dtc_summary.get("method_used") or req.dtc_method,
+                    "origin": "user",
+                },
                 "splice_mode": {"value": req.splice_mode, "origin": "user"},
                 "feather_pts": {"value": int(req.feather_pts), "origin": "user"},
                 "fit_by_zone": {"value": bool(req.fit_by_zone), "origin": "user"},
-                "rhob_good_hole_r2": {"value": summary.get("good_hole_r2"), "origin": "calibrated"},
-                "rhob_good_hole_rmse": {"value": summary.get("good_hole_rmse"), "origin": "calibrated"},
-                "reconstructed_rows": {"value": summary.get("reconstructed_count") or 0, "origin": "calibrated"},
+                "rhob_good_hole_r2": {
+                    "value": summary.get("good_hole_r2"),
+                    "origin": "calibrated",
+                },
+                "rhob_good_hole_rmse": {
+                    "value": summary.get("good_hole_rmse"),
+                    "origin": "calibrated",
+                },
+                "reconstructed_rows": {
+                    "value": summary.get("reconstructed_count") or 0,
+                    "origin": "calibrated",
+                },
             },
             input_series=recon_inputs,
             output_series={c: out_df[c] for c in save_cols if c in out_df.columns},
@@ -10152,16 +10198,26 @@ def workspace_badhole_flagging(
         save_stat_cols = [c for c in out_cols if c != "DEPTH" and c in out_df.columns]
         stats = {col: _curve_summary_stats(out_df[col]) for col in save_stat_cols}
         bh_inputs = {}
-        for role, col in (("caliper", "CALI"), ("bitsize", "BS"), ("drho", "DRHO"), ("density", "RHOB"), ("neutron", "NPHI")):
+        for role, col in (
+            ("caliper", "CALI"),
+            ("bitsize", "BS"),
+            ("drho", "DRHO"),
+            ("density", "RHOB"),
+            ("neutron", "NPHI"),
+        ):
             if col in df_bh_input.columns:
                 bh_inputs[role] = (col, df_bh_input[col])
         bh_pct = (
-            round(100.0 * float((out_df["BADHOLE"] >= 0.5).sum()) / max(1, len(out_df)), 1)
+            round(
+                100.0 * float((out_df["BADHOLE"] >= 0.5).sum()) / max(1, len(out_df)), 1
+            )
             if "BADHOLE" in out_df.columns
             else 0.0
         )
         bh_warnings = (
-            [f"High bad-hole fraction ({bh_pct:.1f}% of interval); review caliper/DRHO thresholds or reconstruct affected logs."]
+            [
+                f"High bad-hole fraction ({bh_pct:.1f}% of interval); review caliper/DRHO thresholds or reconstruct affected logs."
+            ]
             if bh_pct > 25.0
             else []
         )
@@ -10174,18 +10230,36 @@ def workspace_badhole_flagging(
             ssot_anchor="method-badhole-flagging",
             ssot_anchors=["method-badhole-flagging", "sw-step-2-qaqc"],
             params_used={
-                "cali_threshold": {"value": float(req.cali_threshold), "origin": "user"},
-                "drho_threshold": {"value": float(req.drho_threshold), "origin": "user"},
-                "rhob_bounds": {"value": f"{req.rhob_min:.2f}–{req.rhob_max:.2f}", "origin": "user"},
+                "cali_threshold": {
+                    "value": float(req.cali_threshold),
+                    "origin": "user",
+                },
+                "drho_threshold": {
+                    "value": float(req.drho_threshold),
+                    "origin": "user",
+                },
+                "rhob_bounds": {
+                    "value": f"{req.rhob_min:.2f}–{req.rhob_max:.2f}",
+                    "origin": "user",
+                },
                 "nphi_max": {"value": float(req.nphi_max), "origin": "user"},
-                "use_hole_sections": {"value": bool(req.use_hole_sections), "origin": "user"},
+                "use_hole_sections": {
+                    "value": bool(req.use_hole_sections),
+                    "origin": "user",
+                },
                 "exclude_coal": {"value": bool(req.exclude_coal), "origin": "user"},
                 "badhole_pct": {"value": bh_pct, "origin": "calibrated"},
             },
             input_series=bh_inputs,
             output_series={"BADHOLE": out_df["BADHOLE"]},
             output_curve_names=save_stat_cols,
-            units={"cali_threshold": "in", "drho_threshold": "g/cm3", "rhob_bounds": "g/cm3", "nphi_max": "v/v", "badhole_pct": "%"},
+            units={
+                "cali_threshold": "in",
+                "drho_threshold": "g/cm3",
+                "rhob_bounds": "g/cm3",
+                "nphi_max": "v/v",
+                "badhole_pct": "%",
+            },
             qc=compute_qc_counts(out_df["BADHOLE"]),
             warnings=bh_warnings,
             scope=build_scope_metadata(
@@ -13033,9 +13107,35 @@ def workspace_lithology(
             litho_anchors.insert(1, "method-carbonate-and-vugs")
         litho_inputs: Dict[str, tuple[str, Any]] = {}
         for role, col in (
-            ("gamma_ray", _resolve_log_column(df, "GR", use_enhanced=req.use_enhanced_logs, use_imputed=bool(req.use_imputed_logs))),
-            ("density", _resolve_log_column(df, "RHOB", use_hc_corrected=req.use_hc_corrected, use_enhanced=req.use_enhanced_logs, use_imputed=bool(req.use_imputed_logs))),
-            ("neutron", _resolve_log_column(df, "NPHI", use_hc_corrected=req.use_hc_corrected, use_enhanced=req.use_enhanced_logs, use_imputed=bool(req.use_imputed_logs))),
+            (
+                "gamma_ray",
+                _resolve_log_column(
+                    df,
+                    "GR",
+                    use_enhanced=req.use_enhanced_logs,
+                    use_imputed=bool(req.use_imputed_logs),
+                ),
+            ),
+            (
+                "density",
+                _resolve_log_column(
+                    df,
+                    "RHOB",
+                    use_hc_corrected=req.use_hc_corrected,
+                    use_enhanced=req.use_enhanced_logs,
+                    use_imputed=bool(req.use_imputed_logs),
+                ),
+            ),
+            (
+                "neutron",
+                _resolve_log_column(
+                    df,
+                    "NPHI",
+                    use_hc_corrected=req.use_hc_corrected,
+                    use_enhanced=req.use_enhanced_logs,
+                    use_imputed=bool(req.use_imputed_logs),
+                ),
+            ),
         ):
             if col and col in df.columns:
                 litho_inputs[role] = (col, df[col])
@@ -13047,12 +13147,17 @@ def workspace_lithology(
                 f"{int(active_badhole.sum())} bad-hole samples present with badhole_treatment='none'."
             )
         vol_cols_present = [
-            c for c in ("VCLAY", "VSAND", "VSILT", "VCALC", "VDOLO", "VCOAL", "VSHALE")
+            c
+            for c in ("VCLAY", "VSAND", "VSILT", "VCALC", "VDOLO", "VCOAL", "VSHALE")
             if c in out_df.columns and c != "VSHALE"
         ]
         litho_closure: List[Dict[str, Any]] = []
         if vol_cols_present:
-            vsum = out_df[vol_cols_present].apply(pd.to_numeric, errors="coerce").sum(axis=1, min_count=1)
+            vsum = (
+                out_df[vol_cols_present]
+                .apply(pd.to_numeric, errors="coerce")
+                .sum(axis=1, min_count=1)
+            )
             fin_v = vsum[np.isfinite(vsum)]
             if len(fin_v) > 0:
                 max_dev = float(np.nanmax(np.abs(fin_v - 1.0)))
@@ -13063,7 +13168,9 @@ def workspace_lithology(
                         "detail": f"max |ΣV - 1| = {max_dev:.4f} v/v (n={len(fin_v)})",
                     }
                 )
-        vsh_primary = out_df["VCLAY"] if "VCLAY" in out_df.columns else out_df.get("VSHALE")
+        vsh_primary = (
+            out_df["VCLAY"] if "VCLAY" in out_df.columns else out_df.get("VSHALE")
+        )
         litho_qc = (
             compute_qc_counts(vsh_primary, clip_min=0.0, clip_max=1.0)
             if vsh_primary is not None
@@ -13080,14 +13187,29 @@ def workspace_lithology(
             params_used={
                 "model": {"value": model, "origin": "user"},
                 "badhole_treatment": {"value": bh_mode, "origin": "user"},
-                "use_hc_corrected": {"value": bool(req.use_hc_corrected), "origin": "user"},
-                "use_enhanced_logs": {"value": bool(req.use_enhanced_logs), "origin": "user"},
-                "badhole_rows": {"value": int(active_badhole.sum()), "origin": "calibrated"},
+                "use_hc_corrected": {
+                    "value": bool(req.use_hc_corrected),
+                    "origin": "user",
+                },
+                "use_enhanced_logs": {
+                    "value": bool(req.use_enhanced_logs),
+                    "origin": "user",
+                },
+                "badhole_rows": {
+                    "value": int(active_badhole.sum()),
+                    "origin": "calibrated",
+                },
                 "coal_rows": {"value": int(coal_mask.sum()), "origin": "calibrated"},
                 **(
                     {
-                        "mm_misfit_rms_p50": {"value": mm_summary.get("misfit_rms_p50"), "origin": "calibrated"},
-                        "mm_success_rate_pct": {"value": mm_summary.get("success_rate"), "origin": "calibrated"},
+                        "mm_misfit_rms_p50": {
+                            "value": mm_summary.get("misfit_rms_p50"),
+                            "origin": "calibrated",
+                        },
+                        "mm_success_rate_pct": {
+                            "value": mm_summary.get("success_rate"),
+                            "origin": "calibrated",
+                        },
                     }
                     if mm_summary
                     else {}
@@ -13480,7 +13602,7 @@ def workspace_resolution_enhancement(
 
         stats = {col: _curve_summary_stats(out_df[col]) for col in enh_cols}
         enh_inputs: Dict[str, tuple[str, Any]] = {}
-        for c in (req.curves or ("GR", "RHOB", "NPHI")):
+        for c in req.curves or ("GR", "RHOB", "NPHI"):
             cu = str(c).strip().upper()
             if cu in df.columns:
                 enh_inputs[cu.lower()] = (cu, df[cu])
@@ -13491,13 +13613,26 @@ def workspace_resolution_enhancement(
             method=f"{req.mode}_{req.method}",
             persist=bool(req.save),
             ssot_anchor="method-resolution-enhancement",
-            ssot_anchors=["method-resolution-enhancement", "method-deconv-solvers", "sw-step-2-qaqc"],
+            ssot_anchors=[
+                "method-resolution-enhancement",
+                "method-deconv-solvers",
+                "sw-step-2-qaqc",
+            ],
             params_used={
                 "mode": {"value": req.mode, "origin": "user"},
                 "solver": {"value": req.method, "origin": "user"},
-                "target_fwhm_m": {"value": round(result.target_fwhm_m, 4), "origin": "calibrated"},
-                "depth_step_m": {"value": round(result.depth_step_m, 4), "origin": "calibrated"},
-                "noise_cap_mult": {"value": float(req.noise_cap_mult), "origin": "user"},
+                "target_fwhm_m": {
+                    "value": round(result.target_fwhm_m, 4),
+                    "origin": "calibrated",
+                },
+                "depth_step_m": {
+                    "value": round(result.depth_step_m, 4),
+                    "origin": "calibrated",
+                },
+                "noise_cap_mult": {
+                    "value": float(req.noise_cap_mult),
+                    "origin": "user",
+                },
             },
             input_series=enh_inputs,
             output_series={c: out_df[c] for c in enh_cols[:6] if c in out_df.columns},
@@ -15099,7 +15234,9 @@ def workspace_porosity(
                 _resolve_log_column(
                     df,
                     "RHOB",
-                    use_hc_corrected=bool(porosity_frame_meta["phit_uses_hc_corrected"]),
+                    use_hc_corrected=bool(
+                        porosity_frame_meta["phit_uses_hc_corrected"]
+                    ),
                     use_enhanced=req.use_enhanced_logs,
                     use_imputed=bool(req.use_imputed_logs),
                 )
@@ -15154,7 +15291,12 @@ def workspace_porosity(
             poro_warnings.append(
                 f"PHIT fell back to density/neutron on {phit_source_fallback_count} rows where primary source was unavailable."
             )
-        poro_out_names = ["PHIT", "PHIE", "PHID"] + list(vug_curves.keys()) + list(rho_fl_curves.keys()) + list(bh_recon_curves.keys())
+        poro_out_names = (
+            ["PHIT", "PHIE", "PHID"]
+            + list(vug_curves)
+            + list(rho_fl_curves.keys())
+            + list(bh_recon_curves.keys())
+        )
         poro_provenance = record_workspace_calc_provenance(
             project_id=project_id,
             well_name=well_name,
@@ -15165,19 +15307,39 @@ def workspace_porosity(
             ssot_anchors=poro_anchors,
             params_used={
                 "method": {"value": req.method.lower(), "origin": "user"},
-                "phit_source": {"value": phit_source_used, "origin": "calibrated" if phit_source_used != "computed" else "user"},
+                "phit_source": {
+                    "value": phit_source_used,
+                    "origin": "calibrated" if phit_source_used != "method" else "user",
+                },
                 "rho_ma_source": {
-                    "value": "grain_density_correlation" if gdc_provenance else ("lithology_mix" if lith_model else float(req.rho_ma)),
+                    "value": "grain_density_correlation"
+                    if gdc_provenance
+                    else (
+                        "lithology_mix" if lith_model else float(req.dry_sand_point[1])
+                    ),
                     "origin": "calibrated" if gdc_provenance else "user",
                 },
                 "fluid_density_mode": {
                     "value": fd_cfg.mode if fd_cfg else "static",
-                    "origin": "fluid_system" if (fd_cfg and fd_cfg.mode != "static") else "user",
+                    "origin": "fluid_system"
+                    if (fd_cfg and fd_cfg.mode != "static")
+                    else "user",
                 },
-                "rho_fl_default": {"value": float(req.rho_fl), "origin": "user"},
-                "use_hc_corrected": {"value": bool(porosity_frame_meta["phit_uses_hc_corrected"]), "origin": "user"},
+                "rho_fl_default": {
+                    "value": float(req.fluid_point[1]),
+                    "origin": "user",
+                },
+                "use_hc_corrected": {
+                    "value": bool(porosity_frame_meta["phit_uses_hc_corrected"]),
+                    "origin": "user",
+                },
                 "badhole_treatment": {"value": bh_mode, "origin": "user"},
-                "kerogen_stripped": {"value": bool(kerogen_summary and kerogen_summary.get("applied")), "origin": "calibrated" if (kerogen_summary and kerogen_summary.get("applied")) else "default"},
+                "kerogen_stripped": {
+                    "value": bool(kerogen_summary and kerogen_summary.get("applied")),
+                    "origin": "calibrated"
+                    if (kerogen_summary and kerogen_summary.get("applied"))
+                    else "default",
+                },
             },
             input_series=poro_inputs,
             output_series={"PHIT": phit_s, "PHIE": phie_s, "PHID": phid_s},
@@ -16290,7 +16452,11 @@ def workspace_permeability(
             perm_inputs["porosity"] = ("PHIT", df["PHIT"])
         if swirr_s is not None:
             perm_inputs["swirr"] = (
-                str((swirr_info or {}).get("curve") or (swirr_info or {}).get("source") or "SWIRR"),
+                str(
+                    (swirr_info or {}).get("curve")
+                    or (swirr_info or {}).get("source")
+                    or "SWIRR"
+                ),
                 swirr_s,
             )
         if "VCLAY" in df.columns:
@@ -16306,8 +16472,12 @@ def workspace_permeability(
             perm_core_parity = {
                 "curve": "CPERM",
                 "n": core_metrics.get("count"),
-                "r2": core_metrics.get("r2_log10") if core_metrics.get("r2_log10") is not None else core_metrics.get("r2"),
-                "rmse": core_metrics.get("rmse_log10") if core_metrics.get("rmse_log10") is not None else core_metrics.get("rmse"),
+                "r2": core_metrics.get("r2_log10")
+                if core_metrics.get("r2_log10") is not None
+                else core_metrics.get("r2"),
+                "rmse": core_metrics.get("rmse_log10")
+                if core_metrics.get("rmse_log10") is not None
+                else core_metrics.get("rmse"),
                 "basis": "log10(mD)",
             }
         perm_anchors = ["sw-step-5-perm", "method-perm-empirical-models"]
@@ -16315,14 +16485,22 @@ def workspace_permeability(
             perm_anchors.append("method-perm-swirr-sources")
         perm_params_used: Dict[str, Any] = {
             "method": {"value": method, "origin": "user"},
-            "porosity_curve": {"value": active_phi_col, "origin": "calibrated" if ctx["matrix_porosity_used"] else "user"},
-            "matrix_porosity_only": {"value": bool(ctx["matrix_porosity_used"]), "origin": "user"},
+            "porosity_curve": {
+                "value": active_phi_col,
+                "origin": "calibrated" if ctx["matrix_porosity_used"] else "user",
+            },
+            "matrix_porosity_only": {
+                "value": bool(ctx["matrix_porosity_used"]),
+                "origin": "user",
+            },
             "use_thomas_stieber": {"value": bool(use_ts), "origin": "user"},
         }
         if isinstance(swirr_info, dict) and swirr_info.get("source"):
             perm_params_used["swirr_source"] = {
                 "value": swirr_info.get("source"),
-                "origin": "calibrated" if swirr_info.get("source") in ("curve", "buckles", "scal") else "user",
+                "origin": "calibrated"
+                if swirr_info.get("source") in ("curve", "buckles", "scal")
+                else "user",
             }
         if choo_b_effective is not None:
             perm_params_used["choo_b_effective"] = {
@@ -16331,7 +16509,12 @@ def workspace_permeability(
             }
         if mb_fluid_summary:
             perm_params_used["mb_fluid_phase"] = {
-                "value": mb_fluid_summary.get("dominant_phase") or mb_fluid_summary.get("mode"),
+                "value": (
+                    mb_fluid_summary.get("dominant_phase")
+                    or mb_fluid_summary.get("mode")
+                    if isinstance(mb_fluid_summary, dict)
+                    else str(mb_fluid_summary)
+                ),
                 "origin": "fluid_system",
             }
         perm_provenance_env = record_workspace_calc_provenance(
@@ -16615,10 +16798,12 @@ def workspace_dst_kh_comparison(
             if len(perm_depths) != len(depth) or not np.allclose(
                 perm_depths, depth, rtol=0.0, atol=1e-4, equal_nan=True
             ):
-                raise ValueError("Current PERM curve depth grid does not match well data.")
-            perm = pd.to_numeric(
-                pd.Series(req.perm_values), errors="coerce"
-            ).to_numpy(dtype=float)
+                raise ValueError(
+                    "Current PERM curve depth grid does not match well data."
+                )
+            perm = pd.to_numeric(pd.Series(req.perm_values), errors="coerce").to_numpy(
+                dtype=float
+            )
             if not np.isfinite(perm).any():
                 raise ValueError("Current PERM curve has no finite values.")
 
@@ -18798,7 +18983,9 @@ def workspace_saturation(
             hcpv_e = phie_bulk * (1.0 - primary_swe)
             hcpv_valid = hcpv_t.notna() & hcpv_e.notna()
             if hcpv_valid.any():
-                max_hcpv_diff = float(np.nanmax(np.abs(hcpv_t[hcpv_valid] - hcpv_e[hcpv_valid])))
+                max_hcpv_diff = float(
+                    np.nanmax(np.abs(hcpv_t[hcpv_valid] - hcpv_e[hcpv_valid]))
+                )
                 sat_closure.append(
                     {
                         "label": "HCPV conservation (φt(1−Swt) = φe(1−Swe))",
@@ -18806,10 +18993,17 @@ def workspace_saturation(
                         "detail": f"max |ΔHCPV| = {max_hcpv_diff:.5f} v/v",
                     }
                 )
-        bv_sum = cbw_s.fillna(0.0) + bvwe_s.fillna(0.0) + bvh_res_s.fillna(0.0) + bvh_mov_s.fillna(0.0)
+        bv_sum = (
+            cbw_s.fillna(0.0)
+            + bvwe_s.fillna(0.0)
+            + bvh_res_s.fillna(0.0)
+            + bvh_mov_s.fillna(0.0)
+        )
         bv_valid = phit_bulk.notna() & primary_swt.notna() & cbw_s.notna()
         if bv_valid.any():
-            max_bv_err = float(np.nanmax(np.abs(bv_sum[bv_valid] - phit_bulk[bv_valid])))
+            max_bv_err = float(
+                np.nanmax(np.abs(bv_sum[bv_valid] - phit_bulk[bv_valid]))
+            )
             sat_closure.append(
                 {
                     "label": "Bulk fluid closure (CBW+BVWE+BVH_RES+BVH_MOV = φt)",
@@ -18820,30 +19014,79 @@ def workspace_saturation(
 
         sat_primary_curve = primary_swe if effective_basis else primary_swt
         sat_qc = compute_qc_counts(sat_primary_curve, clip_min=0.0, clip_max=1.0)
-        sat_rw_origin = "fluid_system" if fluid_salinity_meta else ("calibrated" if use_pickett_rw else "user")
-        sat_elec_origin = "electrical_zone" if zone_electrical_meta else ("calibrated" if req.apply_continuous_m else "user")
+        sat_rw_origin = (
+            "fluid_system"
+            if fluid_salinity_meta
+            else ("calibrated" if use_pickett_rw else "user")
+        )
+        sat_elec_origin = (
+            "electrical_zone"
+            if zone_electrical_meta
+            else ("calibrated" if req.apply_continuous_m else "user")
+        )
         sat_params_used: Dict[str, Any] = {
             "method": {"value": sat_method_lower, "origin": "user"},
-            "a": {"value": round(float(np.nanmedian(a_calc_s)), 3) if a_calc_s.notna().any() else float(req.a), "origin": sat_elec_origin},
-            "m_p50": {"value": round(float(np.nanmedian(m_calc_s)), 3) if m_calc_s.notna().any() else float(req.m), "origin": sat_elec_origin},
-            "n": {"value": round(float(np.nanmedian(n_calc_s)), 3) if n_calc_s.notna().any() else float(req.n), "origin": sat_elec_origin},
-            "rw_p50": {"value": round(float(np.nanmedian(rw_arr)), 4) if len(rw_arr) > 0 and np.isfinite(rw_arr).any() else None, "origin": sat_rw_origin},
-            "water_salinity_ppm": {"value": round(float(salinity_ppm), 0), "origin": sat_rw_origin},
-            "temp_source": {"value": temp_source, "origin": "calibrated" if temp_source != "default" else "default"},
-            "fluid_typing_method": {"value": req.fluid_typing_method or "neutron_density", "origin": "user"},
+            "a": {
+                "value": round(float(np.nanmedian(a_calc_s)), 3)
+                if a_calc_s.notna().any()
+                else float(req.a),
+                "origin": sat_elec_origin,
+            },
+            "m_p50": {
+                "value": round(float(np.nanmedian(m_calc_s)), 3)
+                if m_calc_s.notna().any()
+                else float(req.m),
+                "origin": sat_elec_origin,
+            },
+            "n": {
+                "value": round(float(np.nanmedian(n_calc_s)), 3)
+                if n_calc_s.notna().any()
+                else float(req.n),
+                "origin": sat_elec_origin,
+            },
+            "rw_p50": {
+                "value": round(float(np.nanmedian(rw_arr)), 4)
+                if len(rw_arr) > 0 and np.isfinite(rw_arr).any()
+                else None,
+                "origin": sat_rw_origin,
+            },
+            "water_salinity_ppm": {
+                "value": round(float(salinity_ppm), 0),
+                "origin": sat_rw_origin,
+            },
+            "temp_source": {
+                "value": temp_source,
+                "origin": "calibrated" if temp_source != "default" else "default",
+            },
+            "fluid_typing_method": {
+                "value": req.fluid_typing_method or "neutron_density",
+                "origin": "user",
+            },
         }
         if sat_method_lower == "waxman_smits":
-            sat_params_used["qv_method"] = {"value": str(req.qv_method or "cec"), "origin": "user"}
-            sat_params_used["cec_clay"] = {"value": float(req.cec_clay), "origin": "user"}
+            sat_params_used["qv_method"] = {
+                "value": str(req.qv_method or "cec"),
+                "origin": "user",
+            }
+            sat_params_used["cec_clay"] = {
+                "value": float(req.cec_clay),
+                "origin": "user",
+            }
         elif sat_method_lower == "dual_water":
             sat_params_used["swb_mode"] = {"value": swb_mode, "origin": "user"}
             sat_params_used["rwb_mode"] = {"value": rwb_mode, "origin": "user"}
             if rwb_s.notna().any():
-                sat_params_used["rwb_p50"] = {"value": round(float(rwb_s.median()), 4), "origin": "calibrated"}
+                sat_params_used["rwb_p50"] = {
+                    "value": round(float(rwb_s.median()), 4),
+                    "origin": "calibrated",
+                }
         elif sat_method_lower in ("simandoux", "indonesian"):
             sat_params_used["rsh"] = {"value": float(req.rsh), "origin": "user"}
         if isinstance(flushed_zone_qc, dict) and flushed_zone_qc.get("mud_type"):
-            sat_params_used["sxo_mud_type"] = {"value": flushed_zone_qc.get("mud_type"), "origin": "calibrated"}
+            sat_params_used["sxo_mud_type"] = {
+                "value": flushed_zone_qc.get("mud_type"),
+                "origin": "calibrated",
+            }
 
         sat_datum = {
             "tvd_source": tvdss_col,
@@ -19223,9 +19466,18 @@ def workspace_source_rock(
             ssot_anchors=["sw-standalone-source-rock"],
             params_used={
                 "porosity_type": {"value": req.porosity_type, "origin": "user"},
-                "r_baseline": {"value": float(req.r_baseline), "origin": "calibrated" if req.auto_detect_baseline else "user"},
-                "poro_baseline": {"value": float(req.poro_baseline), "origin": "calibrated" if req.auto_detect_baseline else "user"},
-                "effective_lom": {"value": round(float(effective_lom), 2), "origin": "user"},
+                "r_baseline": {
+                    "value": float(req.r_baseline),
+                    "origin": "calibrated" if req.auto_detect_baseline else "user",
+                },
+                "poro_baseline": {
+                    "value": float(req.poro_baseline),
+                    "origin": "calibrated" if req.auto_detect_baseline else "user",
+                },
+                "effective_lom": {
+                    "value": round(float(effective_lom), 2),
+                    "origin": "user",
+                },
                 "toc_baseline": {"value": float(req.toc_baseline), "origin": "user"},
                 "clamp_negative": {"value": bool(req.clamp_negative), "origin": "user"},
             },
@@ -19233,7 +19485,9 @@ def workspace_source_rock(
             output_series={"TOC": toc_s, "DELTA_LOG_R": dlogr_s},
             output_curve_names=toc_out_names,
             units={"r_baseline": "ohm·m", "TOC": "wt%", "toc_baseline": "wt%"},
-            qc=compute_qc_counts(toc_s, clip_min=0.0 if req.clamp_negative else None, clip_max=25.0),
+            qc=compute_qc_counts(
+                toc_s, clip_min=0.0 if req.clamp_negative else None, clip_max=25.0
+            ),
             warnings=[],
             scope=build_scope_metadata(
                 min_depth=req.min_depth,
@@ -19723,22 +19977,33 @@ def workspace_reservoir_summary(
                     f"{gap_count} unlogged depth gap(s) (>1.5× median step {med_step:.3f} m) capped during thickness integration."
                 )
         ressum_anchors = ["sw-step-6-ressum", "method-ressum-cutoffs"]
-        if req.run_upscaling:
+        if req.include_upscaling:
             ressum_anchors.append("method-log-blocking-upscaling")
-        if req.run_uncertainty:
+        if req.include_uncertainty:
             ressum_anchors.append("method-volumetrics-and-lhs")
         ressum_params_used: Dict[str, Any] = {
             "vsh_cutoff": {"value": req_cut_offs.get("vshale"), "origin": "user"},
             "phi_cutoff": {"value": req_cut_offs.get("phit"), "origin": "user"},
             "sw_cutoff": {"value": req_cut_offs.get("swt"), "origin": "user"},
-            "thickness_basis": {"value": thickness_basis, "origin": "calibrated" if str(thickness_basis).upper() != "MD" else "default"},
+            "thickness_basis": {
+                "value": thickness_basis,
+                "origin": "calibrated"
+                if str(thickness_basis).upper() != "MD"
+                else "default",
+            },
             "omega_averaging": {"value": float(req.omega), "origin": "user"},
             "depth_gaps_capped": {"value": gap_count, "origin": "calibrated"},
         }
         if req_cut_offs.get("perm") is not None:
-            ressum_params_used["perm_cutoff"] = {"value": req_cut_offs.get("perm"), "origin": "user"}
-        if req.run_uncertainty:
-            ressum_params_used["lhs_samples"] = {"value": int(req.n_samples), "origin": "user"}
+            ressum_params_used["perm_cutoff"] = {
+                "value": req_cut_offs.get("perm"),
+                "origin": "user",
+            }
+        if req.include_uncertainty:
+            ressum_params_used["lhs_samples"] = {
+                "value": int(req.n_samples),
+                "origin": "user",
+            }
         response["provenance"] = record_workspace_calc_provenance(
             project_id=project_id,
             well_name=well_name,
@@ -19751,7 +20016,12 @@ def workspace_reservoir_summary(
             input_series=ressum_inputs,
             output_series={"RES_FLAG": res_flag, "PAY_FLAG": pay_flag},
             output_curve_names=["RES_FLAG", "PAY_FLAG"],
-            units={"vsh_cutoff": "v/v", "phi_cutoff": "v/v", "sw_cutoff": "v/v", "perm_cutoff": "mD"},
+            units={
+                "vsh_cutoff": "v/v",
+                "phi_cutoff": "v/v",
+                "sw_cutoff": "v/v",
+                "perm_cutoff": "mD",
+            },
             qc=compute_qc_counts(pay_flag),
             warnings=ressum_warnings,
             basis=active_sat_basis,
@@ -21319,8 +21589,14 @@ def _execute_workspace_rock_typing(
                 "method": {"value": req.method, "origin": "user"},
                 "data_source": {"value": data_source, "origin": "user"},
                 "porosity_curve": {"value": log_poro_curve, "origin": "project"},
-                "non_reservoir_gate": {"value": bool(req.include_non_reservoir), "origin": "user"},
-                "cutoffs": {"value": req.cutoffs or "auto", "origin": "calibrated" if not req.cutoffs else "user"},
+                "non_reservoir_gate": {
+                    "value": bool(req.include_non_reservoir),
+                    "origin": "user",
+                },
+                "cutoffs": {
+                    "value": req.cutoffs or "auto",
+                    "origin": "calibrated" if not req.cutoffs else "user",
+                },
                 **(
                     {
                         "facies_spearman_rho": {
@@ -21328,21 +21604,25 @@ def _execute_workspace_rock_typing(
                             "origin": "calibrated",
                         }
                     }
-                    if isinstance(facies_comp, dict) and facies_comp.get("spearman_rho") is not None
+                    if isinstance(facies_comp, dict)
+                    and facies_comp.get("spearman_rho") is not None
                     else {}
                 ),
                 **(
                     {
                         "classifier_cv_f1": {
-                            "value": classifier_diag.get("cv_f1_weighted") or classifier_diag.get("cv_f1"),
+                            "value": classifier_diag.get("cv_f1_weighted")
+                            or classifier_diag.get("cv_f1"),
                             "origin": "calibrated",
                         },
                         "classifier_cv_scheme": {
-                            "value": classifier_diag.get("cv_scheme") or "GroupKFold (blind-well)",
+                            "value": classifier_diag.get("cv_scheme")
+                            or "GroupKFold (blind-well)",
                             "origin": "calibrated",
                         },
                     }
-                    if isinstance(classifier_diag, dict) and classifier_diag.get("trained")
+                    if isinstance(classifier_diag, dict)
+                    and classifier_diag.get("trained")
                     else {}
                 ),
             },
@@ -23849,7 +24129,9 @@ def workspace_perm_transform_compute(
         pt_warnings: List[str] = []
         for rf_k, fit_entry in (fits or {}).items():
             if isinstance(fit_entry, dict) and fit_entry.get("physical_warning"):
-                pt_warnings.append(f"DRT {rf_k}: negative porosity–permeability slope detected.")
+                pt_warnings.append(
+                    f"DRT {rf_k}: negative porosity–permeability slope detected."
+                )
         pt_anchors = ["mw-step-4-perm-transform", "method-perm-transform-models"]
         if is_cloud_transform:
             pt_anchors.append("method-cloud-transform")
@@ -23890,7 +24172,8 @@ def workspace_perm_transform_compute(
             ssot_anchor=pt_anchors[0],
             ssot_anchors=pt_anchors,
             params_used=pt_params_used,
-            output_curve_names=["PERM_TRANS"] + (["PERM_P10", "PERM_P50", "PERM_P90"] if is_cloud_transform else []),
+            output_curve_names=["PERM_TRANS"]
+            + (["PERM_P10", "PERM_P50", "PERM_P90"] if is_cloud_transform else []),
             units={"PERM_TRANS": "mD"},
             qc=compute_qc_counts(out_perm_trans, clip_min=1e-4, clip_max=1e5),
             warnings=pt_warnings,
@@ -26880,7 +27163,9 @@ def workspace_shf_compute(project_id: int, req: WorkspaceShfRequest) -> Dict[str
 
         shf_anchors = [
             "mw-step-5-shf",
-            "method-shf-pseudo-j" if calibration_source == "pseudo_j" else "method-shf-scal-models",
+            "method-shf-pseudo-j"
+            if calibration_source == "pseudo_j"
+            else "method-shf-scal-models",
             "method-fwl-contact-optimizer",
         ]
         shf_warnings = list(fit_warnings or [])
@@ -26900,7 +27185,10 @@ def workspace_shf_compute(project_id: int, req: WorkspaceShfRequest) -> Dict[str
                 "calibration_source": {"value": calibration_source, "origin": "user"},
                 "fit_scope": {"value": fit_scope, "origin": "user"},
                 "j_sat_mode": {"value": j_sat_mode, "origin": "user"},
-                "fwl_tvdss": {"value": fwl_zone_map or getattr(req, "fwl", None), "origin": "calibrated" if fwl_zone_map else "user"},
+                "fwl_tvdss": {
+                    "value": fwl_zone_map or getattr(req, "fwl", None),
+                    "origin": "calibrated" if fwl_zone_map else "user",
+                },
                 "fitted_rts": {"value": len(fits or {}), "origin": "calibrated"},
                 **(
                     {"pseudo_j_pair": {"value": pseudo_j_pair, "origin": "project"}}
@@ -30803,7 +31091,13 @@ def workspace_environmental_corrections(
             _update_in_memory_well_cache(project_id, well_name, out_df)
         stats = {col: _curve_summary_stats(out_df[col]) for col in out_cols}
         env_inputs: Dict[str, tuple[str, Any]] = {}
-        for role, col in (("gamma_ray", "GR"), ("density", "RHOB"), ("neutron", "NPHI"), ("resistivity", "RT"), ("caliper", "CALI")):
+        for role, col in (
+            ("gamma_ray", "GR"),
+            ("density", "RHOB"),
+            ("neutron", "NPHI"),
+            ("resistivity", "RT"),
+            ("caliper", "CALI"),
+        ):
             if col in df.columns:
                 env_inputs[role] = (col, df[col])
         env_warnings = [str(a) for a in (meta.get("assumptions") or [])[:5]]
@@ -30814,11 +31108,21 @@ def workspace_environmental_corrections(
             method="borehole_env_corrections",
             persist=bool(req.save),
             ssot_anchor="method-env-corrections",
-            ssot_anchors=["method-env-corrections", "method-sensor-confidence", "sw-step-2-qaqc"],
+            ssot_anchors=[
+                "method-env-corrections",
+                "method-sensor-confidence",
+                "sw-step-2-qaqc",
+            ],
             params_used={
                 "curves_corrected": {"value": len(out_cols), "origin": "calibrated"},
-                "mud_type": {"value": meta.get("mud_type") or "auto", "origin": "calibrated"},
-                "assumptions_count": {"value": len(meta.get("assumptions") or []), "origin": "default"},
+                "mud_type": {
+                    "value": meta.get("mud_type") or "auto",
+                    "origin": "calibrated",
+                },
+                "assumptions_count": {
+                    "value": len(meta.get("assumptions") or []),
+                    "origin": "default",
+                },
             },
             input_series=env_inputs,
             output_series={c: out_df[c] for c in out_cols[:6] if c in out_df.columns},
@@ -31038,7 +31342,10 @@ def workspace_depth_alignment(
                     resp_df[oc] = resp_df["DEPTH"].map(ori_indexed[oc]).to_numpy()
             align_inputs: Dict[str, tuple[str, Any]] = {}
             if req.reference_curve in df.columns:
-                align_inputs["reference"] = (req.reference_curve, df[req.reference_curve])
+                align_inputs["reference"] = (
+                    req.reference_curve,
+                    df[req.reference_curve],
+                )
             for col in out_cols[:4]:
                 if col in df.columns:
                     align_inputs[f"shifted_{col.lower()}"] = (col, df[col])
@@ -31062,7 +31369,9 @@ def workspace_depth_alignment(
                     "ori_backups": {"value": ori_cols, "origin": "calibrated"},
                 },
                 input_series=align_inputs,
-                output_series={c: out_df[c] for c in out_cols[:6] if c in out_df.columns},
+                output_series={
+                    c: out_df[c] for c in out_cols[:6] if c in out_df.columns
+                },
                 output_curve_names=list(out_cols) + list(ori_cols),
                 units={"max_shift": eff_unit, "mean_shifts": eff_unit},
                 qc=compute_qc_counts(out_df[out_cols[0]]) if out_cols else {},
@@ -33440,7 +33749,12 @@ def workspace_ml_train(project_id: int, req: WorkspaceMlTrainRequest) -> Dict[st
                 "n_estimators": {"value": int(req.n_estimators), "origin": "user"},
                 "wells_count": {"value": len(well_names), "origin": "project"},
                 **(
-                    {"mean_conformal_coverage_pct": {"value": mean_cov, "origin": "calibrated"}}
+                    {
+                        "mean_conformal_coverage_pct": {
+                            "value": mean_cov,
+                            "origin": "calibrated",
+                        }
+                    }
                     if mean_cov is not None
                     else {}
                 ),
@@ -33511,7 +33825,10 @@ def workspace_ml_save_model(
             ssot_anchors=["mw-standalone-ml-training", "method-conformal-piml"],
             params_used={
                 "suite_key": {"value": req.suite_key, "origin": "user"},
-                "suite_label": {"value": req.suite_label or req.suite_key, "origin": "user"},
+                "suite_label": {
+                    "value": req.suite_label or req.suite_key,
+                    "origin": "user",
+                },
                 "source_project": {"value": proj_name, "origin": "project"},
             },
         )
@@ -36746,17 +37063,29 @@ def workspace_swirr_fit(
             method=f"swirr_{equation_type}",
             persist=False,
             ssot_anchor="mw-standalone-scal-relperm",
-            ssot_anchors=["mw-standalone-scal-relperm", "method-scal-pc-swirr", "method-relperm-and-swof"],
+            ssot_anchors=[
+                "mw-standalone-scal-relperm",
+                "method-scal-pc-swirr",
+                "method-relperm-and-swof",
+            ],
             params_used={
                 "equation_type": {"value": equation_type, "origin": "user"},
                 "extraction_mode": {"value": extraction_mode, "origin": "user"},
                 "pc_domain": {"value": pc_domain, "origin": "user"},
                 "reference_pc_psi": {"value": float(ref_pc), "origin": "user"},
                 "fit_scope": {"value": fit_scope, "origin": "user"},
-                "included_plugs": {"value": f"{incl_count}/{len(plug_rows)}", "origin": "calibrated"},
+                "included_plugs": {
+                    "value": f"{incl_count}/{len(plug_rows)}",
+                    "origin": "calibrated",
+                },
             },
             units={"reference_pc_psi": "psi"},
-            qc={"n_total": len(plug_rows), "n_valid": valid_count, "n_nan": len(plug_rows) - valid_count, "n_clipped": 0},
+            qc={
+                "n_total": len(plug_rows),
+                "n_valid": valid_count,
+                "n_nan": len(plug_rows) - valid_count,
+                "n_clipped": 0,
+            },
             warnings=[],
             basis=get_project_poro_sat_basis(project_id),
         )
@@ -37074,10 +37403,17 @@ def workspace_swirr_apply(
             method="swirr_apply_project",
             persist=bool(req.save),
             ssot_anchor="mw-standalone-scal-relperm",
-            ssot_anchors=["mw-standalone-scal-relperm", "method-scal-pc-swirr", "method-relperm-and-swof"],
+            ssot_anchors=[
+                "mw-standalone-scal-relperm",
+                "method-scal-pc-swirr",
+                "method-relperm-and-swof",
+            ],
             params_used={
                 "wells_applied": {"value": len(well_summaries), "origin": "project"},
-                "mean_swirr": {"value": round(float(np.mean(all_valid)), 4) if all_valid else None, "origin": "calibrated"},
+                "mean_swirr": {
+                    "value": round(float(np.mean(all_valid)), 4) if all_valid else None,
+                    "origin": "calibrated",
+                },
             },
             output_curve_names=["SWIRR"],
             units={"mean_swirr": "v/v", "SWIRR": "v/v"},
@@ -39077,7 +39413,10 @@ def workspace_multi_well_volumetrics(
                 "sw_cutoff": {"value": vol_cut_offs.get("swt"), "origin": "user"},
                 "porosity_curve": {"value": basis_phi_name, "origin": "project"},
                 "saturation_curve": {"value": basis_sw_name, "origin": "project"},
-                "zones_evaluated": {"value": len(zonal_summaries), "origin": "calibrated"},
+                "zones_evaluated": {
+                    "value": len(zonal_summaries),
+                    "origin": "calibrated",
+                },
             },
             units={
                 "vsh_cutoff": "v/v",

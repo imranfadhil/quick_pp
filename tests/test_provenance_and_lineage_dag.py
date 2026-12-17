@@ -516,13 +516,18 @@ def test_workspace_calc_provenance_preview_vs_persist_and_clipping_qc(monkeypatc
         ssot_anchor="sw-step-4-saturation",
         ssot_anchors=["sw-step-4-saturation", "method-dual-water-waxman-smits"],
         params_used={"m": {"value": 2.0, "origin": "user"}},
-        input_series={"resistivity": ("RT", df["RT"]), "porosity": ("PHIT", df["PHIT"])},
+        input_series={
+            "resistivity": ("RT", df["RT"]),
+            "porosity": ("PHIT", df["PHIT"]),
+        },
         output_series={"SWT": df["SWT"]},
         units={"rw_p50": "ohm·m"},
         qc=qc,
         basis="total",
         scope=prov_service.build_scope_metadata(zones=["SAND_A"], n_rows=5),
-        closure_checks=[{"label": "HCPV conservation", "status": "pass", "detail": "ok"}],
+        closure_checks=[
+            {"label": "HCPV conservation", "status": "pass", "detail": "ok"}
+        ],
     )
     assert preview_env["saved"] is False
     assert preview_env["run_id"] is None
@@ -540,13 +545,18 @@ def test_workspace_calc_provenance_preview_vs_persist_and_clipping_qc(monkeypatc
         ssot_anchor="sw-step-4-saturation",
         ssot_anchors=["sw-step-4-saturation", "method-dual-water-waxman-smits"],
         params_used={"m": {"value": 2.0, "origin": "user"}},
-        input_series={"resistivity": ("RT", df["RT"]), "porosity": ("PHIT", df["PHIT"])},
+        input_series={
+            "resistivity": ("RT", df["RT"]),
+            "porosity": ("PHIT", df["PHIT"]),
+        },
         output_series={"SWT": df["SWT"]},
         units={"rw_p50": "ohm·m"},
         qc=qc,
         basis="total",
         scope=prov_service.build_scope_metadata(zones=["SAND_A"], n_rows=5),
-        closure_checks=[{"label": "HCPV conservation", "status": "pass", "detail": "ok"}],
+        closure_checks=[
+            {"label": "HCPV conservation", "status": "pass", "detail": "ok"}
+        ],
     )
     assert saved_env["saved"] is True
     assert saved_env["run_id"]
@@ -617,9 +627,7 @@ def test_workspace_calc_provenance_preview_vs_persist_and_clipping_qc(monkeypatc
     assert mw_saved["saved"] is True
     assert mw_saved["run_id"]
 
-    proj_runs_resp = client.get(
-        f"/api/v1/provenance/projects/{proj.project_id}/runs"
-    )
+    proj_runs_resp = client.get(f"/api/v1/provenance/projects/{proj.project_id}/runs")
     assert proj_runs_resp.status_code == 200
     proj_runs = proj_runs_resp.json()["runs"]
     assert len(proj_runs) == 1
