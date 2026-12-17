@@ -2705,6 +2705,482 @@ def _curves_are_identical(
     return bool(np.allclose(num_a[valid_a], num_b[valid_b], rtol=rtol, atol=atol))
 
 
+_MERGE_META_COLS = frozenset({"DEPTH", "DEPT", "WELL_NAME", "UWI"})
+
+_DISCRETE_CORE_MNEMONICS = frozenset(
+    {
+        "CPOR",
+        "CPORE",
+        "CPORPU",
+        "CPOR_OB",
+        "CPOR_AMB",
+        "CPORE_AMB",
+        "CPORE_UNSHIFTED",
+        "CPORE_ORI",
+        "CPERM",
+        "CPERM_H",
+        "CPERM_V",
+        "CKAH",
+        "CKHL",
+        "CKHL_NC",
+        "CKV",
+        "CGD",
+        "GDEN",
+        "GRAIN_DEN",
+        "CSW",
+        "CSO",
+        "CSG",
+        "FZI",
+        "RQI",
+        "PHIZ",
+        "PHIC",
+        "K_AIR",
+        "K_HORIZ",
+        "K_VERT",
+        "KLINK",
+        "NOBP",
+    }
+)
+
+_DISCRETE_CORE_PREFIXES = (
+    "CPOR",
+    "CPERM",
+    "CORE_",
+    "PLUG_",
+    "KLINK",
+    "NOBP",
+)
+
+_STANDARD_CONTINUOUS_LOG_MNEMONICS = frozenset(
+    {
+        "GR",
+        "GRD",
+        "GRL",
+        "GRS",
+        "GRFDC",
+        "CGR",
+        "SGR",
+        "CALI",
+        "BS",
+        "SP",
+        "SPL",
+        "RHOB",
+        "DRHO",
+        "NPHI",
+        "NPHIOH",
+        "PEF",
+        "DT",
+        "DTC",
+        "DTS",
+        "RT",
+        "RS",
+        "RSHA",
+        "RXO",
+        "ILD",
+        "ILM",
+        "LLD",
+        "LLS",
+        "MSFL",
+        "SFLU",
+        "SFL",
+        "VSHALE",
+        "VSH_GR",
+        "VSH_DN",
+        "PHIT",
+        "PHIE",
+        "PHID",
+        "SWT",
+        "SWE",
+        "PERM",
+        "TVD",
+        "TVDSS",
+        "BADHOLE",
+        "HC_FLAG",
+        "COAL_FLAG",
+        "TIGHT_FLAG",
+    }
+)
+
+
+def _is_discrete_core_mnemonic(col_name: str) -> bool:
+    """Return True if a curve mnemonic represents discrete core plug data."""
+    up = re.sub(r":\d+$", "", str(col_name).strip()).upper()
+    if up in _DISCRETE_CORE_MNEMONICS:
+        return True
+    return any(up.startswith(pref) for pref in _DISCRETE_CORE_PREFIXES)
+
+
+def _median_positive_step_stats(depths: np.ndarray) -> Tuple[Optional[float], float]:
+    """Return `(median_positive_step, regular_fraction)` for sorted finite depths."""
+    if len(depths) < 2:
+        return None, 0.0
+    diffs = np.diff(depths)
+    pos = diffs[np.isfinite(diffs) & (diffs > 1e-6)]
+    if len(pos) == 0:
+        return None, 0.0
+    med = float(np.median(pos))
+    if med <= 0:
+        return None, 0.0
+    reg_frac = float(np.mean((pos >= 0.5 * med) & (pos <= 1.5 * med)))
+    return med, reg_frac
+
+
+def _is_sparse_relative_to_dense(
+    sparse_df: pd.DataFrame,
+    dense_df: pd.DataFrame,
+    dense_step: Optional[float],
+    dense_reg_frac: float,
+    depth_col: str = "DEPTH",
+) -> bool:
+    """Determine whether `sparse_df` is a sparse/discrete dataset (e.g. core plugs)
+    relative to a continuous dense wireline grid in `dense_df`."""
+    if (
+        dense_step is None
+        or dense_step <= 0
+        or dense_step > 1.0
+        or dense_reg_frac < 0.6
+        or len(dense_df) < 5
+        or len(sparse_df) == 0
+        or len(sparse_df) >= len(dense_df)
+    ):
+        return False
+
+    sparse_cols = [
+        str(c).strip()
+        for c in sparse_df.columns
+        if str(c).strip().upper() not in _MERGE_META_COLS
+    ]
+    dense_cols = [
+        str(c).strip()
+        for c in dense_df.columns
+        if str(c).strip().upper() not in _MERGE_META_COLS
+    ]
+    if not sparse_cols or not dense_cols:
+        return False
+
+    sparse_up = {re.sub(r":\d+$", "", c).upper() for c in sparse_cols}
+    dense_up = {re.sub(r":\d+$", "", c).upper() for c in dense_cols}
+
+    # Never treat a frame containing standard continuous wireline curves as discrete core-only
+    if sparse_up & _STANDARD_CONTINUOUS_LOG_MNEMONICS:
+        return False
+
+    sparse_depths = np.sort(
+        pd.to_numeric(sparse_df[depth_col], errors="coerce")
+        .dropna()
+        .to_numpy(dtype=np.float64)
+    )
+    sparse_step, _ = _median_positive_step_stats(sparse_depths)
+
+    # Case 1: All columns are discrete core (or DEPTH_ORIG companion), and depths are sparser
+    non_depth_orig_sparse = sparse_up - {
+        "DEPTH_ORIG",
+        "CORE_DEPTH",
+        "CORE_DEPTH_RAW",
+        "CORE_DEPTH_DRILLER",
+    }
+    if non_depth_orig_sparse and all(
+        _is_discrete_core_mnemonic(c) for c in non_depth_orig_sparse
+    ):
+        if len(sparse_depths) == 1 or (
+            sparse_step is not None and sparse_step > 1.25 * dense_step
+        ):
+            return True
+
+    # Case 2: Statistically sparse non-overlapping dataset (e.g. lab/core curves with custom names)
+    if not (sparse_up & dense_up):
+        if len(sparse_depths) == 1 or (
+            sparse_step is not None and sparse_step > 1.5 * dense_step
+        ):
+            return True
+
+    return False
+
+
+def _snap_sparse_frame_to_dense_grid(
+    sparse_df: pd.DataFrame,
+    dense_depths: np.ndarray,
+    dense_step: float,
+    depth_col: str = "DEPTH",
+) -> Tuple[pd.DataFrame, bool]:
+    """Collision-safe 1-to-1 snap of sparse off-grid rows onto a continuous dense grid.
+
+    Each sparse depth `d` snaps to the nearest dense depth only when:
+      1. `|d - d_nearest| <= 0.505 * dense_step` (within half a log sample),
+      2. If strictly interior to the dense grid, the bracketing dense samples are
+         contiguous (`d_right - d_left <= 1.5 * dense_step`) so rows inside real
+         unlogged gaps are never moved across gaps, and
+      3. No other sparse row already occupies that target dense depth (closest row wins).
+    """
+    if sparse_df.empty or len(dense_depths) < 2 or dense_step <= 0:
+        return sparse_df, False
+
+    src_depths = sparse_df[depth_col].to_numpy(dtype=np.float64)
+    snap_tol = 0.505 * dense_step
+    max_bracket = 1.5 * dense_step
+
+    idx_r = np.searchsorted(dense_depths, src_depths)
+    n_dense = len(dense_depths)
+
+    # Track target dense indices already occupied by exact (<= 1e-4 m) matches in sparse_df
+    occupied_targets: set[int] = set()
+    candidates: List[Tuple[float, int, int]] = []
+
+    for row_i, d_val in enumerate(src_depths):
+        pos = int(idx_r[row_i])
+        # Interior gap check: never snap a point sitting inside an unlogged wireline gap
+        if 0 < pos < n_dense:
+            if (dense_depths[pos] - dense_depths[pos - 1]) > max_bracket:
+                continue
+
+        cand_l = pos - 1 if pos > 0 else -1
+        cand_r = pos if pos < n_dense else -1
+        best_t = -1
+        best_dist = float("inf")
+        if cand_l >= 0:
+            dl = abs(float(dense_depths[cand_l]) - float(d_val))
+            if dl < best_dist:
+                best_dist = dl
+                best_t = cand_l
+        if cand_r >= 0:
+            dr = abs(float(dense_depths[cand_r]) - float(d_val))
+            if dr < best_dist:
+                best_dist = dr
+                best_t = cand_r
+
+        if best_t < 0:
+            continue
+        if best_dist <= 1e-4:
+            occupied_targets.add(best_t)
+        elif best_dist <= snap_tol:
+            candidates.append((best_dist, row_i, best_t))
+
+    if not candidates:
+        return sparse_df, False
+
+    candidates.sort(key=lambda item: item[0])
+    new_depths = src_depths.copy()
+    snapped_any = False
+    for _, row_i, target_t in candidates:
+        if target_t in occupied_targets:
+            continue
+        new_depths[row_i] = dense_depths[target_t]
+        occupied_targets.add(target_t)
+        snapped_any = True
+
+    if not snapped_any:
+        return sparse_df, False
+
+    out = sparse_df.copy()
+    out[depth_col] = new_depths
+    out = out.sort_values(depth_col, kind="stable").reset_index(drop=True)
+    return out, True
+
+
+def consolidate_offgrid_sparse_rows(
+    df: pd.DataFrame,
+    depth_col: Optional[str] = None,
+) -> pd.DataFrame:
+    """Consolidate interleaved sparse-only rows (e.g. off-grid depth-shifted core plugs)
+    onto their nearest contiguous wireline log depth row without data loss.
+
+    When a discrete core LAS file with shifted non-grid depths is union-merged with a
+    regular wireline log grid, each off-grid core plug creates a row where all wireline
+    curves (`GR`, `CALI`, `RHOB`, `NPHI`, `RT`, `DTC`, etc.) are `NaN`. Those interleaved
+    `NaN` rows slice continuous log traces/fills into dashed fragments and perturb
+    depth-step integrations.
+
+    This helper preserves 100% of core plug values while restoring the continuous wireline
+    grid whenever:
+      - A row has values ONLY in sparse/discrete columns (all dense wireline columns are NaN),
+      - The row sits within `<= 0.505 * log_step` of a contiguous wireline row (interior
+        bracket `<= 1.5 * log_step`, so real unlogged gaps are never bridged), and
+      - Transferring its non-null sparse values onto the target wireline row does not
+        overwrite any existing non-null value on that target row.
+    """
+    if df is None or df.empty or len(df) < 6:
+        return df
+
+    d_col = depth_col
+    if d_col is None or d_col not in df.columns:
+        d_col = next(
+            (c for c in df.columns if str(c).strip().upper() in ("DEPTH", "DEPT")),
+            None,
+        )
+    if d_col is None:
+        return df
+
+    depths = pd.to_numeric(df[d_col], errors="coerce").to_numpy(dtype=np.float64)
+    if not np.isfinite(depths).all():
+        return df
+
+    # Exclude index/metadata/ancillary overlay columns from dense/sparse classification
+    ancillary_skip_prefixes = ("TOP_", "CONTACT_", "PRESSURE_")
+    ancillary_skip_names = frozenset(
+        {
+            "ZONES",
+            "ZONE",
+            "CORE_SAMPLE_NAME",
+            "CORE_FACIES",
+            "FAULT_BLOCK",
+            "PRESSURE_SYSTEM",
+        }
+    )
+    data_cols = [
+        c
+        for c in df.columns
+        if c != d_col
+        and str(c).strip().upper() not in _MERGE_META_COLS
+        and str(c).strip().upper() not in ancillary_skip_names
+        and not any(
+            str(c).strip().upper().startswith(p) for p in ancillary_skip_prefixes
+        )
+    ]
+    if len(data_cols) < 2:
+        return df
+
+    # Pass 1: Measure each column's own non-null sampling density (immune to interleaved rows)
+    col_counts: Dict[Any, int] = {}
+    col_steps: Dict[Any, Optional[float]] = {}
+    col_reg: Dict[Any, float] = {}
+    candidate_dense: List[Any] = []
+
+    for c in data_cols:
+        valid_mask = df[c].notna().to_numpy()
+        cnt = int(valid_mask.sum())
+        col_counts[c] = cnt
+        if cnt == 0:
+            col_steps[c] = None
+            col_reg[c] = 0.0
+            continue
+        c_depths = depths[valid_mask]
+        c_step, reg_frac = _median_positive_step_stats(c_depths)
+        col_steps[c] = c_step
+        col_reg[c] = reg_frac
+        if (
+            not _is_discrete_core_mnemonic(str(c))
+            and cnt >= 5
+            and c_step is not None
+            and 0 < c_step <= 1.0
+        ):
+            candidate_dense.append(c)
+
+    if not candidate_dense:
+        return df
+
+    max_cnt = max(col_counts[c] for c in candidate_dense)
+    ref_dense = [
+        c
+        for c in candidate_dense
+        if col_counts[c] >= max(5, int(0.05 * max_cnt)) and col_reg[c] >= 0.5
+    ]
+    if not ref_dense:
+        return df
+
+    base_step = float(
+        np.median([col_steps[c] for c in ref_dense if col_steps[c] is not None])
+    )
+    if base_step <= 0:
+        return df
+
+    dense_cols: List[Any] = []
+    sparse_cols: List[Any] = []
+    for c in data_cols:
+        if col_counts[c] == 0:
+            continue
+        up = re.sub(r":\d+$", "", str(c).strip()).upper()
+        c_step = col_steps[c]
+        if _is_discrete_core_mnemonic(str(c)):
+            sparse_cols.append(c)
+        elif up in _STANDARD_CONTINUOUS_LOG_MNEMONICS:
+            dense_cols.append(c)
+        elif col_counts[c] < 5 or (c_step is not None and c_step > 1.5 * base_step):
+            sparse_cols.append(c)
+        else:
+            dense_cols.append(c)
+
+    if not dense_cols or not sparse_cols:
+        return df
+
+    has_dense = df[dense_cols].notna().any(axis=1).to_numpy()
+    has_sparse = df[sparse_cols].notna().any(axis=1).to_numpy()
+    sparse_only_indices = np.flatnonzero((~has_dense) & has_sparse)
+    if len(sparse_only_indices) == 0:
+        return df
+
+    dense_row_indices = np.flatnonzero(has_dense)
+    if len(dense_row_indices) < 5:
+        return df
+
+    # Ensure depths are monotonically non-decreasing before binary search
+    dense_depths = depths[dense_row_indices]
+    if np.any(np.diff(dense_depths) < 0):
+        return df
+
+    log_step, log_reg = _median_positive_step_stats(dense_depths)
+    if log_step is None or log_step <= 0 or log_reg < 0.6:
+        return df
+
+    snap_tol = 0.505 * log_step
+    max_bracket = 1.5 * log_step
+    n_dense = len(dense_depths)
+
+    # Sort sparse-only rows by ascending distance to nearest dense row (closest wins collisions)
+    candidates: List[Tuple[float, int, int]] = []
+    for r_idx in sparse_only_indices:
+        d_val = float(depths[r_idx])
+        pos = int(np.searchsorted(dense_depths, d_val))
+        if 0 < pos < n_dense:
+            if (dense_depths[pos] - dense_depths[pos - 1]) > max_bracket:
+                continue
+        best_pos = -1
+        best_dist = float("inf")
+        if pos > 0:
+            dl = abs(float(dense_depths[pos - 1]) - d_val)
+            if dl < best_dist:
+                best_dist = dl
+                best_pos = pos - 1
+        if pos < n_dense:
+            dr = abs(float(dense_depths[pos]) - d_val)
+            if dr < best_dist:
+                best_dist = dr
+                best_pos = pos
+        if best_pos >= 0 and best_dist <= snap_tol:
+            candidates.append((best_dist, int(r_idx), int(dense_row_indices[best_pos])))
+
+    if not candidates:
+        return df
+
+    candidates.sort(key=lambda item: item[0])
+    out = df.copy()
+    col_loc = {c: out.columns.get_loc(c) for c in sparse_cols}
+    drop_rows: List[int] = []
+
+    for _, r_idx, t_idx in candidates:
+        populated: List[Tuple[int, Any]] = []
+        collision = False
+        for c in sparse_cols:
+            ci = col_loc[c]
+            val = out.iat[r_idx, ci]
+            if pd.notna(val):
+                if pd.notna(out.iat[t_idx, ci]):
+                    collision = True
+                    break
+                populated.append((ci, val))
+        if collision or not populated:
+            continue
+        for ci, val in populated:
+            out.iat[t_idx, ci] = val
+        drop_rows.append(r_idx)
+
+    if not drop_rows:
+        return df
+
+    keep_mask = np.ones(len(out), dtype=bool)
+    keep_mask[drop_rows] = False
+    return out.iloc[keep_mask].reset_index(drop=True)
+
+
 def merge_well_curves_with_dedup(
     existing_df: Optional[pd.DataFrame],
     incoming_df: pd.DataFrame,
@@ -2739,6 +3215,7 @@ def merge_well_curves_with_dedup(
         "renamed_curves": {},
         "resolved_curves": {},
         "replaced_curves": [],
+        "realigned_curves": [],
     }
     replace_on_conflict = str(on_conflict or "suffix").strip().lower() == "replace"
     if incoming_df is None or incoming_df.empty:
@@ -2782,6 +3259,7 @@ def merge_well_curves_with_dedup(
 
     has_existing = existing_df is not None and not existing_df.empty
     base_clean = _clean_depth_frame(existing_df) if has_existing else pd.DataFrame()
+    realigned_base_curves: List[str] = []
 
     if not base_clean.empty:
         exist_depths = base_clean["DEPTH"].to_numpy(dtype=np.float64)
@@ -2808,6 +3286,32 @@ def merge_well_curves_with_dedup(
                     .reset_index(drop=True)
                 )
                 inc_depths = inc_clean["DEPTH"].to_numpy(dtype=np.float64)
+
+            # Snap sparse/discrete off-grid core datasets onto the continuous wireline grid
+            # (within half a log step, 1-to-1 collision-safe) so union-merging never injects
+            # interleaved NaN-wireline rows that slice continuous logs and fills.
+            exist_step, exist_reg = _median_positive_step_stats(exist_depths)
+            inc_step, inc_reg = _median_positive_step_stats(inc_depths)
+            if _is_sparse_relative_to_dense(
+                inc_clean, base_clean, exist_step, exist_reg, depth_col="DEPTH"
+            ):
+                inc_clean, _ = _snap_sparse_frame_to_dense_grid(
+                    inc_clean, exist_depths, float(exist_step), depth_col="DEPTH"
+                )
+                inc_depths = inc_clean["DEPTH"].to_numpy(dtype=np.float64)
+            elif _is_sparse_relative_to_dense(
+                base_clean, inc_clean, inc_step, inc_reg, depth_col="DEPTH"
+            ):
+                base_clean, base_snapped = _snap_sparse_frame_to_dense_grid(
+                    base_clean, inc_depths, float(inc_step), depth_col="DEPTH"
+                )
+                if base_snapped:
+                    exist_depths = base_clean["DEPTH"].to_numpy(dtype=np.float64)
+                    realigned_base_curves = [
+                        str(c).strip()
+                        for c in base_clean.columns
+                        if str(c).strip().upper() not in _MERGE_META_COLS
+                    ]
 
         union_depths = np.union1d(exist_depths, inc_depths)
         base_indexed = base_clean.set_index("DEPTH").reindex(union_depths)
@@ -2897,6 +3401,12 @@ def merge_well_curves_with_dedup(
                     )
                     if u_val is not None:
                         incoming_units[suffixed_name] = u_val
+
+    if realigned_base_curves:
+        summary["realigned_curves"] = list(realigned_base_curves)
+        for rc in realigned_base_curves:
+            if rc not in summary["appended_curves"] and rc in base_indexed.columns:
+                summary["appended_curves"].append(rc)
 
     merged_out = base_indexed.reset_index()
     # Keep DEPTH, WELL_NAME, UWI at the front

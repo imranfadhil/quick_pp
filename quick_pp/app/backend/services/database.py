@@ -2305,7 +2305,11 @@ def _get_merged_dataframe_sync(
 
     eph_df = _ephemeral_wells.get(project_id, {}).get(well_name)
     if eph_df is not None:
-        canonical_eph = Config.canonicalize_dataframe(eph_df)
+        from quick_pp.las_handler import consolidate_offgrid_sparse_rows
+
+        canonical_eph = Config.canonicalize_dataframe(
+            consolidate_offgrid_sparse_rows(eph_df)
+        )
         _merged_data_cache[cache_key] = (now, canonical_eph.copy())
         return canonical_eph.copy()
 
@@ -2412,6 +2416,9 @@ def _get_merged_dataframe_sync(
             df["depth"] = pd.to_numeric(df["depth"], errors="coerce")
             df = df.dropna(subset=["depth"])
             df = df.sort_values("depth").reset_index(drop=True)
+            from quick_pp.las_handler import consolidate_offgrid_sparse_rows
+
+            df = consolidate_offgrid_sparse_rows(df, depth_col="depth")
 
             tops_df = _normalize_df_depth(raw_tops_df)
             contacts_df = _normalize_df_depth(raw_contacts_df)

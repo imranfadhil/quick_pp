@@ -2320,6 +2320,8 @@ class Well(object):
         df = pd.concat(all_curves_data, axis=1)
         df.insert(0, "DEPTH", df.index)
         df["WELL_NAME"] = self.name
+        df = df.sort_values("DEPTH").reset_index(drop=True)
+        df = las.consolidate_offgrid_sparse_rows(df, depth_col="DEPTH")
         logger.debug(f"Retrieved {len(df)} records for well '{self.name}'.")
         return df
 
@@ -2387,6 +2389,8 @@ class Well(object):
         pivoted.reset_index(inplace=True)
         pivoted.rename(columns={"depth": "DEPTH"}, inplace=True)
         pivoted["WELL_NAME"] = self.name
+        pivoted = pivoted.sort_values("DEPTH").reset_index(drop=True)
+        pivoted = las.consolidate_offgrid_sparse_rows(pivoted, depth_col="DEPTH")
 
         logger.debug(
             f"Retrieved {len(pivoted)} records for well '{self.name}' (optimized)."
@@ -2433,6 +2437,8 @@ class Well(object):
         df = pd.concat(all_curves_data, axis=1)
         df.insert(0, "DEPTH", df.index)
         df["WELL_NAME"] = self.name
+        df = df.sort_values("DEPTH").reset_index(drop=True)
+        df = las.consolidate_offgrid_sparse_rows(df, depth_col="DEPTH")
         logger.debug(
             f"Retrieved {len(df)} records for well '{self.name}' (eager loaded)."
         )
