@@ -16,6 +16,10 @@
 	import CalculationProvenanceDrawer, {
 		type CalculationProvenanceEnvelope
 	} from '$lib/components/workbench/CalculationProvenanceDrawer.svelte';
+	import {
+		computeClippingQc,
+		splitStalenessForOutputs
+	} from '$lib/utils/provenanceHelpers';
 	import { depthDisplay } from '$lib/state/depthDisplay.svelte';
 	import { depthFromMeters, depthToMeters } from '$lib/utils/depthUnits';
 	import {
@@ -92,14 +96,39 @@
 	let spSaveSystemBusy = $state(false);
 	let spSaveSystemMsg = $state<string | null>(null);
 
+	let saturationDraftParams = $derived.by(() => {
+		const sp = workbench.saturationParams;
+		return {
+			method: sp.method ?? 'waxman_smits',
+			a: sp.a,
+			m_p50: sp.m,
+			n: sp.n,
+			water_salinity_ppm: sp.waterSalinity,
+			cec_clay: sp.cecClay,
+			rsh: sp.rsh,
+			fluid_typing_method: sp.fluidTypingMethod ?? 'neutron_density'
+		};
+	});
+
 	let saturationProvenanceEnvelope = $derived.by((): CalculationProvenanceEnvelope => {
 		const sp = workbench.saturationParams;
+		const method = sp.method ?? 'waxman_smits';
 		const swArr = wellData.curves['SWT'] ?? wellData.curves['SWE'] ?? [];
-		let nValid = 0;
-		let nNan = 0;
-		for (const v of swArr) {
-			if (typeof v === 'number' && Number.isFinite(v)) nValid += 1;
-			else nNan += 1;
+		const { staleUpstream, staleDownstream } = splitStalenessForOutputs(
+			['SWT', 'SWE', 'SXOT', 'SXOE', 'BVW', 'BVWE', 'BVHC'],
+			wellData.staleCurvesMeta,
+			wellData.staleCurveNames
+		);
+		const backendEnv = wellData.getModuleProvenance('saturation');
+		if (backendEnv) {
+			return {
+				...backendEnv,
+				stale_upstream: staleUpstream,
+				stale_downstream:
+					backendEnv.stale_downstream && backendEnv.stale_downstream.length > 0
+						? backendEnv.stale_downstream
+						: staleDownstream
+			};
 		}
 		const hasFluidSystems = Boolean(
 			sp.useFluidSystems && Array.isArray(projectData.fluidSystems) && projectData.fluidSystems.length > 0
@@ -115,27 +144,48 @@
 			continuousMModel: sp.continuousMModel ?? 'calibrated'
 		});
 		const rwOrigin = hasFluidSystems ? 'fluid_system' : 'user';
+		const anchors = ['sw-step-4-saturation', 'method-saturation-models'];
+		if (method === 'dual_water' || method === 'waxman_smits') {
+			anchors.push('method-dual-water-waxman-smits');
+		}
+		anchors.push('method-rw-and-sp', 'method-sxo-and-bulk-volumes');
 		return {
-			method: sp.method ?? 'waxman_smits',
-			ssot_anchor: 'water-saturation',
+			module: 'saturation',
+			method,
+			basis: projectData.poroSatBasis ?? 'total',
+			ssot_anchor: anchors[0],
+			ssot_anchors: anchors,
 			triggered_by: 'ui',
+			saved: null,
 			params_used: {
-				method: { value: sp.method ?? 'waxman_smits', origin: 'user' },
+				method: { value: method, origin: 'user' },
 				a: electricalParams.a,
 				m: electricalParams.m,
 				n: electricalParams.n,
 				rw_mode: { value: sp.rwMode, origin: rwOrigin },
 				rw_pickett: { value: sp.rwPickett, origin: rwOrigin },
 				water_salinity_ppm: { value: sp.waterSalinity, origin: rwOrigin },
-				cec_clay: { value: sp.cecClay, origin: 'user' }
+				...(method === 'waxman_smits'
+					? { cec_clay: { value: sp.cecClay, origin: 'user' } }
+					: method === 'dual_water'
+						? {
+								swb_mode: { value: sp.swbMode ?? 'phie_phit', origin: 'user' },
+								rwb_mode: { value: sp.rwbMode ?? 'shale', origin: 'user' }
+							}
+						: method === 'simandoux' || method === 'indonesian'
+							? { rsh: { value: sp.rsh, origin: 'user' } }
+							: {})
 			},
-			qc: {
-				n_total: swArr.length,
-				n_valid: nValid,
-				n_nan: nNan,
-				n_clipped: 0
+			units: {
+				rw_pickett: 'ohm·m',
+				water_salinity_ppm: 'ppm NaCl',
+				cec_clay: 'meq/g',
+				rsh: 'ohm·m'
 			},
-			stale_downstream: wellData.staleCurveNames
+			qc: computeClippingQc(swArr, 0.0, 1.0),
+			warnings: satWarnings,
+			stale_upstream: staleUpstream,
+			stale_downstream: staleDownstream
 		};
 	});
 
@@ -1101,6 +1151,9 @@
 				? (data as any).per_system_qc
 				: [];
 			wellData.flushedZoneQc = (data as any)?.flushed_zone_qc ?? null;
+			if ((data as any)?.provenance) {
+				wellData.setModuleProvenance('saturation', (data as any).provenance);
+			}
 			wellData.mergeComputedCurves(data.data, data.stats, selectionIndices);
 			wellData.markModuleComputed('saturation', data.data);
 			// Only sync rwPickett to median RW when a single salinity regime is active
@@ -3777,6 +3830,9 @@
 			<CalculationProvenanceDrawer
 				envelope={saturationProvenanceEnvelope}
 				title="Saturation Equation & Provenance"
+				draftParams={saturationDraftParams}
+				runHistory={wellData.getModuleRunHistory('saturation')}
+				onRerun={() => void executeSaturation(false)}
 			/>
 		</div>
 

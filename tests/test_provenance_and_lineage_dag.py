@@ -477,3 +477,113 @@ def test_mcp_tool_validation_rbac_preview_gate_and_calc_run_audit(monkeypatch):
     assert logged.triggered_by == "mcp_agent"
     assert logged.agent_tool_call_id == "call-preview-001"
     assert logged.user_id == editor.user_id
+
+
+def test_workspace_calc_provenance_preview_vs_persist_and_clipping_qc(monkeypatch):
+    session = _build_in_memory_session(monkeypatch)
+
+    proj = Project(db_session=session, name="ws_prov_proj")
+    proj.save()
+    df = pd.DataFrame(
+        {
+            "DEPTH": [2000.0, 2000.5, 2001.0, 2001.5, 2002.0],
+            "GR": [40.0, 45.0, 50.0, 55.0, 60.0],
+            "PHIT": [0.22, 0.20, 0.18, 0.16, 0.15],
+            "RT": [30.0, 20.0, 15.0, 10.0, 5.0],
+            "SWT": [0.0, 0.25, 0.50, 1.0, float("nan")],
+            "PERM": [150.0, 100.0, 60.0, 20.0, 10.0],
+        }
+    )
+    well = Well(db_session=session, project_id=proj.project_id, name="WELL-WS-PROV")
+    well.save()
+    well.update_data(df)
+
+    qc = prov_service.compute_qc_counts(df["SWT"], clip_min=0.0, clip_max=1.0)
+    assert qc["n_valid"] == 4
+    assert qc["n_nan"] == 1
+    assert qc["n_clipped"] == 2
+    assert qc["n_clipped_low"] == 1
+    assert qc["n_clipped_high"] == 1
+    assert qc["clipped_pct"] == 50.0
+
+    # 1. Preview call must NOT write CalcRun to DB
+    preview_env = prov_service.record_workspace_calc_provenance(
+        project_id=proj.project_id,
+        well_name="WELL-WS-PROV",
+        module="saturation",
+        method="dual_water",
+        persist=False,
+        ssot_anchor="sw-step-4-saturation",
+        ssot_anchors=["sw-step-4-saturation", "method-dual-water-waxman-smits"],
+        params_used={"m": {"value": 2.0, "origin": "user"}},
+        input_series={"resistivity": ("RT", df["RT"]), "porosity": ("PHIT", df["PHIT"])},
+        output_series={"SWT": df["SWT"]},
+        units={"rw_p50": "ohm·m"},
+        qc=qc,
+        basis="total",
+        scope=prov_service.build_scope_metadata(zones=["SAND_A"], n_rows=5),
+        closure_checks=[{"label": "HCPV conservation", "status": "pass", "detail": "ok"}],
+    )
+    assert preview_env["saved"] is False
+    assert preview_env["run_id"] is None
+    assert preview_env["basis"] == "total"
+    assert len(preview_env["inputs_used"]) == 2
+    assert session.query(CalcRun).filter(CalcRun.well_id == well.well_id).count() == 0
+
+    # 2. Persisted call creates CalcRun + ParameterSet and hydrates cleanly on GET /runs
+    saved_env = prov_service.record_workspace_calc_provenance(
+        project_id=proj.project_id,
+        well_name="WELL-WS-PROV",
+        module="saturation",
+        method="dual_water",
+        persist=True,
+        ssot_anchor="sw-step-4-saturation",
+        ssot_anchors=["sw-step-4-saturation", "method-dual-water-waxman-smits"],
+        params_used={"m": {"value": 2.0, "origin": "user"}},
+        input_series={"resistivity": ("RT", df["RT"]), "porosity": ("PHIT", df["PHIT"])},
+        output_series={"SWT": df["SWT"]},
+        units={"rw_p50": "ohm·m"},
+        qc=qc,
+        basis="total",
+        scope=prov_service.build_scope_metadata(zones=["SAND_A"], n_rows=5),
+        closure_checks=[{"label": "HCPV conservation", "status": "pass", "detail": "ok"}],
+    )
+    assert saved_env["saved"] is True
+    assert saved_env["run_id"]
+    assert "PERM" in saved_env["stale_downstream"]
+
+    client = TestClient(app)
+    runs_resp = client.get(
+        f"/api/v1/provenance/projects/{proj.project_id}/wells/WELL-WS-PROV/runs?module=saturation"
+    )
+    assert runs_resp.status_code == 200
+    runs = runs_resp.json()["runs"]
+    assert len(runs) == 1
+    assert runs[0]["basis"] == "total"
+    assert runs[0]["ssot_anchors"] == [
+        "sw-step-4-saturation",
+        "method-dual-water-waxman-smits",
+    ]
+    assert runs[0]["units"] == {"rw_p50": "ohm·m"}
+    assert runs[0]["closure_checks"][0]["status"] == "pass"
+
+    # 3. Direct POST /runs endpoint persists previewed calculation provenance
+    post_resp = client.post(
+        f"/api/v1/provenance/projects/{proj.project_id}/wells/WELL-WS-PROV/runs",
+        json={
+            "module": "permeability",
+            "method": "choo",
+            "ssot_anchor": "sw-step-5-perm",
+            "ssot_anchors": ["sw-step-5-perm", "method-perm-empirical-models"],
+            "params_used": {"method": {"value": "choo", "origin": "user"}},
+            "output_curves": ["PERM"],
+            "units": {"PERM": "mD"},
+            "basis": "total",
+            "qc": {"n_total": 5, "n_valid": 5, "n_nan": 0, "n_clipped": 0},
+        },
+    )
+    assert post_resp.status_code == 200
+    body = post_resp.json()
+    assert body["saved"] is True
+    assert body["run_id"]
+    assert body["module"] == "permeability"

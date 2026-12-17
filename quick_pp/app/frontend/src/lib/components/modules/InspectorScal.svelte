@@ -3,6 +3,13 @@
 	import CoreDepthShiftPanel from '$lib/components/workbench/CoreDepthShiftPanel.svelte';
 	import NumericScrubber from '$lib/components/workbench/NumericScrubber.svelte';
 	import ParameterSection from '$lib/components/workbench/ParameterSection.svelte';
+	import CalculationProvenanceDrawer, {
+		type CalculationProvenanceEnvelope
+	} from '$lib/components/workbench/CalculationProvenanceDrawer.svelte';
+	import {
+		computeClippingQc,
+		splitStalenessForOutputs
+	} from '$lib/utils/provenanceHelpers';
 	import SavedParamsIndicator from '$lib/components/workbench/SavedParamsIndicator.svelte';
 	import { depthDisplay } from '$lib/state/depthDisplay.svelte';
 	import { projectData } from '$lib/state/projectData.svelte';
@@ -1285,6 +1292,68 @@
 			wellData.isCalculating = false;
 		}
 	}
+	let scalProvenanceEnvelope = $derived.by((): CalculationProvenanceEnvelope => {
+		const sp = workbench.scalParams;
+		const cporeArr = wellData.curves['CPORE'] ?? [];
+		const { staleUpstream, staleDownstream } = splitStalenessForOutputs(
+			['CPORE', 'CPERM', 'RHOM'],
+			wellData.staleCurvesMeta,
+			wellData.staleCurveNames
+		);
+		const shiftSummary = summarizeCoreShift({
+			mode: wellData.coreShiftMode,
+			deltaM: wellData.coreShiftDelta,
+			stretchFactor: wellData.coreStretchFactor,
+			tiePoints: wellData.coreTiePoints,
+			unit: depthDisplay.unit
+		});
+		const warnings: string[] = [];
+		if (wellData.coreSamples.length > 0 && !wellData.coreShiftApplied && Math.abs(wellData.coreShiftDelta) < 1e-4) {
+			warnings.push('Core plugs have no recorded depth shift; verify core-to-log depth alignment before calibration.');
+		}
+		if (wellData.coreSamples.length > 0 && !sp.core_corrected) {
+			warnings.push('Overburden stress & Klinkenberg corrections have not been applied (ambient core basis).');
+		}
+		const anchors = [
+			'sw-standalone-core-pc',
+			'method-core-depth-shift',
+			'method-core-overburden-klinkenberg',
+			'method-grain-density-correlation'
+		];
+		return {
+			module: 'scal',
+			method: sp.core_corrected ? 'nobp_klinkenberg_corrected' : 'ambient_core_prep',
+			basis: projectData.poroSatBasis ?? 'total',
+			ssot_anchor: anchors[0],
+			ssot_anchors: anchors,
+			triggered_by: 'ui',
+			saved: wellData.hasPendingComputed('scal') ? false : sp.core_corrected || sp.pc_scaling_applied ? true : null,
+			params_used: {
+				core_shift: {
+					value: shiftSummary,
+					origin: wellData.coreShiftApplied ? 'calibrated' : 'default'
+				},
+				stress_klinkenberg: {
+					value: sp.core_corrected ? 'NOBP + Klinkenberg' : 'Ambient (uncorrected)',
+					origin: sp.core_corrected ? 'calibrated' : 'default'
+				},
+				pc_scaling: {
+					value: sp.pc_scaling_applied ? 'Lab → Reservoir IFT scaled' : 'Unscaled lab Pc',
+					origin: sp.pc_scaling_applied ? 'calibrated' : 'default'
+				},
+				grain_density_corr: {
+					value: sp.gd_enabled
+						? `enabled (R²=${sp.gd_r2 != null ? Number(sp.gd_r2).toFixed(2) : '—'})`
+						: 'disabled',
+					origin: sp.gd_enabled ? 'calibrated' : 'default'
+				}
+			},
+			qc: computeClippingQc(cporeArr, 0.0, 0.5),
+			warnings,
+			stale_upstream: staleUpstream,
+			stale_downstream: staleDownstream
+		};
+	});
 </script>
 
 <div class="flex h-full flex-col overflow-hidden bg-[var(--bg-surface)]">
@@ -1937,6 +2006,14 @@
 				</div>
 			{/if}
 		</ParameterSection>
+
+		<div class="m-2">
+			<CalculationProvenanceDrawer
+				envelope={scalProvenanceEnvelope}
+				title="Core & Pc Prep Equation & Provenance"
+				runHistory={wellData.getModuleRunHistory(['scal', 'core_prep'])}
+			/>
+		</div>
 
 		{#if wellData.lastError}
 			<div

@@ -1,5 +1,12 @@
 <script lang="ts">
 	import ParameterSection from '$lib/components/workbench/ParameterSection.svelte';
+	import CalculationProvenanceDrawer, {
+		type CalculationProvenanceEnvelope
+	} from '$lib/components/workbench/CalculationProvenanceDrawer.svelte';
+	import {
+		computeClippingQc,
+		splitStalenessForOutputs
+	} from '$lib/utils/provenanceHelpers';
 	import NumericScrubber from '$lib/components/workbench/NumericScrubber.svelte';
 	import SavedParamsIndicator from '$lib/components/workbench/SavedParamsIndicator.svelte';
 	import { wellData } from '$lib/state/wellData.svelte';
@@ -278,6 +285,9 @@
 			if (payload.core_calibration) {
 				calibrationResult = payload.core_calibration;
 			}
+			if (payload.provenance) {
+				wellData.setModuleProvenance('source_rock', payload.provenance);
+			}
 
 			// Merge computed curves from columnar payload (passing curvesData directly preserves DEPTH for depth-indexed merging)
 			const curvesData = payload.data || payload;
@@ -353,6 +363,68 @@
 	async function saveToc() {
 		await wellData.saveModuleComputed('source_rock', 'Source Rock & TOC Saved ✓');
 	}
+	let tocDraftParams = $derived.by(() => ({
+		porosity_type: tp.porosityType,
+		r_baseline: tp.rBaseline,
+		poro_baseline: tp.poroBaseline,
+		effective_lom: tp.lom,
+		toc_baseline: tp.tocBaseline,
+		clamp_negative: tp.clampNegative
+	}));
+
+	let tocProvenanceEnvelope = $derived.by((): CalculationProvenanceEnvelope => {
+		const tocArr = wellData.curves['TOC'] ?? [];
+		const { staleUpstream, staleDownstream } = splitStalenessForOutputs(
+			['TOC', 'TOC_PASSEY', 'DELTA_LOG_R', 'VKERO', 'SOURCE_ROCK_FLAG'],
+			wellData.staleCurvesMeta,
+			wellData.staleCurveNames
+		);
+		const backendEnv = wellData.getModuleProvenance('source_rock');
+		if (backendEnv) {
+			return {
+				...backendEnv,
+				stale_upstream: staleUpstream,
+				stale_downstream:
+					backendEnv.stale_downstream && backendEnv.stale_downstream.length > 0
+						? backendEnv.stale_downstream
+						: staleDownstream
+			};
+		}
+		return {
+			module: 'source_rock',
+			method: `passey_${tp.porosityType}`,
+			ssot_anchor: 'sw-standalone-source-rock',
+			ssot_anchors: ['sw-standalone-source-rock'],
+			triggered_by: 'ui',
+			saved: null,
+			params_used: {
+				porosity_type: { value: tp.porosityType, origin: 'user' },
+				r_baseline: { value: tp.rBaseline, origin: 'user' },
+				poro_baseline: { value: tp.poroBaseline, origin: 'user' },
+				scaling_coeff: { value: effectiveCoeff, origin: tp.scalingCoeff !== null ? 'user' : 'default' },
+				effective_lom: { value: tp.lom, origin: 'user' },
+				maturity_stage: { value: maturityStage.label, origin: 'calibrated' },
+				toc_baseline: { value: tp.tocBaseline, origin: 'user' }
+			},
+			inputs_used: [
+				{ role: 'resistivity', curve: tp.resCurve },
+				{ role: 'porosity_log', curve: tp.poroCurve }
+			],
+			units: { r_baseline: 'ohm·m', toc_baseline: 'wt%' },
+			qc: computeClippingQc(tocArr, tp.clampNegative ? 0.0 : null, 25.0),
+			core_parity: calibrationResult?.success
+				? {
+						curve: 'CORE_TOC',
+						n: calibrationResult.sample_count,
+						r2: calibrationResult.r2,
+						rmse: calibrationResult.rmse,
+						basis: 'wt%'
+					}
+				: null,
+			stale_upstream: staleUpstream,
+			stale_downstream: staleDownstream
+		};
+	});
 </script>
 
 <div class="flex h-full flex-col overflow-y-auto bg-[var(--bg-surface)] text-[var(--text-primary)]">
@@ -663,6 +735,16 @@
 			{/if}
 		</div>
 	</ParameterSection>
+
+	<div class="m-2">
+		<CalculationProvenanceDrawer
+			envelope={tocProvenanceEnvelope}
+			title="Source Rock (TOC) Equation & Provenance"
+			draftParams={tocDraftParams}
+			runHistory={wellData.getModuleRunHistory(['source_rock', 'toc'])}
+			onRerun={() => void executeToc(false)}
+		/>
+	</div>
 
 	<!-- Footer Action Buttons -->
 	<div class="mt-auto border-t border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-2.5">

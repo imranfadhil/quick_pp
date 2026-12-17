@@ -2,6 +2,13 @@
 	import { api, postJson } from '$lib/api/client';
 	import NumericScrubber from '$lib/components/workbench/NumericScrubber.svelte';
 	import ParameterSection from '$lib/components/workbench/ParameterSection.svelte';
+	import CalculationProvenanceDrawer, {
+		type CalculationProvenanceEnvelope
+	} from '$lib/components/workbench/CalculationProvenanceDrawer.svelte';
+	import {
+		computeClippingQc,
+		splitStalenessForOutputs
+	} from '$lib/utils/provenanceHelpers';
 	import SavedParamsIndicator from '$lib/components/workbench/SavedParamsIndicator.svelte';
 	import { projectData } from '$lib/state/projectData.svelte';
 	import { wellData } from '$lib/state/wellData.svelte';
@@ -366,6 +373,9 @@
 			const anyData = data as any;
 			lastSwirrInfo = anyData.swirr_info ?? null;
 			lastMbFluidSummary = anyData.mb_fluid_summary ?? null;
+			if (anyData.provenance) {
+				wellData.setModuleProvenance('permeability', anyData.provenance);
+			}
 			wellData.mergeComputedCurves(data.data, data.stats, selectionIndices);
 			wellData.markModuleComputed('perm', data.data);
 			wellData.permCoreMetrics = data.core_metrics;
@@ -394,6 +404,69 @@
 			wellData.isCalculating = false;
 		}
 	}
+
+	let permDraftParams = $derived.by(() => {
+		const pp = workbench.permParams;
+		return {
+			method: pp.method,
+			matrix_porosity_only: Boolean(pp.useMatrixPorosity),
+			use_thomas_stieber: Boolean(workbench.tsParams.useInPerm)
+		};
+	});
+
+	let permProvenanceEnvelope = $derived.by((): CalculationProvenanceEnvelope => {
+		const pp = workbench.permParams;
+		const permArr = wellData.curves['PERM'] ?? [];
+		const { staleUpstream, staleDownstream } = splitStalenessForOutputs(
+			['PERM', 'PERM_DST'],
+			wellData.staleCurvesMeta,
+			wellData.staleCurveNames
+		);
+		const backendEnv = wellData.getModuleProvenance('permeability');
+		if (backendEnv) {
+			return {
+				...backendEnv,
+				stale_upstream: staleUpstream,
+				stale_downstream:
+					backendEnv.stale_downstream && backendEnv.stale_downstream.length > 0
+						? backendEnv.stale_downstream
+						: staleDownstream
+			};
+		}
+		const basis = projectData.poroSatBasis ?? 'total';
+		const basisInfo = satBasisCurves(basis);
+		return {
+			module: 'permeability',
+			method: pp.method,
+			basis,
+			ssot_anchor: 'sw-step-5-perm',
+			ssot_anchors: ['sw-step-5-perm', 'method-perm-empirical-models', 'method-perm-swirr-sources'],
+			triggered_by: 'ui',
+			saved: null,
+			params_used: {
+				method: { value: pp.method, origin: 'user' },
+				porosity_curve: { value: pp.useMatrixPorosity ? 'PHI_MATRIX' : basisInfo.phi, origin: 'user' },
+				matrix_porosity_only: { value: Boolean(pp.useMatrixPorosity), origin: 'user' },
+				use_thomas_stieber: { value: Boolean(workbench.tsParams.useInPerm), origin: 'user' },
+				...(lastSwirrInfo?.mode_used
+					? { swirr_source: { value: lastSwirrInfo.mode_used, origin: 'calibrated' } }
+					: {})
+			},
+			units: { PERM: 'mD', porosity_curve: 'v/v' },
+			qc: computeClippingQc(permArr, 1e-4, 1e5),
+			core_parity: wellData.permCoreMetrics?.count
+				? {
+						curve: 'CPERM',
+						n: wellData.permCoreMetrics.count,
+						r2: wellData.permCoreMetrics.r2,
+						rmse: wellData.permCoreMetrics.rmse,
+						basis: 'log10(mD)'
+					}
+				: null,
+			stale_upstream: staleUpstream,
+			stale_downstream: staleDownstream
+		};
+	});
 
 	async function savePerm() {
 		await wellData.saveModuleComputed('perm', 'Permeability Saved ✓');
@@ -1604,6 +1677,16 @@
 				{/if}
 			{/if}
 		</ParameterSection>
+
+		<div class="m-2">
+			<CalculationProvenanceDrawer
+				envelope={permProvenanceEnvelope}
+				title="Permeability Equation & Provenance"
+				draftParams={permDraftParams}
+				runHistory={wellData.getModuleRunHistory(['permeability', 'perm'])}
+				onRerun={() => void executePerm(false)}
+			/>
+		</div>
 
 		{#if wellData.lastError}
 			<div class="m-2 rounded-sm border border-red-200 bg-red-50 p-2 text-xs text-[var(--status-error)]">

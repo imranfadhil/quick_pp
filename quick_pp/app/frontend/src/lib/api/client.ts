@@ -1618,6 +1618,49 @@ export async function fetchWellCalcRuns(
 	return res.json();
 }
 
+export async function fetchWellCalcRunsSilent(
+	projectId: string | number,
+	wellName: string,
+	module?: string
+): Promise<{ runs: Array<Record<string, any>> }> {
+	const q = module ? `?module=${encodeURIComponent(module)}` : '';
+	const res = await fetch(
+		`${API_BASE}/quick_pp/provenance/projects/${encodeURIComponent(String(projectId))}/wells/${encodeURIComponent(wellName)}/runs${q}`,
+		{
+			method: 'GET',
+			credentials: 'include',
+			headers: authHeaders()
+		}
+	);
+	if (!res.ok) {
+		throw new Error(`HTTP ${res.status}`);
+	}
+	return res.json();
+}
+
+export async function recordWellCalcRun(
+	projectId: string | number,
+	wellName: string,
+	payload: Record<string, any>
+): Promise<Record<string, any>> {
+	const res = await fetch(
+		`${API_BASE}/quick_pp/provenance/projects/${encodeURIComponent(String(projectId))}/wells/${encodeURIComponent(wellName)}/runs`,
+		{
+			method: 'POST',
+			credentials: 'include',
+			headers: {
+				'Content-Type': 'application/json',
+				...authHeaders()
+			},
+			body: JSON.stringify(payload)
+		}
+	);
+	if (!res.ok) {
+		throw new Error(`HTTP ${res.status}`);
+	}
+	return res.json();
+}
+
 export async function recordManualIntervalOverride(
 	projectId: string | number,
 	wellName: string,

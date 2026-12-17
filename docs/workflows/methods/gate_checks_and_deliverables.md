@@ -1,4 +1,4 @@
-# Automated Subsurface Gate Checks (`CHK-01`–`CHK-13`, `GATE-01`–`GATE-10`) & Deliverables Export
+# Automated Subsurface Gate Checks (`CHK-01`–`CHK-13`, `GATE-01`–`GATE-11`) & Deliverables Export
 
 > **Workflow Steps:** [Single-Well Step 7](../single_well.md#sw-step-7-report), [Multi-Well Step 7](../multi_well.md#mw-step-7-report), [Deliverables Export](../multi_well.md#mw-standalone-deliverables)  
 > **Code Modules:** `quick_pp.app.backend.services.report`, `quick_pp.deliverables.validators`, `quick_pp.deliverables.dynamic_model`, `quick_pp.deliverables.uncertainty_matrix`  
@@ -32,9 +32,9 @@ Before rendering, `validate_fdp_report_payload` runs **13 automated subsurface g
 
 ---
 
-## Deliverables Pre-Flight Gate Checks (`GATE-01`–`GATE-10`) {#method-deliverables-gate-checks}
+## Deliverables Pre-Flight Gate Checks (`GATE-01`–`GATE-11`) {#method-deliverables-gate-checks}
 
-`quick_pp.deliverables.validators` executes **10 pre-flight handover checks** prior to building static, dynamic, or PRMS deliverable archives:
+`quick_pp.deliverables.validators` executes **11 pre-flight handover checks** prior to building static, dynamic, or PRMS deliverable archives:
 
 | Gate ID | Check Name | What It Verifies |
 | :---: | :--- | :--- |
@@ -48,6 +48,7 @@ Before rendering, `validate_fdp_report_payload` runs **13 automated subsurface g
 | **`GATE-08`** | **4-Stage Static-vs-Dynamic STOIIP Reconciliation** | Audits volume drift (`2%` WARN / `5%` FAIL) across 4 explicit stages: (1) `HCPV_LOG` $\to$ (2) `HCPV_SHF_FINE` $\to$ (3) `HCPV_SHF_BLOCKED` (isolates blocking bias) $\to$ (4a) `HCPV_DYNAMIC_SWOF` (isolates `SATNUM` lumping & $P_d$) and (4b) `HCPV_DYNAMIC_JFUNC` (shows J-function lumping reduction); skips negligible columns ($< 0.05\,\text{ft}$ / $0.015\,\text{m}$) |
 | **`GATE-09`** | Interpretation Freshness | Detects missing computed curves or unsaved edits (prompts confirmation in UI for non-archive profiles) |
 | **`GATE-10`** | Export Scope Coverage | Warns when project-level deliverables are exported on a strict subset of project wells |
+| **`GATE-11`** | Simulator Deck ASCII Compiler Gate | Post-formatting `validate_simulator_deck_ascii` check on emitted `SWOF`, `SGOF`, and `JFUNC` Eclipse/CMG ASCII tables for strict saturation monotonicity, endpoint bounds, positive IFT, and absence of duplicate knots |
 
 ---
 

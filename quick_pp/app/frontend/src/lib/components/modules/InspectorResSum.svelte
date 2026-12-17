@@ -2,6 +2,14 @@
 	import { postJson } from '$lib/api/client';
 	import NumericScrubber from '$lib/components/workbench/NumericScrubber.svelte';
 	import ParameterSection from '$lib/components/workbench/ParameterSection.svelte';
+	import CalculationProvenanceDrawer, {
+		type CalculationProvenanceEnvelope
+	} from '$lib/components/workbench/CalculationProvenanceDrawer.svelte';
+	import {
+		computeClippingQc,
+		splitStalenessForOutputs
+	} from '$lib/utils/provenanceHelpers';
+	import { projectData } from '$lib/state/projectData.svelte';
 	import { depthDisplay } from '$lib/state/depthDisplay.svelte';
 	import { wellData } from '$lib/state/wellData.svelte';
 	import { workbench } from '$lib/state/workbench.svelte';
@@ -482,6 +490,9 @@
 			wellUncertaintyTotals = data.uncertainty?.well_totals ?? null;
 			uncertaintySensitivity = data.uncertainty?.sensitivity ?? [];
 
+			if (data.provenance) {
+				wellData.setModuleProvenance('ressum', data.provenance);
+			}
 			if (persist) {
 				if (selectionMode) {
 					await wellData.saveModuleComputed('ressum', 'Pay Flags Saved ✓');
@@ -495,6 +506,63 @@
 			wellData.isCalculating = false;
 		}
 	}
+
+	let resSumDraftParams = $derived.by(() => ({
+		vsh_cutoff: rp.vshMax,
+		phi_cutoff: rp.phitMin,
+		sw_cutoff: rp.swtMax,
+		omega_averaging: rp.omega
+	}));
+
+	let resSumProvenanceEnvelope = $derived.by((): CalculationProvenanceEnvelope => {
+		const payArr = wellData.curves['PAY_FLAG'] ?? wellData.curves['PAY_FLAGS'] ?? [];
+		const { staleUpstream, staleDownstream } = splitStalenessForOutputs(
+			['RES_FLAG', 'PAY_FLAG', 'PAY_FLAGS', 'PHIT_BLK', 'SW_UPSCALED'],
+			wellData.staleCurvesMeta,
+			wellData.staleCurveNames
+		);
+		const backendEnv = wellData.getModuleProvenance('ressum');
+		if (backendEnv) {
+			return {
+				...backendEnv,
+				stale_upstream: staleUpstream,
+				stale_downstream:
+					backendEnv.stale_downstream && backendEnv.stale_downstream.length > 0
+						? backendEnv.stale_downstream
+						: staleDownstream
+			};
+		}
+		const basis = normalizeSatBasis(projectData.poroSatBasis);
+		const anchors = ['sw-step-6-ressum', 'method-ressum-cutoffs'];
+		if (rp.includeUpscaling) anchors.push('method-log-blocking-upscaling');
+		if (rp.includeUncertainty) anchors.push('method-volumetrics-and-lhs');
+		return {
+			module: 'ressum',
+			method: 'prms_4level_cutoffs',
+			basis,
+			ssot_anchor: anchors[0],
+			ssot_anchors: anchors,
+			triggered_by: 'ui',
+			saved: null,
+			params_used: {
+				vsh_cutoff: { value: rp.vshMax, origin: 'user' },
+				phi_cutoff: { value: rp.phitMin, origin: 'user' },
+				sw_cutoff: { value: rp.swtMax, origin: 'user' },
+				...(rp.applyPermCutoff ? { perm_cutoff: { value: rp.permMin, origin: 'user' } } : {}),
+				omega_averaging: { value: rp.omega, origin: 'user' },
+				thickness_basis: {
+					value: activeThicknessBasis ?? (wellData.curves['TVD'] ? 'TVT' : 'MD'),
+					origin: wellData.curves['TVD'] ? 'calibrated' : 'default'
+				},
+				...(rp.includeUncertainty ? { lhs_samples: { value: rp.nSamples, origin: 'user' } } : {})
+			},
+			units: { vsh_cutoff: 'v/v', phi_cutoff: 'v/v', sw_cutoff: 'v/v', perm_cutoff: 'mD' },
+			qc: computeClippingQc(payArr),
+			datum: { tvd_source: activeThicknessBasis ?? (wellData.curves['TVD'] ? 'TVT' : 'MD') },
+			stale_upstream: staleUpstream,
+			stale_downstream: staleDownstream
+		};
+	});
 
 	async function saveResSumFlags() {
 		await wellData.saveModuleComputed('ressum', 'Pay Flags Saved ✓');
@@ -1646,6 +1714,16 @@
 				Export Zonal Table (.csv)
 			</button>
 		</ParameterSection>
+
+		<div class="m-2">
+			<CalculationProvenanceDrawer
+				envelope={resSumProvenanceEnvelope}
+				title="Reservoir Summary & Cutoffs Provenance"
+				draftParams={resSumDraftParams}
+				runHistory={wellData.getModuleRunHistory('ressum')}
+				onRerun={() => void executeResSum(false)}
+			/>
+		</div>
 
 		{#if wellData.lastError}
 			<div class="m-2 rounded-sm border border-red-200 bg-red-50 p-2 text-xs text-[var(--status-error)]">

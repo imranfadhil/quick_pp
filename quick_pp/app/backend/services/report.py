@@ -8683,9 +8683,61 @@ def build_report_context(
         "well_zone_core_parity": well_zone_core_parity,
         "_full_df": full_df,
     }
+    ctx_payload["calc_run_provenance"] = _collect_calc_run_provenance(
+        pid, [str(w.get("name")) for w in selected_wells_meta if w.get("name")]
+    )
     ctx_payload["gate_checks"] = validate_fdp_report_payload(ctx_payload)
     ctx_payload["gate_summary"] = summarize_gate_checks(ctx_payload["gate_checks"])
     return ctx_payload
+
+
+def _collect_calc_run_provenance(
+    project_id: int, well_names: Sequence[str]
+) -> List[Dict[str, Any]]:
+    """Load the latest immutable CalcRun per (well, module) for report audit traceability."""
+    if not well_names:
+        return []
+    try:
+        from quick_pp.app.backend.services.provenance import _serialize_calc_run
+        from quick_pp.app.backend.utils.db import get_db
+        from quick_pp.database.models import CalcRun
+        from quick_pp.database.models import Well as WellModel
+
+        target_set = {str(w).strip().lower() for w in well_names if str(w).strip()}
+        rows_out: List[Dict[str, Any]] = []
+        with get_db() as session:
+            wells = (
+                session.query(WellModel)
+                .filter(WellModel.project_id == int(project_id))
+                .all()
+            )
+            well_id_to_name = {
+                int(w.well_id): str(w.name)
+                for w in wells
+                if str(w.name).strip().lower() in target_set
+            }
+            if not well_id_to_name:
+                return []
+            runs = (
+                session.query(CalcRun)
+                .filter(CalcRun.well_id.in_(list(well_id_to_name.keys())))
+                .order_by(CalcRun.ts_utc.desc())
+                .limit(200)
+                .all()
+            )
+            seen: set[tuple[int, str]] = set()
+            for r in runs:
+                key = (int(r.well_id or 0), str(r.module or "").lower())
+                if key in seen:
+                    continue
+                seen.add(key)
+                ser = _serialize_calc_run(r)
+                ser["well_name"] = well_id_to_name.get(int(r.well_id or 0), "—")
+                rows_out.append(ser)
+        rows_out.sort(key=lambda x: (str(x.get("well_name") or ""), str(x.get("module") or "")))
+        return rows_out
+    except Exception:
+        return []
 
 
 def validate_fdp_report_payload(context: Dict[str, Any]) -> List[Dict[str, str]]:

@@ -1,10 +1,16 @@
 import {
 	api,
+	fetchWellCalcRunsSilent,
 	fetchWellStaleCurves,
 	getJson,
 	postJson,
+	recordWellCalcRun,
 	saveAncillaryItems
 } from '$lib/api/client';
+import {
+	normalizeProvenanceModuleKey,
+	type CalculationProvenanceEnvelope
+} from '$lib/utils/provenanceHelpers';
 import type { CoreComparisonMetrics, CurveSummaryStats } from '$lib/api/schema';
 import { appStatus } from './status.svelte';
 import {
@@ -637,6 +643,8 @@ class WellDataState {
 	lastSavedMessage = $state<string | null>(null);
 	staleCurveNames = $state<string[]>([]);
 	staleCurvesMeta = $state.raw<Record<string, any>>({});
+	latestProvenanceByModule = $state.raw<Record<string, CalculationProvenanceEnvelope>>({});
+	calcRunHistory = $state.raw<CalculationProvenanceEnvelope[]>([]);
 
 	private _activeWellLoadTask: {
 		taskId: string;
@@ -2903,6 +2911,7 @@ class WellDataState {
 				});
 			}
 			void this.refreshStaleCurves(projectId, wellName);
+			void this.refreshCalcRunHistory(projectId, wellName);
 		} catch (e: any) {
 			const errMsg = e?.message || 'Error loading well data';
 			this.lastError = errMsg;
@@ -3394,7 +3403,40 @@ class WellDataState {
 			} else {
 				this.lastSavedMessage = `${finalLabel.replace(/\s*✓$/, '')} (curves saved; parameters failed)`;
 			}
+			// Persist any previewed CalculationProvenanceEnvelope for saved modules into CalcRun
+			for (const mk of paramModules) {
+				const norm = normalizeProvenanceModuleKey(mk);
+				const prevEnv = this.latestProvenanceByModule[norm];
+				if (prevEnv && prevEnv.saved === false) {
+					try {
+						const persisted = await recordWellCalcRun(pid, wid, {
+							module: norm,
+							method: prevEnv.method || norm,
+							ssot_anchor: prevEnv.ssot_anchor ?? null,
+							ssot_anchors: prevEnv.ssot_anchors ?? [],
+							params_used: prevEnv.params_used ?? {},
+							output_curves: prevEnv.output_curves ?? [],
+							input_curve_hashes: prevEnv.inputs ?? {},
+							inputs_used: prevEnv.inputs_used ?? [],
+							units: prevEnv.units ?? {},
+							qc: prevEnv.qc ?? {},
+							warnings: prevEnv.warnings ?? [],
+							basis: prevEnv.basis ?? null,
+							scope: prevEnv.scope ?? null,
+							closure_checks: prevEnv.closure_checks ?? [],
+							core_parity: prevEnv.core_parity ?? null,
+							datum: prevEnv.datum ?? null,
+							triggered_by: 'ui'
+						});
+						this.setModuleProvenance(norm, persisted as CalculationProvenanceEnvelope);
+					} catch {
+						// Non-fatal provenance commit failure; curves are already persisted
+					}
+				}
+			}
+
 			void this.refreshStaleCurves(pid, wid);
+			void this.refreshCalcRunHistory(pid, wid);
 			return true;
 		} catch (e: any) {
 			this.lastError = e?.message || 'Failed to save computed curves';
@@ -3427,6 +3469,77 @@ class WellDataState {
 			return names;
 		} catch {
 			return this.staleCurveNames;
+		}
+	}
+
+	/**
+	 * Store the latest backend provenance envelope (preview or persisted CalcRun) for a module.
+	 */
+	setModuleProvenance(
+		moduleKey: string,
+		envelope: CalculationProvenanceEnvelope | null | undefined
+	): void {
+		if (!envelope || typeof envelope !== 'object') return;
+		const norm = normalizeProvenanceModuleKey(moduleKey);
+		this.latestProvenanceByModule = {
+			...this.latestProvenanceByModule,
+			[norm]: { ...envelope, module: norm }
+		};
+	}
+
+	/**
+	 * Return the latest backend provenance envelope for a module (accepting alias keys).
+	 */
+	getModuleProvenance(moduleKey: string): CalculationProvenanceEnvelope | null {
+		const norm = normalizeProvenanceModuleKey(moduleKey);
+		return this.latestProvenanceByModule[norm] ?? null;
+	}
+
+	/**
+	 * Return immutable CalcRun history filtered to one or more module keys.
+	 */
+	getModuleRunHistory(moduleKeys: string | string[]): CalculationProvenanceEnvelope[] {
+		const keys = new Set(
+			(Array.isArray(moduleKeys) ? moduleKeys : [moduleKeys]).map(normalizeProvenanceModuleKey)
+		);
+		return this.calcRunHistory.filter((r) =>
+			keys.has(normalizeProvenanceModuleKey(String(r.module ?? '')))
+		);
+	}
+
+	/**
+	 * Hydrate immutable CalcRun history and per-module provenance envelopes for the active well.
+	 */
+	async refreshCalcRunHistory(
+		projectId?: string | number | null,
+		wellName?: string | null
+	): Promise<CalculationProvenanceEnvelope[]> {
+		const pid = projectId ?? workbench.projectId;
+		const wid = wellName ?? workbench.wellId;
+		if (!pid || !wid) {
+			this.calcRunHistory = [];
+			this.latestProvenanceByModule = {};
+			return [];
+		}
+		try {
+			const res = await fetchWellCalcRunsSilent(pid, wid);
+			const runs = Array.isArray(res?.runs) ? (res.runs as CalculationProvenanceEnvelope[]) : [];
+			this.calcRunHistory = runs;
+			const nextMap = { ...this.latestProvenanceByModule };
+			for (const run of runs) {
+				const norm = normalizeProvenanceModuleKey(String(run.module ?? ''));
+				if (!norm) continue;
+				const existing = nextMap[norm];
+				// Keep an unsaved in-memory preview unless a newer persisted run supersedes it
+				if (existing && existing.saved === false) continue;
+				if (!existing) {
+					nextMap[norm] = { ...run, module: norm, saved: true };
+				}
+			}
+			this.latestProvenanceByModule = nextMap;
+			return runs;
+		} catch {
+			return this.calcRunHistory;
 		}
 	}
 
@@ -6524,6 +6637,8 @@ class WellDataState {
 		this.permeabilityComparisonError = null;
 		this.staleCurveNames = [];
 		this.staleCurvesMeta = {};
+		this.latestProvenanceByModule = {};
+		this.calcRunHistory = [];
 		this.lastError = null;
 		this.lastSavedMessage = null;
 		this.pendingModuleCurves = {};

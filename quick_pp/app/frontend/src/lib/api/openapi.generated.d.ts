@@ -88,7 +88,8 @@ export interface paths {
         /** List immutable CalcRun provenance history for a well */
         get: operations["list_well_calc_runs_v1"];
         put?: never;
-        post?: never;
+        /** Persist an immutable CalcRun provenance envelope for a well */
+        post: operations["record_well_calc_run_v1"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2651,7 +2652,8 @@ export interface paths {
         /** List immutable CalcRun provenance history for a well */
         get: operations["list_well_calc_runs"];
         put?: never;
-        post?: never;
+        /** Persist an immutable CalcRun provenance envelope for a well */
+        post: operations["record_well_calc_run"];
         delete?: never;
         options?: never;
         head?: never;
@@ -8364,6 +8366,99 @@ export interface components {
              * @default viewer
              */
             role: string;
+        };
+        /** RecordCalcRunRequest */
+        RecordCalcRunRequest: {
+            /** Basis */
+            basis?: string | null;
+            /** Closure Checks */
+            closure_checks?: {
+                [key: string]: unknown;
+            }[];
+            /** Core Parity */
+            core_parity?: {
+                [key: string]: unknown;
+            } | null;
+            /** Datum */
+            datum?: {
+                [key: string]: unknown;
+            } | null;
+            /**
+             * Input Curve Hashes
+             * @description SHA-256 digests of input curves
+             */
+            input_curve_hashes?: {
+                [key: string]: string;
+            };
+            /**
+             * Inputs Used
+             * @description Role/curve/tier/hash rows of input curves
+             */
+            inputs_used?: {
+                [key: string]: unknown;
+            }[];
+            /**
+             * Method
+             * @description Active method or model name
+             */
+            method: string;
+            /**
+             * Module
+             * @description Workflow module key
+             */
+            module: string;
+            /**
+             * Output Curves
+             * @description Output curve mnemonics persisted by this run
+             */
+            output_curves?: string[];
+            /** Param Comment */
+            param_comment?: string | null;
+            /**
+             * Param Origin
+             * @default user
+             * @enum {string}
+             */
+            param_origin: "user" | "zone" | "calibrated" | "project" | "default" | "mcp_agent";
+            /**
+             * Params Used
+             * @description Structured parameter provenance dictionary
+             */
+            params_used?: {
+                [key: string]: unknown;
+            };
+            /** Qc */
+            qc?: {
+                [key: string]: unknown;
+            };
+            /** Scope */
+            scope?: {
+                [key: string]: unknown;
+            } | null;
+            /** Seed */
+            seed?: number | null;
+            /**
+             * Ssot Anchor
+             * @description Primary SSOT equation anchor
+             */
+            ssot_anchor?: string | null;
+            /**
+             * Ssot Anchors
+             * @description All relevant SSOT equation anchors
+             */
+            ssot_anchors?: string[];
+            /**
+             * Triggered By
+             * @default ui
+             * @enum {string}
+             */
+            triggered_by: "ui" | "api" | "cli" | "mcp_agent";
+            /** Units */
+            units?: {
+                [key: string]: string;
+            };
+            /** Warnings */
+            warnings?: string[];
         };
         /** RelPermByRockTypeInput */
         RelPermByRockTypeInput: {
@@ -19842,6 +19937,44 @@ export interface operations {
             };
         };
     };
+    record_well_calc_run_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: number;
+                well_name: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RecordCalcRunRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     get_well_stale_curves_v1: {
         parameters: {
             query?: never;
@@ -24695,6 +24828,44 @@ export interface operations {
             cookie?: never;
         };
         requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    record_well_calc_run: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: number;
+                well_name: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RecordCalcRunRequest"];
+            };
+        };
         responses: {
             /** @description Successful Response */
             200: {

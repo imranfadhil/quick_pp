@@ -11,6 +11,13 @@
 	import InputConditioningBar from '$lib/components/workbench/InputConditioningBar.svelte';
 	import NumericScrubber from '$lib/components/workbench/NumericScrubber.svelte';
 	import ParameterSection from '$lib/components/workbench/ParameterSection.svelte';
+	import CalculationProvenanceDrawer, {
+		type CalculationProvenanceEnvelope
+	} from '$lib/components/workbench/CalculationProvenanceDrawer.svelte';
+	import {
+		computeClippingQc,
+		splitStalenessForOutputs
+	} from '$lib/utils/provenanceHelpers';
 	import SavedParamsIndicator from '$lib/components/workbench/SavedParamsIndicator.svelte';
 	import { moduleParams } from '$lib/state/moduleParams.svelte';
 	import {
@@ -198,6 +205,9 @@
 						: null;
 				wellData.mergeComputedCurves(res.data, res.stats, mergeIndices);
 				wellData.markModuleComputed('qaqc-enhance', res.data);
+			}
+			if (res.provenance) {
+				wellData.setModuleProvenance('qaqc-enhance', res.provenance);
 			}
 			enhSummary = {
 				target_fwhm_m: res.target_fwhm_m,
@@ -1179,6 +1189,9 @@
 			if (res.badhole_summary) {
 				badholeSummary = res.badhole_summary;
 			}
+			if (res.provenance) {
+				wellData.setModuleProvenance('qaqc-badhole', res.provenance);
+			}
 			if (persist) {
 				if (selectionMode) {
 					await wellData.saveModuleComputed('qaqc-badhole', 'Badhole Flags Saved ✓');
@@ -1513,6 +1526,9 @@
 					jointMultivariate: Boolean(res.joint_summary?.joint_multivariate)
 				};
 			}
+			if (res.provenance) {
+				wellData.setModuleProvenance('qaqc-rhob-recon', res.provenance);
+			}
 			if (persist) {
 				if (wellData.hasPendingComputed('qaqc-rhob-recon')) {
 					await wellData.saveModuleComputed('qaqc-rhob-recon', 'Reconstructed Badhole Logs Saved ✓');
@@ -1636,6 +1652,9 @@
 					: {};
 			envAssumptions = Array.isArray(res.assumptions) ? res.assumptions : [];
 			envInfo = res.environment ?? null;
+			if (res.provenance) {
+				wellData.setModuleProvenance('qaqc-env', res.provenance);
+			}
 			if (persist) {
 				if (selectionMode) {
 					await wellData.saveModuleComputed('qaqc-env', 'Env Corrections Saved ✓');
@@ -1783,6 +1802,9 @@
 			if (applyShifts && res.data) {
 				wellData.mergeComputedCurves(res.data, res.stats, null);
 				wellData.markModuleComputed('qaqc-align', res.data);
+				if (res.provenance) {
+					wellData.setModuleProvenance('qaqc-align', res.provenance);
+				}
 				selectedAlignCurves = {};
 				const shiftedNames = Object.keys(res.applied_shifts ?? {});
 				const oriNote =
@@ -1833,6 +1855,69 @@
 			alignStatusMsg = `Restored ${restored.join(', ')} to unaligned raw depth ✓`;
 		}
 	}
+	let qaqcProvenanceEnvelope = $derived.by((): CalculationProvenanceEnvelope => {
+		const { staleUpstream, staleDownstream } = splitStalenessForOutputs(
+			['BADHOLE', 'RHOB_RECON', 'NPHI_RECON', 'GR_ENV_CORR', 'RHOB_ENV_CORR', 'NPHI_ENV_CORR', 'RT_ENV_CORR'],
+			wellData.staleCurvesMeta,
+			wellData.staleCurveNames
+		);
+		const latestBackend =
+			wellData.getModuleProvenance('qaqc-env') ??
+			wellData.getModuleProvenance('qaqc-enhance') ??
+			wellData.getModuleProvenance('qaqc-align') ??
+			wellData.getModuleProvenance('qaqc-rhob-recon') ??
+			wellData.getModuleProvenance('qaqc-badhole');
+		if (latestBackend) {
+			return {
+				...latestBackend,
+				ssot_anchors: Array.from(
+					new Set([
+						...(latestBackend.ssot_anchors ?? []),
+						'sw-step-2-qaqc',
+						'method-env-corrections',
+						'method-badhole-flagging',
+						'method-badhole-reconstruction'
+					])
+				),
+				stale_upstream: staleUpstream,
+				stale_downstream:
+					latestBackend.stale_downstream && latestBackend.stale_downstream.length > 0
+						? latestBackend.stale_downstream
+						: staleDownstream
+			};
+		}
+		const bhArr = wellData.curves['BADHOLE'] ?? [];
+		const activeChain: string[] = [];
+		if (wellData.curves['GR_ENV_CORR'] || wellData.curves['RHOB_ENV_CORR']) activeChain.push('env_corr');
+		if (wellData.curves['BADHOLE']) activeChain.push('badhole_flag');
+		if (wellData.curves['RHOB_RECON'] || wellData.curves['NPHI_RECON']) activeChain.push('badhole_recon');
+		if (workbench.enhanceParams.useEnhancedLogs) activeChain.push('resolution_enh');
+		return {
+			module: 'qaqc',
+			method: activeChain.length > 0 ? activeChain.join(' → ') : 'raw_inventory',
+			ssot_anchor: 'sw-step-2-qaqc',
+			ssot_anchors: [
+				'sw-step-2-qaqc',
+				'method-env-corrections',
+				'method-badhole-flagging',
+				'method-badhole-reconstruction',
+				'method-depth-alignment'
+			],
+			triggered_by: 'ui',
+			saved: null,
+			params_used: {
+				cali_threshold: { value: workbench.badholeParams.caliThreshold, origin: 'user' },
+				drho_threshold: { value: workbench.badholeParams.drhoThreshold, origin: 'user' },
+				recon_method: { value: workbench.badholeRhobParams.method, origin: 'user' },
+				use_enhanced_logs: { value: Boolean(workbench.enhanceParams.useEnhancedLogs), origin: 'user' }
+			},
+			units: { cali_threshold: 'in', drho_threshold: 'g/cm3' },
+			qc: computeClippingQc(bhArr),
+			warnings: envAssumptions.slice(0, 4),
+			stale_upstream: staleUpstream,
+			stale_downstream: staleDownstream
+		};
+	});
 </script>
 
 <div class="flex h-full flex-col overflow-hidden bg-[var(--bg-surface)]">
@@ -5777,6 +5862,21 @@
 				</span>
 			</label>
 		</ParameterSection>
+
+		<div class="m-2">
+			<CalculationProvenanceDrawer
+				envelope={qaqcProvenanceEnvelope}
+				title="QA/QC & Conditioning Provenance"
+				runHistory={wellData.getModuleRunHistory([
+					'qaqc',
+					'qaqc-env',
+					'qaqc-badhole',
+					'qaqc-rhob-recon',
+					'qaqc-align',
+					'qaqc-enhance'
+				])}
+			/>
+		</div>
 
 		{#if wellData.lastError}
 			<div

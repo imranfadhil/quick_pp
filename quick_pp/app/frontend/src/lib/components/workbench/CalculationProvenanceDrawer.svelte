@@ -1,40 +1,45 @@
+<script lang="ts" module>
+	export type { CalculationProvenanceEnvelope } from '$lib/utils/provenanceHelpers';
+</script>
+
 <script lang="ts">
 	import { API_BASE, authHeaders } from '$lib/api/client';
-
-	export interface CalculationProvenanceEnvelope {
-		run_id?: string | null;
-		method?: string | null;
-		ssot_anchor?: string | null;
-		code_version?: string | null;
-		git_sha?: string | null;
-		triggered_by?: 'ui' | 'api' | 'cli' | 'mcp_agent' | string;
-		ts_utc?: string | null;
-		params_used?: Record<string, { value?: any; origin?: string } | any>;
-		units?: Record<string, string>;
-		qc?: {
-			n_total?: number;
-			n_valid?: number;
-			n_nan?: number;
-			n_clipped?: number;
-		};
-		warnings?: string[];
-		stale_downstream?: string[];
-	}
+	import { wellData } from '$lib/state/wellData.svelte';
+	import {
+		detectDraftParamDiffs,
+		detectMixedScopeRuns,
+		extractActiveManualOverrides,
+		formatProvenanceAuditMarkdown,
+		formatProvenanceValue,
+		renderSsotMarkdownToHtml,
+		type CalculationProvenanceEnvelope
+	} from '$lib/utils/provenanceHelpers';
 
 	let {
 		envelope = null,
 		title = 'Calculation & Equation Provenance',
-		defaultOpen = false
+		defaultOpen = false,
+		draftParams = null,
+		runHistory = [],
+		onRerun = undefined
 	}: {
 		envelope: CalculationProvenanceEnvelope | null;
 		title?: string;
 		defaultOpen?: boolean;
+		draftParams?: Record<string, any> | null;
+		runHistory?: CalculationProvenanceEnvelope[];
+		onRerun?: (() => void) | undefined;
 	} = $props();
 
 	let open = $state(false);
 	$effect(() => {
 		if (defaultOpen) open = true;
 	});
+
+	let showHistory = $state(false);
+	let copyNotice = $state<string | null>(null);
+
+	let activeAnchor = $state<string | null>(null);
 	let ssotLoading = $state(false);
 	let ssotMarkdown = $state<string | null>(null);
 	let ssotError = $state<string | null>(null);
@@ -53,22 +58,97 @@
 		mcp_agent: 'border-purple-200 bg-purple-50 text-purple-800'
 	};
 
+	const TIER_BADGE_CLASS: Record<string, string> = {
+		raw: 'border-slate-200 bg-slate-50 text-slate-700',
+		env_corrected: 'border-sky-200 bg-sky-50 text-sky-800',
+		reconstructed: 'border-amber-200 bg-amber-50 text-amber-800',
+		hc_corrected: 'border-violet-200 bg-violet-50 text-violet-800',
+		enhanced: 'border-fuchsia-200 bg-fuchsia-50 text-fuchsia-800',
+		normalized: 'border-teal-200 bg-teal-50 text-teal-800',
+		computed: 'border-blue-200 bg-blue-50 text-blue-800',
+		core: 'border-emerald-200 bg-emerald-50 text-emerald-800'
+	};
+
+	let anchors = $derived.by(() => {
+		const list: string[] = [];
+		if (envelope?.ssot_anchor) list.push(envelope.ssot_anchor);
+		for (const a of envelope?.ssot_anchors ?? []) {
+			if (a && !list.includes(a)) list.push(a);
+		}
+		return list;
+	});
+
+	$effect(() => {
+		if (anchors.length > 0 && (!activeAnchor || !anchors.includes(activeAnchor))) {
+			activeAnchor = anchors[0];
+		}
+	});
+
+	let draftDiffs = $derived.by(() => {
+		// Only flag drift when envelope comes from an actual executed run (preview or persisted)
+		if (!envelope || envelope.saved === null || envelope.saved === undefined) return {};
+		return detectDraftParamDiffs(envelope.params_used, draftParams);
+	});
+
+	let draftDiffCount = $derived(Object.keys(draftDiffs).length);
+
 	let paramRows = $derived.by(() => {
 		const raw = envelope?.params_used ?? {};
+		const units = envelope?.units ?? {};
 		return Object.entries(raw).map(([key, entry]) => {
 			const isStructured =
 				entry !== null && typeof entry === 'object' && ('value' in entry || 'origin' in entry);
+			const value = isStructured ? entry.value : entry;
+			const origin = isStructured && entry.origin ? String(entry.origin) : 'user';
+			const diff = draftDiffs[key];
 			return {
 				key,
-				value: isStructured ? entry.value : entry,
-				origin: isStructured && entry.origin ? String(entry.origin) : 'user'
+				value,
+				formattedValue: formatProvenanceValue(value),
+				unit: units[key] ?? '—',
+				origin,
+				draftValue: diff ? formatProvenanceValue(diff.draft) : null
 			};
 		});
 	});
 
-	async function loadSsotReference() {
-		const anchor = envelope?.ssot_anchor;
+	let hasUpstreamStale = $derived((envelope?.stale_upstream?.length ?? 0) > 0);
+	let highClipping = $derived((envelope?.qc?.clipped_pct ?? 0) > 5);
+	let activeManualOverrides = $derived.by(() =>
+		extractActiveManualOverrides(wellData.calcRunHistory, envelope?.output_curves ?? [])
+	);
+	let mixedScopeAdvisory = $derived.by(() => detectMixedScopeRuns(runHistory));
+	let renderedSsotHtml = $derived.by(() =>
+		ssotMarkdown ? renderSsotMarkdownToHtml(ssotMarkdown) : ''
+	);
+
+	function fmtTs(iso: string | null | undefined): string {
+		if (!iso) return '';
+		const d = new Date(iso);
+		if (Number.isNaN(d.getTime())) return iso;
+		return d.toISOString().replace('T', ' ').slice(0, 16) + ' UTC';
+	}
+
+	function formatScopeLabel(scope: CalculationProvenanceEnvelope['scope']): string {
+		if (!scope) return '';
+		if (scope.mode === 'full_well') {
+			return scope.n_rows ? `Full well (${scope.n_rows} rows)` : 'Full well';
+		}
+		const parts: string[] = [];
+		if (scope.zones && scope.zones.length > 0) {
+			parts.push(`Zones: ${scope.zones.join(', ')}`);
+		}
+		if (scope.min_depth != null || scope.max_depth != null) {
+			parts.push(`MD: ${scope.min_depth ?? '—'}–${scope.max_depth ?? '—'} m`);
+		}
+		if (scope.n_rows) parts.push(`${scope.n_rows} rows`);
+		return parts.join(' · ') || String(scope.mode ?? '');
+	}
+
+	async function loadSsotReference(targetAnchor?: string | null) {
+		const anchor = targetAnchor ?? activeAnchor ?? anchors[0];
 		if (!anchor || loadedAnchor === anchor) return;
+		activeAnchor = anchor;
 		ssotLoading = true;
 		ssotError = null;
 		try {
@@ -98,8 +178,25 @@
 
 	function toggleDrawer() {
 		open = !open;
-		if (open && envelope?.ssot_anchor && loadedAnchor !== envelope.ssot_anchor) {
-			void loadSsotReference();
+		if (open && anchors.length > 0 && loadedAnchor !== (activeAnchor ?? anchors[0])) {
+			void loadSsotReference(activeAnchor ?? anchors[0]);
+		}
+	}
+
+	async function copyAudit(format: 'md' | 'json') {
+		if (!envelope || typeof navigator === 'undefined' || !navigator.clipboard) return;
+		try {
+			const text =
+				format === 'md'
+					? formatProvenanceAuditMarkdown(title, envelope)
+					: JSON.stringify(envelope, null, 2);
+			await navigator.clipboard.writeText(text);
+			copyNotice = format === 'md' ? 'Copied MD' : 'Copied JSON';
+			setTimeout(() => {
+				copyNotice = null;
+			}, 1800);
+		} catch {
+			copyNotice = 'Copy failed';
 		}
 	}
 </script>
@@ -109,9 +206,9 @@
 		<button
 			type="button"
 			onclick={toggleDrawer}
-			class="flex w-full items-center justify-between gap-2 px-2.5 py-1.5 text-left hover:bg-[var(--bg-subtle)]"
+			class="flex w-full items-center justify-between gap-1.5 px-2.5 py-1.5 text-left hover:bg-[var(--bg-subtle)]"
 		>
-			<div class="flex min-w-0 items-center gap-1.5">
+			<div class="flex min-w-0 flex-wrap items-center gap-1">
 				<span class="font-mono text-[10px] text-[var(--text-muted)]">{open ? '▾' : '▸'}</span>
 				<span class="truncate font-semibold text-[var(--text-primary)]">{title}</span>
 				{#if envelope.method}
@@ -121,39 +218,225 @@
 						{envelope.method}
 					</span>
 				{/if}
+				{#if envelope.basis}
+					<span
+						class="rounded-xs border border-teal-200 bg-teal-50 px-1 py-0 text-[9px] font-semibold uppercase text-teal-800"
+						title="Active porosity–saturation basis contract"
+					>
+						{envelope.basis}
+					</span>
+				{/if}
+				{#if hasUpstreamStale}
+					<span
+						class="rounded-xs border border-red-300 bg-red-50 px-1 py-0 text-[9px] font-bold uppercase text-red-700"
+						title="Upstream inputs changed after this calculation ran"
+					>
+						STALE
+					</span>
+				{/if}
+				{#if draftDiffCount > 0}
+					<span
+						class="rounded-xs border border-amber-300 bg-amber-50 px-1 py-0 text-[9px] font-semibold text-amber-800"
+						title="Current UI controls differ from the last executed run"
+					>
+						{draftDiffCount} unapplied edit{draftDiffCount > 1 ? 's' : ''}
+					</span>
+				{/if}
 			</div>
-			{#if envelope.run_id}
-				<span class="mono-num shrink-0 text-[9.5px] text-[var(--text-muted)]">
-					#{String(envelope.run_id).slice(0, 8)}
-				</span>
-			{/if}
+			<div class="flex shrink-0 items-center gap-1">
+				{#if envelope.saved === true && envelope.run_id}
+					<span
+						class="mono-num rounded-xs border border-emerald-200 bg-emerald-50 px-1 py-0 text-[9px] font-semibold text-emerald-800"
+						title="Persisted immutable CalcRun"
+					>
+						#{String(envelope.run_id).slice(0, 8)}
+					</span>
+				{:else if envelope.saved === false}
+					<span
+						class="rounded-xs border border-amber-200 bg-amber-50 px-1 py-0 text-[9px] font-medium text-amber-800"
+						title="Computed preview — click Save to persist CalcRun"
+					>
+						preview
+					</span>
+				{:else}
+					<span
+						class="rounded-xs border border-slate-200 bg-slate-50 px-1 py-0 text-[9px] text-slate-500"
+						title="No persisted CalcRun recorded yet; showing active settings"
+					>
+						draft
+					</span>
+				{/if}
+			</div>
 		</button>
 
 		{#if open}
 			<div class="space-y-2 border-t border-[var(--border-hairline)] px-2.5 py-2">
-				<!-- Metadata bar -->
-				<div class="flex flex-wrap items-center gap-1.5 text-[10px] text-[var(--text-secondary)]">
-					{#if envelope.code_version}
-						<span class="mono-num rounded-xs bg-[var(--bg-subtle)] px-1.5 py-0.5">
-							v{envelope.code_version}{envelope.git_sha ? ` (${envelope.git_sha})` : ''}
-						</span>
-					{/if}
-					{#if envelope.triggered_by}
-						<span
-							class="rounded-xs border px-1.5 py-0.5 font-medium {ORIGIN_BADGE_CLASS[
-								envelope.triggered_by
-							] ?? 'border-slate-200 bg-slate-50 text-slate-700'}"
+				<!-- Metadata + actions bar -->
+				<div class="flex flex-wrap items-center justify-between gap-1.5 text-[10px] text-[var(--text-secondary)]">
+					<div class="flex flex-wrap items-center gap-1">
+						{#if envelope.code_version}
+							<span class="mono-num rounded-xs bg-[var(--bg-subtle)] px-1.5 py-0.5">
+								v{envelope.code_version}{envelope.git_sha ? ` (${envelope.git_sha})` : ''}
+							</span>
+						{/if}
+						{#if envelope.triggered_by}
+							<span
+								class="rounded-xs border px-1.5 py-0.5 font-medium {ORIGIN_BADGE_CLASS[
+									envelope.triggered_by
+								] ?? 'border-slate-200 bg-slate-50 text-slate-700'}"
+							>
+								actor: {envelope.triggered_by}
+							</span>
+						{/if}
+						{#if envelope.parameter_set_version}
+							<span class="mono-num rounded-xs bg-[var(--bg-subtle)] px-1.5 py-0.5">
+								ParamSet v{envelope.parameter_set_version}
+							</span>
+						{/if}
+						{#if envelope.ts_utc}
+							<span class="mono-num text-[9.5px] text-[var(--text-muted)]">
+								{fmtTs(envelope.ts_utc)}
+							</span>
+						{/if}
+					</div>
+					<div class="flex items-center gap-1">
+						{#if runHistory.length > 0}
+							<button
+								type="button"
+								onclick={() => (showHistory = !showHistory)}
+								class="rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] px-1.5 py-0.5 text-[9.5px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]"
+							>
+								{showHistory ? 'Hide History' : `History (${runHistory.length})`}
+							</button>
+						{/if}
+						<button
+							type="button"
+							onclick={() => void copyAudit('md')}
+							title="Copy Markdown audit table"
+							class="rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] px-1.5 py-0.5 text-[9.5px] text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]"
 						>
-							actor: {envelope.triggered_by}
+							{copyNotice ?? 'Copy MD'}
+						</button>
+						<button
+							type="button"
+							onclick={() => void copyAudit('json')}
+							title="Copy raw provenance JSON envelope"
+							class="rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] px-1.5 py-0.5 text-[9.5px] text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]"
+						>
+							JSON
+						</button>
+					</div>
+				</div>
+
+				<!-- Upstream Stale Alert (actionable) -->
+				{#if hasUpstreamStale && envelope.stale_upstream}
+					<div class="rounded-xs border border-red-200 bg-red-50 px-2 py-1.5 text-[10px] text-red-900">
+						<div class="flex items-center justify-between gap-2">
+							<span class="font-semibold">
+								⚠ Upstream inputs changed — outputs are STALE
+							</span>
+							{#if onRerun}
+								<button
+									type="button"
+									onclick={onRerun}
+									class="rounded-xs bg-red-600 px-1.5 py-0.5 text-[9.5px] font-semibold text-white hover:bg-red-700"
+								>
+									Re-run
+								</button>
+							{/if}
+						</div>
+						<div class="mt-0.5 space-y-0.5 text-[9.5px]">
+							{#each envelope.stale_upstream as item}
+								<div class="mono-num">
+									<strong>{item.curve}</strong>
+									{#if item.reasons.length > 0}
+										— invalidated by {item.reasons.map((r) => r.module || r.stage).join(', ')}
+									{/if}
+								</div>
+							{/each}
+						</div>
+					</div>
+				{/if}
+
+				<!-- QC & Clipping + Scope / Datum / Core Parity strip -->
+				<div class="flex flex-wrap items-center gap-1.5 text-[10px]">
+					{#if envelope.qc}
+						<span
+							class="mono-num rounded-xs border px-1.5 py-0.5 {highClipping
+								? 'border-amber-300 bg-amber-50 text-amber-900'
+								: 'border-[var(--border-hairline)] bg-[var(--bg-subtle)] text-[var(--text-secondary)]'}"
+						>
+							valid: {envelope.qc.n_valid ?? 0} · NaN: {envelope.qc.n_nan ?? 0} · clipped:
+							{envelope.qc.n_clipped ?? 0}{#if envelope.qc.clipped_pct !== undefined} ({envelope.qc.clipped_pct}%){/if}
+							{#if (envelope.qc.n_clipped_low ?? 0) > 0 || (envelope.qc.n_clipped_high ?? 0) > 0}
+								[lo:{envelope.qc.n_clipped_low ?? 0}/hi:{envelope.qc.n_clipped_high ?? 0}]
+							{/if}
 						</span>
 					{/if}
-					{#if envelope.qc}
-						<span class="mono-num rounded-xs bg-[var(--bg-subtle)] px-1.5 py-0.5">
-							valid: {envelope.qc.n_valid ?? 0} · NaN: {envelope.qc.n_nan ?? 0} · clipped:
-							{envelope.qc.n_clipped ?? 0}
+					{#if envelope.scope}
+						<span class="rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] px-1.5 py-0.5 text-[var(--text-secondary)]">
+							Scope: {formatScopeLabel(envelope.scope)}
+						</span>
+					{/if}
+					{#if envelope.datum?.tvd_source}
+						<span class="mono-num rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] px-1.5 py-0.5 text-[var(--text-secondary)]">
+							Depth ref: {envelope.datum.tvd_source}{#if envelope.datum.temp_range_c} · T: {envelope.datum.temp_range_c[0]}–{envelope.datum.temp_range_c[1]} °C{/if}
+						</span>
+					{/if}
+					{#if envelope.core_parity && envelope.core_parity.n}
+						<span class="mono-num rounded-xs border border-emerald-200 bg-emerald-50 px-1.5 py-0.5 text-emerald-900">
+							Core {envelope.core_parity.curve ?? 'Parity'}: n={envelope.core_parity.n}{#if envelope.core_parity.r2 != null}, R²={Number(envelope.core_parity.r2).toFixed(2)}{/if}{#if envelope.core_parity.rmse != null}, RMSE={Number(envelope.core_parity.rmse).toFixed(3)}{/if}{#if envelope.core_parity.basis} ({envelope.core_parity.basis}){/if}
 						</span>
 					{/if}
 				</div>
+
+				<!-- Exact Input Curve Lineage -->
+				{#if envelope.inputs_used && envelope.inputs_used.length > 0}
+					<div class="rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] px-2 py-1.5">
+						<div class="mb-1 text-[9.5px] font-semibold uppercase tracking-wide text-[var(--text-muted)]">
+							Input Curves Used
+						</div>
+						<div class="flex flex-wrap gap-1">
+							{#each envelope.inputs_used as inp}
+								<span
+									class="mono-num inline-flex items-center gap-1 rounded-xs border px-1.5 py-0.5 text-[9.5px] {TIER_BADGE_CLASS[
+										inp.tier ?? 'raw'
+									] ?? 'border-slate-200 bg-slate-50 text-slate-700'}"
+									title={inp.sha256 ? `SHA-256: ${inp.sha256}` : inp.curve}
+								>
+									<span class="text-[9px] opacity-75">{inp.role}:</span>
+									<strong>{inp.curve}</strong>
+									{#if inp.tier}
+										<span class="text-[8.5px] uppercase opacity-75">[{inp.tier}]</span>
+									{/if}
+								</span>
+							{/each}
+						</div>
+					</div>
+				{/if}
+
+				<!-- Volumetric / Physical Closure Checks -->
+				{#if envelope.closure_checks && envelope.closure_checks.length > 0}
+					<div class="space-y-1">
+						{#each envelope.closure_checks as chk}
+							<div
+								class="flex items-center justify-between gap-2 rounded-xs border px-2 py-1 text-[9.5px] {chk.status === 'pass'
+									? 'border-emerald-200 bg-emerald-50/70 text-emerald-900'
+									: chk.status === 'fail'
+										? 'border-red-200 bg-red-50 text-red-900'
+										: 'border-amber-200 bg-amber-50 text-amber-900'}"
+							>
+								<span>
+									{chk.status === 'pass' ? '✓' : chk.status === 'fail' ? '✕' : '⚠'}
+									<strong>{chk.label}</strong>
+								</span>
+								{#if chk.detail}
+									<span class="mono-num text-[9px] opacity-85">{chk.detail}</span>
+								{/if}
+							</div>
+						{/each}
+					</div>
+				{/if}
 
 				<!-- Parameter provenance table -->
 				{#if paramRows.length > 0}
@@ -163,17 +446,24 @@
 								<tr class="border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)] text-left">
 									<th class="px-2 py-1 font-semibold text-[var(--text-secondary)]">Parameter</th>
 									<th class="px-2 py-1 font-semibold text-[var(--text-secondary)]">Value</th>
+									<th class="px-2 py-1 font-semibold text-[var(--text-secondary)]">Unit</th>
 									<th class="px-2 py-1 font-semibold text-[var(--text-secondary)]">Origin</th>
 								</tr>
 							</thead>
 							<tbody class="divide-y divide-[var(--border-hairline)]">
 								{#each paramRows as row}
-									<tr>
+									<tr class={row.draftValue ? 'bg-amber-50/50' : ''}>
 										<td class="mono-num px-2 py-1 text-[var(--text-primary)]">{row.key}</td>
 										<td class="mono-num px-2 py-1 text-[var(--text-primary)]">
-											{typeof row.value === 'number'
-												? Number(row.value).toPrecision(5)
-												: JSON.stringify(row.value)}
+											<div>{row.formattedValue}</div>
+											{#if row.draftValue}
+												<div class="text-[9px] font-semibold text-amber-800">
+													draft → {row.draftValue}
+												</div>
+											{/if}
+										</td>
+										<td class="mono-num px-2 py-1 text-[9.5px] text-[var(--text-muted)]">
+											{row.unit}
 										</td>
 										<td class="px-2 py-1">
 											<span
@@ -191,9 +481,35 @@
 					</div>
 				{/if}
 
-				<!-- Warnings & Downstream Stale Curves -->
+				<!-- Warnings, Mixed-Scope Advisory, Manual Overrides & Downstream Stale Curves -->
+				{#if mixedScopeAdvisory}
+					<div class="rounded-xs border border-amber-300 bg-amber-50 px-2 py-1.5 text-[10px] text-amber-950">
+						<strong>⚠ Mixed-scope coverage:</strong> {mixedScopeAdvisory.message}
+					</div>
+				{/if}
+
+				{#if activeManualOverrides.length > 0}
+					<div class="rounded-xs border border-purple-200 bg-purple-50/70 px-2 py-1.5 text-[10px] text-purple-950">
+						<div class="font-semibold">
+							✎ Audited Manual Overrides ({activeManualOverrides.length})
+						</div>
+						<div class="mt-0.5 space-y-0.5 text-[9.5px]">
+							{#each activeManualOverrides.slice(0, 6) as ov (ov.run_id ?? `${ov.curve}-${ov.md_top}`)}
+								<div>
+									<span class="mono-num font-semibold">{ov.curve}</span>
+									{#if ov.md_top != null && ov.md_bottom != null}
+										<span class="mono-num"> ({ov.md_top}–{ov.md_bottom} m)</span>
+									{/if}
+									: {ov.operation}{#if ov.value != null}={ov.value}{/if}
+									{#if ov.reason} — <em>{ov.reason}</em>{/if}
+								</div>
+							{/each}
+						</div>
+					</div>
+				{/if}
+
 				{#if envelope.warnings && envelope.warnings.length > 0}
-					<div class="rounded-xs border border-amber-200 bg-amber-50 px-2 py-1.5 text-[10px] text-amber-900">
+					<div class="space-y-0.5 rounded-xs border border-amber-200 bg-amber-50 px-2 py-1.5 text-[10px] text-amber-900">
 						{#each envelope.warnings as warn}
 							<div>⚠ {warn}</div>
 						{/each}
@@ -207,31 +523,77 @@
 					</div>
 				{/if}
 
-				<!-- Linked SSOT Equation Reference -->
-				{#if envelope.ssot_anchor}
+				<!-- Immutable Run History Panel -->
+				{#if showHistory && runHistory.length > 0}
 					<div class="rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] p-2">
-						<div class="mb-1 flex items-center justify-between text-[10px]">
+						<div class="mb-1 text-[9.5px] font-semibold uppercase text-[var(--text-muted)]">
+							Persisted CalcRun History ({runHistory.length})
+						</div>
+						<div class="max-h-36 space-y-1 overflow-y-auto text-[9.5px]">
+							{#each runHistory.slice(0, 12) as run (run.run_id ?? run.ts_utc)}
+								<div class="flex items-center justify-between gap-2 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 py-1">
+									<div class="min-w-0 truncate">
+										<span class="mono-num font-semibold text-[var(--text-primary)]">
+											{run.method ?? run.module}
+										</span>
+										{#if run.basis}
+											<span class="ml-1 text-[8.5px] uppercase text-teal-700">[{run.basis}]</span>
+										{/if}
+										<span class="ml-1 text-[9px] text-[var(--text-muted)]">
+											({run.triggered_by ?? 'ui'})
+										</span>
+									</div>
+									<div class="mono-num shrink-0 text-[9px] text-[var(--text-muted)]">
+										#{String(run.run_id ?? '').slice(0, 8)} · {fmtTs(run.ts_utc)}
+									</div>
+								</div>
+							{/each}
+						</div>
+					</div>
+				{/if}
+
+				<!-- Linked SSOT Equation Reference (Multi-Anchor) -->
+				{#if anchors.length > 0}
+					<div class="rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] p-2">
+						<div class="mb-1.5 flex flex-wrap items-center justify-between gap-1 text-[10px]">
 							<span class="font-semibold text-[var(--text-secondary)]">
-								SSOT Reference ({envelope.ssot_anchor})
+								SSOT Equation Reference
 							</span>
 							{#if !ssotMarkdown && !ssotLoading}
 								<button
 									type="button"
-									onclick={loadSsotReference}
+									onclick={() => void loadSsotReference(activeAnchor)}
 									class="text-blue-600 underline hover:text-blue-800"
 								>
 									Load equation spec
 								</button>
 							{/if}
 						</div>
+						{#if anchors.length > 1}
+							<div class="mb-1.5 flex flex-wrap gap-1">
+								{#each anchors as anch (anch)}
+									<button
+										type="button"
+										onclick={() => void loadSsotReference(anch)}
+										class="mono-num rounded-xs border px-1.5 py-0.5 text-[9px] transition-colors {activeAnchor === anch
+											? 'border-blue-500 bg-blue-50 font-semibold text-blue-800'
+											: 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]'}"
+									>
+										{anch}
+									</button>
+								{/each}
+							</div>
+						{/if}
 						{#if ssotLoading}
 							<div class="text-[10px] text-[var(--text-muted)]">Loading SSOT reference...</div>
 						{:else if ssotError}
 							<div class="text-[10px] text-red-600">{ssotError}</div>
-						{:else if ssotMarkdown}
-							<pre
-								class="max-h-40 overflow-auto whitespace-pre-wrap font-mono text-[9.5px] text-[var(--text-primary)]"
-							>{ssotMarkdown}</pre>
+						{:else if renderedSsotHtml}
+							<div
+								class="ssot-prose max-h-56 overflow-auto rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[var(--text-primary)]"
+							>
+								{@html renderedSsotHtml}
+							</div>
 						{/if}
 					</div>
 				{/if}

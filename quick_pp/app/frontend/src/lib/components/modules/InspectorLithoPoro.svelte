@@ -5,12 +5,20 @@
 	import NumericScrubber from '$lib/components/workbench/NumericScrubber.svelte';
 	import InputConditioningBar from '$lib/components/workbench/InputConditioningBar.svelte';
 	import ParameterSection from '$lib/components/workbench/ParameterSection.svelte';
+	import CalculationProvenanceDrawer, {
+		type CalculationProvenanceEnvelope
+	} from '$lib/components/workbench/CalculationProvenanceDrawer.svelte';
+	import {
+		computeClippingQc,
+		splitStalenessForOutputs
+	} from '$lib/utils/provenanceHelpers';
 	import SavedParamsIndicator from '$lib/components/workbench/SavedParamsIndicator.svelte';
 	import VshCalibrationPanel from '$lib/components/workbench/VshCalibrationPanel.svelte';
 	import GammaSource from '$lib/components/workbench/GammaSource.svelte';
 	import { moduleParams } from '$lib/state/moduleParams.svelte';
 	import { depthDisplay } from '$lib/state/depthDisplay.svelte';
 	import { wellData } from '$lib/state/wellData.svelte';
+	import { projectData } from '$lib/state/projectData.svelte';
 	import {
 		workbench,
 		computeSiltIntersection,
@@ -1351,6 +1359,9 @@
 					if ((hcData as any).hc_summary) {
 						hcSummary = (hcData as any).hc_summary;
 					}
+					if ((hcData as any).provenance) {
+						wellData.setModuleProvenance('hc_correction', (hcData as any).provenance);
+					}
 					if (lp.hcCorrectionMethod === 'crossplot' && wellData.curves['SHC_INV']) {
 						const dept = wellData.curves['DEPT'] ?? wellData.curves['DEPTH'] ?? [];
 						if (dept.length > 0) {
@@ -1427,6 +1438,9 @@
 				badholeNphiSummary = (lithData as any).badhole_nphi_summary ?? null;
 				badholeNdSummary = (lithData as any).badhole_nd_summary ?? null;
 				coalSummary = (lithData as any).coal_summary ?? null;
+				if ((lithData as any).provenance) {
+					wellData.setModuleProvenance('lithology', (lithData as any).provenance);
+				}
 				tightSummary = (lithData as any).tight_summary ?? null;
 				if (badholeRhobSummary) {
 					workbench.badholeRhobLastMeta = {
@@ -1483,6 +1497,10 @@
 				if (poroData.data) Object.assign(batchedCurves, poroData.data);
 				if (poroData.stats) Object.assign(batchedStats, poroData.stats);
 				wellData.poroCoreMetrics = poroData.core_metrics;
+				if ((poroData as any).provenance) {
+					wellData.setModuleProvenance('porosity', (poroData as any).provenance);
+					wellData.setModuleProvenance('litho-poro', (poroData as any).provenance);
+				}
 				porosityFrameMeta = (poroData as any).porosity_frame_meta ?? null;
 				wellData.poroGrainDensityProvenance =
 					(poroData as any).grain_density_correlation ?? null;
@@ -1655,6 +1673,93 @@
 			workbench.crossplotTemplateOverride = 'auto';
 		}
 	}
+
+	let lithoPoroDraftParams = $derived.by(() => {
+		const lp = workbench.lithoParams;
+		return {
+			method: lp.porosityMethod,
+			use_hc_corrected: Boolean(lp.useHcCorrected || lp.enableHcCorrection),
+			badhole_treatment: lp.badholeTreatment ?? 'none'
+		};
+	});
+
+	let lithoPoroProvenanceEnvelope = $derived.by((): CalculationProvenanceEnvelope => {
+		const lp = workbench.lithoParams;
+		const phitArr = wellData.curves['PHIT'] ?? [];
+		const { staleUpstream, staleDownstream } = splitStalenessForOutputs(
+			['VSHALE', 'VCLAY', 'PHIT', 'PHIE', 'PHID', 'RHOM'],
+			wellData.staleCurvesMeta,
+			wellData.staleCurveNames
+		);
+		const poroEnv = wellData.getModuleProvenance('porosity') ?? wellData.getModuleProvenance('litho-poro');
+		const lithoEnv = wellData.getModuleProvenance('lithology');
+		if (poroEnv) {
+			const mergedInputs = [
+				...(poroEnv.inputs_used ?? []),
+				...(lithoEnv?.inputs_used ?? []).filter(
+					(i) => !(poroEnv.inputs_used ?? []).some((p) => p.curve === i.curve)
+				)
+			];
+			const mergedClosures = [
+				...(lithoEnv?.closure_checks ?? []),
+				...(poroEnv.closure_checks ?? [])
+			];
+			const mergedAnchors = Array.from(
+				new Set([...(poroEnv.ssot_anchors ?? []), ...(lithoEnv?.ssot_anchors ?? [])])
+			);
+			return {
+				...poroEnv,
+				method: `${lp.model} / ${poroEnv.method ?? lp.porosityMethod}`,
+				ssot_anchors: mergedAnchors,
+				inputs_used: mergedInputs,
+				closure_checks: mergedClosures,
+				params_used: {
+					lithology_model: { value: lithoEnv?.method ?? lp.model, origin: 'user' },
+					...(poroEnv.params_used ?? {})
+				},
+				stale_upstream: staleUpstream,
+				stale_downstream:
+					poroEnv.stale_downstream && poroEnv.stale_downstream.length > 0
+						? poroEnv.stale_downstream
+						: staleDownstream
+			};
+		}
+		const anchors = ['sw-step-3-litho-poro', 'method-lithology-models', 'method-shale-porosity-and-kerogen'];
+		if (lp.model === 'multi_mineral') anchors.push('method-multi-mineral-solver');
+		if (lp.useHcCorrected || lp.enableHcCorrection) anchors.push('method-hc-correction-modes');
+		return {
+			module: 'porosity',
+			method: `${lp.model} / ${lp.porosityMethod}`,
+			basis: projectData.poroSatBasis ?? 'total',
+			ssot_anchor: anchors[0],
+			ssot_anchors: anchors,
+			triggered_by: 'ui',
+			saved: null,
+			params_used: {
+				lithology_model: { value: lp.model, origin: 'user' },
+				method: { value: lp.porosityMethod, origin: 'user' },
+				use_hc_corrected: { value: Boolean(lp.useHcCorrected || lp.enableHcCorrection), origin: 'user' },
+				badhole_treatment: { value: lp.badholeTreatment ?? 'none', origin: 'user' },
+				fluid_density_mode: { value: lp.fluidDensityMode ?? 'static', origin: 'user' },
+				grain_density_corr: {
+					value: Boolean(wellData.poroGrainDensityProvenance?.applied),
+					origin: wellData.poroGrainDensityProvenance?.applied ? 'calibrated' : 'default'
+				}
+			},
+			qc: computeClippingQc(phitArr, 0.0, 0.5),
+			core_parity:
+				wellData.poroCoreMetrics?.count
+					? {
+							curve: 'CPORE',
+							n: wellData.poroCoreMetrics.count,
+							r2: wellData.poroCoreMetrics.r2,
+							rmse: wellData.poroCoreMetrics.rmse
+						}
+					: null,
+			stale_upstream: staleUpstream,
+			stale_downstream: staleDownstream
+		};
+	});
 
 	async function saveLithoPoro() {
 		await wellData.saveModuleComputed('litho-poro', 'Litho & Poro Saved ✓');
@@ -5516,6 +5621,16 @@
 				</div>
 			</div>
 		{/if}
+
+		<div class="m-2">
+			<CalculationProvenanceDrawer
+				envelope={lithoPoroProvenanceEnvelope}
+				title="Lithology & Porosity Equation & Provenance"
+				draftParams={lithoPoroDraftParams}
+				runHistory={wellData.getModuleRunHistory(['porosity', 'lithology', 'litho-poro', 'hc_correction'])}
+				onRerun={() => void executeLithoPoro(false)}
+			/>
+		</div>
 
 		{#if wellData.lastError}
 			<div class="m-2 rounded-sm border border-red-200 bg-red-50 p-2 text-xs text-[var(--status-error)]">

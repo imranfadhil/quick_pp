@@ -21,7 +21,7 @@ import numpy as np
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
-from quick_pp import __version__
+from quick_pp import __version__, logger
 from quick_pp.app.backend.utils.db import get_db
 from quick_pp.app.backend.utils.json_sanitize import sanitize_json_value
 from quick_pp.core.lineage_dag import (
@@ -82,32 +82,168 @@ def hash_curve_array(values: Iterable[Any]) -> str:
     return h.hexdigest()
 
 
+def classify_curve_conditioning_tier(curve_name: str) -> str:
+    """Classify a curve mnemonic into its petrophysical conditioning tier."""
+    up = str(curve_name or "").strip().upper()
+    if not up:
+        return "unknown"
+    if up.endswith("_ENH"):
+        return "enhanced"
+    if up.endswith("_HC"):
+        return "hc_corrected"
+    if up.endswith(("_RECON", "_DEN_CORR")):
+        return "reconstructed"
+    if up.endswith("_ENV_CORR"):
+        return "env_corrected"
+    if up.endswith("_NORM"):
+        return "normalized"
+    if up.endswith(("_IMP", "_SPLICE")):
+        return "imputed"
+    if up.endswith("_ORI"):
+        return "original_unshifted"
+    if up in ("CPORE", "CPERM", "CGD", "CORE_TOC", "TOC_CORE"):
+        return "core"
+    if up in (
+        "PHIT",
+        "PHIE",
+        "PHID",
+        "PHIN",
+        "PHIS",
+        "PHIT_SAND",
+        "PHI_VUG",
+        "PHI_MATRIX",
+        "VSHALE",
+        "VSH_GR",
+        "VSH_ND",
+        "VCLAY",
+        "VSAND",
+        "VSILT",
+        "VCALC",
+        "VDOLO",
+        "VSH_LAM",
+        "VSH_DIS",
+        "SWT",
+        "SWE",
+        "SWIRR",
+        "SXOT",
+        "SXOE",
+        "PERM",
+        "PERM_TRANS",
+        "RSAND_TS",
+        "RHO_FL",
+        "TOC",
+        "VKERO",
+        "M_CALC",
+        "RW",
+        "RWB",
+    ):
+        return "computed"
+    return "raw"
+
+
+def build_inputs_used(
+    input_series: Optional[Dict[str, tuple[str, Any]]] = None,
+) -> tuple[List[Dict[str, Any]], Dict[str, str]]:
+    """Build standardized ``inputs_used`` rows and ``input_curve_hashes`` from role -> (mnemonic, array)."""
+    rows: List[Dict[str, Any]] = []
+    hashes: Dict[str, str] = {}
+    for role, pair in (input_series or {}).items():
+        if not pair or not pair[0]:
+            continue
+        mnem = str(pair[0]).strip().upper()
+        vals = pair[1]
+        digest: Optional[str] = None
+        if vals is not None:
+            try:
+                digest = hash_curve_array(vals)
+                hashes[mnem] = digest
+            except Exception:
+                digest = None
+        rows.append(
+            {
+                "role": str(role),
+                "curve": mnem,
+                "tier": classify_curve_conditioning_tier(mnem),
+                "sha256": digest[:12] if digest else None,
+            }
+        )
+    return rows, hashes
+
+
+def build_scope_metadata(
+    *,
+    min_depth: Optional[float] = None,
+    max_depth: Optional[float] = None,
+    zones: Optional[List[str]] = None,
+    n_rows: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Build normalized depth/zone scope provenance metadata."""
+    clean_zones = [str(z).strip() for z in (zones or []) if str(z).strip()]
+    has_depth = min_depth is not None or max_depth is not None
+    if clean_zones and has_depth:
+        mode = "zones_and_depth"
+    elif clean_zones:
+        mode = "zones"
+    elif has_depth:
+        mode = "depth_range"
+    else:
+        mode = "full_well"
+    return {
+        "mode": mode,
+        "zones": clean_zones,
+        "min_depth": float(min_depth) if min_depth is not None else None,
+        "max_depth": float(max_depth) if max_depth is not None else None,
+        "n_rows": int(n_rows) if n_rows is not None else None,
+    }
+
+
 def compute_qc_counts(
     values: Any,
     *,
     clip_min: Optional[float] = None,
     clip_max: Optional[float] = None,
-) -> Dict[str, int]:
-    """Compute standardized QC counts (``n_valid``, ``n_nan``, ``n_clipped``)."""
+) -> Dict[str, Any]:
+    """Compute standardized QC counts (``n_valid``, ``n_nan``, ``n_clipped``).
+
+    When ``clip_min`` or ``clip_max`` is provided, also reports ``n_clipped_low``,
+    ``n_clipped_high``, and ``clipped_pct`` for domain clipping diagnostics.
+    """
     arr = np.asarray(values, dtype=np.float64).ravel()
     finite_mask = np.isfinite(arr)
     n_valid = int(finite_mask.sum())
     n_nan = int(arr.size - n_valid)
+    has_bounds = clip_min is not None or clip_max is not None
     n_clipped = 0
-    if n_valid > 0 and (clip_min is not None or clip_max is not None):
+    n_clipped_low = 0
+    n_clipped_high = 0
+    if n_valid > 0 and has_bounds:
         fin = arr[finite_mask]
-        clipped = np.zeros(fin.size, dtype=bool)
-        if clip_min is not None:
-            clipped |= fin <= float(clip_min) + 1e-12
-        if clip_max is not None:
-            clipped |= fin >= float(clip_max) - 1e-12
-        n_clipped = int(clipped.sum())
-    return {
+        low_mask = (
+            fin <= float(clip_min) + 1e-12
+            if clip_min is not None
+            else np.zeros(fin.size, dtype=bool)
+        )
+        high_mask = (
+            fin >= float(clip_max) - 1e-12
+            if clip_max is not None
+            else np.zeros(fin.size, dtype=bool)
+        )
+        n_clipped_low = int(low_mask.sum())
+        n_clipped_high = int(high_mask.sum())
+        n_clipped = int((low_mask | high_mask).sum())
+    out: Dict[str, Any] = {
         "n_total": int(arr.size),
         "n_valid": n_valid,
         "n_nan": n_nan,
         "n_clipped": n_clipped,
     }
+    if has_bounds:
+        out["n_clipped_low"] = n_clipped_low
+        out["n_clipped_high"] = n_clipped_high
+        out["clipped_pct"] = (
+            round(100.0 * n_clipped / n_valid, 1) if n_valid > 0 else 0.0
+        )
+    return out
 
 
 def build_calculation_envelope(
@@ -115,8 +251,11 @@ def build_calculation_envelope(
     values: Dict[str, Any],
     method: str,
     ssot_anchor: Optional[str] = None,
+    ssot_anchors: Optional[List[str]] = None,
+    module: Optional[str] = None,
     params_used: Optional[Dict[str, Dict[str, Any]]] = None,
     inputs: Optional[Dict[str, Any]] = None,
+    inputs_used: Optional[List[Dict[str, Any]]] = None,
     units: Optional[Dict[str, str]] = None,
     diagnostic_curves: Optional[Dict[str, Any]] = None,
     qc: Optional[Dict[str, Any]] = None,
@@ -124,32 +263,190 @@ def build_calculation_envelope(
     run_id: Optional[str] = None,
     triggered_by: TriggeredBy = "api",
     stale_downstream: Optional[List[str]] = None,
+    saved: Optional[bool] = None,
+    basis: Optional[str] = None,
+    scope: Optional[Dict[str, Any]] = None,
+    closure_checks: Optional[List[Dict[str, Any]]] = None,
+    core_parity: Optional[Dict[str, Any]] = None,
+    datum: Optional[Dict[str, Any]] = None,
+    output_curves: Optional[List[str]] = None,
+    parameter_set_version: Optional[int] = None,
+    ts_utc: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Construct the standardized self-describing calculation JSON envelope."""
-    rid = run_id or str(uuid.uuid4())
+    rid = run_id if run_id is not None else (str(uuid.uuid4()) if saved is not False else None)
     computed_qc = dict(qc or {})
     if not computed_qc and values:
         first_curve = next(iter(values.values()))
         if isinstance(first_curve, (list, tuple, np.ndarray)):
             computed_qc = compute_qc_counts(first_curve)
-    return sanitize_json_value(
-        {
-            "run_id": rid,
-            "method": method,
-            "ssot_anchor": ssot_anchor,
-            "code_version": __version__,
-            "git_sha": get_git_sha(),
-            "triggered_by": triggered_by,
-            "ts_utc": datetime.now(timezone.utc).isoformat(),
-            "values": values,
-            "diagnostic_curves": diagnostic_curves or {},
-            "params_used": params_used or {},
-            "inputs": inputs or {},
-            "units": units or {},
-            "qc": computed_qc,
-            "warnings": list(warnings or []),
-            "stale_downstream": list(stale_downstream or []),
-        }
+    anchors_clean = [str(a).strip() for a in (ssot_anchors or []) if str(a).strip()]
+    primary_anchor = ssot_anchor or (anchors_clean[0] if anchors_clean else None)
+    if primary_anchor and primary_anchor not in anchors_clean:
+        anchors_clean.insert(0, primary_anchor)
+    payload: Dict[str, Any] = {
+        "run_id": rid,
+        "module": module,
+        "method": method,
+        "ssot_anchor": primary_anchor,
+        "ssot_anchors": anchors_clean,
+        "code_version": __version__,
+        "git_sha": get_git_sha(),
+        "triggered_by": triggered_by,
+        "ts_utc": ts_utc or datetime.now(timezone.utc).isoformat(),
+        "saved": saved,
+        "parameter_set_version": parameter_set_version,
+        "basis": basis,
+        "scope": scope,
+        "values": values,
+        "diagnostic_curves": diagnostic_curves or {},
+        "params_used": params_used or {},
+        "inputs": inputs or {},
+        "inputs_used": list(inputs_used or []),
+        "output_curves": list(output_curves or []),
+        "units": units or {},
+        "qc": computed_qc,
+        "closure_checks": list(closure_checks or []),
+        "core_parity": core_parity,
+        "datum": datum,
+        "warnings": list(warnings or []),
+        "stale_downstream": list(stale_downstream or []),
+    }
+    return sanitize_json_value(payload)
+
+
+def record_workspace_calc_provenance(
+    *,
+    project_id: int,
+    well_name: str,
+    module: str,
+    method: str,
+    persist: bool,
+    ssot_anchor: Optional[str] = None,
+    ssot_anchors: Optional[List[str]] = None,
+    params_used: Optional[Dict[str, Any]] = None,
+    input_series: Optional[Dict[str, tuple[str, Any]]] = None,
+    output_series: Optional[Dict[str, Any]] = None,
+    output_curve_names: Optional[List[str]] = None,
+    units: Optional[Dict[str, str]] = None,
+    qc: Optional[Dict[str, Any]] = None,
+    warnings: Optional[List[str]] = None,
+    basis: Optional[str] = None,
+    scope: Optional[Dict[str, Any]] = None,
+    closure_checks: Optional[List[Dict[str, Any]]] = None,
+    core_parity: Optional[Dict[str, Any]] = None,
+    datum: Optional[Dict[str, Any]] = None,
+    seed: Optional[int] = None,
+    triggered_by: TriggeredBy = "ui",
+    param_origin: ParamOrigin = "user",
+) -> Dict[str, Any]:
+    """Build a calculation provenance envelope and persist a ``CalcRun`` when ``persist=True``.
+
+    Preview calls (``persist=False``) NEVER mutate the database, preserving the
+    preview-first guarantee while still giving the UI a complete self-describing envelope.
+    """
+    inputs_used, input_hashes = build_inputs_used(input_series)
+    out_hashes: Dict[str, str] = {}
+    out_names: List[str] = [
+        str(c).strip().upper() for c in (output_curve_names or []) if str(c).strip()
+    ]
+    for cname, series in (output_series or {}).items():
+        up = str(cname).strip().upper()
+        if not up:
+            continue
+        if up not in out_names:
+            out_names.append(up)
+        if series is not None:
+            try:
+                out_hashes[up] = hash_curve_array(series)
+            except Exception:
+                pass
+
+    anchors_clean = [str(a).strip() for a in (ssot_anchors or []) if str(a).strip()]
+    primary_anchor = ssot_anchor or (anchors_clean[0] if anchors_clean else None)
+    if primary_anchor and primary_anchor not in anchors_clean:
+        anchors_clean.insert(0, primary_anchor)
+
+    run_id: Optional[str] = None
+    ts_utc: Optional[str] = None
+    stale_downstream: List[str] = []
+    param_set_version: Optional[int] = None
+    saved_flag = False
+
+    if persist:
+        qc_with_meta: Dict[str, Any] = dict(qc or {})
+        qc_with_meta["_meta"] = sanitize_json_value(
+            {
+                "ssot_anchors": anchors_clean,
+                "basis": basis,
+                "scope": scope,
+                "inputs_used": inputs_used,
+                "units": units or {},
+                "closure_checks": list(closure_checks or []),
+                "core_parity": core_parity,
+                "datum": datum,
+            }
+        )
+        try:
+            with get_db() as session:
+                proj = db_objects.Project.load(session, project_id=project_id)
+                well = proj.get_well(well_name)
+                wid = int(well.well_id)
+                rec = record_calc_run(
+                    session,
+                    project_id=int(project_id),
+                    well_id=wid,
+                    module=module,
+                    method=method,
+                    params_resolved=params_used or {},
+                    output_curve_names=out_names,
+                    input_curve_hashes=input_hashes,
+                    output_curve_hashes=out_hashes,
+                    ssot_anchor=primary_anchor,
+                    triggered_by=triggered_by,
+                    seed=seed,
+                    qc_summary=qc_with_meta,
+                    warnings=warnings or [],
+                    param_origin=param_origin,
+                )
+                run_id = rec.get("run_id")
+                ts_utc = rec.get("ts_utc")
+                stale_downstream = list(rec.get("stale_downstream") or [])
+                param_set_version = rec.get("parameter_set_version")
+                saved_flag = True
+        except Exception as exc:
+            logger.debug(
+                "Non-fatal CalcRun provenance persistence skipped for %s/%s (%s): %s",
+                project_id,
+                well_name,
+                module,
+                exc,
+            )
+
+    return build_calculation_envelope(
+        values={},
+        module=module,
+        method=method,
+        ssot_anchor=primary_anchor,
+        ssot_anchors=anchors_clean,
+        params_used=params_used or {},
+        inputs=input_hashes,
+        inputs_used=inputs_used,
+        output_curves=out_names,
+        units=units or {},
+        qc=qc or {},
+        warnings=warnings or [],
+        run_id=run_id,
+        triggered_by=triggered_by,
+        stale_downstream=stale_downstream,
+        saved=saved_flag,
+        basis=basis,
+        scope=scope,
+        closure_checks=closure_checks or [],
+        core_parity=core_parity,
+        datum=datum,
+        parameter_set_version=param_set_version,
+        ts_utc=ts_utc,
     )
 
 
@@ -282,6 +579,12 @@ def record_calc_run(
 
 
 def _serialize_calc_run(r: CalcRun) -> Dict[str, Any]:
+    raw_qc = dict(r.qc_summary or {})
+    meta = raw_qc.pop("_meta", None)
+    meta_dict = meta if isinstance(meta, dict) else {}
+    ssot_anchors = list(meta_dict.get("ssot_anchors") or [])
+    if r.ssot_anchor and r.ssot_anchor not in ssot_anchors:
+        ssot_anchors.insert(0, r.ssot_anchor)
     return {
         "run_id": r.run_id,
         "project_id": r.project_id,
@@ -292,20 +595,65 @@ def _serialize_calc_run(r: CalcRun) -> Dict[str, Any]:
         "ts_utc": r.ts_utc.isoformat()
         if hasattr(r.ts_utc, "isoformat")
         else str(r.ts_utc),
+        "saved": True,
         "module": r.module,
         "method": r.method,
         "ssot_anchor": r.ssot_anchor,
+        "ssot_anchors": ssot_anchors,
         "params_resolved": r.params_resolved or {},
+        "params_used": r.params_resolved or {},
         "input_curve_hashes": r.input_curve_hashes or {},
+        "inputs_used": meta_dict.get("inputs_used") or [],
         "output_curve_names": r.output_curve_names or [],
+        "output_curves": r.output_curve_names or [],
         "output_curve_ids": r.output_curve_ids or [],
         "seed": r.seed,
         "code_version": r.code_version,
         "git_sha": r.git_sha,
-        "qc_summary": r.qc_summary or {},
+        "qc_summary": raw_qc,
+        "qc": raw_qc,
+        "units": meta_dict.get("units") or {},
+        "basis": meta_dict.get("basis"),
+        "scope": meta_dict.get("scope"),
+        "closure_checks": meta_dict.get("closure_checks") or [],
+        "core_parity": meta_dict.get("core_parity"),
+        "datum": meta_dict.get("datum"),
         "warnings": r.warnings or [],
         "override_metadata": r.override_metadata,
     }
+
+
+class RecordCalcRunRequest(BaseModel):
+    module: str = Field(..., min_length=1, description="Workflow module key")
+    method: str = Field(..., min_length=1, description="Active method or model name")
+    ssot_anchor: Optional[str] = Field(None, description="Primary SSOT equation anchor")
+    ssot_anchors: List[str] = Field(
+        default_factory=list, description="All relevant SSOT equation anchors"
+    )
+    params_used: Dict[str, Any] = Field(
+        default_factory=dict, description="Structured parameter provenance dictionary"
+    )
+    output_curves: List[str] = Field(
+        default_factory=list, description="Output curve mnemonics persisted by this run"
+    )
+    input_curve_hashes: Dict[str, str] = Field(
+        default_factory=dict, description="SHA-256 digests of input curves"
+    )
+    inputs_used: List[Dict[str, Any]] = Field(
+        default_factory=list, description="Role/curve/tier/hash rows of input curves"
+    )
+    units: Dict[str, str] = Field(default_factory=dict)
+    qc: Dict[str, Any] = Field(default_factory=dict)
+    warnings: List[str] = Field(default_factory=list)
+    basis: Optional[str] = None
+    scope: Optional[Dict[str, Any]] = None
+    closure_checks: List[Dict[str, Any]] = Field(default_factory=list)
+    core_parity: Optional[Dict[str, Any]] = None
+    datum: Optional[Dict[str, Any]] = None
+    seed: Optional[int] = None
+    triggered_by: TriggeredBy = "ui"
+    param_origin: ParamOrigin = "user"
+    param_comment: Optional[str] = None
 
 
 # ---------------------------------------------------------------------------
@@ -463,6 +811,83 @@ def _build_provenance_router(*, operation_suffix: str = "") -> APIRouter:
             raise HTTPException(status_code=404, detail=str(e)) from e
 
     @r.post(
+        "/projects/{project_id}/wells/{well_name}/runs",
+        summary="Persist an immutable CalcRun provenance envelope for a well",
+        operation_id=f"record_well_calc_run{operation_suffix}",
+    )
+    def post_well_calc_run(
+        project_id: int,
+        well_name: str,
+        req: RecordCalcRunRequest,
+    ) -> Dict[str, Any]:
+        try:
+            anchors_clean = [str(a).strip() for a in (req.ssot_anchors or []) if str(a).strip()]
+            primary_anchor = req.ssot_anchor or (anchors_clean[0] if anchors_clean else None)
+            if primary_anchor and primary_anchor not in anchors_clean:
+                anchors_clean.insert(0, primary_anchor)
+            qc_with_meta: Dict[str, Any] = dict(req.qc or {})
+            qc_with_meta["_meta"] = sanitize_json_value(
+                {
+                    "ssot_anchors": anchors_clean,
+                    "basis": req.basis,
+                    "scope": req.scope,
+                    "inputs_used": req.inputs_used,
+                    "units": req.units,
+                    "closure_checks": req.closure_checks,
+                    "core_parity": req.core_parity,
+                    "datum": req.datum,
+                }
+            )
+            with get_db() as session:
+                proj = db_objects.Project.load(session, project_id=project_id)
+                well = proj.get_well(well_name)
+                wid = int(well.well_id)
+                rec = record_calc_run(
+                    session,
+                    project_id=project_id,
+                    well_id=wid,
+                    module=req.module,
+                    method=req.method,
+                    params_resolved=req.params_used,
+                    output_curve_names=req.output_curves,
+                    input_curve_hashes=req.input_curve_hashes,
+                    ssot_anchor=primary_anchor,
+                    triggered_by=req.triggered_by,
+                    seed=req.seed,
+                    qc_summary=qc_with_meta,
+                    warnings=req.warnings,
+                    param_origin=req.param_origin,
+                    param_comment=req.param_comment,
+                )
+                return build_calculation_envelope(
+                    values={},
+                    module=req.module,
+                    method=req.method,
+                    ssot_anchor=primary_anchor,
+                    ssot_anchors=anchors_clean,
+                    params_used=req.params_used,
+                    inputs=req.input_curve_hashes,
+                    inputs_used=req.inputs_used,
+                    output_curves=rec.get("output_curve_names") or req.output_curves,
+                    units=req.units,
+                    qc=req.qc,
+                    warnings=req.warnings,
+                    run_id=rec.get("run_id"),
+                    triggered_by=req.triggered_by,
+                    stale_downstream=rec.get("stale_downstream") or [],
+                    saved=True,
+                    basis=req.basis,
+                    scope=req.scope,
+                    closure_checks=req.closure_checks,
+                    core_parity=req.core_parity,
+                    datum=req.datum,
+                    parameter_set_version=rec.get("parameter_set_version"),
+                    ts_utc=rec.get("ts_utc"),
+                )
+        except ValueError as e:
+            raise HTTPException(status_code=404, detail=str(e)) from e
+
+    @r.post(
         "/projects/{project_id}/wells/{well_name}/manual_override",
         summary="Record an audited manual depth-interval override as a CalcRun",
         operation_id=f"record_manual_interval_override{operation_suffix}",
@@ -528,9 +953,14 @@ __all__ = [
     "router",
     "v1_router",
     "build_calculation_envelope",
+    "build_inputs_used",
+    "build_scope_metadata",
+    "classify_curve_conditioning_tier",
     "compute_qc_counts",
     "get_git_sha",
     "hash_curve_array",
     "record_calc_run",
+    "record_workspace_calc_provenance",
     "ManualIntervalOverrideRequest",
+    "RecordCalcRunRequest",
 ]

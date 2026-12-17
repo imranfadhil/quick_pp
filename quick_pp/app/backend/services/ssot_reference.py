@@ -302,6 +302,7 @@ METHOD_ALIASES: Dict[str, str] = {
     "swirr-sources": "method-perm-swirr-sources",
     "dst-calibration": "method-dst-kh-calibration",
     # 8. Saturation & Fluid Typing
+    "water-saturation": "method-saturation-models",
     "saturation-models": "method-saturation-models",
     "dual-water": "method-dual-water-waxman-smits",
     "waxman-smits": "method-dual-water-waxman-smits",
