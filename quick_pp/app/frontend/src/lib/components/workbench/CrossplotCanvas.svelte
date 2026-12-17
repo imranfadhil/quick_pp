@@ -170,6 +170,7 @@
 		resolveBqvCalibrationIndices,
 		resolveFluidSystemWaterAtDepth
 	} from '$lib/utils/saturation';
+	import { exponentAxisRange } from '$lib/utils/electricalZones';
 	import { depthDisplay } from '$lib/state/depthDisplay.svelte';
 	import { depthFromMeters } from '$lib/utils/depthUnits';
 	import {
@@ -6512,8 +6513,41 @@
 				});
 				return out;
 			};
-			const mCore = collectCoreExponent(['m', 'M', 'm_core', 'M_CORE'], 0.5, 6);
-			const nCore = collectCoreExponent(['n', 'N', 'n_core', 'N_CORE'], 0.5, 8);
+			const mCore = collectCoreExponent(
+				[
+					'm',
+					'M',
+					'm_core',
+					'M_CORE',
+					'core_m',
+					'CORE_M',
+					'cementation',
+					'cementation_factor',
+					'cementation_exponent',
+					'cement_exp',
+					'm_exp',
+					'm_exponent'
+				],
+				0.5,
+				6
+			);
+			const nCore = collectCoreExponent(
+				[
+					'n',
+					'N',
+					'n_core',
+					'N_CORE',
+					'core_n',
+					'CORE_N',
+					'saturation_exponent',
+					'sat_exponent',
+					'sat_exp',
+					'n_exp',
+					'n_exponent'
+				],
+				0.5,
+				8
+			);
 
 			if (mCore.x.length > 0) {
 				traces.push({
@@ -6868,25 +6902,7 @@
 
 			// Track 2: m & m* (dynamic data-driven linear scale)
 			const allMVals = [...mFinite, ...mStarFinite, ...mCore.x];
-			let mRangeMin = 1.5;
-			let mRangeMax = 2.5;
-			if (allMVals.length > 0) {
-				const loRaw = allMVals.length >= 20 ? percentile(allMVals, 0.01) : Math.min(...allMVals);
-				const hiRaw = allMVals.length >= 20 ? percentile(allMVals, 0.99) : Math.max(...allMVals);
-				const pad = Math.max((hiRaw - loRaw) * 0.15, 0.05);
-				let lo = loRaw - pad;
-				let hi = hiRaw + pad;
-				if (hi - lo < 0.4) {
-					const mid = 0.5 * (lo + hi);
-					lo = mid - 0.2;
-					hi = mid + 0.2;
-				}
-				mRangeMin = Math.max(1.0, Math.floor(lo * 10) / 10);
-				mRangeMax = Math.min(3.5, Math.ceil(hi * 10) / 10);
-				if (mRangeMax - mRangeMin < 0.2) {
-					mRangeMax = Math.min(3.5, Number((mRangeMin + 0.4).toFixed(1)));
-				}
-			}
+			const [mRangeMin, mRangeMax] = exponentAxisRange(allMVals, [1.5, 2.5]);
 			baseLayout.xaxis3 = {
 				...baseX,
 				domain: SW_COMP_DOMAINS.m,
@@ -6899,25 +6915,7 @@
 			};
 			// Track n: saturation exponent (Archie scalar & core n), dynamic linear scale
 			const allNVals = [...nLogFinite, ...nCore.x];
-			let nRangeMin = 1.5;
-			let nRangeMax = 2.5;
-			if (allNVals.length > 0) {
-				const loN = Math.min(...allNVals);
-				const hiN = Math.max(...allNVals);
-				const padN = Math.max((hiN - loN) * 0.15, 0.05);
-				let lo = loN - padN;
-				let hi = hiN + padN;
-				if (hi - lo < 0.4) {
-					const mid = 0.5 * (lo + hi);
-					lo = mid - 0.2;
-					hi = mid + 0.2;
-				}
-				nRangeMin = Math.max(0.5, Math.floor(lo * 10) / 10);
-				nRangeMax = Math.min(5, Math.ceil(hi * 10) / 10);
-				if (nRangeMax - nRangeMin < 0.2) {
-					nRangeMax = Math.min(5, Number((nRangeMin + 0.4).toFixed(1)));
-				}
-			}
+			const [nRangeMin, nRangeMax] = exponentAxisRange(allNVals, [1.5, 2.5]);
 			baseLayout.xaxis7 = {
 				...baseX,
 				domain: SW_COMP_DOMAINS.n,

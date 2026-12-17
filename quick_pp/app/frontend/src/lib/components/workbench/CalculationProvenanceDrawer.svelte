@@ -44,6 +44,7 @@
 		user: 'border-blue-200 bg-blue-50 text-blue-800',
 		zone: 'border-indigo-200 bg-indigo-50 text-indigo-800',
 		electrical_zone: 'border-indigo-200 bg-indigo-50 text-indigo-800',
+		'electrical_zone + fallback': 'border-indigo-200 bg-indigo-50 text-indigo-800',
 		fluid_system: 'border-cyan-200 bg-cyan-50 text-cyan-800',
 		depth_override: 'border-amber-200 bg-amber-50 text-amber-800',
 		calibrated: 'border-emerald-200 bg-emerald-50 text-emerald-800',

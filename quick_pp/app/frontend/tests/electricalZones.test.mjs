@@ -5,7 +5,11 @@ import {
 	evaluateEmpiricalM,
 	isUnitAContinuousMModel
 } from '../src/lib/utils/continuousM.ts';
-import { summarizeActiveElectricalZones } from '../src/lib/utils/electricalZones.ts';
+import {
+	buildElectricalParameterProvenance,
+	exponentAxisRange,
+	summarizeActiveElectricalZones
+} from '../src/lib/utils/electricalZones.ts';
 
 test('dual-porosity continuous m models (nugent, lucia_vug, rasmus) match textbook values', () => {
 	assert.equal(isUnitAContinuousMModel('nugent'), true);
@@ -72,4 +76,88 @@ test('summarizeActiveElectricalZones resolves mixed constant, dual-porosity, and
 	assert.equal(carb.a, 1.0);
 	assert.ok(carb.mP50 > 2.4);
 	assert.equal(carb.n, 2.6);
+});
+
+test('electrical provenance reports per-zone values and fallback coverage', () => {
+	const summary = {
+		zones: [
+			{ zoneName: 'Sand_A', a: 0.81, mP50: 1.85, n: 1.92 },
+			{ zoneName: 'Carb_B', a: 1.25, mP50: 2.4, n: 2.6 }
+		],
+		matchedRows: 4,
+		fallbackRows: 2,
+		totalRows: 6,
+		untaggedZones: ['Unset_C'],
+		allCovered: false
+	};
+
+	const provenance = buildElectricalParameterProvenance({
+		summary,
+		defaultA: 1,
+		defaultM: 2,
+		defaultN: 2,
+		useZoneElectrical: true,
+		applyContinuousM: false,
+		fallbackMode: 'constant',
+		continuousMModel: 'calibrated'
+	});
+
+	assert.equal(provenance.a.origin, 'electrical_zone + fallback');
+	assert.deepEqual(provenance.a.value, {
+		zones: { Sand_A: 0.81, Carb_B: 1.25 },
+		fallback: { rows: 2, mode: 'constant', value: 1 }
+	});
+	assert.deepEqual(provenance.m.value, {
+		zones: { Sand_A: 1.85, Carb_B: 2.4 },
+		fallback: { rows: 2, mode: 'constant', value: 2 }
+	});
+	assert.deepEqual(provenance.n.value, {
+		zones: { Sand_A: 1.92, Carb_B: 2.6 },
+		fallback: { rows: 2, mode: 'constant', value: 2 }
+	});
+
+	const unmatched = buildElectricalParameterProvenance({
+		summary: { ...summary, zones: [], matchedRows: 0 },
+		defaultA: 1,
+		defaultM: 2,
+		defaultN: 2,
+		useZoneElectrical: true,
+		applyContinuousM: false,
+		fallbackMode: 'constant',
+		continuousMModel: 'calibrated'
+	});
+	assert.deepEqual(unmatched.a, { value: 1, origin: 'user' });
+});
+
+test('electrical provenance identifies a continuous-m fallback and exponent axes include core ranges', () => {
+	const summary = {
+		zones: [{ zoneName: 'Sand_A', a: 1, mP50: 1.9, n: 2 }],
+		matchedRows: 3,
+		fallbackRows: 1,
+		totalRows: 4,
+		untaggedZones: ['Unset_C'],
+		allCovered: false
+	};
+	const provenance = buildElectricalParameterProvenance({
+		summary,
+		defaultA: 1,
+		defaultM: 2,
+		defaultN: 2,
+		useZoneElectrical: true,
+		applyContinuousM: true,
+		fallbackMode: 'auto',
+		continuousMModel: 'lucia_vug'
+	});
+
+	assert.equal(provenance.m.origin, 'electrical_zone + fallback');
+	assert.deepEqual(provenance.m.value, {
+		zones: { Sand_A: 1.9 },
+		fallback: { rows: 1, mode: 'lucia_vug' }
+	});
+
+	const mRange = exponentAxisRange([0.5, 5.8], [1.5, 2.5]);
+	const nRange = exponentAxisRange([0.5, 7.8], [1.5, 2.5]);
+	assert.ok(mRange[0] < 0.5 && mRange[1] >= 5.8);
+	assert.ok(nRange[0] < 0.5 && nRange[1] >= 7.8);
+	assert.deepEqual(exponentAxisRange([], [1.5, 2.5]), [1.5, 2.5]);
 });

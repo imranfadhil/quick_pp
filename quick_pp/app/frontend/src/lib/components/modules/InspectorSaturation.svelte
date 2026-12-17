@@ -45,7 +45,10 @@
 		isEmpiricalMModel,
 		isUnitAContinuousMModel
 	} from '$lib/utils/continuousM';
-	import { summarizeActiveElectricalZones } from '$lib/utils/electricalZones';
+	import {
+		buildElectricalParameterProvenance,
+		summarizeActiveElectricalZones
+	} from '$lib/utils/electricalZones';
 	import {
 		fillMissingCurve,
 		estimateTempAndRw,
@@ -98,13 +101,19 @@
 			if (typeof v === 'number' && Number.isFinite(v)) nValid += 1;
 			else nNan += 1;
 		}
-		const hasElecZones = Boolean(
-			sp.useZoneElectrical && Array.isArray(projectData.electricalZones) && projectData.electricalZones.length > 0
-		);
 		const hasFluidSystems = Boolean(
 			sp.useFluidSystems && Array.isArray(projectData.fluidSystems) && projectData.fluidSystems.length > 0
 		);
-		const electricalOrigin = hasElecZones ? 'electrical_zone' : 'user';
+		const electricalParams = buildElectricalParameterProvenance({
+			summary: activeElectricalZonesSummary,
+			defaultA: sp.a,
+			defaultM: sp.m,
+			defaultN: sp.n,
+			useZoneElectrical: sp.useZoneElectrical ?? true,
+			applyContinuousM: sp.applyContinuousM,
+			fallbackMode: sp.electricalFallbackMode ?? 'auto',
+			continuousMModel: sp.continuousMModel ?? 'calibrated'
+		});
 		const rwOrigin = hasFluidSystems ? 'fluid_system' : 'user';
 		return {
 			method: sp.method ?? 'waxman_smits',
@@ -112,9 +121,9 @@
 			triggered_by: 'ui',
 			params_used: {
 				method: { value: sp.method ?? 'waxman_smits', origin: 'user' },
-				a: { value: sp.a, origin: electricalOrigin },
-				m: { value: sp.m, origin: electricalOrigin },
-				n: { value: sp.n, origin: electricalOrigin },
+				a: electricalParams.a,
+				m: electricalParams.m,
+				n: electricalParams.n,
 				rw_mode: { value: sp.rwMode, origin: rwOrigin },
 				rw_pickett: { value: sp.rwPickett, origin: rwOrigin },
 				water_salinity_ppm: { value: sp.waterSalinity, origin: rwOrigin },

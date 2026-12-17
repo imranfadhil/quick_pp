@@ -39,6 +39,112 @@ export interface ActiveElectricalZonesSummary {
 	allCovered: boolean;
 }
 
+export interface ElectricalParameterProvenance {
+	value:
+		| number
+		| {
+				zones: Record<string, number>;
+				fallback?: { rows: number; mode: string; value?: number };
+			};
+	origin: string;
+}
+
+export function buildElectricalParameterProvenance(opts: {
+	summary: ActiveElectricalZonesSummary;
+	defaultA: number;
+	defaultM: number;
+	defaultN: number;
+	useZoneElectrical: boolean;
+	applyContinuousM: boolean;
+	fallbackMode: 'auto' | 'constant' | 'correlation';
+	continuousMModel: string;
+}): {
+	a: ElectricalParameterProvenance;
+	m: ElectricalParameterProvenance;
+	n: ElectricalParameterProvenance;
+} {
+	const {
+		summary,
+		defaultA,
+		defaultM,
+		defaultN,
+		useZoneElectrical,
+		applyContinuousM,
+		fallbackMode,
+		continuousMModel
+	} = opts;
+	const zones = useZoneElectrical && summary.matchedRows > 0 ? summary.zones : [];
+	const fallbackUsesCorrelation =
+		fallbackMode === 'correlation' || (fallbackMode === 'auto' && applyContinuousM);
+	const resolve = (
+		parameter: 'a' | 'm' | 'n',
+		defaultValue: number,
+		valueForZone: (zone: ElectricalZoneSummaryItem) => number
+	): ElectricalParameterProvenance => {
+		if (zones.length === 0) {
+			return {
+				value: defaultValue,
+				origin: parameter === 'm' && fallbackUsesCorrelation ? 'calibrated' : 'user'
+			};
+		}
+
+		const fallbackValue =
+			parameter === 'a' ? defaultA : parameter === 'n' ? defaultN : defaultM;
+		const fallback =
+			summary.fallbackRows > 0
+				? {
+						rows: summary.fallbackRows,
+						mode:
+							parameter === 'm' && fallbackUsesCorrelation
+								? continuousMModel
+								: 'constant',
+						...(!(parameter === 'm' && fallbackUsesCorrelation)
+							? { value: fallbackValue }
+							: {})
+					}
+				: undefined;
+
+		return {
+			value: {
+				zones: Object.fromEntries(zones.map((zone) => [zone.zoneName, valueForZone(zone)])),
+				...(fallback ? { fallback } : {})
+			},
+			origin: fallback ? 'electrical_zone + fallback' : 'electrical_zone'
+		};
+	};
+
+	return {
+		a: resolve('a', defaultA, (zone) => zone.a),
+		m: resolve('m', defaultM, (zone) => zone.mP50),
+		n: resolve('n', defaultN, (zone) => zone.n)
+	};
+}
+
+export function exponentAxisRange(
+	values: readonly number[],
+	defaultRange: readonly [number, number],
+	minimum = 0
+): [number, number] {
+	const finiteValues = values.filter(Number.isFinite);
+	if (finiteValues.length === 0) return [defaultRange[0], defaultRange[1]];
+
+	const low = Math.min(...finiteValues);
+	const high = Math.max(...finiteValues);
+	const padding = Math.max((high - low) * 0.15, 0.05);
+	let rangeLow = low - padding;
+	let rangeHigh = high + padding;
+	if (rangeHigh - rangeLow < 0.4) {
+		const midpoint = 0.5 * (rangeLow + rangeHigh);
+		rangeLow = midpoint - 0.2;
+		rangeHigh = midpoint + 0.2;
+	}
+
+	return [
+		Math.max(minimum, Math.floor(rangeLow * 10) / 10),
+		Math.ceil(rangeHigh * 10) / 10
+	];
+}
+
 export function hasElectricalZoneValues(ez: ElectricalZoneInput | null | undefined): boolean {
 	if (!ez) return false;
 	return (
