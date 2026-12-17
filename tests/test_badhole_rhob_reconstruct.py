@@ -1712,3 +1712,65 @@ def test_step2_imputation_wires_imp_flag_excludes_badhole_and_ties_boundaries(
         imputed_nphi_mask=out["NPHI_IMP_FLAG"].to_numpy() >= 0.5,
     )
     assert nd["joint_summary"]["calibration_hygiene"]["imputed_excluded"] == 5
+
+
+def test_workspace_lithology_and_porosity_sanitize_rhob_provenance_arrays(
+    patched_well_client,
+):
+    """Non-joint RHOB reconstruction attaches NumPy provenance arrays in qaqc.py;
+    workspace endpoints must strip/sanitize them so FastAPI/Pydantic serialization succeeds.
+    """
+    client, _, _ = patched_well_client
+    root = "/quick_pp/workspace/projects/1/wells/TEST_WELL"
+
+    r_rec = client.post(
+        f"{root}/badhole_rhob_reconstruct",
+        json={
+            "method": "multivariate",
+            "nphi_scope": "rhob_only",
+            "save": False,
+        },
+    )
+    assert r_rec.status_code == 200, r_rec.text
+    rec_body = r_rec.json()
+    assert "RHOB_PROVENANCE_MASK" not in rec_body["reconstruct_summary"]
+    assert "RHOB_RECON_UNCERTAINTY" not in rec_body["reconstruct_summary"]
+    assert "RHOB_PROVENANCE_MASK" not in rec_body["joint_summary"]["rhob"]
+    assert "RHOB_RECON_UNCERTAINTY" not in rec_body["joint_summary"]["rhob"]
+    assert rec_body["reconstruct_summary"]["physical_clamped_count"] >= 0
+
+    r_lith = client.post(
+        f"{root}/lithology",
+        json={
+            "model": "ssc",
+            "badhole_treatment": "reconstruct",
+            "badhole_nphi_scope": "rhob_only",
+            "use_qaqc_rhob_recon": False,
+            "save": False,
+        },
+    )
+    assert r_lith.status_code == 200, r_lith.text
+    lith_body = r_lith.json()
+    assert "RHOB_PROVENANCE_MASK" not in lith_body["badhole_rhob_summary"]
+    assert "RHOB_RECON_UNCERTAINTY" not in lith_body["badhole_rhob_summary"]
+    assert "RHOB_PROVENANCE_MASK" not in lith_body["badhole_nd_summary"]["rhob"]
+    assert "RHOB_RECON_UNCERTAINTY" not in lith_body["badhole_nd_summary"]["rhob"]
+
+    r_poro = client.post(
+        f"{root}/porosity",
+        json={
+            "method": "den",
+            "lithology_model": "ssc",
+            "badhole_treatment": "reconstruct",
+            "badhole_nphi_scope": "rhob_only",
+            "use_qaqc_rhob_recon": False,
+            "save": False,
+        },
+    )
+    assert r_poro.status_code == 200, r_poro.text
+    poro_body = r_poro.json()
+    assert "RHOB_PROVENANCE_MASK" not in poro_body["badhole_rhob_summary"]
+    assert "RHOB_RECON_UNCERTAINTY" not in poro_body["badhole_rhob_summary"]
+    assert "RHOB_PROVENANCE_MASK" not in poro_body["badhole_nd_summary"]["rhob"]
+    assert "RHOB_RECON_UNCERTAINTY" not in poro_body["badhole_nd_summary"]["rhob"]
+

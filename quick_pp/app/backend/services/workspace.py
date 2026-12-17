@@ -59,6 +59,7 @@ from quick_pp.app.backend.services.rock_typing import (
 )
 from quick_pp.app.backend.utils.auth import is_demo_mode
 from quick_pp.app.backend.utils.db import get_db
+from quick_pp.app.backend.utils.json_sanitize import sanitize_json_value
 from quick_pp.basis import (
     BasisContract,
     basis_curve_names,
@@ -8959,6 +8960,30 @@ def _resolve_active_matrix_endpoints_for_den_corr(
     return (sand_n, sand_r), (clay_n, clay_r), rho_w
 
 
+def _sanitize_badhole_summary(
+    summary: Optional[Dict[str, Any]],
+) -> Optional[Dict[str, Any]]:
+    """Strip per-sample NumPy curve arrays from badhole QC summaries and sanitize for JSON.
+
+    Library functions such as ``reconstruct_badhole_rhob`` attach per-depth
+    ``*_PROVENANCE_MASK`` and ``*_RECON_UNCERTAINTY`` NumPy arrays for offline
+    physics checks. Those arrays must not leak into FastAPI JSON summary metadata.
+    """
+    if not isinstance(summary, dict):
+        return sanitize_json_value(summary)
+    cleaned: Dict[str, Any] = {}
+    for key, val in summary.items():
+        if isinstance(val, np.ndarray) and (
+            key.endswith("_PROVENANCE_MASK") or key.endswith("_RECON_UNCERTAINTY")
+        ):
+            continue
+        if isinstance(val, dict):
+            cleaned[key] = _sanitize_badhole_summary(val)
+        else:
+            cleaned[key] = sanitize_json_value(val)
+    return cleaned
+
+
 def _prepare_badhole_reconstructed_nd(
     df: pd.DataFrame,
     req: Any,
@@ -9622,6 +9647,16 @@ def _prepare_badhole_reconstructed_nd(
     dts_summary["source"] = "inline"
     joint_summary["source"] = "inline"
     joint_summary["hc_frame_aligned"] = hc_frame_aligned
+
+    rhob_summary = _sanitize_badhole_summary(rhob_summary) or {}
+    nphi_summary = _sanitize_badhole_summary(nphi_summary) or {}
+    dtc_summary = _sanitize_badhole_summary(dtc_summary) or {}
+    dts_summary = _sanitize_badhole_summary(dts_summary) or {}
+    joint_summary = _sanitize_badhole_summary(joint_summary) or {}
+    joint_summary["rhob"] = rhob_summary
+    joint_summary["nphi"] = nphi_summary
+    joint_summary["dtc"] = dtc_summary
+    joint_summary["dts"] = dts_summary
 
     rhob_corr_s = pd.Series(nd_res["rhob_corr"], index=df.index, dtype=float)
     rhob_syn_s = pd.Series(nd_res["rhob_syn"], index=df.index, dtype=float)
