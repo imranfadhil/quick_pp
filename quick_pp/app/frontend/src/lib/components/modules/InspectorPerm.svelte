@@ -478,6 +478,19 @@
 		dstMessage = null;
 		try {
 			const apply = save ? Object.keys(dstSelected).filter((n) => dstSelected[n]) : [];
+			const permCurve = wellData.curves['PERM'];
+			const permDepths = wellData.curves['DEPT'] ?? wellData.curves['DEPTH'];
+			const unsavedPerm =
+				wellData.pendingModuleCurves['perm']?.includes('PERM') && permCurve && permDepths
+					? {
+							perm_values: permCurve.map((value) =>
+								Number.isFinite(value) ? value : null
+							),
+							perm_depths: permDepths.map((value) =>
+								Number.isFinite(value) ? value : null
+							)
+						}
+					: {};
 			const res = await postJson<{
 				basis: string;
 				thickness_basis?: string;
@@ -495,6 +508,7 @@
 					sw_max: dstUseNet && dstUseSw && hasSwCurve ? dstSwMax : null,
 					sat_basis: projectData.poroSatBasis,
 					perforations: wellData.perforations,
+					...unsavedPerm,
 					apply_names: apply,
 					save
 				}
@@ -1449,6 +1463,9 @@
 			>
 				{dstLoading ? 'Comparing...' : 'Compare kh'}
 			</button>
+			<p class="mt-1 text-[9.5px] text-[var(--text-muted)]">
+				Uses the current PERM curve; saving it first is not required.
+			</p>
 			{#if dstError}
 				<div class="mt-1 rounded-sm border border-red-200 bg-red-50 p-1.5 text-[10px] text-[var(--status-error)]">{dstError}</div>
 			{/if}

@@ -238,6 +238,39 @@ def test_workspace_dst_kh_comparison_saves_perm_dst_only_in_perforated_intervals
     assert saved.loc[1000.0] == pytest.approx(10.0)
 
 
+def test_workspace_dst_kh_comparison_uses_unsaved_perm_values(monkeypatch):
+    df = _synthetic_well_df().drop(columns="PERM")
+    monkeypatch.setattr(
+        ws, "_get_filtered_well_df", lambda project_id, well_name: df.copy()
+    )
+
+    app = FastAPI()
+    app.include_router(ws.router)
+    client = TestClient(app)
+
+    resp = client.post(
+        "/workspace/projects/1/wells/W1/dst_kh_comparison",
+        json={
+            "use_net": True,
+            "perforations": [
+                {
+                    "name": "DST_1",
+                    "top": 1002.0,
+                    "bottom": 1006.0,
+                    "kh_reported": 180.0,
+                }
+            ],
+            "perm_values": [20.0] * len(df),
+            "perm_depths": df["DEPTH"].tolist(),
+        },
+    )
+
+    assert resp.status_code == 200
+    result = resp.json()["results"][0]
+    assert result["kh_log"] == pytest.approx(90.0)
+    assert result["ratio"] == pytest.approx(2.0)
+
+
 def test_deviated_well_tvd_integration_scales_kh_by_cos_inclination():
     df = _synthetic_well_df()
     depth = df["DEPTH"].to_numpy()

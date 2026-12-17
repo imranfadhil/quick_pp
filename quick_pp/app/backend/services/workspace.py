@@ -16125,6 +16125,14 @@ class WorkspaceDstKhRequest(BaseModel):
         None,
         description="Optional client-side perforation/test rows; defaults to the stored perforations",
     )
+    perm_values: Optional[List[Optional[float]]] = Field(
+        None,
+        description="Optional current in-memory PERM curve aligned to the well depth grid",
+    )
+    perm_depths: Optional[List[Optional[float]]] = Field(
+        None,
+        description="Depths aligned to perm_values, used to validate the current curve grid",
+    )
     apply_names: Optional[List[str]] = Field(
         None,
         description="Test names whose kh multiplier is applied to PERM inside the test interval",
@@ -16150,11 +16158,31 @@ def workspace_dst_kh_comparison(
     """
     try:
         df = _get_filtered_well_df(project_id, well_name)
-        if (
-            "PERM" not in df.columns
-            or not pd.to_numeric(df["PERM"], errors="coerce").notna().any()
-        ):
-            raise ValueError("PERM curve not found. Run and save permeability first.")
+        if req.perm_values is None:
+            if (
+                "PERM" not in df.columns
+                or not pd.to_numeric(df["PERM"], errors="coerce").notna().any()
+            ):
+                raise ValueError("PERM curve not found. Run permeability first.")
+            perm = pd.to_numeric(df["PERM"], errors="coerce").to_numpy(dtype=float)
+        else:
+            depth = pd.to_numeric(df["DEPTH"], errors="coerce").to_numpy(dtype=float)
+            if req.perm_depths is None or len(req.perm_values) != len(df):
+                raise ValueError(
+                    "Current PERM curve and depths must match the well depth grid."
+                )
+            perm_depths = pd.to_numeric(
+                pd.Series(req.perm_depths), errors="coerce"
+            ).to_numpy(dtype=float)
+            if len(perm_depths) != len(depth) or not np.allclose(
+                perm_depths, depth, rtol=0.0, atol=1e-4, equal_nan=True
+            ):
+                raise ValueError("Current PERM curve depth grid does not match well data.")
+            perm = pd.to_numeric(
+                pd.Series(req.perm_values), errors="coerce"
+            ).to_numpy(dtype=float)
+            if not np.isfinite(perm).any():
+                raise ValueError("Current PERM curve has no finite values.")
 
         perf_rows = req.perforations
         if perf_rows is None:
@@ -16201,7 +16229,6 @@ def workspace_dst_kh_comparison(
                 sw_cols = ("SWE", "SWT", "SW")
 
         depth = pd.to_numeric(df["DEPTH"], errors="coerce").to_numpy(dtype=float)
-        perm = pd.to_numeric(df["PERM"], errors="coerce").to_numpy(dtype=float)
         tvd: Optional[np.ndarray] = None
         if req.use_tvd:
             for c in ("TVD", "TVDSS", "TVD_SS", "DEPT_TVDSS", "DEPTH_TVDSS"):

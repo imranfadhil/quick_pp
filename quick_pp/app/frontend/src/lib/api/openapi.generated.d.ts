@@ -11935,6 +11935,16 @@ export interface components {
                 [key: string]: unknown;
             }[] | null;
             /**
+             * Perm Depths
+             * @description Depths aligned to perm_values, used to validate the current curve grid
+             */
+            perm_depths?: (number | null)[] | null;
+            /**
+             * Perm Values
+             * @description Optional current in-memory PERM curve aligned to the well depth grid
+             */
+            perm_values?: (number | null)[] | null;
+            /**
              * Phie Min
              * @description Net cutoff: PHIE/PHIT >= value
              * @default 0.05
