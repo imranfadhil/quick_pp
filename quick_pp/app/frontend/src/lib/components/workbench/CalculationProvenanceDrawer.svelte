@@ -3,7 +3,7 @@
 </script>
 
 <script lang="ts">
-	import { API_BASE, authHeaders } from '$lib/api/client';
+	import { api } from '$lib/api/client';
 	import { wellData } from '$lib/state/wellData.svelte';
 	import {
 		detectDraftParamDiffs,
@@ -46,6 +46,8 @@
 	let ssotMarkdown = $state<string | null>(null);
 	let ssotError = $state<string | null>(null);
 	let loadedAnchor = $state<string | null>(null);
+	let ssotRequestSeq = 0;
+	let ssotAbortController: AbortController | null = null;
 
 	const ORIGIN_BADGE_CLASS: Record<string, string> = {
 		user: 'border-blue-200 bg-blue-50 text-blue-800',
@@ -81,9 +83,32 @@
 	});
 
 	$effect(() => {
-		if (anchors.length > 0 && (!activeAnchor || !anchors.includes(activeAnchor))) {
-			activeAnchor = anchors[0];
+		const firstAnchor = anchors[0] ?? null;
+		if (!firstAnchor) {
+			activeAnchor = null;
+			ssotMarkdown = null;
+			loadedAnchor = null;
+			ssotError = null;
+			return;
 		}
+		if (!activeAnchor || !anchors.includes(activeAnchor)) {
+			activeAnchor = firstAnchor;
+			ssotMarkdown = null;
+			loadedAnchor = null;
+			ssotError = null;
+		}
+	});
+
+	$effect(() => {
+		if (open && activeAnchor && loadedAnchor !== activeAnchor && !ssotLoading && !ssotError) {
+			void loadSsotReference(activeAnchor);
+		}
+	});
+
+	$effect(() => {
+		return () => {
+			ssotAbortController?.abort();
+		};
 	});
 
 	let draftDiffs = $derived.by(() => {
@@ -151,21 +176,27 @@
 
 	async function loadSsotReference(targetAnchor?: string | null) {
 		const anchor = targetAnchor ?? activeAnchor ?? anchors[0];
-		if (!anchor || loadedAnchor === anchor) return;
+		if (!anchor || (loadedAnchor === anchor && ssotMarkdown !== null)) return;
+		ssotAbortController?.abort();
+		const controller = new AbortController();
+		ssotAbortController = controller;
+		const reqId = ++ssotRequestSeq;
 		activeAnchor = anchor;
 		ssotLoading = true;
 		ssotError = null;
+		ssotMarkdown = null;
+		loadedAnchor = null;
 		try {
-			const res = await fetch(
-				`${API_BASE}/quick_pp/reference/by-anchor/${encodeURIComponent(anchor)}`,
-				{
-					method: 'GET',
-					credentials: 'include',
-					headers: authHeaders()
-				}
-			);
-			if (!res.ok) throw new Error(`HTTP ${res.status}`);
-			const data = await res.json();
+			const { data, error, response } = await api.GET('/quick_pp/reference/{anchor}', {
+				params: { path: { anchor } },
+				signal: controller.signal
+			});
+			if (reqId !== ssotRequestSeq) return;
+			if (!response.ok || error) {
+				const errObj = error as { detail?: unknown } | undefined;
+				const detail = typeof errObj?.detail === 'string' ? errObj.detail : '';
+				throw new Error(detail ? `HTTP ${response.status}: ${detail}` : `HTTP ${response.status}`);
+			}
 			ssotMarkdown =
 				typeof data?.content === 'string'
 					? data.content
@@ -174,16 +205,19 @@
 						: JSON.stringify(data, null, 2);
 			loadedAnchor = anchor;
 		} catch (e: any) {
+			if (reqId !== ssotRequestSeq || e?.name === 'AbortError') return;
 			ssotError = e?.message || 'Unable to fetch SSOT equation reference.';
 		} finally {
-			ssotLoading = false;
+			if (reqId === ssotRequestSeq) {
+				ssotLoading = false;
+			}
 		}
 	}
 
 	function toggleDrawer() {
 		open = !open;
-		if (open && anchors.length > 0 && loadedAnchor !== (activeAnchor ?? anchors[0])) {
-			void loadSsotReference(activeAnchor ?? anchors[0]);
+		if (open) {
+			ssotError = null;
 		}
 	}
 
@@ -563,13 +597,13 @@
 							<span class="font-semibold text-[var(--text-secondary)]">
 								SSOT Equation Reference
 							</span>
-							{#if !ssotMarkdown && !ssotLoading}
+							{#if (!ssotMarkdown || loadedAnchor !== activeAnchor) && !ssotLoading}
 								<button
 									type="button"
 									onclick={() => void loadSsotReference(activeAnchor)}
 									class="text-blue-600 underline hover:text-blue-800"
 								>
-									Load equation spec
+									{ssotError ? 'Retry equation spec' : 'Load equation spec'}
 								</button>
 							{/if}
 						</div>

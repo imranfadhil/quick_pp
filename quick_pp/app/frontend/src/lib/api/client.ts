@@ -142,6 +142,13 @@ export function describeApiEndpoint(method: string, rawUrl: string): EndpointSta
 	if (path.includes('/meta/')) {
 		return { active: 'Loading metadata registry...', done: 'Metadata loaded', silent: true };
 	}
+	if (path.includes('/reference/') || path.endsWith('/reference')) {
+		return {
+			active: 'Loading SSOT equation reference...',
+			done: 'SSOT equation reference loaded',
+			silent: true
+		};
+	}
 	if (path.endsWith('/assistant/chat')) {
 		return {
 			active: 'Running Petrophysical MCP Assistant...',

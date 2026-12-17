@@ -479,3 +479,52 @@ def test_industry_reference_workflow_anchor_and_asset():
     for rel_path in img_paths:
         resolved = (DOCS_WORKFLOWS / rel_path).resolve()
         assert resolved.is_file(), f"Missing workflow documentation image: {rel_path}"
+
+
+def test_provenance_drawer_and_step_ssot_anchors_resolve():
+    """Provenance drawer must target /quick_pp/reference/{anchor} and all declared anchors must resolve."""
+    drawer_path = (
+        REPO_ROOT
+        / "quick_pp"
+        / "app"
+        / "frontend"
+        / "src"
+        / "lib"
+        / "components"
+        / "workbench"
+        / "CalculationProvenanceDrawer.svelte"
+    )
+    drawer_src = drawer_path.read_text(encoding="utf-8")
+    assert "/quick_pp/reference/by-anchor/" not in drawer_src
+    assert "/quick_pp/reference/{anchor}" in drawer_src
+
+    single_pat = re.compile(r"ssot_anchor\s*[:=]\s*['\"]([^'\"]+)['\"]")
+    list_pat = re.compile(r"ssot_anchors\s*[:=]\s*\[([^\]]+)\]", re.DOTALL)
+    str_pat = re.compile(r"['\"]([^'\"]+)['\"]")
+
+    referenced: dict[str, set[str]] = {}
+    for root in (
+        REPO_ROOT / "quick_pp" / "app" / "backend",
+        REPO_ROOT / "quick_pp" / "app" / "frontend" / "src",
+    ):
+        for path in root.rglob("*"):
+            if path.suffix not in {".py", ".svelte", ".ts"}:
+                continue
+            text = path.read_text(encoding="utf-8", errors="ignore")
+            for match in single_pat.finditer(text):
+                referenced.setdefault(match.group(1), set()).add(
+                    str(path.relative_to(REPO_ROOT))
+                )
+            for match in list_pat.finditer(text):
+                for anchor in str_pat.findall(match.group(1)):
+                    referenced.setdefault(anchor, set()).add(
+                        str(path.relative_to(REPO_ROOT))
+                    )
+
+    assert referenced, "Expected ssot_anchor/ssot_anchors declarations across modules"
+    missing = {
+        anchor: sorted(files)
+        for anchor, files in sorted(referenced.items())
+        if get_reference_by_anchor(anchor) is None
+    }
+    assert not missing, f"Unresolvable provenance SSOT anchors: {missing}"
