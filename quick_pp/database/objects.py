@@ -2616,6 +2616,23 @@ class Well(object):
             if self._orm_well and self._orm_well.project
             else {}
         )
+        fluid_systems_df = None
+        electrical_zones_df = None
+        if self._orm_well and self._orm_well.project_id:
+            try:
+                parent_proj = Project(
+                    self.db_session, project_id=self._orm_well.project_id
+                )
+                fluid_systems_df = parent_proj.get_fluid_systems(
+                    include_tops_systems=False
+                )
+                electrical_zones_df = parent_proj.get_electrical_zones(
+                    include_tops_zones=False
+                )
+            except Exception as e:
+                logger.debug(
+                    f"Could not load project fluid_systems/electrical_zones for well '{self.name}': {e}"
+                )
         zip_bytes = build_handover_archive_bytes(
             project_name=f"{proj_name}_{self.name}",
             project_description=f"Single-well handover package for {self.name}",
@@ -2623,6 +2640,8 @@ class Well(object):
             include_las=include_las,
             include_excel=include_excel,
             project_config=proj_cfg,
+            fluid_systems=fluid_systems_df,
+            electrical_zones=electrical_zones_df,
         )
         if not output_zip_path:
             os.makedirs(self.output_path, exist_ok=True)
@@ -3310,14 +3329,16 @@ class Well(object):
     def _ensure_perforation_schema(self):
         """Ensure the `perforations` table and optional DST / well-test columns exist."""
         try:
-            bind = self.db_session.get_bind()
-            ORMPerforation.__table__.create(bind=bind, checkfirst=True)
             from sqlalchemy import inspect as sa_inspect
             from sqlalchemy import text
 
-            existing_cols = {
-                c["name"] for c in sa_inspect(bind).get_columns("perforations")
-            }
+            conn = self.db_session.connection()
+            inspector = sa_inspect(conn)
+            if not inspector.has_table("perforations"):
+                ORMPerforation.__table__.create(bind=conn, checkfirst=True)
+                return
+
+            existing_cols = {c["name"] for c in inspector.get_columns("perforations")}
             missing = [
                 (cn, cd)
                 for cn, cd, _ in PERFORATION_TEST_COLUMNS
@@ -3483,8 +3504,11 @@ class Well(object):
     def _ensure_mud_gas_peak_schema(self):
         """Ensure the `mud_gas_peaks` table exists on existing databases."""
         try:
-            bind = self.db_session.get_bind()
-            ORMMudGasPeak.__table__.create(bind=bind, checkfirst=True)
+            from sqlalchemy import inspect as sa_inspect
+
+            conn = self.db_session.connection()
+            if not sa_inspect(conn).has_table("mud_gas_peaks"):
+                ORMMudGasPeak.__table__.create(bind=conn, checkfirst=True)
         except Exception as exc:
             logger.debug(f"Mud gas peak schema check note: {exc}")
 
@@ -3656,12 +3680,15 @@ class Well(object):
     def _ensure_hole_section_schema(self):
         """Ensure the `hole_sections` table and all extended columns exist."""
         try:
-            bind = self.db_session.get_bind()
-            ORMHoleSection.__table__.create(bind=bind, checkfirst=True)
             from sqlalchemy import inspect as sa_inspect
             from sqlalchemy import text
 
-            inspector = sa_inspect(bind)
+            conn = self.db_session.connection()
+            inspector = sa_inspect(conn)
+            if not inspector.has_table("hole_sections"):
+                ORMHoleSection.__table__.create(bind=conn, checkfirst=True)
+                return
+
             existing_cols = {c["name"] for c in inspector.get_columns("hole_sections")}
             migrations = [
                 ("bht", "REAL"),
@@ -5391,6 +5418,7 @@ class Well(object):
                             or "water_oil",
                             "saturation": rp.saturation,
                             "process": getattr(rp, "process", None) or "drainage",
+                            "method": getattr(rp, "method", None),
                             f"kr_{rp.phase}": rp.kr,
                         }
                         for rp in sample.relperm_data

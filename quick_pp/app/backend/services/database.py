@@ -3067,7 +3067,13 @@ def _collect_project_handover_bundles(
                     ),
                     "fluid_contacts": pd.DataFrame(columns=["name", "depth"]),
                     "perforations": pd.DataFrame(
-                        columns=["name", "top", "bottom", "description"]
+                        columns=[
+                            "name",
+                            "top",
+                            "bottom",
+                            "description",
+                            *[c[0] for c in db_models.PERFORATION_TEST_COLUMNS],
+                        ]
                     ),
                     "hole_sections": pd.DataFrame(
                         columns=[
@@ -3091,6 +3097,24 @@ def _collect_project_handover_bundles(
                             "barite",
                         ]
                     ),
+                    "mud_gas_peaks": pd.DataFrame(
+                        columns=[
+                            "name",
+                            "depth",
+                            "depth_bottom",
+                            "tgas",
+                            "c1",
+                            "c2",
+                            "c3",
+                            "ic4",
+                            "nc4",
+                            "c4",
+                            "ic5",
+                            "nc5",
+                            "c5",
+                            "remarks",
+                        ]
+                    ),
                     "well_surveys": pd.DataFrame(columns=["md", "inc", "azim"]),
                     "pressure_tests": pd.DataFrame(
                         columns=[
@@ -3106,10 +3130,13 @@ def _collect_project_handover_bundles(
                             "fluid_type",
                             "test_quality",
                             "zone",
+                            "qc_source",
+                            "qc_reason",
                         ]
                     ),
                     "core_data": {},
                     "scal_pc": [],
+                    "relperm_conditions": [],
                 }
             )
 

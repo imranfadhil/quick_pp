@@ -1380,14 +1380,18 @@ export interface HandoverInventoryCounts {
 	wells?: number;
 	formation_tops?: number;
 	fluid_contacts?: number;
+	fluid_systems?: number;
+	electrical_zones?: number;
 	perforations?: number;
 	hole_sections?: number;
+	mud_gas_peaks?: number;
 	well_surveys?: number;
 	core_rca_samples?: number;
 	core_measurements_long?: number;
 	pressure_tests?: number;
 	scal_pc_points?: number;
 	scal_relperm_points?: number;
+	scal_relperm_conditions?: number;
 	reservoir_summary_rows?: number;
 	[key: string]: number | undefined;
 }
@@ -1403,8 +1407,11 @@ export interface HandoverInspectionResult {
 	has_las_logs: boolean;
 	has_tops: boolean;
 	has_contacts: boolean;
+	has_fluid_systems?: boolean;
+	has_electrical_zones?: boolean;
 	has_perforations: boolean;
 	has_hole_sections?: boolean;
+	has_mud_gas_peaks?: boolean;
 	has_surveys: boolean;
 	has_core: boolean;
 	has_pressure: boolean;
