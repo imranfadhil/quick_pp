@@ -6,61 +6,88 @@
 
 ## Architectural Overview
 
-```mermaid
-flowchart TD
-    subgraph SingleWellSpace["Single-Well Space (Trajectory / Log Scale)"]
-        direction TB
-        subgraph SW_Seq["Primary Sequential Workflow (Steps 1–7)"]
-            SW1["1. Well & Ancillary"] --> SW2["2. Data & QA/QC"]
-            SW2 --> SW3["3. Lithology & Porosity"]
-            SW3 --> SW4["4. Permeability"]
-            SW4 --> SW5["5. Saturation"]
-            SW5 --> SW6["6. Reservoir Summary"]
-            SW6 --> SW7["7. Well CPI Report"]
-        end
-        subgraph SW_Stand["Standalone Specialized Modules"]
-            SW_LAB["Core & Pc Prep\n(Depth Shift, Stress Corrections, Lab Pc, Grain Density)"]
-            SW_TOC["Source Rock & TOC\n(Passey Delta Log R, LOM & Maturity)"]
-        end
-        SW_LAB -.->|Calibrated Core & Rho_ma| SW3
-        SW_LAB -.->|Calibrated Core Perm| SW4
-        SW_TOC -.->|TOC & Source Flags| SW3
-    end
+=== "quick_pp Dual-Space Architecture"
 
-    subgraph MultiWellSpace["Multi-Well Space (Field Scale)"]
-        direction TB
-        subgraph MW_Seq["Primary Sequential Workflow (Steps 1–7)"]
-            MW1["1. Field Inventory"] --> MW2["2. Data & Field QA/QC (Norm)"]
-            MW2 --> MW3["3. Rock Typing (FZI / r35 / RFN / Vsh)"]
-            MW3 --> MW4["4. Perm Transform (Power-Law / Semi-Log / Cloud)"]
-            MW4 --> MW5["5. Saturation Height (SHF / Pseudo-J)"]
-            MW5 --> MW6["6. Volumetric Assessment"]
-            MW6 --> MW7["7. FDP Report"]
+    ```mermaid
+    flowchart TD
+        subgraph SingleWellSpace["Single-Well Space (Trajectory / Log Scale)"]
+            direction TB
+            subgraph SW_Seq["Primary Sequential Workflow (Steps 1–7)"]
+                SW1["1. Well & Ancillary"] --> SW2["2. Data & QA/QC"]
+                SW2 --> SW3["3. Lithology & Porosity"]
+                SW3 --> SW4["4. Saturation"]
+                SW4 --> SW5["5. Permeability"]
+                SW5 --> SW6["6. Reservoir Summary"]
+                SW6 --> SW7["7. Well CPI Report"]
+            end
+            subgraph SW_Stand["Standalone Specialized Modules"]
+                SW_LAB["Core & Pc Prep\n(Depth Shift, Stress Corrections, Lab Pc, Grain Density)"]
+                SW_TOC["Source Rock & TOC\n(Passey Delta Log R, LOM & Maturity)"]
+            end
+            SW_LAB -.->|Calibrated Core & Rho_ma| SW3
+            SW_LAB -.->|Calibrated Core Perm| SW5
+            SW_TOC -.->|TOC & Source Flags| SW3
         end
-        subgraph MW_Stand["Standalone Specialized Modules"]
-            MW_BATCH["Multi-Well Evaluation\n(Shared single-well models)"]
-            MW_SCAL["SCAL & Rel-Perm\n(Swirr, Corey, LET, SWOF Deck)"]
-            MW_FPT["Pressure & Contacts\n(MDT/RFT Gradients, FWL/OWC/GOC)"]
-            MW_RT["RT Classifier\n(Discrete Rock Type Predictor)"]
-            MW_PIML["Conformal ML Trainer\n(P10–P90 Physics ML Bounds)"]
+
+        subgraph MultiWellSpace["Multi-Well Space (Field Scale)"]
+            direction TB
+            subgraph MW_Seq["Primary Sequential Workflow (Steps 1–7)"]
+                MW1["1. Field Inventory"] --> MW2["2. Data & Field QA/QC (Norm)"]
+                MW2 --> MW3["3. Rock Typing (FZI / r35 / RFN / Vsh)"]
+                MW3 --> MW4["4. Perm Transform (Power-Law / Semi-Log / Cloud)"]
+                MW4 --> MW5["5. Saturation Height (SHF / Pseudo-J)"]
+                MW5 --> MW6["6. Volumetric Assessment"]
+                MW6 --> MW7["7. FDP Report"]
+            end
+            subgraph MW_Stand["Standalone Specialized Modules"]
+                MW_BATCH["Multi-Well Evaluation\n(Shared single-well models)"]
+                MW_SCAL["SCAL & Rel-Perm\n(Swirr, Corey, LET, SWOF Deck)"]
+                MW_FPT["Pressure & Contacts\n(MDT/RFT Gradients, FWL/OWC/GOC)"]
+                MW_RT["RT Classifier\n(Discrete Rock Type Predictor)"]
+                MW_PIML["Conformal ML Trainer\n(P10–P90 Physics ML Bounds)"]
+            end
+            MW_FPT -.->|FWL & Fluid Densities| MW5
+            MW_FPT -.->|Contacts & Uncertainties| MW6
+            MW_SCAL -.->|Swirr & Capillary Parameters| MW5
+            MW_RT -.->|Predicted RTs| MW4
+            MW_PIML -.->|Conformal Bounds| MW6
         end
-        MW_FPT -.->|FWL & Fluid Densities| MW5
-        MW_FPT -.->|Contacts & Uncertainties| MW6
-        MW_SCAL -.->|Swirr & Capillary Parameters| MW5
-        MW_RT -.->|Predicted RTs| MW4
-        MW_PIML -.->|Conformal Bounds| MW6
-    end
 
-    SingleWellSpace -.->|Calibrated Key Wells, Curves & Cutoffs| MultiWellSpace
-    MultiWellSpace -.->|Normalized Logs, PERM_TRANS & Contacts| SingleWellSpace
+        SingleWellSpace -.->|Calibrated Key Wells, Curves & Cutoffs| MultiWellSpace
+        MultiWellSpace -.->|Normalized Logs, PERM_TRANS & Contacts| SingleWellSpace
 
-    style SingleWellSpace fill:#f8fafc,stroke:#0284c7,stroke-width:2px
-    style MultiWellSpace fill:#f0fdf4,stroke:#16a34a,stroke-width:2px
-    style SW_Seq fill:#ffffff,stroke:#0284c7,stroke-width:1px
-    style SW_Stand fill:#f0f9ff,stroke:#0284c7,stroke-width:1px,stroke-dasharray: 4 4
-    style MW_Seq fill:#ffffff,stroke:#16a34a,stroke-width:1px
-    style MW_Stand fill:#f0fdf4,stroke:#16a34a,stroke-width:1px,stroke-dasharray: 4 4
-```
+        style SingleWellSpace fill:#f8fafc,stroke:#0284c7,stroke-width:2px
+        style MultiWellSpace fill:#f0fdf4,stroke:#16a34a,stroke-width:2px
+        style SW_Seq fill:#ffffff,stroke:#0284c7,stroke-width:1px
+        style SW_Stand fill:#f0f9ff,stroke:#0284c7,stroke-width:1px,stroke-dasharray: 4 4
+        style MW_Seq fill:#ffffff,stroke:#16a34a,stroke-width:1px
+        style MW_Stand fill:#f0fdf4,stroke:#16a34a,stroke-width:1px,stroke-dasharray: 4 4
+    ```
+
+=== "Industry-Standard Reference Workflow"
+
+    ![Industry-Standard Petrophysical Interpretation Workflow](../assets/images/petrophysics-interpretation-workflow.jpg){ loading=lazy }
+
+    *Authoritative 10-phase SPWLA / SPE / PRMS petrophysical interpretation reference workflow. See the [Industry-Standard Reference Coverage Matrix](#industry-reference-workflow) below for how `quick_pp`'s Single-Well and Multi-Well modules operationalize each phase and where specialist external logs plug in.*
+
+---
+
+## Industry-Standard Reference Coverage Matrix {#industry-reference-workflow}
+
+`quick_pp` is structured around the 10-phase SPWLA / SPE / PRMS petrophysical interpretation standard shown in the **Industry-Standard Reference Workflow** tab above, organized into interactive Single-Well and Multi-Well spaces. The table below maps each reference phase to its concrete `quick_pp` implementation and distinguishes native solvers from external specialist vendor-log inputs:
+
+| Reference Phase | `quick_pp` Space & Step / Module | Coverage | Implementation & Scope Notes |
+| :--- | :--- | :--- | :--- |
+| **Phase 1: Data Acquisition, QC, Normalization & Conditioning** | Single-Well [Step 1](single_well.md#sw-step-1-ancillary) & [Step 2](single_well.md#sw-step-2-qaqc); Multi-Well [Step 1](multi_well.md#mw-step-1-inventory) & [Step 2](multi_well.md#mw-step-2-qaqc) | **Native** *(vendor chartbooks approximated)* | LAS/DLIS/LIS79 ingestion, 4-criterion bad-hole flagging, generic WL/LWD environmental corrections (`*_ENV_CORR`, `*_SIGMA`, `*_QC_CONF`), inter-log depth alignment, splicing, 1D bounded Huber resolution harmonization, bad-hole log reconstruction, and multi-well stratigraphic quantile normalization ([Env & Borehole QC](methods/environment_and_borehole_qc.md), [Resolution Enhancement](methods/resolution_enhancement.md), [Bad-Hole & Coal](methods/badhole_and_coal.md)). ECS and NMR curves can be imported as external channels. |
+| **Phase 2: A Priori Fluid, Mud & Pressure Gradient Setup** | Single-Well [Step 1](single_well.md#sw-step-1-ancillary); Multi-Well [FPT & Contacts](multi_well.md#mw-standalone-fpt) | **Native** | Depth-zoned Hole Sections ($R_m, R_{mf}, R_{mc}$, mud weight/salinity), onshore/offshore BHT geothermal profiles, project Fluid Systems per pressure system, SP $R_w$, and compartmentalized `TVDSS` MDT/RFT pressure gradients for $\rho_o, \rho_w, \rho_g$ and FWL/OWC/GOC ([Fluid Density](methods/fluid_density.md), [FPT & SHF](methods/fpt_and_shf.md)). |
+| **Phase 3: Radial Invasion & True Resistivity Modeling** | Single-Well [Step 2](single_well.md#sw-step-2-qaqc) | **Native** *(step-profile)* | 2–4 curve step-profile radial invasion inversion resolving $R_t$, $R_{xo}$, and $d_i$ plus movable-HC diagnostics ([Env & Borehole QC](methods/environment_and_borehole_qc.md)). Vendor 2D/3D array electromagnetic inversions can be imported directly as `RT`/`RXO`. |
+| **Phase 4: Lithology, Mineralogy & Shale/Clay Modeling** | Single-Well [Step 3](single_well.md#sw-step-3-litho-poro) & [Source Rock](single_well.md#sw-standalone-source-rock) | **Native** *(excl. ECS & triaxial $R_v/R_h$)* | Multi-indicator $V_{\text{sh}}$ (GR/CGR/SGR/SP), SSC ternary, Single/Double-Mineral Carbonate (N-D & PEF-$U$), SLSQP multi-mineral inversion separating dry clay ($V_{\text{clay}}$) from wet shale ($V_{\text{sh}}$), and Thomas-Stieber laminated/dispersed/structural thin-bed modeling ([Lithology & Thin Beds](methods/lithology_and_thin_beds.md)). ECS mineral weights and triaxial $R_v/R_h$ tensor outputs are external inputs. |
+| **Phase 5: Total & Effective Porosity Determination** | Single-Well [Step 3](single_well.md#sw-step-3-litho-poro) & [Core & Pc Prep](single_well.md#sw-standalone-core-pc) | **Native** *(excl. NMR $T_2$ inversion)* | Clay-corrected density-neutron, multi-mineral $\phi_T/\phi_e$, project-wide [Porosity–Saturation Basis Contract](#porosity-saturation-basis-contract), core-to-log depth shifting, overburden stress & Dean-Stark/humidity drying calibration, and multi-log core grain density ($\rho_{ma}$) ([Core Prep & SCAL](methods/core_prep_and_scal.md)). Pre-processed NMR `CBW`/`BVI`/`FFI`/`SWIRR` curves are accepted as external inputs. |
+| **Phase 6: Iterative Hydrocarbon & Fluid Correction Loop** | Single-Well [Step 3](single_well.md#sw-step-3-litho-poro) | **Native** | Coal/bad-hole-safe dynamic P-T NPHI–RHOB and flushed-zone ($S_{xo}$) hydrocarbon corrections coupled with the 3-tier continuous apparent fluid-density ($\rho_{fl}$) solver ([HC Correction](methods/hc_correction.md), [Fluid Density](methods/fluid_density.md)). |
+| **Phase 7: Water Saturation ($S_w$) Computation** | Single-Well [Step 4](single_well.md#sw-step-4-saturation) | **Native** *(excl. dielectric)* | Dual-Water, Waxman-Smits ($Q_v$/CEC & Juhasz $Q_{vn}$), Indonesian, Simandoux, and Archie with HCPV-conserved `SWT`/`SWE`, 3-tier `SXOT`/`SXOE`, paired Pickett & linear Hingle plots ($R_w, m$), continuous $m(\phi)$, and SCAL electrical-property $n$ inputs ([Saturation & Fluid Typing](methods/saturation_and_fluid_typing.md)). Dielectric dispersion modeling is external. |
+| **Phase 8: Rock Typing, Petrofacies & Permeability ($k$) Modeling** | Single-Well [Step 5](single_well.md#sw-step-5-perm); Multi-Well [Step 3](multi_well.md#mw-step-3-rock-typing), [Step 4](multi_well.md#mw-step-4-perm-transform), [RT Classifier](multi_well.md#mw-standalone-rt-classifier) & [Conformal PIML](multi_well.md#mw-standalone-ml-training) | **Native** *(excl. NMR SDR)* | Core/log Discrete Rock Typing (Amaefule FZI/RQI, Winland $r_{35}$, Lucia RFN, Vshale DRT), supervised RT classification & conformal PIML in uncored intervals, single-well empirical $k$ (Choo, Kozeny-Carman, Timur, Tixier, Coates, Morris-Biggs with Buckles/curve $S_{\text{wirr}}$), multi-well power-law/semi-log/geostatistical Cloud Transforms (`PERM_TRANS`), and single/commingled DST $kh$ reconciliation ([Permeability & DST](methods/permeability_and_dst.md), [Rock Typing & Perm Transforms](methods/rock_typing_and_perm_transforms.md), [ML & Conformal](methods/ml_rock_typing_and_conformal.md)). |
+| **Phase 9: Saturation-Height Modeling, Calibration & Closure** | Multi-Well [Step 5](multi_well.md#mw-step-5-shf), [Step 6](multi_well.md#mw-step-6-volumetrics) & [SCAL & Rel-Perm](multi_well.md#mw-standalone-scal-relperm); Single-Well [Step 6](single_well.md#sw-step-6-ressum) | **Native** *(partial forward log QC)* | Reservoir-rebased Leverett-$J$, log-calibrated Pseudo-$J$, Skelt-Harrison SHF, 2-stage FWL optimization & log-$S_w$ reconciliation, plus Iman-Conover correlated LHS Monte Carlo uncertainty on log CPI and field STOIIP/GIIP ([FPT & SHF](methods/fpt_and_shf.md), [ResSum, Upscaling & Volumetrics](methods/ressum_upscaling_and_volumetrics.md)). Multi-mineral SLSQP provides log reconstruction residuals; general multi-physics forward log simulation is external. |
+| **Phase 10: Deliverables & Downstream Reservoir Integration** | Single-Well [Step 6](single_well.md#sw-step-6-ressum) & [Step 7](single_well.md#sw-step-7-report); Multi-Well [Step 7](multi_well.md#mw-step-7-report) & [Deliverables](multi_well.md#mw-standalone-deliverables) | **Native** | Continuous CPI LAS/CSV/Parquet curves & bulk fluid volumes (`CBW`/`BVWE`/`BVHC`), PRMS 95% HCPV cutoffs & zonal sums, Cardwell-Parsons log blocking, SCAL Corey/LET `SWOF`/`SGOF` decks, automated `CHK-01`–`CHK-13` & `GATE-01`–`GATE-11` checks, A4 PDF CPI/FDP dossiers, and `.qpp` / Petrel / ECLIPSE / CMG handover packages ([Gate Checks & Deliverables](methods/gate_checks_and_deliverables.md)). |
 
 ---
 

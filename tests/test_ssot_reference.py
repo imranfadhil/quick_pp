@@ -461,3 +461,21 @@ def test_reference_api_endpoints():
 
     missing_resp = client.get("/quick_pp/reference/does-not-exist-anchor")
     assert missing_resp.status_code == 404
+
+
+def test_industry_reference_workflow_anchor_and_asset():
+    """Industry-standard 10-phase reference matrix and visual asset must stay intact in SSOT."""
+    ref = get_reference_by_anchor("industry-reference-workflow")
+    assert ref is not None
+    assert ref["scope"] == "overview"
+    assert ref["source"] == "docs/workflows/index.md"
+    for phase_num in range(1, 11):
+        assert f"**Phase {phase_num}:" in ref["content"]
+    assert "External" in ref["content"] or "external" in ref["content"]
+
+    index_text = (DOCS_WORKFLOWS / "index.md").read_text(encoding="utf-8")
+    img_paths = re.findall(r"!\[[^\]]*\]\(([^)]+)\)", index_text)
+    assert img_paths, "Expected embedded workflow image in docs/workflows/index.md"
+    for rel_path in img_paths:
+        resolved = (DOCS_WORKFLOWS / rel_path).resolve()
+        assert resolved.is_file(), f"Missing workflow documentation image: {rel_path}"
