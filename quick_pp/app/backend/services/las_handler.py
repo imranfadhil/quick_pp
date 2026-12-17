@@ -13,6 +13,7 @@ import numpy as np
 import pandas as pd
 from fastapi import APIRouter, File, HTTPException, Request, UploadFile
 
+from quick_pp import logger
 from quick_pp.app.backend.schemas.well_metadata import (
     CurveInspectionItem,
     LogCommitRequest,
@@ -37,6 +38,7 @@ from quick_pp.las_handler import (
     _las_header_to_dataframe,
     build_default_hole_sections_from_runs,
     compute_curve_qaqc,
+    extract_discrete_rca_samples_from_df,
     extract_las_metadata,
     fast_read_las,
     inspect_dlis,
@@ -1284,11 +1286,33 @@ async def commit_log_files(request: Request) -> Dict[str, Any]:
                             ]
 
                         # Persist any embedded LAS 3.0 core/tops data
+                        has_embedded_core = False
                         for r in well_runs:
                             if r.get("embedded_tops"):
                                 well_obj.add_formation_tops(r["embedded_tops"])
                             if r.get("embedded_core"):
                                 well_obj.replace_rca_samples(r["embedded_core"])
+                                has_embedded_core = True
+
+                        # Auto-seed discrete LAS 2.0 core curves (CPORE, CPERM/CKHL, CGD, etc.)
+                        # into core_samples when no LAS 3.0 ~Core_Data was present, matching
+                        # existing SCAL/RCA depths idempotently without overwriting them.
+                        if not has_embedded_core:
+                            try:
+                                source_core_df = (
+                                    well_obj.get_data_optimized()
+                                    if is_existing_well
+                                    else spliced_df
+                                )
+                                las_rca_samples = extract_discrete_rca_samples_from_df(
+                                    source_core_df
+                                )
+                                if las_rca_samples:
+                                    well_obj.seed_rca_samples_from_las(las_rca_samples)
+                            except Exception as e:
+                                logger.debug(
+                                    f"Could not auto-seed RCA samples from LAS curves for '{well_name}': {e}"
+                                )
 
                         # Auto-seed default hole section(s) from LAS/DLIS metadata if none exist yet
                         try:

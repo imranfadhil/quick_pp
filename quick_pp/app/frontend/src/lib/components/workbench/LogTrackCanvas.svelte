@@ -30,6 +30,7 @@
 		type CorePlugSnapMatch,
 		type TieSegmentSeverity
 	} from '$lib/utils/coreDepthShift';
+	import { findNearestLogIndex } from '$lib/utils/corePlugMerge';
 	import {
 		TIGHT_CEMENT_CURVES,
 		evaluateLithologyClosureQc,
@@ -2050,7 +2051,12 @@
 		const cpermY: number[] = [];
 		const cpermCustom: Array<[number, string]> = [];
 
-		// Prefer discrete core plug records (exact plug depths + sample IDs, updated live on depth shift)
+		// Union discrete core plug records (exact plug depths + sample IDs, updated live on depth shift)
+		// with any uncovered log-grid CPORE / CPERM curve plugs so partial SCAL/RCA rows never hide LAS core.
+		const mdDeptAll = wellData.curves['DEPT'] ?? wellData.curves['DEPTH'] ?? [];
+		const coveredPoroIdx = new Set<number>();
+		const coveredPermIdx = new Set<number>();
+
 		if (wellData.coreSamples.length > 0) {
 			const seenPoro = new Set<string>();
 			const seenPerm = new Set<string>();
@@ -2063,7 +2069,19 @@
 				const label = `${formatLogDepth(d, 2)}${sName ? ` • ${sName}` : ''}`;
 
 				const p = Number(s.porosity ?? s.CPORE ?? s.poro);
-				if (Number.isFinite(p) && p > 0) {
+				const hasP = Number.isFinite(p) && p > 0;
+				const k = Number(s.permeability ?? s.CPERM ?? s.perm);
+				const hasK = Number.isFinite(k) && k > 0;
+
+				if ((hasP || hasK) && mdDeptAll.length > 0) {
+					const { idx } = findNearestLogIndex(mdDeptAll, rawD, 0.5);
+					if (idx >= 0) {
+						if (hasP) coveredPoroIdx.add(idx);
+						if (hasK) coveredPermIdx.add(idx);
+					}
+				}
+
+				if (hasP) {
 					const normP = p > 1 ? p / 100 : p;
 					const key = `${d.toFixed(3)}_${normP.toFixed(5)}`;
 					if (!seenPoro.has(key)) {
@@ -2074,8 +2092,7 @@
 					}
 				}
 
-				const k = Number(s.permeability ?? s.CPERM ?? s.perm);
-				if (Number.isFinite(k) && k > 0) {
+				if (hasK) {
 					const key = `${d.toFixed(3)}_${k.toPrecision(6)}`;
 					if (!seenPerm.has(key)) {
 						seenPerm.add(key);
@@ -2085,23 +2102,25 @@
 					}
 				}
 			}
-		} else {
-			// Fallback to log-grid CPORE / CPERM curves when discrete coreSamples are unavailable,
-			// collapsing any consecutive identical merge_asof duplicate rows jointly as a (CPORE, CPERM) plug pair
-			const cporeRaw = wellData.curves['CPORE'] ?? wellData.curves['CORE_PORO'];
-			const cpermRaw = wellData.curves['CPERM'] ?? wellData.curves['CORE_PERM'];
-			const rawPairs: Array<{ d: number; p: number | null; k: number | null }> = [];
+		}
+
+		// Always scan log-grid CPORE / CPERM curves for any plug indices not already covered by
+		// discrete coreSamples, collapsing legacy consecutive merge_asof duplicate rows jointly.
+		const cporeRaw = wellData.curves['CPORE'] ?? wellData.curves['CORE_PORO'];
+		const cpermRaw = wellData.curves['CPERM'] ?? wellData.curves['CORE_PERM'];
+		if (cporeRaw || cpermRaw) {
+			const rawPairs: Array<{ idx: number; d: number; p: number | null; k: number | null }> = [];
 			for (const i of indices) {
 				const d = plotDepthsAll[i];
 				if (!Number.isFinite(d)) continue;
-				const pVal = cporeRaw ? cporeRaw[i] : Number.NaN;
-				const kVal = cpermRaw ? cpermRaw[i] : Number.NaN;
+				const pVal = cporeRaw && !coveredPoroIdx.has(i) ? cporeRaw[i] : Number.NaN;
+				const kVal = cpermRaw && !coveredPermIdx.has(i) ? cpermRaw[i] : Number.NaN;
 				const p =
 					typeof pVal === 'number' && Number.isFinite(pVal) && pVal > 0 ? pVal : null;
 				const k =
 					typeof kVal === 'number' && Number.isFinite(kVal) && kVal > 0 ? kVal : null;
 				if (p !== null || k !== null) {
-					rawPairs.push({ d, p, k });
+					rawPairs.push({ idx: i, d, p, k });
 				}
 			}
 			const sameNullable = (a: number | null, b: number | null): boolean => {
@@ -5627,52 +5646,28 @@
 					: null;
 
 		const basePlugs = wellData.getBaseCorePlugs();
-		const samples = wellData.coreSamples;
 		const inputs: CorePlugSnapInput[] = [];
 
-		if (samples.length > 0) {
-			for (let i = 0; i < samples.length; i++) {
-				const s = samples[i];
-				const dispD = Number(s.depth ?? s.DEPTH);
-				const rawD = Number(s.raw_depth ?? basePlugs[i]?.raw_depth ?? dispD);
-				const filterD = allowGhostSnap ? rawD : dispD;
-				if (!Number.isFinite(filterD) || !wellData.isDepthInActiveFilter(filterD)) continue;
-				const pVal = Number(s.porosity ?? s.CPORE ?? s.poro);
-				const kVal = Number(s.permeability ?? s.CPERM ?? s.perm);
-				const xPoroPct = Number.isFinite(pVal) && pVal > 0 ? poroValueToPlotXPct(pVal) : null;
-				const xPermPct = Number.isFinite(kVal) && kVal > 0 ? permValueToPlotXPct(kVal) : null;
-				const lbl = String(s.sample_name ?? s.Sample ?? `Plug-${i + 1}`).trim();
-				inputs.push({
-					rawDepth: rawD,
-					displayedDepth: dispD,
-					label: lbl,
-					xPoroPct,
-					xPermPct,
-					hasVisibleMarker: xPoroPct !== null || xPermPct !== null
-				});
-			}
-		} else if (basePlugs.length > 0) {
-			for (const p of basePlugs) {
-				const dispD = wellData.computeShiftedCoreDepth(p.raw_depth);
-				const filterD = allowGhostSnap ? p.raw_depth : dispD;
-				if (!Number.isFinite(filterD) || !wellData.isDepthInActiveFilter(filterD)) continue;
-				const xPoroPct =
-					p.porosity !== null && Number.isFinite(p.porosity) && p.porosity > 0
-						? poroValueToPlotXPct(p.porosity)
-						: null;
-				const xPermPct =
-					p.permeability !== null && Number.isFinite(p.permeability) && p.permeability > 0
-						? permValueToPlotXPct(p.permeability)
-						: null;
-				inputs.push({
-					rawDepth: p.raw_depth,
-					displayedDepth: dispD,
-					label: p.sample_name,
-					xPoroPct,
-					xPermPct,
-					hasVisibleMarker: xPoroPct !== null || xPermPct !== null
-				});
-			}
+		for (const p of basePlugs) {
+			const dispD = wellData.computeShiftedCoreDepth(p.raw_depth);
+			const filterD = allowGhostSnap ? p.raw_depth : dispD;
+			if (!Number.isFinite(filterD) || !wellData.isDepthInActiveFilter(filterD)) continue;
+			const xPoroPct =
+				p.porosity !== null && Number.isFinite(p.porosity) && p.porosity > 0
+					? poroValueToPlotXPct(p.porosity)
+					: null;
+			const xPermPct =
+				p.permeability !== null && Number.isFinite(p.permeability) && p.permeability > 0
+					? permValueToPlotXPct(p.permeability)
+					: null;
+			inputs.push({
+				rawDepth: p.raw_depth,
+				displayedDepth: dispD,
+				label: p.sample_name,
+				xPoroPct,
+				xPermPct,
+				hasVisibleMarker: xPoroPct !== null || xPermPct !== null
+			});
 		}
 
 		return selectCorePlugSnapCandidate({

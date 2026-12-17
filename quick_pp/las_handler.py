@@ -3416,6 +3416,267 @@ def merge_well_curves_with_dedup(
     return merged_out, summary
 
 
+_LAS_RCA_PORO_ALIASES = (
+    "CPORE",
+    "CPOR",
+    "CORE_POR",
+    "CORE_POROSITY",
+    "POR_CORE",
+    "PHIC",
+)
+_LAS_RCA_PERM_ALIASES = (
+    "CPERM",
+    "CKHL",
+    "CKHG",
+    "CKAH",
+    "CORE_PERM",
+    "CORE_PERMEABILITY",
+    "KLOGH",
+    "PERM_CORE",
+)
+_LAS_RCA_PERMV_ALIASES = ("CPERMV", "CKV", "KV", "PERM_V", "PERMEABILITY_VERTICAL")
+_LAS_RCA_CGD_ALIASES = ("CGD", "GDEN", "GRAIN_DEN", "RHOG", "CGRAIN_DENSITY")
+_LAS_RCA_CSW_ALIASES = ("CSW", "SW_CORE", "CSAT_WATER")
+_LAS_RCA_CSO_ALIASES = ("CSO", "SO_CORE", "CSAT_OIL")
+_LAS_RCA_QV_ALIASES = ("QV_CORE", "CORE_QV", "CEC_QV")
+_LAS_RCA_RAW_DEPTH_ALIASES = ("DEPTH_ORIG", "CORE_DEPTH_RAW", "CORE_DEPTH_DRILLER")
+
+
+def _collapse_consecutive_core_duplicates(
+    depths: np.ndarray,
+    arrays: Dict[str, np.ndarray],
+) -> Dict[str, np.ndarray]:
+    """Collapse legacy 2-to-4 row merge_asof duplicate runs jointly across core arrays."""
+    n = len(depths)
+    if n <= 1 or not arrays:
+        return arrays
+    keys = list(arrays.keys())
+    cleaned = {k: arr.copy() for k, arr in arrays.items()}
+
+    def _same_row(i: int, j: int) -> bool:
+        for k in keys:
+            a = cleaned[k][i]
+            b = cleaned[k][j]
+            af = bool(np.isfinite(a))
+            bf = bool(np.isfinite(b))
+            if af != bf:
+                return False
+            if af and abs(a - b) > 1e-6:
+                return False
+        return True
+
+    def _any_valid(i: int) -> bool:
+        return any(bool(np.isfinite(cleaned[k][i])) for k in keys)
+
+    i = 0
+    while i < n:
+        if not _any_valid(i):
+            i += 1
+            continue
+        j = i + 1
+        while (
+            j < n
+            and _any_valid(j)
+            and _same_row(i, j)
+            and abs(float(depths[j]) - float(depths[j - 1])) <= 0.35
+        ):
+            j += 1
+        run_len = j - i
+        if 2 <= run_len <= 4:
+            keep_idx = i + (run_len // 2)
+            for idx_k in range(i, j):
+                if idx_k != keep_idx:
+                    for k in keys:
+                        cleaned[k][idx_k] = np.nan
+        i = j
+    return cleaned
+
+
+def extract_discrete_rca_samples_from_df(
+    df: pd.DataFrame,
+    depth_col: Optional[str] = None,
+    max_plugs: int = 2000,
+) -> List[Dict[str, Any]]:
+    """Extract discrete RCA core plug records from LAS-imported core curves.
+
+    Applies strict discreteness guards so continuous/interpolated logs never bloat
+    `core_samples`, collapses legacy 2-4 row `merge_asof` duplicates, normalizes
+    porosity/saturation percentages to v/v, and converts feet-indexed `DEPTH_ORIG`
+    to meters when `DEPTH` is in meters.
+    """
+    if df is None or df.empty:
+        return []
+
+    d_col = depth_col
+    if d_col is None or d_col not in df.columns:
+        d_col = next(
+            (c for c in df.columns if str(c).strip().upper() in ("DEPTH", "DEPT")),
+            None,
+        )
+    if d_col is None:
+        return []
+
+    work = df.copy()
+    work[d_col] = pd.to_numeric(work[d_col], errors="coerce")
+    work = work.dropna(subset=[d_col]).sort_values(d_col).reset_index(drop=True)
+    if work.empty:
+        return []
+
+    depths = work[d_col].to_numpy(dtype=np.float64)
+    n_rows = len(depths)
+    col_by_upper = {str(c).strip().upper(): c for c in work.columns if c != d_col}
+
+    def _pick_col(aliases: Tuple[str, ...]) -> Optional[str]:
+        for alias in aliases:
+            if alias in col_by_upper:
+                col_name = col_by_upper[alias]
+                s = pd.to_numeric(work[col_name], errors="coerce")
+                if s.notna().any():
+                    return col_name
+        return None
+
+    matched_cols = {
+        "porosity": _pick_col(_LAS_RCA_PORO_ALIASES),
+        "permeability": _pick_col(_LAS_RCA_PERM_ALIASES),
+        "permeability_vertical": _pick_col(_LAS_RCA_PERMV_ALIASES),
+        "grain_density": _pick_col(_LAS_RCA_CGD_ALIASES),
+        "sw": _pick_col(_LAS_RCA_CSW_ALIASES),
+        "so": _pick_col(_LAS_RCA_CSO_ALIASES),
+        "qv": _pick_col(_LAS_RCA_QV_ALIASES),
+    }
+    primary_fields = {k: v for k, v in matched_cols.items() if v is not None}
+    if not primary_fields:
+        return []
+
+    raw_depth_col = _pick_col(_LAS_RCA_RAW_DEPTH_ALIASES)
+
+    # Determine whether the DataFrame contains continuous wireline logs for discreteness gating
+    has_wireline = any(u in _STANDARD_CONTINUOUS_LOG_MNEMONICS for u in col_by_upper)
+    log_step, _ = _median_positive_step_stats(depths)
+
+    raw_arrays: Dict[str, np.ndarray] = {}
+    for field_key, col_name in primary_fields.items():
+        arr = pd.to_numeric(work[col_name], errors="coerce").to_numpy(dtype=np.float64)
+        arr = np.where(np.isfinite(arr), arr, np.nan)
+        raw_arrays[field_key] = arr
+
+    dedup_arrays = _collapse_consecutive_core_duplicates(depths, raw_arrays)
+
+    # Discreteness guard per matched field: reject continuous/interpolated logs
+    valid_arrays: Dict[str, np.ndarray] = {}
+    for field_key, arr in dedup_arrays.items():
+        fin_mask = np.isfinite(arr)
+        if field_key in ("porosity", "permeability", "permeability_vertical"):
+            fin_mask = fin_mask & (arr > 0)
+        elif field_key == "grain_density":
+            fin_mask = fin_mask & (arr >= 1.5) & (arr <= 4.0)
+        elif field_key in ("sw", "so", "qv"):
+            fin_mask = fin_mask & (arr >= 0)
+        cnt = int(fin_mask.sum())
+        if cnt == 0 or cnt > max_plugs:
+            continue
+
+        if has_wireline and n_rows >= 20:
+            col_step, _ = _median_positive_step_stats(depths[fin_mask])
+            is_sparse_fraction = cnt < 0.5 * n_rows
+            is_coarser_than_log = (
+                col_step is not None
+                and log_step is not None
+                and log_step > 0
+                and col_step > 1.25 * log_step
+            )
+            if not is_sparse_fraction and not is_coarser_than_log:
+                continue
+
+        clean_arr = np.where(fin_mask, arr, np.nan)
+        valid_arrays[field_key] = clean_arr
+
+    if not valid_arrays:
+        return []
+
+    any_valid = np.zeros(n_rows, dtype=bool)
+    for arr in valid_arrays.values():
+        any_valid |= np.isfinite(arr)
+    plug_indices = np.flatnonzero(any_valid)
+    if len(plug_indices) == 0 or len(plug_indices) > max_plugs:
+        return []
+
+    raw_depth_arr: Optional[np.ndarray] = None
+    raw_depth_is_ft = False
+    if raw_depth_col is not None:
+        rd_vals = pd.to_numeric(work[raw_depth_col], errors="coerce").to_numpy(
+            dtype=np.float64
+        )
+        valid_rd = np.isfinite(rd_vals[plug_indices]) & (rd_vals[plug_indices] > 0)
+        if np.any(valid_rd):
+            raw_depth_arr = rd_vals
+            ratios = depths[plug_indices][valid_rd] / rd_vals[plug_indices][valid_rd]
+            med_ratio = float(np.median(ratios))
+            raw_depth_is_ft = 0.28 <= med_ratio <= 0.33
+
+    samples: List[Dict[str, Any]] = []
+    for seq, idx in enumerate(plug_indices, start=1):
+        d_m = round(float(depths[idx]), 4)
+        entry: Dict[str, Any] = {
+            "sample_name": f"LAS-{seq}",
+            "depth": d_m,
+            "remark": "Extracted from LAS core curves",
+        }
+        if "porosity" in valid_arrays and np.isfinite(valid_arrays["porosity"][idx]):
+            p_v = float(valid_arrays["porosity"][idx])
+            p_v = p_v / 100.0 if p_v > 1.0 else p_v
+            if 0 < p_v <= 0.65:
+                entry["porosity"] = round(p_v, 5)
+        if "permeability" in valid_arrays and np.isfinite(
+            valid_arrays["permeability"][idx]
+        ):
+            entry["permeability"] = round(float(valid_arrays["permeability"][idx]), 4)
+        if "permeability_vertical" in valid_arrays and np.isfinite(
+            valid_arrays["permeability_vertical"][idx]
+        ):
+            entry["permeability_vertical"] = round(
+                float(valid_arrays["permeability_vertical"][idx]), 4
+            )
+        if "grain_density" in valid_arrays and np.isfinite(
+            valid_arrays["grain_density"][idx]
+        ):
+            entry["grain_density"] = round(float(valid_arrays["grain_density"][idx]), 4)
+        if "sw" in valid_arrays and np.isfinite(valid_arrays["sw"][idx]):
+            sw_v = float(valid_arrays["sw"][idx])
+            sw_v = sw_v / 100.0 if sw_v > 1.0 else sw_v
+            if 0.0 <= sw_v <= 1.0:
+                entry["sw"] = round(sw_v, 5)
+        if "so" in valid_arrays and np.isfinite(valid_arrays["so"][idx]):
+            so_v = float(valid_arrays["so"][idx])
+            so_v = so_v / 100.0 if so_v > 1.0 else so_v
+            if 0.0 <= so_v <= 1.0:
+                entry["so"] = round(so_v, 5)
+        if "qv" in valid_arrays and np.isfinite(valid_arrays["qv"][idx]):
+            entry["qv"] = round(float(valid_arrays["qv"][idx]), 5)
+
+        if raw_depth_arr is not None and np.isfinite(raw_depth_arr[idx]):
+            rd_val = float(raw_depth_arr[idx])
+            rd_m = round(rd_val * 0.3048 if raw_depth_is_ft else rd_val, 4)
+            entry["raw_depth"] = rd_m
+            entry["shift_m"] = round(d_m - rd_m, 3)
+
+        if any(
+            k in entry
+            for k in (
+                "porosity",
+                "permeability",
+                "permeability_vertical",
+                "grain_density",
+                "sw",
+                "so",
+                "qv",
+            )
+        ):
+            samples.append(entry)
+
+    return samples
+
+
 def standardize_curve_units(
     df: pd.DataFrame,
     curve_units: Optional[Dict[str, str]] = None,

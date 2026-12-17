@@ -55,7 +55,11 @@
 		resolveHeaderSurfaceAndWaterDepth
 	} from '$lib/utils/envCorrQc';
 	import { computeMinimumCurvature, interpolateTrajectoryOnGrid } from '$lib/utils/trajectory';
-	import { evaluateMudGasPeaks } from '$lib/utils/mudGas';
+	import { evaluateMudGasPeaks, resolveMudGasCurves } from '$lib/utils/mudGas';
+	import {
+		extractDiscreteRcaFromCurves,
+		mergeExtractedLasRcaSamples
+	} from '$lib/utils/corePlugMerge';
 	import {
 		applyBulkTopAssignment,
 		collectExistingBlockSystemPairs,
@@ -864,6 +868,60 @@
 	let evaluatedMudGasPeaks = $derived.by(() =>
 		evaluateMudGasPeaks(wellData.mudGasPeaks || [], workbench.saturationParams.mudGasMinTotal ?? 0)
 	);
+
+	let lasCoreSummary = $derived.by(() =>
+		extractDiscreteRcaFromCurves(wellData.curves || {}, wellData.coreSamples || [])
+	);
+
+	let lasMudGasInfo = $derived.by(() => resolveMudGasCurves(wellData.curves || {}));
+
+	let lasMudGasCurveNames = $derived.by(() => {
+		const m = lasMudGasInfo.matched;
+		return [m.tgas, m.c1, m.c2, m.c3, m.ic4, m.nc4, m.c4, m.ic5, m.nc5, m.c5].filter(
+			(v): v is string => Boolean(v)
+		);
+	});
+
+	let lasTrajectoryCurves = $derived.by(() => {
+		const curves = wellData.curves || {};
+		const found: string[] = [];
+		for (const cand of ['TVD', 'TVDSS', 'INCL', 'DEVI', 'AZIM', 'HAZI']) {
+			const arr = curves[cand];
+			if (
+				Array.isArray(arr) &&
+				arr.some((v) => typeof v === 'number' && Number.isFinite(v))
+			) {
+				found.push(cand);
+			}
+		}
+		return found;
+	});
+
+	async function seedRcaFromLasCurves() {
+		const summary = lasCoreSummary;
+		if (summary.totalLasPlugs === 0) {
+			statusMsg = 'No discrete LAS core curves found to extract.';
+			return;
+		}
+		const { merged, added, enriched } = mergeExtractedLasRcaSamples(
+			wellData.coreSamples || [],
+			summary.samples
+		);
+		if (added === 0 && enriched === 0) {
+			statusMsg = 'All discrete LAS core plugs are already tabulated in RCA ✓';
+			return;
+		}
+		for (const r of merged) {
+			r.rock_type = projectData.classifyRockType(r.porosity, r.permeability);
+		}
+		wellData.coreSamples = merged;
+		wellData.syncCoreCurvesFromSamples();
+		await saveCurrentTab();
+		const parts: string[] = [];
+		if (added > 0) parts.push(`added ${added}`);
+		if (enriched > 0) parts.push(`enriched ${enriched}`);
+		statusMsg = `Extracted LAS core curves into RCA (${parts.join(', ')}) ✓`;
+	}
 
 	// Keep quick-entry drafts aligned if user switches display unit (e.g. m <-> ft)
 	let previousDepthUnit = depthDisplay.unit;
@@ -5052,13 +5110,22 @@
 								workbench.singleWellStep = 'saturation';
 								workbench.crossplotTemplateOverride = 'mud-gas';
 							}}
-							disabled={wellData.mudGasPeaks.length === 0}
+							disabled={wellData.mudGasPeaks.length === 0 && !lasMudGasInfo.available}
 							class="rounded-2xs border border-blue-200 bg-blue-50 px-1.5 py-0.5 text-[9.5px] font-semibold text-blue-700 hover:bg-blue-100 disabled:opacity-40"
 						>
 							Haworth Plot
 						</button>
 					</div>
 				</div>
+				{#if lasMudGasInfo.available}
+					<div
+						class="flex shrink-0 items-center justify-between gap-1.5 border-b border-emerald-200 bg-emerald-50/70 px-2 py-1 text-[9.5px] text-emerald-900"
+					>
+						<span>
+							<strong>LAS mud-gas curves active</strong> ({lasMudGasCurveNames.join(', ')}) — plotted on log track &amp; Haworth analysis; table below is for discrete shows.
+						</span>
+					</div>
+				{/if}
 				{#if evaluatedMudGasPeaks.length > 0}
 					<div
 						class="max-h-28 overflow-y-auto border-b border-[var(--border-hairline)] bg-[var(--bg-app)] px-2 py-1 text-[9.5px]"
@@ -5103,17 +5170,46 @@
 				</div>
 			</div>
 		{:else if activeTab === 'core'}
-			<CompactDataGrid
-				columns={CORE_COLS}
-				bind:rows={wellData.coreSamples}
-				editable={true}
-				getRowDepthTarget={(row) => pointMdTargetFromRow(row, 'depth', 'sample_name')}
-				emptyMessage="No RCA core plugs (CPORE, CPERM, CGD, Facies). Add above or paste from Excel."
-				oncellschange={handleCoreCellsChange}
-				onpasteRows={handlePasteRows}
-				ondeleteRow={handleDeleteRow}
-				ondeleteRows={handleDeleteRows}
-			/>
+			<div class="flex h-full min-h-0 flex-col">
+				{#if lasCoreSummary.totalLasPlugs > 0}
+					<div
+						class="flex shrink-0 flex-wrap items-center justify-between gap-1.5 border-b border-[var(--border-hairline)] bg-[var(--bg-app,#f8fafc)] px-2 py-1 text-[10px]"
+					>
+						<span class="text-[var(--text-secondary)]">
+							<strong>LAS core curves:</strong>
+							{lasCoreSummary.detectedCurves.map((c) => `${c.count} ${c.name}`).join(' · ')}
+						</span>
+						{#if lasCoreSummary.uncoveredCount > 0 || lasCoreSummary.enrichableCount > 0}
+							<button
+								type="button"
+								disabled={isSaving}
+								onclick={seedRcaFromLasCurves}
+								title="Populate discrete LAS core curves into the editable RCA table (preserves existing SCAL/RCA plugs)"
+								class="h-5 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 text-[10px] font-semibold text-[var(--accent-primary)] hover:bg-blue-50 disabled:opacity-50"
+							>
+								+ Extract from LAS Curves{lasCoreSummary.uncoveredCount > 0
+									? ` (+${lasCoreSummary.uncoveredCount})`
+									: ''}
+							</button>
+						{:else}
+							<span class="font-semibold text-emerald-700">All LAS plugs tabulated ✓</span>
+						{/if}
+					</div>
+				{/if}
+				<div class="min-h-0 flex-1">
+					<CompactDataGrid
+						columns={CORE_COLS}
+						bind:rows={wellData.coreSamples}
+						editable={true}
+						getRowDepthTarget={(row) => pointMdTargetFromRow(row, 'depth', 'sample_name')}
+						emptyMessage="No RCA core plugs (CPORE, CPERM, CGD, Facies). Add above, extract from LAS curves, or paste from Excel."
+						oncellschange={handleCoreCellsChange}
+						onpasteRows={handlePasteRows}
+						ondeleteRow={handleDeleteRow}
+						ondeleteRows={handleDeleteRows}
+					/>
+				</div>
+			</div>
 		{:else if activeTab === 'scal'}
 			<CompactDataGrid
 				columns={SCAL_PC_COLS}
@@ -5186,32 +5282,45 @@
 				ondeleteRows={handleDeleteRows}
 			/>
 		{:else}
-			{#if surveyCalcError}
-				<div
-					role="alert"
-					class="mb-2 flex items-center justify-between gap-2 rounded-xs border border-red-300 bg-red-50 px-2.5 py-1.5 text-[11px] font-medium text-red-800"
-				>
-					<span>{surveyCalcError}</span>
-					<button
-						type="button"
-						onclick={() => (surveyCalcError = null)}
-						class="shrink-0 text-[10px] font-semibold text-red-700 underline hover:text-red-900"
+			<div class="flex h-full min-h-0 flex-col">
+				{#if lasTrajectoryCurves.length > 0}
+					<div
+						class="flex shrink-0 items-center justify-between gap-1.5 border-b border-emerald-200 bg-emerald-50/70 px-2 py-1 text-[9.5px] text-emerald-900"
 					>
-						Dismiss
-					</button>
+						<span>
+							<strong>LAS trajectory curves active</strong> ({lasTrajectoryCurves.join(', ')}) — driving TVDSS depth display &amp; FPT directly.
+						</span>
+					</div>
+				{/if}
+				{#if surveyCalcError}
+					<div
+						role="alert"
+						class="mb-2 flex items-center justify-between gap-2 rounded-xs border border-red-300 bg-red-50 px-2.5 py-1.5 text-[11px] font-medium text-red-800"
+					>
+						<span>{surveyCalcError}</span>
+						<button
+							type="button"
+							onclick={() => (surveyCalcError = null)}
+							class="shrink-0 text-[10px] font-semibold text-red-700 underline hover:text-red-900"
+						>
+							Dismiss
+						</button>
+					</div>
+				{/if}
+				<div class="min-h-0 flex-1">
+					<CompactDataGrid
+						columns={surveyColumns}
+						bind:rows={wellData.survey}
+						editable={true}
+						getRowDepthTarget={(row) => pointMdTargetFromRow(row, 'md')}
+						emptyMessage="No directional survey rows."
+						oncellschange={handleSurveyCellsChange}
+						onpasteRows={handlePasteRows}
+						ondeleteRow={handleDeleteRow}
+						ondeleteRows={handleDeleteRows}
+					/>
 				</div>
-			{/if}
-			<CompactDataGrid
-				columns={surveyColumns}
-				bind:rows={wellData.survey}
-				editable={true}
-				getRowDepthTarget={(row) => pointMdTargetFromRow(row, 'md')}
-				emptyMessage="No directional survey rows."
-				oncellschange={handleSurveyCellsChange}
-				onpasteRows={handlePasteRows}
-				ondeleteRow={handleDeleteRow}
-				ondeleteRows={handleDeleteRows}
-			/>
+			</div>
 		{/if}
 	</div>
 

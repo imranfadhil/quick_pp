@@ -20,6 +20,7 @@
 		PETRO_COLORS
 	} from '$lib/utils/petrophysicsColors';
 	import { POROSITY_TRACK_RANGE } from '$lib/utils/trackLayout';
+	import { findNearestLogIndex } from '$lib/utils/corePlugMerge';
 	import { fmtDepth, fmtNum } from '$lib/utils/formatters';
 	import {
 		evalPermTransformEquation,
@@ -1105,6 +1106,7 @@
 				return Number.NaN;
 			};
 
+			const coveredCgdIdx = new Set<number>();
 			if (wellData.coreSamples.length > 0) {
 				wellData.coreSamples.forEach((s, idx) => {
 					const origS = wellData.originalCoreSamples[idx];
@@ -1117,17 +1119,16 @@
 					const sampleVal = Number(s[driverCol ?? '']);
 					const driver = Number.isFinite(sampleVal) ? sampleVal : nearestDriver(dCur);
 					if (!Number.isFinite(driver)) return;
+					const { idx: nearIdx } = findNearestLogIndex(deptAll, dCur, 0.5);
+					if (nearIdx >= 0) coveredCgdIdx.add(nearIdx);
 					xPts.push(driver);
 					yPts.push(cgd);
 					depthPts.push(Number.isFinite(dCur) ? dCur : null);
 				});
 			}
-			if (
-				xPts.length === 0 &&
-				cgdCurve.length === deptAll.length &&
-				driverCurve.length === deptAll.length
-			) {
+			if (cgdCurve.length === deptAll.length && driverCurve.length === deptAll.length) {
 				for (const i of indices) {
+					if (coveredCgdIdx.has(i)) continue;
 					const cgd = Number(cgdCurve[i]);
 					const driver = Number(driverCurve[i]);
 					if (Number.isFinite(cgd) && cgd > 0 && Number.isFinite(driver)) {
@@ -6275,10 +6276,11 @@
 				return wellData.isDepthInActiveFilter(depth);
 			};
 
-			// Discrete CPORE core samples
+			// Discrete CPORE core samples + uncovered LAS-imported CPORE curve plugs
 			const cporeX: number[] = [];
 			const cporeY: number[] = [];
 			const cporeLabels: string[] = [];
+			const coveredCporeIdx = new Set<number>();
 			if (wellData.coreSamples && wellData.coreSamples.length > 0) {
 				const seenPoro = new Set<string>();
 				let sampleSeq = 1;
@@ -6296,6 +6298,8 @@
 								: pRaw
 							: null;
 					if (pVal !== null && pVal >= 0 && pVal <= 0.6) {
+						const { idx: nearIdx } = findNearestLogIndex(deptAll, sd, 0.5);
+						if (nearIdx >= 0) coveredCporeIdx.add(nearIdx);
 						const key = `${sd.toFixed(3)}_${pVal.toFixed(5)}`;
 						if (!seenPoro.has(key)) {
 							seenPoro.add(key);
@@ -6310,24 +6314,23 @@
 				});
 			}
 
-			// Fallback to continuous CPORE curve if no discrete samples in this zone
-			if (cporeX.length === 0) {
-				const cporeRaw = wellData.curves['CPORE'] ?? wellData.curves['CORE_PORO'];
-				if (cporeRaw && cporeRaw.length === deptAll.length) {
-					for (const idx of indices) {
-						const d = deptAll[idx];
-						const pRaw = Number(cporeRaw[idx]);
-						const pVal =
-							Number.isFinite(pRaw) && pRaw > 0
-								? pRaw > 1.0
-									? pRaw / 100.0
-									: pRaw
-								: null;
-						if (Number.isFinite(d) && pVal !== null && pVal >= 0 && pVal <= 0.6) {
-							cporeX.push(pVal);
-							cporeY.push(d);
-							cporeLabels.push('');
-						}
+			// Always union any uncovered LAS CPORE curve points so partial SCAL/RCA rows never hide LAS core
+			const cporeRaw = wellData.curves['CPORE'] ?? wellData.curves['CORE_PORO'];
+			if (cporeRaw && cporeRaw.length === deptAll.length) {
+				for (const idx of indices) {
+					if (coveredCporeIdx.has(idx)) continue;
+					const d = deptAll[idx];
+					const pRaw = Number(cporeRaw[idx]);
+					const pVal =
+						Number.isFinite(pRaw) && pRaw > 0
+							? pRaw > 1.0
+								? pRaw / 100.0
+								: pRaw
+							: null;
+					if (Number.isFinite(d) && pVal !== null && pVal >= 0 && pVal <= 0.6) {
+						cporeX.push(pVal);
+						cporeY.push(d);
+						cporeLabels.push('');
 					}
 				}
 			}
@@ -6419,6 +6422,7 @@
 			const qvCoreX: number[] = [];
 			const qvCoreY: number[] = [];
 			const qvCoreLabels: string[] = [];
+			const coveredQvIdx = new Set<number>();
 			if (wellData.coreSamples && wellData.coreSamples.length > 0) {
 				const seenQv = new Set<string>();
 				let sampleSeq = 1;
@@ -6430,6 +6434,8 @@
 					if (!isSampleInActiveFilter(s, sd)) return;
 					const qvRaw = Number(s.qv ?? s.QV ?? s.qv_core ?? s.QV_CORE);
 					if (Number.isFinite(sd) && Number.isFinite(qvRaw) && qvRaw >= 0) {
+						const { idx: nearIdx } = findNearestLogIndex(deptAll, sd, 0.5);
+						if (nearIdx >= 0) coveredQvIdx.add(nearIdx);
 						const key = `${sd.toFixed(3)}_${qvRaw.toFixed(4)}`;
 						if (!seenQv.has(key)) {
 							seenQv.add(key);
@@ -6444,18 +6450,16 @@
 				});
 			}
 
-			// Fallback to continuous QV_CORE curve if no discrete samples in this zone
-			if (qvCoreX.length === 0) {
-				const qvCoreRaw = wellData.curves['QV_CORE'];
-				if (qvCoreRaw && qvCoreRaw.length === deptAll.length) {
-					for (const idx of indices) {
-						const d = deptAll[idx];
-						const qvRaw = Number(qvCoreRaw[idx]);
-						if (Number.isFinite(d) && Number.isFinite(qvRaw) && qvRaw >= 0) {
-							qvCoreX.push(qvRaw);
-							qvCoreY.push(d);
-							qvCoreLabels.push('');
-						}
+			const qvCoreRaw = wellData.curves['QV_CORE'];
+			if (qvCoreRaw && qvCoreRaw.length === deptAll.length) {
+				for (const idx of indices) {
+					if (coveredQvIdx.has(idx)) continue;
+					const d = deptAll[idx];
+					const qvRaw = Number(qvCoreRaw[idx]);
+					if (Number.isFinite(d) && Number.isFinite(qvRaw) && qvRaw >= 0) {
+						qvCoreX.push(qvRaw);
+						qvCoreY.push(d);
+						qvCoreLabels.push('');
 					}
 				}
 			}
@@ -6786,6 +6790,7 @@
 			const cswX: number[] = [];
 			const cswY: number[] = [];
 			const cswLabels: string[] = [];
+			const coveredCswIdx = new Set<number>();
 			if (wellData.coreSamples && wellData.coreSamples.length > 0) {
 				const seenCsw = new Set<string>();
 				let sampleSeq = 1;
@@ -6803,6 +6808,8 @@
 								: swRaw
 							: null;
 					if (swVal !== null && swVal >= 0 && swVal <= 1.0) {
+						const { idx: nearIdx } = findNearestLogIndex(deptAll, sd, 0.5);
+						if (nearIdx >= 0) coveredCswIdx.add(nearIdx);
 						const key = `${sd.toFixed(3)}_${swVal.toFixed(4)}`;
 						if (!seenCsw.has(key)) {
 							seenCsw.add(key);
@@ -6816,23 +6823,22 @@
 					}
 				});
 			}
-			if (cswX.length === 0) {
-				const cswRaw = wellData.curves['CSW'] ?? wellData.curves['SW_CORE'];
-				if (cswRaw && cswRaw.length === deptAll.length) {
-					for (const idx of indices) {
-						const d = deptAll[idx];
-						const swRaw = Number(cswRaw[idx]);
-						const swVal =
-							Number.isFinite(swRaw) && swRaw >= 0
-								? swRaw > 1.0
-									? swRaw / 100.0
-									: swRaw
-								: null;
-						if (Number.isFinite(d) && swVal !== null && swVal >= 0 && swVal <= 1.0) {
-							cswX.push(swVal);
-							cswY.push(d);
-							cswLabels.push('');
-						}
+			const cswRaw = wellData.curves['CSW'] ?? wellData.curves['SW_CORE'];
+			if (cswRaw && cswRaw.length === deptAll.length) {
+				for (const idx of indices) {
+					if (coveredCswIdx.has(idx)) continue;
+					const d = deptAll[idx];
+					const swRaw = Number(cswRaw[idx]);
+					const swVal =
+						Number.isFinite(swRaw) && swRaw >= 0
+							? swRaw > 1.0
+								? swRaw / 100.0
+								: swRaw
+							: null;
+					if (Number.isFinite(d) && swVal !== null && swVal >= 0 && swVal <= 1.0) {
+						cswX.push(swVal);
+						cswY.push(d);
+						cswLabels.push('');
 					}
 				}
 			}

@@ -865,6 +865,7 @@ function resolveDiscreteCorePorosity(
 	}
 	if (validEntries.length === 0) return results;
 
+	const coveredIdx = new Set<number>();
 	if (coreSamples && coreSamples.length > 0) {
 		for (const s of coreSamples) {
 			const d = Number(s.depth);
@@ -884,6 +885,7 @@ function resolveDiscreteCorePorosity(
 				}
 			}
 			if (bestDist <= 0.6) {
+				coveredIdx.add(bestIdx);
 				results.push({
 					idx: bestIdx,
 					depthM: d,
@@ -894,17 +896,16 @@ function resolveDiscreteCorePorosity(
 		}
 	}
 
-	if (results.length === 0) {
-		const cpCurve = firstCurve(curves, ['CPORE', 'CORE_PORO'])?.values;
-		if (cpCurve) {
-			for (const idx of indices) {
-				const v = cpCurve[idx];
-				const d = depthsMeters[idx];
-				if (isFiniteNum(v) && isFiniteNum(d) && v >= 0) {
-					const cpore = v > 1.0 ? v / 100.0 : v;
-					if (cpore <= 0.65) {
-						results.push({ idx, depthM: d, cpore, label: '' });
-					}
+	const cpCurve = firstCurve(curves, ['CPORE', 'CORE_PORO'])?.values;
+	if (cpCurve) {
+		for (const idx of indices) {
+			if (coveredIdx.has(idx)) continue;
+			const v = cpCurve[idx];
+			const d = depthsMeters[idx];
+			if (isFiniteNum(v) && isFiniteNum(d) && v >= 0) {
+				const cpore = v > 1.0 ? v / 100.0 : v;
+				if (cpore <= 0.65) {
+					results.push({ idx, depthM: d, cpore, label: '' });
 				}
 			}
 		}

@@ -15,6 +15,7 @@
 
 import { depthFromMeters, type DepthUnit } from './depthUnits.ts';
 import { computeAgreementStats } from './coreParityMetrics.ts';
+import { findNearestLogIndex } from './corePlugMerge.ts';
 import {
 	TRACK_HEADER_MARGIN_L,
 	TRACK_HEADER_MARGIN_R,
@@ -218,6 +219,7 @@ function extractCorePoints(
 	indices: number[]
 ): Array<{ depthM: number; poro: number; label: string }> {
 	const out: Array<{ depthM: number; poro: number; label: string }> = [];
+	const coveredIdx = new Set<number>();
 	if (coreSamples && coreSamples.length > 0) {
 		for (const s of coreSamples) {
 			const d = s.depth;
@@ -225,6 +227,8 @@ function extractCorePoints(
 			if (!isNum(d) || !isNum(rawP)) continue;
 			const poro = rawP > 1.0 ? rawP / 100.0 : rawP;
 			if (poro < 0 || poro > 0.65) continue;
+			const { idx } = findNearestLogIndex(depthsMeters, d, 0.5);
+			if (idx >= 0) coveredIdx.add(idx);
 			out.push({
 				depthM: d,
 				poro,
@@ -232,17 +236,16 @@ function extractCorePoints(
 			});
 		}
 	}
-	if (out.length === 0) {
-		const cpore = firstCurve(curves, ['CPORE', 'KPORE']);
-		if (cpore) {
-			for (const idx of indices) {
-				const d = depthsMeters[idx];
-				const rawP = cpore.values[idx];
-				if (!isNum(d) || !isNum(rawP)) continue;
-				const poro = rawP > 1.0 ? rawP / 100.0 : rawP;
-				if (poro < 0 || poro > 0.65) continue;
-				out.push({ depthM: d, poro, label: cpore.name });
-			}
+	const cpore = firstCurve(curves, ['CPORE', 'KPORE']);
+	if (cpore) {
+		for (const idx of indices) {
+			if (coveredIdx.has(idx)) continue;
+			const d = depthsMeters[idx];
+			const rawP = cpore.values[idx];
+			if (!isNum(d) || !isNum(rawP)) continue;
+			const poro = rawP > 1.0 ? rawP / 100.0 : rawP;
+			if (poro < 0 || poro > 0.65) continue;
+			out.push({ depthM: d, poro, label: cpore.name });
 		}
 	}
 	return out;

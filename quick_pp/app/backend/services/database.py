@@ -2587,6 +2587,65 @@ def _get_merged_dataframe_sync(
                         ):
                             row_entry["cperm"] = val
 
+            # Clean up any legacy merge_asof duplicate core values across consecutive log rows
+            # jointly as a (cpore, cperm) plug pair BEFORE overlaying discrete core_samples
+            # so LAS-imported core curves remain deduplicated even when SCAL/RCA rows also exist.
+            has_cp = "cpore" in merged.columns
+            has_ck = "cperm" in merged.columns
+            if (has_cp or has_ck) and n_log > 1:
+                cp_vals = (
+                    pd.to_numeric(merged["cpore"], errors="coerce").to_numpy(
+                        dtype=float
+                    )
+                    if has_cp
+                    else np.full(n_log, np.nan)
+                )
+                ck_vals = (
+                    pd.to_numeric(merged["cperm"], errors="coerce").to_numpy(
+                        dtype=float
+                    )
+                    if has_ck
+                    else np.full(n_log, np.nan)
+                )
+                cp_clean = cp_vals.copy()
+                ck_clean = ck_vals.copy()
+
+                def _same_val_or_both_nan(a: float, b: float) -> bool:
+                    a_fin = bool(np.isfinite(a))
+                    b_fin = bool(np.isfinite(b))
+                    if not a_fin and not b_fin:
+                        return True
+                    if a_fin != b_fin:
+                        return False
+                    return abs(a - b) <= 1e-6
+
+                i = 0
+                while i < n_log:
+                    if not np.isfinite(cp_vals[i]) and not np.isfinite(ck_vals[i]):
+                        i += 1
+                        continue
+                    j = i + 1
+                    while (
+                        j < n_log
+                        and (np.isfinite(cp_vals[j]) or np.isfinite(ck_vals[j]))
+                        and _same_val_or_both_nan(cp_vals[j], cp_vals[i])
+                        and _same_val_or_both_nan(ck_vals[j], ck_vals[i])
+                        and abs(log_depths[j] - log_depths[j - 1]) <= 0.35
+                    ):
+                        j += 1
+                    run_len = j - i
+                    if 2 <= run_len <= 4:
+                        keep_idx = i + (run_len // 2)
+                        for k in range(i, j):
+                            if k != keep_idx:
+                                cp_clean[k] = np.nan
+                                ck_clean[k] = np.nan
+                    i = j
+                if has_cp:
+                    merged["cpore"] = cp_clean
+                if has_ck:
+                    merged["cperm"] = ck_clean
+
             if core_rows_by_depth:
                 core_df = (
                     pd.DataFrame(list(core_rows_by_depth.values()))
@@ -2606,65 +2665,16 @@ def _get_merged_dataframe_sync(
                             mapped_core[c_col], index=merged.index, dtype=float
                         )
                         if s_mapped.notna().any():
-                            merged[c_col] = s_mapped
-            else:
-                # Clean up any legacy merge_asof duplicate core values across consecutive log rows
-                # jointly as a (cpore, cperm) plug pair so a plug's porosity and permeability stay paired at the same depth
-                has_cp = "cpore" in merged.columns
-                has_ck = "cperm" in merged.columns
-                if (has_cp or has_ck) and n_log > 1:
-                    cp_vals = (
-                        pd.to_numeric(merged["cpore"], errors="coerce").to_numpy(
-                            dtype=float
-                        )
-                        if has_cp
-                        else np.full(n_log, np.nan)
-                    )
-                    ck_vals = (
-                        pd.to_numeric(merged["cperm"], errors="coerce").to_numpy(
-                            dtype=float
-                        )
-                        if has_ck
-                        else np.full(n_log, np.nan)
-                    )
-                    cp_clean = cp_vals.copy()
-                    ck_clean = ck_vals.copy()
-
-                    def _same_val_or_both_nan(a: float, b: float) -> bool:
-                        a_fin = bool(np.isfinite(a))
-                        b_fin = bool(np.isfinite(b))
-                        if not a_fin and not b_fin:
-                            return True
-                        if a_fin != b_fin:
-                            return False
-                        return abs(a - b) <= 1e-6
-
-                    i = 0
-                    while i < n_log:
-                        if not np.isfinite(cp_vals[i]) and not np.isfinite(ck_vals[i]):
-                            i += 1
-                            continue
-                        j = i + 1
-                        while (
-                            j < n_log
-                            and (np.isfinite(cp_vals[j]) or np.isfinite(ck_vals[j]))
-                            and _same_val_or_both_nan(cp_vals[j], cp_vals[i])
-                            and _same_val_or_both_nan(ck_vals[j], ck_vals[i])
-                            and abs(log_depths[j] - log_depths[j - 1]) <= 0.35
-                        ):
-                            j += 1
-                        run_len = j - i
-                        if 2 <= run_len <= 4:
-                            keep_idx = i + (run_len // 2)
-                            for k in range(i, j):
-                                if k != keep_idx:
-                                    cp_clean[k] = np.nan
-                                    ck_clean[k] = np.nan
-                        i = j
-                    if has_cp:
-                        merged["cpore"] = cp_clean
-                    if has_ck:
-                        merged["cperm"] = ck_clean
+                            # Overlay discrete core_samples/SCAL measurements onto existing
+                            # LAS-imported CPORE/CPERM curves rather than erasing LAS plugs
+                            # when only a subset of plugs (e.g. SCAL) exists in core_samples.
+                            if c_col in merged.columns:
+                                existing_s = pd.to_numeric(
+                                    merged[c_col], errors="coerce"
+                                )
+                                merged[c_col] = s_mapped.combine_first(existing_s)
+                            else:
+                                merged[c_col] = s_mapped
 
             # Resolve TVD and TVDSS (= TVD - DF_elevation) from curves or directional survey (never assume TVD == MD)
             from quick_pp.las_handler import (

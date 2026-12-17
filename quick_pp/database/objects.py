@@ -4371,7 +4371,20 @@ class Well(object):
                     select(ORMCoreSample).where(ORMCoreSample.well_id == self.well_id)
                 ).all()
             )
+            old_poro_depths: List[float] = []
+            old_perm_depths: List[float] = []
             for orm_sample in existing_orm_samples:
+                try:
+                    sd = float(orm_sample.depth)
+                except (TypeError, ValueError):
+                    sd = None
+                if sd is not None and math.isfinite(sd):
+                    for m in orm_sample.measurements or []:
+                        p_up = str(m.property_name or "").upper()
+                        if p_up in ("POR", "CPORE", "POROSITY"):
+                            old_poro_depths.append(sd)
+                        elif p_up in ("PERM", "CPERM", "PERMEABILITY"):
+                            old_perm_depths.append(sd)
                 orm_sample.measurements.clear()
                 orm_sample.facies = None
                 orm_sample.drying_method = None
@@ -4386,6 +4399,79 @@ class Well(object):
                         self.db_session.delete(orm_sample)
             self.db_session.flush()
 
+            # Anti-circularity guard: when a pure-RCA well had CPORE/CPERM curves mirrored to
+            # curve_data (e.g. via Core Depth Shift or Overburden) and the user explicitly deletes
+            # RCA rows, remove only those deleted depths from non-LAS curve_data so deleted plugs
+            # do not resurrect on reload, while never touching LAS-imported CPORE/CPERM curves.
+            new_poro_depths = [
+                float(item["depth"])
+                for item in parsed_samples
+                if any(
+                    str(m.get("property_name", "")).upper()
+                    in ("POR", "CPORE", "POROSITY")
+                    for m in (item.get("measurements") or [])
+                )
+            ]
+            new_perm_depths = [
+                float(item["depth"])
+                for item in parsed_samples
+                if any(
+                    str(m.get("property_name", "")).upper()
+                    in ("PERM", "CPERM", "PERMEABILITY")
+                    for m in (item.get("measurements") or [])
+                )
+            ]
+            hdr = self.header_data if isinstance(self.header_data, dict) else {}
+            las_lineage_curves = {
+                str(entry.get("stored_curve") or entry.get("raw_curve") or "")
+                .strip()
+                .upper()
+                for entry in (hdr.get("curve_lineage") or [])
+                if isinstance(entry, dict)
+            }
+            for mnem, old_ds, new_ds in (
+                ("CPORE", old_poro_depths, new_poro_depths),
+                ("CPERM", old_perm_depths, new_perm_depths),
+            ):
+                if not old_ds or mnem in las_lineage_curves:
+                    continue
+                removed_ds = [
+                    d for d in old_ds if all(abs(d - nd) > 0.01 for nd in new_ds)
+                ]
+                if not removed_ds:
+                    continue
+                orm_curve = next(
+                    (
+                        c
+                        for c in (self._orm_well.curves or [])
+                        if str(c.mnemonic).upper() == mnem
+                    ),
+                    None,
+                )
+                if orm_curve is None or orm_curve.curve_id is None:
+                    continue
+                cd_rows = self.db_session.execute(
+                    select(ORMCurveData.curve_data_id, ORMCurveData.depth).where(
+                        ORMCurveData.curve_id == orm_curve.curve_id,
+                        ORMCurveData.value_numeric.is_not(None),
+                    )
+                ).all()
+                # Only prune when curve_data is a mirror of RCA (not a larger LAS core dataset)
+                if not cd_rows or len(cd_rows) > len(old_ds) + 2:
+                    continue
+                delete_ids = [
+                    cid
+                    for cid, cd_depth in cd_rows
+                    if any(abs(float(cd_depth) - rd) <= 0.5 for rd in removed_ds)
+                    and all(abs(float(cd_depth) - nd) > 0.5 for nd in new_ds)
+                ]
+                if delete_ids:
+                    self.db_session.execute(
+                        delete(ORMCurveData).where(
+                            ORMCurveData.curve_data_id.in_(delete_ids)
+                        )
+                    )
+
         for item in parsed_samples:
             self.add_core_sample_with_measurements(
                 sample_name=item["sample_name"],
@@ -4399,6 +4485,158 @@ class Well(object):
                 pc_data=None,
             )
         self.db_session.flush()
+
+    def seed_rca_samples_from_las(
+        self,
+        samples: List[Dict[str, Any]],
+        depth_tol_m: float = 0.16,
+    ) -> Dict[str, int]:
+        """Idempotently seed discrete LAS-extracted core plugs into `core_samples`.
+
+        - Preserves all existing RCA/SCAL samples and their `sample_name`, `pc_data`,
+          and `relperm_data`.
+        - When an existing sample already sits within `depth_tol_m`, only fills missing
+          measurement properties (never overwriting existing RCA/SCAL values).
+        - Creates new `CoreSample` records for depths not yet covered.
+        """
+        if not samples:
+            return {"added": 0, "enriched": 0, "total_extracted": 0}
+
+        existing_samples = list(
+            self.db_session.scalars(
+                select(ORMCoreSample)
+                .options(selectinload(ORMCoreSample.measurements))
+                .where(ORMCoreSample.well_id == self.well_id)
+            ).all()
+        )
+        existing_names = {str(s.sample_name).strip() for s in existing_samples}
+        added = 0
+        enriched = 0
+        next_seq = 1
+
+        def _build_prop_map(item: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
+            props: Dict[str, Dict[str, Any]] = {}
+            specs = (
+                ("porosity", "CPORE", "v/v"),
+                ("permeability", "CPERM", "mD"),
+                ("permeability_vertical", "CPERMV", "mD"),
+                ("grain_density", "CGRAIN_DENSITY", "g/cc"),
+                ("sw", "CSAT_WATER", "v/v"),
+                ("so", "CSAT_OIL", "v/v"),
+                ("qv", "QV", "meq/mL"),
+                ("raw_depth", "RAW_DEPTH", "m"),
+                ("shift_m", "SHIFT_M", "m"),
+            )
+            for key, pname, unit in specs:
+                val = item.get(key)
+                if val is None or str(val).strip() == "":
+                    continue
+                try:
+                    fv = float(val)
+                except (TypeError, ValueError):
+                    continue
+                if math.isfinite(fv):
+                    props[pname] = {
+                        "property_name": pname,
+                        "value": fv,
+                        "unit": unit,
+                    }
+            return props
+
+        for item in samples:
+            if not isinstance(item, dict):
+                continue
+            try:
+                d_val = round(float(item["depth"]), 4)
+            except (KeyError, TypeError, ValueError):
+                continue
+            if not math.isfinite(d_val):
+                continue
+            new_props = _build_prop_map(item)
+            if not any(
+                k in new_props
+                for k in (
+                    "CPORE",
+                    "CPERM",
+                    "CPERMV",
+                    "CGRAIN_DENSITY",
+                    "CSAT_WATER",
+                    "CSAT_OIL",
+                    "QV",
+                )
+            ):
+                continue
+
+            # Find closest existing CoreSample within depth_tol_m
+            nearest_existing: Optional[ORMCoreSample] = None
+            nearest_dist = float("inf")
+            for es in existing_samples:
+                try:
+                    ed = float(es.depth)
+                except (TypeError, ValueError):
+                    continue
+                dist = abs(ed - d_val)
+                if dist <= depth_tol_m and dist < nearest_dist:
+                    nearest_dist = dist
+                    nearest_existing = es
+
+            if nearest_existing is not None:
+                present_props = {
+                    str(m.property_name).upper()
+                    for m in (nearest_existing.measurements or [])
+                }
+                # Treat POR/POROSITY as covering CPORE and PERM/PERMEABILITY as covering CPERM
+                if present_props & {"POR", "CPORE", "POROSITY"}:
+                    present_props.add("CPORE")
+                if present_props & {"PERM", "CPERM", "PERMEABILITY"}:
+                    present_props.add("CPERM")
+                missing_meas = [
+                    m for pname, m in new_props.items() if pname not in present_props
+                ]
+                if missing_meas:
+                    for m in missing_meas:
+                        nearest_existing.measurements.append(
+                            ORMCoreMeasurement(
+                                property_name=m["property_name"],
+                                value=float(m["value"]),
+                                unit=m.get("unit"),
+                            )
+                        )
+                    enriched += 1
+                continue
+
+            raw_name = str(item.get("sample_name") or "").strip()
+            sname = raw_name if raw_name and raw_name not in existing_names else ""
+            if not sname:
+                while f"LAS-{next_seq}" in existing_names:
+                    next_seq += 1
+                sname = f"LAS-{next_seq}"
+                next_seq += 1
+            existing_names.add(sname)
+
+            self.add_core_sample_with_measurements(
+                sample_name=sname,
+                depth=d_val,
+                measurements=list(new_props.values()),
+                remark=item.get("remark") or "Extracted from LAS core curves",
+                relperm_data=None,
+                pc_data=None,
+            )
+            created = self.db_session.scalar(
+                select(ORMCoreSample)
+                .options(selectinload(ORMCoreSample.measurements))
+                .filter_by(well_id=self.well_id, sample_name=sname)
+            )
+            if created is not None:
+                existing_samples.append(created)
+            added += 1
+
+        self.db_session.flush()
+        return {
+            "added": added,
+            "enriched": enriched,
+            "total_extracted": len(samples),
+        }
 
     def replace_scal_pc_data(self, pc_rows: List[Dict[str, Any]], append: bool = False):
         """Replaces (or appends) SCAL capillary pressure pairs across the well's core samples while preserving RCA measurements."""

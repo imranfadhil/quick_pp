@@ -59,6 +59,12 @@ import {
 	VSH_NARROW_STD_THRESHOLD
 } from '$lib/utils/coreParityMetrics';
 import {
+	extractLasCoreBaseline,
+	findNearestLogIndex,
+	overlayCoreSamplesOntoCurves,
+	type LasCoreBaseline
+} from '$lib/utils/corePlugMerge';
+import {
 	computeLagCorrelogram,
 	detectCoreRuns,
 	evaluateCoreDepthShift,
@@ -678,6 +684,7 @@ class WellDataState {
 	mudGasPeaks = $state<MudGasPeakItem[]>([]);
 	coreSamples = $state<Record<string, any>[]>([]);
 	originalCoreSamples = $state.raw<Record<string, any>[]>([]);
+	private lasCoreBaseline: LasCoreBaseline = { cpore: null, cperm: null, qv: null };
 	originalScalPc = $state.raw<Record<string, any>[]>([]);
 	coreShiftMode = $state<CoreShiftMode>('affine');
 	coreShiftScope = $state<CoreShiftScope>('all');
@@ -1385,8 +1392,11 @@ class WellDataState {
 
 		const cfgOverburden = Boolean(this.config?.core_corrected);
 
-		// Prefer discrete coreSamples as the SSOT when present (exact depth-matched &
-		// overburden-corrected plug records, linearly interpolated to exact plug depth).
+		// Union discrete coreSamples (exact plug depths + sample IDs + live depth shifts)
+		// with any uncovered LAS-imported CPORE/CPERM curve plugs so adding a partial
+		// SCAL or RCA subset never drops LAS core points from calibration QC.
+		const coveredCalibPoro = new Set<number>();
+		const coveredCalibPerm = new Set<number>();
 		if (this.coreSamples.length > 0 && dept.length > 0) {
 			const sortedPlugs = this.coreSamples
 				.map((s, sIdx) => ({ s, sIdx, sd: Number(s.depth ?? s.DEPTH) }))
@@ -1406,6 +1416,8 @@ class WellDataState {
 				});
 				const bestIdx = phieSample.nearestIdx;
 				if (bestIdx < 0 || !visibleSet.has(bestIdx)) continue;
+				if (sp !== null) coveredCalibPoro.add(bestIdx);
+				if (sk !== null) coveredCalibPerm.add(bestIdx);
 				if (flagAtIdx(bestIdx) === 'coal') continue;
 
 				const phitSample = sampleLogCurveAtDepth(dept, phitArr, sd, {
@@ -1442,15 +1454,16 @@ class WellDataState {
 					}
 				);
 			}
-		} else {
+		}
+		if (dept.length > 0 && (cporeArr.length > 0 || cpermArr.length > 0)) {
 			let autoSampleCounter = 1;
 			for (const idx of indices) {
 				const d = dept[idx];
 				if (!Number.isFinite(d)) continue;
 				if (flagAtIdx(idx) === 'coal') continue;
 
-				const cp = normPoro(cporeArr[idx]);
-				const ck = normPerm(cpermArr[idx]);
+				const cp = coveredCalibPoro.has(idx) ? null : normPoro(cporeArr[idx]);
+				const ck = coveredCalibPerm.has(idx) ? null : normPerm(cpermArr[idx]);
 				if (cp === null && ck === null) continue;
 
 				buildRow(
@@ -1462,6 +1475,9 @@ class WellDataState {
 					ck,
 					Boolean(this.curves['CPORE_AMB'] || cfgOverburden)
 				);
+			}
+			if (coveredCalibPoro.size > 0 || coveredCalibPerm.size > 0) {
+				rows.sort((a, b) => a.DEPTH - b.DEPTH);
 			}
 		}
 
@@ -2224,76 +2240,10 @@ class WellDataState {
 				raw_depth: Number(s.raw_depth ?? s.depth ?? s.DEPTH)
 			}));
 
-			// Ensure CPORE and CPERM curves are populated on the log depth grid from core_samples on initial load
-			// (1-to-1 nearest log row per discrete plug pair, keeping CPORE and CPERM strictly paired)
+			// Clean up any legacy merge_asof duplicate core values across consecutive log rows
+			// jointly as an intact (CPORE, CPERM) plug pair before overlaying discrete core_samples
 			const baseDeptGrid = numericCurves['DEPT'] ?? numericCurves['DEPTH'] ?? [];
-			if (rawCoreList.length > 0 && baseDeptGrid.length > 0) {
-				const cporeGrid = new Array(baseDeptGrid.length).fill(Number.NaN);
-				const cpermGrid = new Array(baseDeptGrid.length).fill(Number.NaN);
-				const qvGrid = new Array(baseDeptGrid.length).fill(Number.NaN);
-				const bestDistPlug = new Array(baseDeptGrid.length).fill(Number.POSITIVE_INFINITY);
-				let hasCpore = false;
-				let hasCperm = false;
-				let hasQv = false;
-
-				for (const s of rawCoreList) {
-					const sd = Number(s.depth ?? s.DEPTH ?? s.raw_depth);
-					if (!Number.isFinite(sd)) continue;
-					const rawP = Number(s.porosity ?? s.CPORE ?? s.poro);
-					const pVal =
-						Number.isFinite(rawP) && rawP > 0
-							? rawP > 1.0
-								? rawP / 100.0
-								: rawP
-							: null;
-					const rawK = Number(s.permeability ?? s.CPERM ?? s.perm);
-					const kVal = Number.isFinite(rawK) && rawK > 0 ? rawK : null;
-					const rawQv = Number(s.qv ?? s.QV ?? s.qv_core ?? s.QV_CORE);
-					const qvVal = Number.isFinite(rawQv) && rawQv >= 0 ? rawQv : null;
-					if (pVal === null && kVal === null && qvVal === null) continue;
-
-					let lo = 0;
-					let hi = baseDeptGrid.length - 1;
-					while (lo < hi) {
-						const mid = (lo + hi) >> 1;
-						if (baseDeptGrid[mid] < sd) lo = mid + 1;
-						else hi = mid;
-					}
-					if (
-						lo > 0 &&
-						Math.abs(baseDeptGrid[lo - 1] - sd) < Math.abs(baseDeptGrid[lo] - sd)
-					) {
-						lo = lo - 1;
-					}
-					const dist = Math.abs(baseDeptGrid[lo] - sd);
-					if (dist <= 0.5 && dist <= bestDistPlug[lo]) {
-						bestDistPlug[lo] = dist;
-						cporeGrid[lo] = pVal !== null ? pVal : Number.NaN;
-						cpermGrid[lo] = kVal !== null ? kVal : Number.NaN;
-						qvGrid[lo] = qvVal !== null ? qvVal : Number.NaN;
-						if (pVal !== null) hasCpore = true;
-						if (kVal !== null) hasCperm = true;
-						if (qvVal !== null) hasQv = true;
-					}
-				}
-				if (hasCpore) {
-					numericCurves['CPORE'] = cporeGrid;
-					origCopy['CPORE'] = [...cporeGrid];
-					committedCopy['CPORE'] = [...cporeGrid];
-				}
-				if (hasCperm) {
-					numericCurves['CPERM'] = cpermGrid;
-					origCopy['CPERM'] = [...cpermGrid];
-					committedCopy['CPERM'] = [...cpermGrid];
-				}
-				if (hasQv) {
-					numericCurves['QV_CORE'] = qvGrid;
-					origCopy['QV_CORE'] = [...qvGrid];
-					committedCopy['QV_CORE'] = [...qvGrid];
-				}
-			} else if (baseDeptGrid.length > 1) {
-				// Clean up any legacy merge_asof duplicate core values across consecutive log rows
-				// jointly as an intact (CPORE, CPERM) plug pair so a plug's porosity and permeability stay paired at the same depth
+			if (baseDeptGrid.length > 1) {
 				const cpArr = numericCurves['CPORE'];
 				const ckArr = numericCurves['CPERM'];
 				const hasCp = Boolean(cpArr && cpArr.length === baseDeptGrid.length);
@@ -2354,6 +2304,45 @@ class WellDataState {
 							committedCopy['CPERM'] = [...ckClean];
 						}
 					}
+				}
+			}
+
+			// Capture the non-coreSamples LAS core baseline so subsequent SCAL/RCA edits
+			// preserve all LAS-imported CPORE/CPERM points while allowing pure-RCA deletions.
+			this.lasCoreBaseline = extractLasCoreBaseline(
+				baseDeptGrid,
+				numericCurves['CPORE'],
+				numericCurves['CPERM'],
+				numericCurves['QV_CORE'],
+				rawCoreList
+			);
+
+			// Overlay discrete core_samples onto existing CPORE/CPERM/QV_CORE curves without
+			// wiping LAS-imported plugs when core_samples only contains a subset (e.g. SCAL).
+			if (rawCoreList.length > 0 && baseDeptGrid.length > 0) {
+				const overlaid = overlayCoreSamplesOntoCurves(
+					baseDeptGrid,
+					{
+						cpore: numericCurves['CPORE'],
+						cperm: numericCurves['CPERM'],
+						qv: numericCurves['QV_CORE']
+					},
+					rawCoreList
+				);
+				if (overlaid.hasCpore) {
+					numericCurves['CPORE'] = overlaid.cpore;
+					origCopy['CPORE'] = [...overlaid.cpore];
+					committedCopy['CPORE'] = [...overlaid.cpore];
+				}
+				if (overlaid.hasCperm) {
+					numericCurves['CPERM'] = overlaid.cperm;
+					origCopy['CPERM'] = [...overlaid.cperm];
+					committedCopy['CPERM'] = [...overlaid.cperm];
+				}
+				if (overlaid.hasQv) {
+					numericCurves['QV_CORE'] = overlaid.qv;
+					origCopy['QV_CORE'] = [...overlaid.qv];
+					committedCopy['QV_CORE'] = [...overlaid.qv];
 				}
 			}
 
@@ -4957,67 +4946,6 @@ class WellDataState {
 	 * `originalCurves['CPORE']` / `originalCurves['CPERM']` if `originalCoreSamples` is empty).
 	 */
 	private baseCorePlugs = $derived.by(() => {
-		if (this.originalCoreSamples.length > 0) {
-			const liveByName = new Map<string, Record<string, any>>();
-			for (const ls of this.coreSamples) {
-				const ln = String(ls.sample_name ?? ls.Sample ?? '').trim();
-				if (ln) liveByName.set(ln, ls);
-			}
-			return this.originalCoreSamples
-				.map((s, i) => {
-					const rd = Number(s.raw_depth ?? s.depth ?? s.DEPTH);
-					if (!Number.isFinite(rd)) return null;
-					const savedD = Number(s.depth ?? s.DEPTH ?? rd);
-					const sName = String(s.sample_name ?? s.Sample ?? `Plug-${i + 1}`);
-					const liveAtIdx = this.coreSamples[i];
-					const liveMatch =
-						liveAtIdx &&
-						String(liveAtIdx.sample_name ?? liveAtIdx.Sample ?? `Plug-${i + 1}`) === sName
-							? liveAtIdx
-							: liveByName.get(sName.trim());
-					// Preserve live SCAL overburden/Klinkenberg values across depth shifts
-					// so depth-shifting after an unsaved SCAL preview never reverts to ambient.
-					const mergedExtra: Record<string, any> = liveMatch
-						? {
-								...s,
-								porosity: liveMatch.porosity ?? s.porosity,
-								permeability: liveMatch.permeability ?? s.permeability,
-								perm: liveMatch.perm ?? s.perm,
-								...(liveMatch.porosity_amb !== undefined
-									? { porosity_amb: liveMatch.porosity_amb }
-									: {}),
-								...(liveMatch.porosity_res !== undefined
-									? { porosity_res: liveMatch.porosity_res }
-									: {}),
-								...(liveMatch.perm_air !== undefined
-									? { perm_air: liveMatch.perm_air }
-									: {}),
-								...(liveMatch.perm_liquid !== undefined
-									? { perm_liquid: liveMatch.perm_liquid }
-									: {}),
-								...(liveMatch.remark !== undefined ? { remark: liveMatch.remark } : {})
-							}
-						: s;
-					const pRaw = Number(mergedExtra.porosity ?? mergedExtra.CPORE ?? mergedExtra.poro);
-					const kRaw = Number(
-						mergedExtra.permeability ?? mergedExtra.CPERM ?? mergedExtra.perm
-					);
-					return {
-						sample_name: sName,
-						raw_depth: rd,
-						saved_depth: Number.isFinite(savedD) ? savedD : rd,
-						porosity:
-							Number.isFinite(pRaw) && pRaw > 0
-								? pRaw > 1
-									? pRaw / 100
-									: pRaw
-								: null,
-						permeability: Number.isFinite(kRaw) && kRaw > 0 ? kRaw : null,
-						extra: mergedExtra
-					};
-				})
-				.filter((x): x is NonNullable<typeof x> => x !== null);
-		}
 		const dept = this.originalCurves['DEPT'] ?? this.originalCurves['DEPTH'] ?? this.deptCurve;
 		const cpArr = this.originalCurves['CPORE'] ?? this.originalCurves['CORE_PORO'] ?? [];
 		const ckArr = this.originalCurves['CPERM'] ?? this.originalCurves['CORE_PERM'] ?? [];
@@ -5028,13 +4956,85 @@ class WellDataState {
 			porosity: number | null;
 			permeability: number | null;
 			extra: Record<string, any>;
+			fromCurve?: boolean;
 		}> = [];
+
+		const coveredPoro = new Set<number>();
+		const coveredPerm = new Set<number>();
+
+		if (this.originalCoreSamples.length > 0) {
+			const liveByName = new Map<string, Record<string, any>>();
+			for (const ls of this.coreSamples) {
+				const ln = String(ls.sample_name ?? ls.Sample ?? '').trim();
+				if (ln) liveByName.set(ln, ls);
+			}
+			this.originalCoreSamples.forEach((s, i) => {
+				const rd = Number(s.raw_depth ?? s.depth ?? s.DEPTH);
+				if (!Number.isFinite(rd)) return;
+				const savedD = Number(s.depth ?? s.DEPTH ?? rd);
+				const sName = String(s.sample_name ?? s.Sample ?? `Plug-${i + 1}`);
+				const liveAtIdx = this.coreSamples[i];
+				const liveMatch =
+					liveAtIdx &&
+					String(liveAtIdx.sample_name ?? liveAtIdx.Sample ?? `Plug-${i + 1}`) === sName
+						? liveAtIdx
+						: liveByName.get(sName.trim());
+				const mergedExtra: Record<string, any> = liveMatch
+					? {
+							...s,
+							porosity: liveMatch.porosity ?? s.porosity,
+							permeability: liveMatch.permeability ?? s.permeability,
+							perm: liveMatch.perm ?? s.perm,
+							...(liveMatch.porosity_amb !== undefined
+								? { porosity_amb: liveMatch.porosity_amb }
+								: {}),
+							...(liveMatch.porosity_res !== undefined
+								? { porosity_res: liveMatch.porosity_res }
+								: {}),
+							...(liveMatch.perm_air !== undefined
+								? { perm_air: liveMatch.perm_air }
+								: {}),
+							...(liveMatch.perm_liquid !== undefined
+								? { perm_liquid: liveMatch.perm_liquid }
+								: {}),
+							...(liveMatch.remark !== undefined ? { remark: liveMatch.remark } : {})
+						}
+					: s;
+				const pRaw = Number(mergedExtra.porosity ?? mergedExtra.CPORE ?? mergedExtra.poro);
+				const kRaw = Number(
+					mergedExtra.permeability ?? mergedExtra.CPERM ?? mergedExtra.perm
+				);
+				const porosity =
+					Number.isFinite(pRaw) && pRaw > 0 ? (pRaw > 1 ? pRaw / 100 : pRaw) : null;
+				const permeability = Number.isFinite(kRaw) && kRaw > 0 ? kRaw : null;
+				const effSaved = Number.isFinite(savedD) ? savedD : rd;
+				if (dept.length > 0 && (porosity !== null || permeability !== null)) {
+					const { idx } = findNearestLogIndex(dept, effSaved, 0.5);
+					if (idx >= 0) {
+						if (porosity !== null) coveredPoro.add(idx);
+						if (permeability !== null) coveredPerm.add(idx);
+					}
+				}
+				out.push({
+					sample_name: sName,
+					raw_depth: rd,
+					saved_depth: effSaved,
+					porosity,
+					permeability,
+					extra: mergedExtra,
+					fromCurve: false
+				});
+			});
+		}
+
+		// Also include any uncovered LAS-imported CPORE/CPERM curve plugs so Core Depth Shift
+		// and Core Overburden act on the entire core dataset even when partial SCAL/RCA rows exist.
 		let n = 1;
 		for (let i = 0; i < dept.length; i++) {
 			const d = dept[i];
 			if (!Number.isFinite(d)) continue;
-			const pRaw = cpArr[i];
-			const kRaw = ckArr[i];
+			const pRaw = coveredPoro.has(i) ? Number.NaN : cpArr[i];
+			const kRaw = coveredPerm.has(i) ? Number.NaN : ckArr[i];
 			const p = Number.isFinite(pRaw) && pRaw > 0 ? (pRaw > 1 ? pRaw / 100 : pRaw) : null;
 			const k = Number.isFinite(kRaw) && kRaw > 0 ? kRaw : null;
 			if (p !== null || k !== null) {
@@ -5044,9 +5044,13 @@ class WellDataState {
 					saved_depth: d,
 					porosity: p,
 					permeability: k,
-					extra: {}
+					extra: {},
+					fromCurve: true
 				});
 			}
+		}
+		if (this.originalCoreSamples.length > 0 && n > 1) {
+			out.sort((a, b) => a.raw_depth - b.raw_depth);
 		}
 		return out;
 	});
@@ -5058,6 +5062,7 @@ class WellDataState {
 		porosity: number | null;
 		permeability: number | null;
 		extra: Record<string, any>;
+		fromCurve?: boolean;
 	}> {
 		return this.baseCorePlugs;
 	}
@@ -5069,6 +5074,7 @@ class WellDataState {
 		porosity: number | null;
 		permeability: number | null;
 		extra: Record<string, any>;
+		fromCurve?: boolean;
 	}> {
 		const plugs = this.baseCorePlugs;
 		if (!this.hasActiveFilter) return plugs;
@@ -5481,7 +5487,7 @@ class WellDataState {
 
 		const restrictToActiveFilter = this.coreShiftScope === 'active-zone' && this.hasActiveFilter;
 
-		const updatedSamples = plugs.map((p) => {
+		const updatedPlugs = plugs.map((p) => {
 			const shouldShift =
 				!restrictToActiveFilter ||
 				this.isCorePlugInActiveFilter(p.raw_depth, p.saved_depth);
@@ -5496,9 +5502,16 @@ class WellDataState {
 				depth: shifted,
 				shift_m: dShift,
 				porosity: p.porosity,
-				permeability: p.permeability
+				permeability: p.permeability,
+				_fromCurve: Boolean(p.fromCurve)
 			};
 		});
+		const updatedSamples =
+			this.originalCoreSamples.length > 0
+				? updatedPlugs
+						.filter((p) => !p._fromCurve)
+						.map(({ _fromCurve: _fc, ...rest }) => rest)
+				: updatedPlugs.map(({ _fromCurve: _fc, ...rest }) => rest);
 
 		const newCpore = new Array(dept.length).fill(Number.NaN);
 		const newCperm = new Array(dept.length).fill(Number.NaN);
@@ -5526,39 +5539,35 @@ class WellDataState {
 			return { idx: dist <= 0.5 ? lo : -1, dist };
 		};
 
-		for (const s of updatedSamples) {
+		for (const s of updatedPlugs) {
 			const { idx: rawIdx, dist: rawDist } = findClosestLogIdx(s.raw_depth);
 			if (rawIdx >= 0 && rawDist <= bestRawDist[rawIdx]) {
 				bestRawDist[rawIdx] = rawDist;
-				unshiftedCpore[rawIdx] =
-					s.porosity !== null && Number.isFinite(s.porosity) ? s.porosity : Number.NaN;
-				unshiftedCperm[rawIdx] =
-					s.permeability !== null && Number.isFinite(s.permeability)
-						? s.permeability
-						: Number.NaN;
+				if (s.porosity !== null && Number.isFinite(s.porosity)) {
+					unshiftedCpore[rawIdx] = s.porosity;
+				}
+				if (s.permeability !== null && Number.isFinite(s.permeability)) {
+					unshiftedCperm[rawIdx] = s.permeability;
+				}
 			}
 			const { idx: shiftIdx, dist: shiftDist } = findClosestLogIdx(s.depth);
 			if (shiftIdx >= 0 && shiftDist <= bestShiftDist[shiftIdx]) {
 				bestShiftDist[shiftIdx] = shiftDist;
-				newCpore[shiftIdx] =
-					s.porosity !== null && Number.isFinite(s.porosity) ? s.porosity : Number.NaN;
-				newCperm[shiftIdx] =
-					s.permeability !== null && Number.isFinite(s.permeability)
-						? s.permeability
-						: Number.NaN;
+				if (s.porosity !== null && Number.isFinite(s.porosity)) {
+					newCpore[shiftIdx] = s.porosity;
+				}
+				if (s.permeability !== null && Number.isFinite(s.permeability)) {
+					newCperm[shiftIdx] = s.permeability;
+				}
 				const pAmb = Number((s as any).porosity_amb ?? (s as any).CPORE_AMB);
 				const kAir = Number((s as any).perm_air ?? (s as any).CPERM_AIR);
 				if (Number.isFinite(pAmb) && pAmb > 0) {
 					newCporeAmb[shiftIdx] = pAmb > 1 ? pAmb / 100 : pAmb;
 					hasAmb = true;
-				} else {
-					newCporeAmb[shiftIdx] = Number.NaN;
 				}
 				if (Number.isFinite(kAir) && kAir > 0) {
 					newCpermAir[shiftIdx] = kAir;
 					hasAir = true;
-				} else {
-					newCpermAir[shiftIdx] = Number.NaN;
 				}
 			}
 		}
@@ -5877,6 +5886,13 @@ class WellDataState {
 			if (this.curves['CPERM']) {
 				this.originalCurves = { ...this.originalCurves, CPERM: [...this.curves['CPERM']] };
 			}
+			this.lasCoreBaseline = extractLasCoreBaseline(
+				deptArr,
+				this.curves['CPORE'],
+				this.curves['CPERM'],
+				this.curves['QV_CORE'],
+				this.coreSamples
+			);
 			this.coreShiftDirty = false;
 			this.coreShiftApplied = Boolean(shiftExtra.core_shift_applied);
 			this.lastSavedMessage =
@@ -5913,89 +5929,27 @@ class WellDataState {
 		const dept = this.curves['DEPT'] ?? this.curves['DEPTH'] ?? [];
 		if (dept.length === 0) return;
 
-		const newCpore = new Array(dept.length).fill(Number.NaN);
-		const newCperm = new Array(dept.length).fill(Number.NaN);
-		const newQvCore = new Array(dept.length).fill(Number.NaN);
-		const newCporeAmb = new Array(dept.length).fill(Number.NaN);
-		const newCpermAir = new Array(dept.length).fill(Number.NaN);
-		let hasAmb = false;
-		let hasAir = false;
-		let hasQv = false;
-
-		for (const s of this.coreSamples) {
-			const sd = Number(s.depth ?? s.DEPTH);
-			if (!Number.isFinite(sd)) continue;
-			const pRaw = Number(s.porosity ?? s.CPORE ?? s.poro);
-			const kRaw = Number(s.permeability ?? s.CPERM ?? s.perm);
-			const qvRaw = Number(s.qv ?? s.QV ?? s.qv_core ?? s.QV_CORE);
-			const pAmbRaw = Number(s.porosity_amb ?? s.CPORE_AMB ?? s.CPORE_ORI);
-			const kAirRaw = Number(s.perm_air ?? s.CPERM_AIR ?? s.CPERM_ORI);
-			const pVal =
-				Number.isFinite(pRaw) && pRaw > 0 ? (pRaw > 1.0 ? pRaw / 100.0 : pRaw) : null;
-			const kVal = Number.isFinite(kRaw) && kRaw > 0 ? kRaw : null;
-			const qvVal = Number.isFinite(qvRaw) && qvRaw >= 0 ? qvRaw : null;
-			const pAmbVal =
-				Number.isFinite(pAmbRaw) && pAmbRaw > 0
-					? pAmbRaw > 1.0
-						? pAmbRaw / 100.0
-						: pAmbRaw
-					: null;
-			const kAirVal = Number.isFinite(kAirRaw) && kAirRaw > 0 ? kAirRaw : null;
-
-			let lo = 0;
-			let hi = dept.length - 1;
-			while (lo < hi) {
-				const mid = (lo + hi) >> 1;
-				if (dept[mid] < sd) lo = mid + 1;
-				else hi = mid;
-			}
-			if (lo > 0 && Math.abs(dept[lo - 1] - sd) < Math.abs(dept[lo] - sd)) {
-				lo = lo - 1;
-			}
-			if (Math.abs(dept[lo] - sd) <= 0.5) {
-				if (pVal !== null) newCpore[lo] = pVal;
-				if (kVal !== null) newCperm[lo] = kVal;
-				if (qvVal !== null) {
-					newQvCore[lo] = qvVal;
-					hasQv = true;
-				}
-				if (pAmbVal !== null) {
-					newCporeAmb[lo] = pAmbVal;
-					hasAmb = true;
-				}
-				if (kAirVal !== null) {
-					newCpermAir[lo] = kAirVal;
-					hasAir = true;
-				}
-			}
-		}
-
-		// Also populate from scalPc where coreSamples didn't cover
-		for (const s of this.scalPc) {
-			const sd = Number(s.depth ?? s.DEPTH);
-			if (!Number.isFinite(sd)) continue;
-			const pRaw = Number(s.porosity ?? s.CPORE ?? s.cpore);
-			const kRaw = Number(s.permeability ?? s.CPERM ?? s.cperm);
-			const pVal =
-				Number.isFinite(pRaw) && pRaw > 0 ? (pRaw > 1.0 ? pRaw / 100.0 : pRaw) : null;
-			const kVal = Number.isFinite(kRaw) && kRaw > 0 ? kRaw : null;
-			if (pVal === null && kVal === null) continue;
-
-			let lo = 0;
-			let hi = dept.length - 1;
-			while (lo < hi) {
-				const mid = (lo + hi) >> 1;
-				if (dept[mid] < sd) lo = mid + 1;
-				else hi = mid;
-			}
-			if (lo > 0 && Math.abs(dept[lo - 1] - sd) < Math.abs(dept[lo] - sd)) {
-				lo = lo - 1;
-			}
-			if (Math.abs(dept[lo] - sd) <= 0.5) {
-				if (pVal !== null && Number.isNaN(newCpore[lo])) newCpore[lo] = pVal;
-				if (kVal !== null && Number.isNaN(newCperm[lo])) newCperm[lo] = kVal;
-			}
-		}
+		// Preserve uncovered LAS-imported CPORE/CPERM points while overlaying current
+		// discrete coreSamples and scalPc (pure-RCA deletions still clear cleanly because
+		// lasCoreBaseline excludes indices covered by originalCoreSamples on load).
+		const overlaid = overlayCoreSamplesOntoCurves(
+			dept,
+			{
+				cpore: this.lasCoreBaseline.cpore,
+				cperm: this.lasCoreBaseline.cperm,
+				qv: this.lasCoreBaseline.qv
+			},
+			this.coreSamples,
+			this.scalPc
+		);
+		const newCpore = overlaid.cpore;
+		const newCperm = overlaid.cperm;
+		const newQvCore = overlaid.qv;
+		const newCporeAmb = overlaid.cporeAmb;
+		const newCpermAir = overlaid.cpermAir;
+		const hasAmb = overlaid.hasAmb;
+		const hasAir = overlaid.hasAir;
+		const hasQv = overlaid.hasQv;
 
 		const nextCurves: Record<string, number[]> = {
 			...this.curves,
@@ -6616,6 +6570,7 @@ class WellDataState {
 		this.mudGasPeaks = [];
 		this.coreSamples = [];
 		this.originalCoreSamples = [];
+		this.lasCoreBaseline = { cpore: null, cperm: null, qv: null };
 		this.originalScalPc = [];
 		this.scalPc = [];
 		this.scalKr = [];
