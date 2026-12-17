@@ -4,7 +4,12 @@ import {
 	type CalculationProvenanceEnvelope
 } from '$lib/utils/provenanceHelpers';
 import { normalizeSatBasis, satBasisCurves, type SatBasis } from '$lib/utils/satBasis';
-import type { ProjectSummaryResponse, WellSummaryItem } from '$lib/api/schema';
+import type {
+	FieldZoneInventorySummary,
+	ProjectSummaryResponse,
+	WellSummaryItem,
+	ZoneAncillarySummary
+} from '$lib/api/schema';
 import { appStatus } from './status.svelte';
 import { wellData } from './wellData.svelte';
 import { workbench, type MultiWellVolumetricResult } from './workbench.svelte';
@@ -1882,6 +1887,38 @@ class ProjectDataState {
 		);
 		if (foundTop && Array.isArray(foundTop.curves)) {
 			return foundTop.curves;
+		}
+		return null;
+	}
+
+	getWellZoneAncillary(
+		w: WellSummaryItem | undefined | null,
+		zoneName: string
+	): ZoneAncillarySummary | null {
+		if (!w || !zoneName) return null;
+		const zaMap = w.zone_ancillary ?? {};
+		if (zoneName in zaMap) {
+			return zaMap[zoneName] ?? null;
+		}
+		const zNorm = zoneName.trim().toLowerCase();
+		for (const [k, val] of Object.entries(zaMap)) {
+			if (k.trim().toLowerCase() === zNorm) {
+				return val ?? null;
+			}
+		}
+		return null;
+	}
+
+	getFieldZoneInventory(zoneName: string): FieldZoneInventorySummary | null {
+		const map = this.summary?.zone_inventory_summary ?? {};
+		if (zoneName in map) {
+			return map[zoneName] ?? null;
+		}
+		const zNorm = zoneName.trim().toLowerCase();
+		for (const [k, val] of Object.entries(map)) {
+			if (k.trim().toLowerCase() === zNorm) {
+				return val ?? null;
+			}
 		}
 		return null;
 	}

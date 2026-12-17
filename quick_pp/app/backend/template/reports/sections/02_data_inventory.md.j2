@@ -32,6 +32,17 @@ Curves are grouped by origin. **Raw** curves are measurements as loaded, shown w
 **Mud-Gas Chromatograph Inventory:** {{ mud_gas_summary.peak_count }} gas show peak(s) loaded in ancillary records{% if mud_gas_summary.has_curves %} and {{ mud_gas_summary.n_log_samples }} evaluated continuous mud-gas log samples{% endif %} (detailed Haworth/Pixler fluid typing reported in Section 6).
 {% endif %}
 
+{% if zone_ancillary_rows is defined and zone_ancillary_rows %}
+
+### 2.2 Per-Zone Core, SCAL & Ancillary Data Availability
+
+| Stratigraphic Zone | Penetrated Wells | RCA Plugs (Cored Wells) | Paired $\phi$–$k$ / $\rho_g$ | Mean Core Cov. (%) | SCAL Pc (Plugs) | RelPerm (Plugs) | Valid / Total MDT | Contacts | Perfs / DST | QC Status |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+{% for zr in zone_ancillary_rows %}
+| {% if zr.is_unassigned %}*{{ zr.zone }}*{% else %}**{{ zr.zone }}**{% endif %} | {{ "—" if zr.is_unassigned else zr.penetrated_wells }} | {{ zr.rca_plugs }}{% if zr.rca_plugs > 0 %} ({{ zr.cored_wells }}w){% endif %} | {{ zr.rca_phi_k_pairs }} / {{ zr.rca_grain_density }} | {{ "%.1f"|format(zr.mean_core_coverage_pct) if zr.mean_core_coverage_pct is not none else "—" }} | {{ zr.scal_pc_points }}{% if zr.scal_pc_plugs > 0 %} ({{ zr.scal_pc_plugs }}p){% endif %} | {{ zr.relperm_points }}{% if zr.relperm_plugs > 0 %} ({{ zr.relperm_plugs }}p){% endif %} | {{ zr.pressure_valid }} / {{ zr.pressure_total }} | {{ zr.contact_count }} | {{ zr.perforation_count }} / {{ zr.dst_count }} | {{ zr.qc_flags }} |
+{% endfor %}
+{% endif %}
+
 {% if assets.inventory_heatmap %}
 
 ![Figure 2.1: Multi-Well Data Inventory Matrix]({{ assets.inventory_heatmap }})

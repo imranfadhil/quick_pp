@@ -8613,11 +8613,95 @@ def build_report_context(
             "pay_zones": fs["n_pay_zones"],
         }
 
+    zone_ancillary_rows: List[Dict[str, Any]] = []
+    try:
+        from quick_pp.core.zone_inventory import (
+            UNASSIGNED_ZONE_KEY,
+            aggregate_field_zone_inventory,
+        )
+
+        proj_sum = get_project_summary(pid)
+        selected_well_set = {w["name"] for w in wells_inventory}
+        scoped_summary_wells = [
+            sw
+            for sw in (proj_sum.get("wells") or [])
+            if sw.get("name") in selected_well_set
+        ]
+        summary_zones = list(proj_sum.get("all_zones") or [])
+        if scoped_summary_wells and summary_zones:
+            z_agg = aggregate_field_zone_inventory(scoped_summary_wells, summary_zones)
+            # Sort zones in median-depth stratigraphic order when top depths are available
+            z_depth_med: Dict[str, float] = {}
+            for z in summary_zones:
+                z_low = z.strip().lower()
+                z_depths = [
+                    float(t["depth"])
+                    for sw in scoped_summary_wells
+                    for t in (sw.get("formation_tops") or [])
+                    if str(t.get("name") or "").strip().lower() == z_low
+                    and t.get("depth") is not None
+                ]
+                if z_depths:
+                    z_depth_med[z] = float(np.median(z_depths))
+            ordered_z = sorted(
+                summary_zones,
+                key=lambda z: (
+                    z not in z_depth_med,
+                    z_depth_med.get(z, 0.0),
+                    z.lower(),
+                ),
+            )
+            if UNASSIGNED_ZONE_KEY in z_agg:
+                ordered_z.append(UNASSIGNED_ZONE_KEY)
+            for z in ordered_z:
+                row = z_agg.get(z)
+                if not row:
+                    continue
+                is_un = z == UNASSIGNED_ZONE_KEY
+                qc_notes: List[str] = []
+                if row.get("mixed_core_basis"):
+                    qc_notes.append("Mixed API RP 40 core basis")
+                if row.get("spatial_bias_warning"):
+                    qc_notes.append(
+                        f"Concentration: {row.get('dominant_core_well')} "
+                        f"({row.get('dominant_core_share_pct')}%)"
+                    )
+                if row.get("unshifted_core_wells", 0) > 0:
+                    qc_notes.append(f"{row['unshifted_core_wells']}w unshifted core")
+                if row.get("pressure_zone_conflicts", 0) > 0:
+                    qc_notes.append(
+                        f"{row['pressure_zone_conflicts']} MDT zone-tag conflict(s)"
+                    )
+                per_well_rca = {
+                    sw["name"]: (
+                        int(
+                            (sw.get("zone_ancillary") or {})
+                            .get(z, {})
+                            .get("rca_plugs", 0)
+                        )
+                        if z in (sw.get("zone_ancillary") or {})
+                        else None
+                    )
+                    for sw in scoped_summary_wells
+                }
+                zone_ancillary_rows.append(
+                    {
+                        "zone": "Out-of-Zone / Unassigned" if is_un else z,
+                        "is_unassigned": is_un,
+                        **row,
+                        "per_well_rca": per_well_rca,
+                        "qc_flags": "; ".join(qc_notes) if qc_notes else "OK",
+                    }
+                )
+    except Exception as exc:
+        logger.warning("Skipping per-zone ancillary inventory table: %s", exc)
+
     ctx_payload: Dict[str, Any] = {
         "project_id": pid,
         "project_name": project_name,
         "well_names": [w["name"] for w in wells_inventory],
         "wells": wells_inventory,
+        "zone_ancillary_rows": zone_ancillary_rows,
         "all_zones": all_zones_seen or ["Main Reservoir"],
         "target_zones": resolved_target_zones,
         "total_logged_thickness": round(total_logged_thickness, 1),

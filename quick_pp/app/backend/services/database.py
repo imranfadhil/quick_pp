@@ -9,7 +9,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 from uuid import uuid4
 
 import numpy as np
@@ -985,6 +985,7 @@ def get_project_summary(project_id: int) -> Dict[str, Any]:
                     "total_depth_sum": 0.0,
                     "all_zones": [],
                     "all_curves": [],
+                    "zone_inventory_summary": {},
                     "wells": [],
                 }
 
@@ -1097,100 +1098,253 @@ def get_project_summary(project_id: int) -> Dict[str, Any]:
                         )
 
             # 4. Core samples (RCA) & SCAL (Capillary Pressure / RelPerm) & core curves per well
-            core_stmt = text("""
-                SELECT cs.well_id, COUNT(DISTINCT cs.sample_id) AS sample_count
-                FROM core_samples cs
-                LEFT JOIN core_measurements cm ON cm.sample_id = cs.sample_id
-                LEFT JOIN capillary_pressure cp ON cp.sample_id = cs.sample_id
-                WHERE cs.well_id IN :well_ids
-                  AND (cm.measurement_id IS NOT NULL OR cp.pc_id IS NULL)
-                GROUP BY cs.well_id
-            """).bindparams(bindparam("well_ids", expanding=True))
-            core_counts = {
-                r[0]: int(r[1] or 0)
-                for r in session.execute(core_stmt, {"well_ids": well_ids}).fetchall()
-            }
+            from sqlalchemy import inspect as sa_inspect
 
-            core_curve_stmt = text("""
-                SELECT c.well_id, COUNT(DISTINCT cd.depth) AS core_pts
-                FROM curve_data cd
-                JOIN curves c ON cd.curve_id = c.curve_id
-                WHERE c.well_id IN :well_ids
-                  AND UPPER(c.mnemonic) IN ('CPORE', 'CPERM', 'KPORE', 'KPERM')
-                  AND cd.value_numeric IS NOT NULL
-                GROUP BY c.well_id
-            """).bindparams(bindparam("well_ids", expanding=True))
-            core_curve_counts = {
-                r[0]: int(r[1] or 0)
-                for r in session.execute(
-                    core_curve_stmt, {"well_ids": well_ids}
+            from quick_pp.core.zone_inventory import (
+                ContactRecord,
+                CoreSampleRecord,
+                MudGasRecord,
+                PerforationRecord,
+                PressureRecord,
+                ZoneInterval,
+                aggregate_field_zone_inventory,
+                bin_well_ancillary_by_zone,
+                classify_core_measurements,
+                is_valid_pressure_quality,
+            )
+
+            bind = session.get_bind()
+            inspector = sa_inspect(bind)
+
+            core_samples_rows = session.execute(
+                text(
+                    "SELECT sample_id, well_id, depth "
+                    "FROM core_samples WHERE well_id IN :well_ids ORDER BY well_id, depth"
+                ).bindparams(bindparam("well_ids", expanding=True)),
+                {"well_ids": well_ids},
+            ).fetchall()
+
+            meas_by_sample: Dict[int, List[Tuple[str, Optional[float]]]] = {}
+            if core_samples_rows:
+                meas_rows = session.execute(
+                    text(
+                        "SELECT cm.sample_id, cm.property_name, cm.value "
+                        "FROM core_measurements cm "
+                        "JOIN core_samples cs ON cm.sample_id = cs.sample_id "
+                        "WHERE cs.well_id IN :well_ids"
+                    ).bindparams(bindparam("well_ids", expanding=True)),
+                    {"well_ids": well_ids},
                 ).fetchall()
+                for sid, pname, pval in meas_rows:
+                    meas_by_sample.setdefault(int(sid), []).append(
+                        (str(pname or ""), float(pval) if pval is not None else None)
+                    )
+
+            pc_by_sample: Dict[int, Tuple[int, Set[str]]] = {}
+            scal_pc_counts: Dict[int, Dict[str, int]] = {}
+            if core_samples_rows:
+                scal_pc_detail_rows = session.execute(
+                    text(
+                        "SELECT cs.well_id, cp.sample_id, cp.experiment_type, COUNT(cp.pc_id) "
+                        "FROM capillary_pressure cp "
+                        "JOIN core_samples cs ON cp.sample_id = cs.sample_id "
+                        "WHERE cs.well_id IN :well_ids "
+                        "GROUP BY cs.well_id, cp.sample_id, cp.experiment_type"
+                    ).bindparams(bindparam("well_ids", expanding=True)),
+                    {"well_ids": well_ids},
+                ).fetchall()
+                pc_samples_by_well: Dict[int, Set[int]] = {}
+                for wid_v, sid_v, exp_t, cnt_v in scal_pc_detail_rows:
+                    wid_i = int(wid_v)
+                    sid_i = int(sid_v)
+                    cnt_i = int(cnt_v or 0)
+                    prev_pts, prev_methods = pc_by_sample.get(sid_i, (0, set()))
+                    if exp_t:
+                        prev_methods.add(str(exp_t).strip().lower())
+                    pc_by_sample[sid_i] = (prev_pts + cnt_i, prev_methods)
+                    pc_samples_by_well.setdefault(wid_i, set()).add(sid_i)
+                    entry = scal_pc_counts.setdefault(
+                        wid_i, {"points": 0, "samples": 0}
+                    )
+                    entry["points"] += cnt_i
+                for wid_i, sids in pc_samples_by_well.items():
+                    scal_pc_counts[wid_i]["samples"] = len(sids)
+
+            rp_by_sample: Dict[int, Tuple[int, Set[str]]] = {}
+            relperm_counts: Dict[int, Dict[str, int]] = {}
+            if core_samples_rows:
+                rp_detail_rows = session.execute(
+                    text(
+                        "SELECT cs.well_id, rp.sample_id, rp.fluid_system, COUNT(rp.relperm_id) "
+                        "FROM relative_permeability rp "
+                        "JOIN core_samples cs ON rp.sample_id = cs.sample_id "
+                        "WHERE cs.well_id IN :well_ids "
+                        "GROUP BY cs.well_id, rp.sample_id, rp.fluid_system"
+                    ).bindparams(bindparam("well_ids", expanding=True)),
+                    {"well_ids": well_ids},
+                ).fetchall()
+                rp_samples_by_well: Dict[int, Set[int]] = {}
+                for wid_v, sid_v, fsys, cnt_v in rp_detail_rows:
+                    wid_i = int(wid_v)
+                    sid_i = int(sid_v)
+                    cnt_i = int(cnt_v or 0)
+                    prev_pts, prev_sys = rp_by_sample.get(sid_i, (0, set()))
+                    if fsys:
+                        prev_sys.add(str(fsys).strip().lower())
+                    rp_by_sample[sid_i] = (prev_pts + cnt_i, prev_sys)
+                    rp_samples_by_well.setdefault(wid_i, set()).add(sid_i)
+                    entry = relperm_counts.setdefault(
+                        wid_i, {"points": 0, "samples": 0}
+                    )
+                    entry["points"] += cnt_i
+                for wid_i, sids in rp_samples_by_well.items():
+                    relperm_counts[wid_i]["samples"] = len(sids)
+
+            core_counts: Dict[int, int] = dict.fromkeys(well_ids, 0)
+            core_records_by_well: Dict[int, List[CoreSampleRecord]] = {
+                wid: [] for wid in well_ids
+            }
+            for sid_v, wid_v, s_depth in core_samples_rows:
+                if s_depth is None:
+                    continue
+                sid_i = int(sid_v)
+                wid_i = int(wid_v)
+                depth_f = float(s_depth)
+                meas_list = meas_by_sample.get(sid_i, [])
+                pc_pts, pc_methods = pc_by_sample.get(sid_i, (0, set()))
+                rp_pts, rp_systems = rp_by_sample.get(sid_i, (0, set()))
+                is_rca = bool(meas_list) or pc_pts == 0
+                if is_rca:
+                    core_counts[wid_i] = core_counts.get(wid_i, 0) + 1
+                flags = classify_core_measurements(depth_f, meas_list)
+                core_records_by_well.setdefault(wid_i, []).append(
+                    CoreSampleRecord(
+                        sample_id=sid_i,
+                        depth=depth_f,
+                        is_rca=is_rca,
+                        has_poro=flags["has_poro"],
+                        has_perm=flags["has_perm"],
+                        has_perm_v=flags["has_perm_v"],
+                        has_grain_density=flags["has_grain_density"],
+                        has_sw_core=flags["has_sw_core"],
+                        has_electrical=flags["has_electrical"],
+                        is_shifted=flags["is_shifted"],
+                        has_stress_lineage=flags["has_stress_lineage"],
+                        scal_pc_points=pc_pts,
+                        scal_pc_methods=tuple(sorted(pc_methods)),
+                        relperm_points=rp_pts,
+                        relperm_systems=tuple(sorted(rp_systems)),
+                    )
+                )
+
+            core_curve_depths_by_well: Dict[int, List[float]] = {
+                wid: [] for wid in well_ids
+            }
+            core_curve_depth_rows = session.execute(
+                text(
+                    "SELECT DISTINCT c.well_id, cd.depth "
+                    "FROM curve_data cd "
+                    "JOIN curves c ON cd.curve_id = c.curve_id "
+                    "WHERE c.well_id IN :well_ids "
+                    "  AND UPPER(c.mnemonic) IN ('CPORE', 'CPERM', 'KPORE', 'KPERM') "
+                    "  AND cd.value_numeric IS NOT NULL"
+                ).bindparams(bindparam("well_ids", expanding=True)),
+                {"well_ids": well_ids},
+            ).fetchall()
+            for wid_v, cd_depth in core_curve_depth_rows:
+                if cd_depth is not None:
+                    core_curve_depths_by_well.setdefault(int(wid_v), []).append(
+                        float(cd_depth)
+                    )
+            core_curve_counts = {
+                wid: len(depths) for wid, depths in core_curve_depths_by_well.items()
             }
 
-            scal_pc_stmt = text("""
-                SELECT
-                    cs.well_id,
-                    COUNT(cp.pc_id) AS pc_points,
-                    COUNT(DISTINCT cs.sample_id) AS pc_samples
-                FROM capillary_pressure cp
-                JOIN core_samples cs ON cp.sample_id = cs.sample_id
-                WHERE cs.well_id IN :well_ids
-                GROUP BY cs.well_id
-            """).bindparams(bindparam("well_ids", expanding=True))
-            scal_pc_counts: Dict[int, Dict[str, int]] = {}
-            for r in session.execute(scal_pc_stmt, {"well_ids": well_ids}).fetchall():
-                scal_pc_counts[r[0]] = {
-                    "points": int(r[1] or 0),
-                    "samples": int(r[2] or 0),
-                }
-
-            relperm_stmt = text("""
-                SELECT
-                    cs.well_id,
-                    COUNT(rp.relperm_id) AS rp_points,
-                    COUNT(DISTINCT cs.sample_id) AS rp_samples
-                FROM relative_permeability rp
-                JOIN core_samples cs ON rp.sample_id = cs.sample_id
-                WHERE cs.well_id IN :well_ids
-                GROUP BY cs.well_id
-            """).bindparams(bindparam("well_ids", expanding=True))
-            relperm_counts: Dict[int, Dict[str, int]] = {}
-            for r in session.execute(relperm_stmt, {"well_ids": well_ids}).fetchall():
-                relperm_counts[r[0]] = {
-                    "points": int(r[1] or 0),
-                    "samples": int(r[2] or 0),
-                }
-
-            # 5. Fluid contacts, pressure tests, surveys counts
-            contacts_stmt = text(
-                "SELECT well_id, name, depth FROM fluid_contacts WHERE well_id IN :well_ids ORDER BY depth"
-            ).bindparams(bindparam("well_ids", expanding=True))
+            # 5. Fluid contacts, pressure tests, surveys, perforations, mud-gas counts & depth records
+            fc_cols = (
+                {c["name"] for c in inspector.get_columns("fluid_contacts")}
+                if inspector.has_table("fluid_contacts")
+                else set()
+            )
             contact_counts: Dict[int, int] = dict.fromkeys(well_ids, 0)
             contacts_list_by_well: Dict[int, List[Dict[str, Any]]] = {
                 wid: [] for wid in well_ids
             }
-            for wid, cname, cdepth in session.execute(
-                contacts_stmt, {"well_ids": well_ids}
-            ).fetchall():
-                contact_counts[wid] = contact_counts.get(wid, 0) + 1
-                contacts_list_by_well.setdefault(wid, []).append(
-                    {
-                        "type": str(cname or "OWC").upper(),
-                        "depth": round(float(cdepth), 2)
-                        if cdepth is not None
-                        else None,
-                    }
-                )
-
-            pressure_stmt = text(
-                "SELECT well_id, COUNT(*) FROM pressure_tests WHERE well_id IN :well_ids GROUP BY well_id"
-            ).bindparams(bindparam("well_ids", expanding=True))
-            pressure_counts = {
-                r[0]: int(r[1] or 0)
-                for r in session.execute(
-                    pressure_stmt, {"well_ids": well_ids}
-                ).fetchall()
+            contact_records_by_well: Dict[int, List[ContactRecord]] = {
+                wid: [] for wid in well_ids
             }
+            if fc_cols:
+                if "zone" in fc_cols:
+                    contacts_stmt = text(
+                        "SELECT well_id, name, depth, zone FROM fluid_contacts "
+                        "WHERE well_id IN :well_ids ORDER BY depth"
+                    ).bindparams(bindparam("well_ids", expanding=True))
+                else:
+                    contacts_stmt = text(
+                        "SELECT well_id, name, depth, NULL AS zone FROM fluid_contacts "
+                        "WHERE well_id IN :well_ids ORDER BY depth"
+                    ).bindparams(bindparam("well_ids", expanding=True))
+                for wid, cname, cdepth, czone in session.execute(
+                    contacts_stmt, {"well_ids": well_ids}
+                ).fetchall():
+                    contact_counts[wid] = contact_counts.get(wid, 0) + 1
+                    ct_upper = str(cname or "OWC").upper()
+                    contacts_list_by_well.setdefault(wid, []).append(
+                        {
+                            "type": ct_upper,
+                            "depth": round(float(cdepth), 2)
+                            if cdepth is not None
+                            else None,
+                            "zone": str(czone).strip() if czone else None,
+                        }
+                    )
+                    if cdepth is not None:
+                        contact_records_by_well.setdefault(wid, []).append(
+                            ContactRecord(
+                                depth=float(cdepth),
+                                contact_type=ct_upper,
+                                zone=str(czone).strip() if czone else None,
+                            )
+                        )
+
+            pt_cols = (
+                {c["name"] for c in inspector.get_columns("pressure_tests")}
+                if inspector.has_table("pressure_tests")
+                else set()
+            )
+            pressure_counts: Dict[int, int] = dict.fromkeys(well_ids, 0)
+            pressure_valid_counts: Dict[int, int] = dict.fromkeys(well_ids, 0)
+            pressure_records_by_well: Dict[int, List[PressureRecord]] = {
+                wid: [] for wid in well_ids
+            }
+            if pt_cols:
+                if {"test_quality", "zone", "fluid_type"} <= pt_cols:
+                    pressure_stmt = text(
+                        "SELECT well_id, depth, test_quality, zone, fluid_type "
+                        "FROM pressure_tests WHERE well_id IN :well_ids ORDER BY depth"
+                    ).bindparams(bindparam("well_ids", expanding=True))
+                else:
+                    pressure_stmt = text(
+                        "SELECT well_id, depth, NULL AS test_quality, NULL AS zone, NULL AS fluid_type "
+                        "FROM pressure_tests WHERE well_id IN :well_ids ORDER BY depth"
+                    ).bindparams(bindparam("well_ids", expanding=True))
+                for wid, pdepth, pqual, pzone, pfluid in session.execute(
+                    pressure_stmt, {"well_ids": well_ids}
+                ).fetchall():
+                    pressure_counts[wid] = pressure_counts.get(wid, 0) + 1
+                    if is_valid_pressure_quality(pqual):
+                        pressure_valid_counts[wid] = (
+                            pressure_valid_counts.get(wid, 0) + 1
+                        )
+                    if pdepth is not None:
+                        pressure_records_by_well.setdefault(wid, []).append(
+                            PressureRecord(
+                                depth=float(pdepth),
+                                test_quality=str(pqual) if pqual is not None else None,
+                                zone=str(pzone).strip() if pzone else None,
+                                fluid_type=str(pfluid).strip() if pfluid else None,
+                            )
+                        )
 
             survey_stmt = text(
                 "SELECT well_id, COUNT(*) FROM well_surveys WHERE well_id IN :well_ids GROUP BY well_id"
@@ -1204,20 +1358,56 @@ def get_project_summary(project_id: int) -> Dict[str, Any]:
             perfs_list_by_well: Dict[int, List[Dict[str, Any]]] = {
                 wid: [] for wid in well_ids
             }
-            try:
-                db_models.Perforation.__table__.create(
-                    bind=session.get_bind(), checkfirst=True
-                )
-            except Exception:
-                pass
-            try:
-                perfs_stmt = text(
-                    "SELECT well_id, name, top, bottom, description FROM perforations WHERE well_id IN :well_ids ORDER BY top, bottom"
-                ).bindparams(bindparam("well_ids", expanding=True))
-                for wid, pname, ptop, pbot, pdesc in session.execute(
-                    perfs_stmt, {"well_ids": well_ids}
-                ).fetchall():
+            perf_records_by_well: Dict[int, List[PerforationRecord]] = {
+                wid: [] for wid in well_ids
+            }
+            if not inspector.has_table("perforations"):
+                db_models.Perforation.__table__.create(bind=bind, checkfirst=True)
+            perf_cols = (
+                {c["name"] for c in inspector.get_columns("perforations")}
+                if inspector.has_table("perforations")
+                else set()
+            )
+            if perf_cols:
+                if {
+                    "test_type",
+                    "kh_reported",
+                    "q_oil",
+                    "q_gas",
+                    "q_water",
+                } <= perf_cols:
+                    perfs_stmt = text(
+                        "SELECT well_id, name, top, bottom, description, "
+                        "test_type, kh_reported, q_oil, q_gas, q_water "
+                        "FROM perforations WHERE well_id IN :well_ids ORDER BY top, bottom"
+                    ).bindparams(bindparam("well_ids", expanding=True))
+                else:
+                    perfs_stmt = text(
+                        "SELECT well_id, name, top, bottom, description, "
+                        "NULL AS test_type, NULL AS kh_reported, NULL AS q_oil, "
+                        "NULL AS q_gas, NULL AS q_water "
+                        "FROM perforations WHERE well_id IN :well_ids ORDER BY top, bottom"
+                    ).bindparams(bindparam("well_ids", expanding=True))
+                for (
+                    wid,
+                    pname,
+                    ptop,
+                    pbot,
+                    pdesc,
+                    ptype,
+                    pkh,
+                    pqo,
+                    pqg,
+                    pqw,
+                ) in session.execute(perfs_stmt, {"well_ids": well_ids}).fetchall():
                     perf_counts[wid] = perf_counts.get(wid, 0) + 1
+                    has_wt = bool(
+                        (ptype is not None and str(ptype).strip())
+                        or pkh is not None
+                        or pqo is not None
+                        or pqg is not None
+                        or pqw is not None
+                    )
                     perfs_list_by_well.setdefault(wid, []).append(
                         {
                             "name": str(pname or "Perf"),
@@ -1226,13 +1416,40 @@ def get_project_summary(project_id: int) -> Dict[str, Any]:
                             if pbot is not None
                             else None,
                             "description": str(pdesc or ""),
+                            "has_well_test": has_wt,
                         }
                     )
-            except Exception:
-                try:
-                    session.rollback()
-                except Exception:
-                    pass
+                    if ptop is not None and pbot is not None:
+                        perf_records_by_well.setdefault(wid, []).append(
+                            PerforationRecord(
+                                top=float(ptop),
+                                bottom=float(pbot),
+                                has_well_test=has_wt,
+                            )
+                        )
+
+            mud_gas_counts: Dict[int, int] = dict.fromkeys(well_ids, 0)
+            mud_gas_records_by_well: Dict[int, List[MudGasRecord]] = {
+                wid: [] for wid in well_ids
+            }
+            if inspector.has_table("mud_gas_peaks"):
+                mg_stmt = text(
+                    "SELECT well_id, depth, depth_bottom FROM mud_gas_peaks "
+                    "WHERE well_id IN :well_ids ORDER BY depth"
+                ).bindparams(bindparam("well_ids", expanding=True))
+                for wid, mg_d, mg_db in session.execute(
+                    mg_stmt, {"well_ids": well_ids}
+                ).fetchall():
+                    mud_gas_counts[wid] = mud_gas_counts.get(wid, 0) + 1
+                    if mg_d is not None:
+                        mud_gas_records_by_well.setdefault(wid, []).append(
+                            MudGasRecord(
+                                depth=float(mg_d),
+                                depth_bottom=float(mg_db)
+                                if mg_db is not None
+                                else None,
+                            )
+                        )
 
             hole_sec_counts: Dict[int, int] = dict.fromkeys(well_ids, 0)
             hole_secs_list_by_well: Dict[int, List[Dict[str, Any]]] = {
@@ -1494,6 +1711,7 @@ def get_project_summary(project_id: int) -> Dict[str, Any]:
                 zone_intervals: List[
                     Tuple[str, float, float, Optional[Dict[str, Any]]]
                 ] = []
+                ancillary_zone_intervals: List[ZoneInterval] = []
                 seen_zone_names = set()
                 for t in w_tops:
                     z_name = str(t.get("name") or "").strip()
@@ -1507,20 +1725,61 @@ def get_project_summary(project_id: int) -> Dict[str, Any]:
                     )
                     if next_d is not None:
                         d_base_f = float(next_d)
+                        anc_base_f = d_base_f
+                        is_td_trunc = False
                         t["base_depth"] = round(d_base_f, 2)
                     elif max_d is not None and max_d >= d_top_f:
                         d_base_f = float(max_d) + 1.0
+                        anc_base_f = float(max_d) + 1e-4
+                        is_td_trunc = True
                         t["base_depth"] = round(float(max_d), 2)
                     else:
                         d_base_f = d_top_f + 1e6
+                        anc_base_f = d_base_f
+                        is_td_trunc = True
                         t["base_depth"] = None
                     zone_intervals.append((z_name, d_top_f, d_base_f, t))
+                    ancillary_zone_intervals.append(
+                        ZoneInterval(
+                            name=z_name,
+                            top_m=d_top_f,
+                            base_m=anc_base_f,
+                            is_td_truncated=is_td_trunc,
+                            fault_block=t.get("fault_block"),
+                            pressure_system=t.get("pressure_system"),
+                        )
+                    )
                     seen_zone_names.add(z_name)
 
                 for z_name, (z_min, z_max) in zones_curve_bounds.get(wid, {}).items():
                     if z_name not in seen_zone_names:
                         zone_intervals.append((z_name, z_min, z_max, None))
+                        ancillary_zone_intervals.append(
+                            ZoneInterval(
+                                name=z_name,
+                                top_m=z_min,
+                                base_m=z_max,
+                                is_td_truncated=False,
+                            )
+                        )
                         seen_zone_names.add(z_name)
+
+                w_core_basis = (
+                    w.config_data.get("core_basis")
+                    if isinstance(w.config_data, dict)
+                    and isinstance(w.config_data.get("core_basis"), dict)
+                    else None
+                )
+                zone_ancillary_map = bin_well_ancillary_by_zone(
+                    ancillary_zone_intervals,
+                    core_samples=core_records_by_well.get(wid, ()),
+                    core_curve_depths=core_curve_depths_by_well.get(wid, ()),
+                    pressure_tests=pressure_records_by_well.get(wid, ()),
+                    fluid_contacts=contact_records_by_well.get(wid, ()),
+                    perforations=perf_records_by_well.get(wid, ()),
+                    mud_gas_peaks=mud_gas_records_by_well.get(wid, ()),
+                    well_core_basis=w_core_basis,
+                )
 
                 live_depth_np: Optional[np.ndarray] = None
                 if live_df is not None and "DEPTH" in live_df.columns:
@@ -1632,6 +1891,8 @@ def get_project_summary(project_id: int) -> Dict[str, Any]:
                         "zones": zones_by_well.get(wid, []),
                         "formation_tops": tops_list_by_well.get(wid, []),
                         "zone_curves": zone_curves_map,
+                        "zone_ancillary": zone_ancillary_map,
+                        "core_basis": w_core_basis,
                         "core_sample_count": effective_core_pts,
                         "core_availability_pct": core_pct,
                         "scal_pc_count": scal_info["points"],
@@ -1645,15 +1906,21 @@ def get_project_summary(project_id: int) -> Dict[str, Any]:
                         "fluid_contact_count": contact_counts.get(wid, 0),
                         "fluid_contacts": contacts_list_by_well.get(wid, []),
                         "pressure_test_count": pressure_counts.get(wid, 0),
+                        "pressure_valid_count": pressure_valid_counts.get(wid, 0),
                         "survey_count": survey_counts.get(wid, 0),
                         "perforation_count": perf_counts.get(wid, 0),
                         "perforations": perfs_list_by_well.get(wid, []),
+                        "mud_gas_peak_count": mud_gas_counts.get(wid, 0),
                         "hole_section_count": hole_sec_counts.get(wid, 0),
                         "hole_sections": hole_secs_list_by_well.get(wid, []),
                     }
                 )
 
             wells_summary.sort(key=lambda w: natural_sort_key(w.get("name", "")))
+            sorted_all_zones = sorted(all_zones_set)
+            zone_inventory_summary = aggregate_field_zone_inventory(
+                wells_summary, sorted_all_zones
+            )
             return _sanitize_for_json(
                 {
                     "project_id": int(proj.project_id),
@@ -1679,8 +1946,9 @@ def get_project_summary(project_id: int) -> Dict[str, Any]:
                         default=None,
                     ),
                     "total_depth_sum": round(float(total_depth_sum), 2),
-                    "all_zones": sorted(all_zones_set),
+                    "all_zones": sorted_all_zones,
                     "all_curves": sorted(all_curves_set),
+                    "zone_inventory_summary": zone_inventory_summary,
                     "wells": wells_summary,
                 }
             )
