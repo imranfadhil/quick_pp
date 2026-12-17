@@ -26,6 +26,7 @@ from quick_pp.core.units import UnrecognizedUnitError
 from quick_pp.core_analysis import InvalidCoreBasisError, MixedCoreBasisError
 from quick_pp.depth_alignment import DepthInversionError
 
+from .api.v1.audit import mutation_audit_middleware
 from .api.v1.routers import api_v1_router
 from .exceptions import return_exception_message
 from .router import api_router
@@ -170,6 +171,11 @@ app.include_router(provenance_v1_router, prefix="/api/v1")
 app.include_router(report_v1_router, prefix="/api/v1", include_in_schema=False)
 app.include_router(import_logs_router, prefix="/api/v1", include_in_schema=False)
 app.include_router(import_ancillary_router, prefix="/api/v1", include_in_schema=False)
+
+
+@app.middleware("http")
+async def request_id_and_mutation_audit_middleware(request: Request, call_next):
+    return await mutation_audit_middleware(request, call_next)
 
 
 @app.middleware("http")

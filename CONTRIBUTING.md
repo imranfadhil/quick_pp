@@ -28,15 +28,21 @@ Before writing code, keep `quick_pp`'s architectural and petrophysical invariant
    - Never bridge unlogged depth gaps or `-999.25` null sentinels during thickness integration (`ressum.py`, `upscaling.py`) or curve plotting (`curveDecimation.ts`).
    - Enforce explicit KB/DFE elevation datums for TVDSS pressure/gradient/overburden workflows, API RP 40 stress/permeability basis homogeneity for core data, blind-well `GroupKFold` for multi-well ML, and `GATE-11` (`validate_simulator_deck_ascii`) for simulator exports.
 
-4. **Backend API Security, Errors & Contracts**:
-   - Place new REST endpoints under `quick_pp/app/backend/api/v1/routers/`.
+4. **Backend API Security, Auditability, Errors & Contracts**:
+   - Place new REST endpoints under `quick_pp/app/backend/api/v1/routers/` (legacy `services/*.py` route growth is ratcheted in CI).
    - Every project- or well-scoped v1 route must enforce tenant RBAC & well ownership using dependencies from `quick_pp/app/backend/api/v1/deps.py` (`require_project_role`, `require_well_read_access`, `require_well_write_access`).
    - Raise typed RFC 7807 `PetrophysicsDomainError` subclasses (`quick_pp/core/errors.py`) instead of silent `except Exception:` swallows.
+   - HTTP API mutations are automatically correlated with `X-Request-Id` and logged to `audit_log` via `quick_pp/app/backend/api/v1/audit.py`; calculations must preserve append-only `ParameterSet` / `CalcRun` provenance.
    - Offload CPU-bound Matplotlib/PDF rendering via `quick_pp/app/backend/services/report_worker.py` (`ProcessPoolExecutor`).
    - Never introduce raw `pickle`/`joblib`/`cloudpickle` deserialization in `quick_pp/app/backend/fastapi_mlflow/` (always use `safe_loader.py`).
-   - **OpenAPI Contract Lock:** Whenever backend routes or Pydantic schemas change, regenerate `quick_pp/app/frontend/src/lib/api/openapi.generated.d.ts` (see below).
+   - **OpenAPI Contract Lock:** `openapi.generated.d.ts` is live-wired into `schema.d.ts` and `client.ts`. Whenever backend routes or Pydantic schemas change, regenerate `quick_pp/app/frontend/src/lib/api/openapi.generated.d.ts` (see below).
 
-5. **Discuss Before Implementing Large Features**:
+5. **UI/UX, Accessibility & Visualization Rigor**:
+   - `npm run check` enforces `svelte-check --fail-on-warnings`, catching both TypeScript and Svelte accessibility (`a11y_*`) regressions in CI.
+   - Use accessible semantic elements, keyboard navigation, explicit Units of Measure on all inputs/axes, clear null rendering (`—`/`N/A`, never `0`, never `connectgaps: true`), visible stale-lineage/QC banners, and confirmation dialogs for destructive or AI-assisted mutations.
+   - Reuse `shadcn-svelte` / `bits-ui` primitives in `src/lib/components/ui/` and Tailwind design tokens.
+
+6. **Discuss Before Implementing Large Features**:
    - Open an [Issue](https://github.com/imranfadhil/quick_pp/issues) or [GitHub Discussion](https://github.com/imranfadhil/quick_pp/discussions) before embarking on major new features or API redesigns.
 
 ---
@@ -93,7 +99,7 @@ pytest -q tests/test_repository_guardrails.py
 ```bash
 cd quick_pp/app/frontend
 npm test          # Unit tests + 9 cross-language golden parity suites
-npm run check     # svelte-kit sync && svelte-check (must be 0 errors, 0 warnings)
+npm run check     # svelte-kit sync && svelte-check --fail-on-warnings (0 errors, 0 warnings/a11y)
 npm run build     # Production SSR + client build
 ```
 

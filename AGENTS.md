@@ -23,42 +23,54 @@ This file is the authoritative instruction contract for AI coding agents, vibe c
 ---
 
 ## 3. Architecture, Security & API Contracts
-- **Modular v1 Routers:** Add new backend endpoints under `quick_pp/app/backend/api/v1/routers/` (registered in `api/v1/routers/__init__.py`) rather than growing monolithic service files.
+- **Modular v1 Routers (Legacy Ratchet Enforced):** Add new backend endpoints under `quick_pp/app/backend/api/v1/routers/` (registered in `api/v1/routers/__init__.py`) rather than growing monolithic `services/*.py` files. CI ratchets both route count and silent exception swallows in `services/`.
 - **Router-Level Tenant RBAC & IDOR Protection:** Every project- or well-scoped route under `api/v1/routers/` MUST use FastAPI dependencies from `quick_pp/app/backend/api/v1/deps.py` (`require_project_role`, `require_well_read_access`, `require_well_write_access`). Never trust raw `well_id`/`well_name` without verifying project ownership.
 - **Structured RFC 7807 Errors:** Do not swallow failures with bare `except:` or broad `except Exception: pass`. Raise typed subclasses of `PetrophysicsDomainError` (`quick_pp/core/errors.py`) so FastAPI returns machine-readable `application/problem+json`.
 - **Keep `quick_pp/core/` & `quick_pp/__init__.py` Featherlight:**
   - `quick_pp/core/` must NEVER import `matplotlib`, `mlflow`, `fastapi`, `welly`, `lasio`, `dlisio`, or `scikit-learn`.
-  - Keep `quick_pp/__init__.py` lazy (PEP 562 `__getattr__`); do not re-introduce eager heavy imports at package top level.
+  - Keep `quick_pp/__init__.py` lazy (PEP 562 `__getattr__`); do not re-introduce eager heavy imports at package top level (enforced both statically and at runtime).
 - **Safe ML Model Loading:** Never call `pickle.load`, `pickle.loads`, `joblib.load`, or `cloudpickle.load` in `quick_pp/app/backend/fastapi_mlflow/`. All MLflow URIs and artifacts must pass `safe_loader.py` allowlist and extension checks.
 - **Heavy Report / Matplotlib Rendering:** Offload CPU-bound Matplotlib/PDF generation out of the FastAPI event loop via `quick_pp/app/backend/services/report_worker.py` (`async_run_in_report_pool`).
 - **Bulk Curve Storage:** Use `quick_pp/database/parquet_store.py` (`ParquetCurveStore`) for versioned columnar snapshots and selective column pushdown.
-- **Provenance & Lineage:** Keep `ParameterSet` append-only, stamp `CalcRun` IDs on derived curves, and mark downstream curves stale via `quick_pp/core/lineage_dag.py`. AI/MCP mutations must remain preview-first and require explicit confirmation.
+- **Provenance, Lineage & Mutation Auditability:**
+  - Keep `ParameterSet` append-only, stamp `CalcRun` IDs on derived curves, and mark downstream curves stale via `quick_pp/core/lineage_dag.py`. AI/MCP mutations must remain preview-first and require explicit confirmation.
+  - All HTTP API mutations (`POST`/`PUT`/`PATCH`/`DELETE` under `/api/v1/` and `/quick_pp/`) are automatically correlated with `X-Request-Id` and recorded to `audit_log` by `quick_pp/app/backend/api/v1/audit.py` (`mutation_audit_middleware`). Never disable or bypass this middleware.
 - **Docker / Nginx Proxy Paths:** `quick_pp/app/docker/nginx.conf` proxies both `/quick_pp` and `/api/v1`. Ensure any new route prefix is consistent with `nginx.conf` and `client.ts`.
 
 ---
 
 ## 4. OpenAPI Contract Lock
-Whenever you add, rename, or modify any FastAPI route or Pydantic request/response schema, regenerate the frontend TypeScript contract and commit the update:
+`quick_pp/app/frontend/src/lib/api/openapi.generated.d.ts` is live-wired into `src/lib/api/schema.d.ts` (including a compile-time `VerifiedLegacyPaths` subset assertion) and `src/lib/api/client.ts`. Whenever you add, rename, or modify any FastAPI route or Pydantic request/response schema, regenerate the frontend TypeScript contract and commit the update:
 
 ```bash
 QPP_DATABASE_URL=sqlite:///:memory: .venv/bin/python scripts/export_openapi.py --output /tmp/quick_pp_openapi.json
 npx --prefix quick_pp/app/frontend openapi-typescript /tmp/quick_pp_openapi.json -o quick_pp/app/frontend/src/lib/api/openapi.generated.d.ts
 ```
 
-CI (`openapi-contract` job) fails if `openapi.generated.d.ts` is out of date.
+CI (`openapi-contract` and `frontend` jobs) fails if `openapi.generated.d.ts` drifts or breaks frontend type-checking.
 
 ---
 
-## 5. Testing & Code Hygiene Rules
-- **Domain-named tests ONLY:** Never name test files, functions, or docstrings with `sprint*`, `phase*`, or `step*` prefixes (e.g., use `test_units_and_las_hygiene.py`, never `test_sprint2.py`). This is statically enforced by `tests/test_repository_guardrails.py`.
-- **Ruff clean:** Zero unused imports (`F401`), unused locals (`F841`), or redundant `sorted(list(...))` (`C414`).
+## 5. UI/UX, Accessibility & Visualization Standards
+- **Zero-Warning Svelte & A11y Gate:** `npm run check` runs `svelte-check --fail-on-warnings`, turning all TypeScript diagnostics and Svelte accessibility warnings (`a11y_*`) into hard CI failures.
+- **Keyboard & Semantic Accessibility (WCAG 2.1 AA):** Use native `<button>`/`<a>` elements (not clickable `<div>`s without keyboard handlers and roles), associate `<label for=...>` with form inputs, add `aria-label` on icon-only controls, and preserve visible focus states.
+- **Scientific Clarity & Units:** Display explicit Units of Measure (aligned with `quick_pp/core/units.py`) on every numeric input, KPI card, table column, and plot axis. Render missing/null values clearly (`—` / `N/A`) rather than `0`, and never set `connectgaps: true` on log plots (statically enforced).
+- **Transparent State & Provenance:** Clearly surface loading, empty, stale-lineage, QC gate status, and RFC 7807 remediation messages. Require explicit confirmation before destructive deletes, manual overrides, or AI/MCP writes.
+- **Design System Consistency:** Reuse `shadcn-svelte` / `bits-ui` primitives under `quick_pp/app/frontend/src/lib/components/ui/` and Tailwind tokens in `layout.css`. Pair color encodings on plots with secondary visual cues (line style, markers, hover readouts) for colorblind legibility.
+
+---
+
+## 6. Testing & Code Hygiene Rules
+- **Domain-named tests ONLY:** Never name test files, functions, or docstrings with `sprint*`, `phase*`, or `step*` milestone prefixes (e.g., use `test_units_and_las_hygiene.py`, never `test_sprint2.py`). Both filenames and function names are statically enforced by `tests/test_repository_guardrails.py`.
+- **Ruff & Security Lint Clean:** Zero unused imports (`F401`), unused locals (`F841`), redundant `sorted(list(...))` (`C414`), or Bandit/security findings (`--select S`) in `quick_pp/core/`, `quick_pp/constants.py`, `quick_pp/app/backend/api/v1/`, `quick_pp/app/backend/fastapi_mlflow/`, `json_sanitize.py`, and `parquet_store.py`.
 - **Required verification before finishing any task:**
   ```bash
-  # 1. Python lint & tests (with in-memory DB + CI Hypothesis profile)
+  # 1. Python lint, security checks & guardrails (with in-memory DB + CI Hypothesis profile)
   uvx ruff check quick_pp tests
-  QPP_DATABASE_URL=sqlite:///:memory: QPP_HYPOTHESIS_PROFILE=ci pytest -q tests/test_repository_guardrails.py
+  uvx ruff check --select S quick_pp/core quick_pp/constants.py quick_pp/app/backend/api/v1 quick_pp/app/backend/fastapi_mlflow quick_pp/app/backend/utils/json_sanitize.py quick_pp/database/parquet_store.py
+  QPP_DATABASE_URL=sqlite:///:memory: QPP_HYPOTHESIS_PROFILE=ci pytest -q tests/test_repository_guardrails.py tests/test_mutation_audit_middleware.py
 
-  # 2. Frontend unit/golden tests, Svelte type-check, and production build (Node 22)
+  # 2. Frontend unit/golden tests, zero-warning Svelte/a11y check, and production build (Node 22)
   cd quick_pp/app/frontend
   npm test
   npm run check

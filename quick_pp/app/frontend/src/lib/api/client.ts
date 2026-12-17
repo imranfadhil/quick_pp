@@ -1,6 +1,9 @@
 import createClient from 'openapi-fetch';
 import { appStatus } from '$lib/state/status.svelte';
+import type { paths as GeneratedPaths } from './openapi.generated';
 import type { paths } from './schema';
+
+export type { GeneratedPaths };
 
 function resolveApiBase(): string {
 	const envUrl = import.meta.env.VITE_BACKEND_URL;

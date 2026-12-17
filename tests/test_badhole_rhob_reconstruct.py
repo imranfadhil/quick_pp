@@ -1638,7 +1638,7 @@ def test_heidrun_like_hc_tight_coal_washout_and_uncertainty_sigma():
     )
 
 
-def test_step2_imputation_wires_imp_flag_excludes_badhole_and_ties_boundaries(
+def test_imputation_wires_imp_flag_excludes_badhole_and_ties_boundaries(
     monkeypatch,
 ):
     from quick_pp.app.backend.services.workspace import (

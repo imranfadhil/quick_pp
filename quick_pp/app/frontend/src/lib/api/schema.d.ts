@@ -1,7 +1,19 @@
 /**
- * Generated OpenAPI TypeScript definitions for quick_pp FastAPI backend.
- * Can be regenerated via `npm run gen:api`.
+ * Frontend API TypeScript definitions anchored to the auto-generated OpenAPI contract
+ * (`./openapi.generated.d.ts`).
+ *
+ * - All `/api/v1/*` and typed FastAPI endpoints come directly from `openapi.generated.d.ts`.
+ * - `LegacyNarrowedPaths` provides narrowed response shapes for older dict-returning
+ *   `/quick_pp/*` endpoints, and is compile-time locked against `GeneratedPaths` so any
+ *   renamed/removed backend route immediately fails `npm run check`.
  */
+import type {
+	components,
+	operations,
+	paths as GeneratedPaths
+} from './openapi.generated';
+
+export type { components, GeneratedPaths, operations };
 
 export interface WellSummaryItem {
 	well_id: number;
@@ -127,7 +139,7 @@ export interface WellBundleResponse {
 	config: Record<string, any>;
 }
 
-export interface paths {
+export interface LegacyNarrowedPaths {
 	'/quick_pp/database/projects': {
 		get: {
 			responses: {
@@ -697,3 +709,11 @@ export interface paths {
 		};
 	};
 }
+
+type AssertPathsSubset<T extends keyof GeneratedPaths> = T;
+
+/** Compile-time lock: fails `svelte-check` if any legacy path drifts from FastAPI OpenAPI. */
+export type VerifiedLegacyPaths = AssertPathsSubset<keyof LegacyNarrowedPaths>;
+
+/** Unified OpenAPI contract combining all generated FastAPI paths with narrowed legacy responses. */
+export type paths = Omit<GeneratedPaths, keyof LegacyNarrowedPaths> & LegacyNarrowedPaths;

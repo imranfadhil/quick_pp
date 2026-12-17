@@ -33,6 +33,16 @@ jobs:
       - name: Run Ruff Linter & Imports Check
         run: uvx ruff check quick_pp tests
 
+      - name: Run Ruff Security Checks (Core, v1 API, MLflow Loader, Storage)
+        run: >-
+          uvx ruff check --select S
+          quick_pp/core
+          quick_pp/constants.py
+          quick_pp/app/backend/api/v1
+          quick_pp/app/backend/fastapi_mlflow
+          quick_pp/app/backend/utils/json_sanitize.py
+          quick_pp/database/parquet_store.py
+
       - name: Run Static Architecture & Governance Guardrails
         run: uvx pytest -q tests/test_repository_guardrails.py
 
@@ -94,7 +104,7 @@ jobs:
       - name: Run Frontend Unit & Golden Parity Tests
         run: npm test
 
-      - name: SvelteKit Type & Sync Check
+      - name: SvelteKit Type, A11y & Zero-Warning Check
         run: npm run check
 
       - name: Frontend Production Build

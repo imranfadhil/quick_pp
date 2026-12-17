@@ -8,6 +8,7 @@ in ``AGENTS.md`` and ``CONTRIBUTING.md``.
 from __future__ import annotations
 
 import ast
+import json
 import re
 from pathlib import Path
 from typing import List, Set
@@ -15,9 +16,17 @@ from typing import List, Set
 REPO_ROOT = Path(__file__).resolve().parent.parent
 CORE_DIR = REPO_ROOT / "quick_pp" / "core"
 V1_ROUTERS_DIR = REPO_ROOT / "quick_pp" / "app" / "backend" / "api" / "v1" / "routers"
+LEGACY_SERVICES_DIR = REPO_ROOT / "quick_pp" / "app" / "backend" / "services"
 MLFLOW_BACKEND_DIR = REPO_ROOT / "quick_pp" / "app" / "backend" / "fastapi_mlflow"
 GOLDEN_DIR = REPO_ROOT / "tests" / "golden"
-FRONTEND_LIB_DIR = REPO_ROOT / "quick_pp" / "app" / "frontend" / "src" / "lib"
+FRONTEND_DIR = REPO_ROOT / "quick_pp" / "app" / "frontend"
+FRONTEND_SRC_DIR = FRONTEND_DIR / "src"
+FRONTEND_LIB_DIR = FRONTEND_SRC_DIR / "lib"
+
+# Ratchet ceilings for legacy backend services (must only trend downward; all new
+# routes and error handling belong in api/v1/routers/ with full RBAC & RFC 7807 errors).
+LEGACY_SERVICE_ROUTE_CEILING = 310
+LEGACY_SERVICE_SILENT_SWALLOW_CEILING = 90
 
 FORBIDDEN_CORE_IMPORTS: Set[str] = {
     "dlisio",
@@ -290,3 +299,190 @@ def test_governance_docs_present_and_non_empty():
         if not p.is_file() or p.stat().st_size == 0
     ]
     assert not missing, f"Missing or empty governance documentation files: {missing}"
+
+
+def test_test_functions_are_domain_named():
+    """Test function names must be domain-named (never test_sprint*, test_phase<N>*, test_step<N>*)."""
+    pattern = re.compile(r"^test_(sprint|phase|step)\d+([_]|$)", re.IGNORECASE)
+    offenders: List[str] = []
+    for path in sorted((REPO_ROOT / "tests").glob("test_*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                if pattern.match(node.name):
+                    offenders.append(f"{path.name}:{node.lineno} {node.name}")
+    assert not offenders, (
+        "Rename milestone-numbered test functions to domain-specific names "
+        "(see AGENTS.md Section 5):\n" + "\n".join(offenders)
+    )
+
+
+def test_package_init_stays_pep562_lazy():
+    """quick_pp/__init__.py must keep PEP 562 __getattr__ and avoid eager heavy/submodule imports."""
+    init_path = REPO_ROOT / "quick_pp" / "__init__.py"
+    tree = ast.parse(init_path.read_text(encoding="utf-8"), filename=str(init_path))
+
+    has_getattr = any(
+        isinstance(node, ast.FunctionDef) and node.name == "__getattr__"
+        for node in tree.body
+    )
+    assert has_getattr, (
+        "quick_pp/__init__.py must define PEP 562 __getattr__ for lazy submodule loading."
+    )
+
+    eager_imports = _extract_top_level_imports(tree)
+    bad_heavy = sorted(eager_imports & FORBIDDEN_CORE_IMPORTS)
+    assert not bad_heavy, (
+        f"quick_pp/__init__.py must not eagerly import heavy dependencies: {bad_heavy}"
+    )
+
+    eager_internal: List[str] = []
+    for node in tree.body:
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name.startswith("quick_pp."):
+                    eager_internal.append(alias.name)
+        elif isinstance(node, ast.ImportFrom):
+            if node.level > 0 or (node.module and node.module.startswith("quick_pp")):
+                eager_internal.append(node.module or ".")
+    assert not eager_internal, (
+        "quick_pp/__init__.py must load internal submodules lazily via __getattr__, "
+        f"not at top level: {eager_internal}"
+    )
+
+
+def test_legacy_services_route_count_does_not_grow():
+    """New REST endpoints must be added to api/v1/routers/, never appended to legacy services/."""
+    route_count = 0
+    for path in _iter_python_files(LEGACY_SERVICES_DIR):
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            for dec in node.decorator_list:
+                if _decorator_route_path(dec) is not None or (
+                    isinstance(dec, ast.Call)
+                    and isinstance(dec.func, ast.Attribute)
+                    and dec.func.attr
+                    in {"get", "post", "put", "patch", "delete", "api_route"}
+                ):
+                    route_count += 1
+    assert route_count <= LEGACY_SERVICE_ROUTE_CEILING, (
+        f"Legacy services/ route count grew to {route_count} "
+        f"(ratchet ceiling {LEGACY_SERVICE_ROUTE_CEILING}). "
+        "Add new routes under quick_pp/app/backend/api/v1/routers/ with Depends(require_*) RBAC."
+    )
+
+
+def test_legacy_services_silent_exception_swallows_do_not_grow():
+    """Legacy services/ must not accumulate any new bare 'except:' or silent 'except ...: pass'."""
+    swallow_count = 0
+    for path in _iter_python_files(LEGACY_SERVICES_DIR):
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.ExceptHandler):
+                continue
+            if node.type is None or (
+                len(node.body) == 1 and isinstance(node.body[0], ast.Pass)
+            ):
+                swallow_count += 1
+    assert swallow_count <= LEGACY_SERVICE_SILENT_SWALLOW_CEILING, (
+        f"Silent exception swallows in services/ grew to {swallow_count} "
+        f"(ratchet ceiling {LEGACY_SERVICE_SILENT_SWALLOW_CEILING}). "
+        "Raise a typed PetrophysicsDomainError or log explicitly."
+    )
+
+
+def test_openapi_generated_contract_is_wired_into_frontend_api():
+    """openapi.generated.d.ts must be actively imported by schema.d.ts and client.ts (never dead code)."""
+    schema_src = (FRONTEND_LIB_DIR / "api" / "schema.d.ts").read_text(encoding="utf-8")
+    client_src = (FRONTEND_LIB_DIR / "api" / "client.ts").read_text(encoding="utf-8")
+    generated_path = FRONTEND_LIB_DIR / "api" / "openapi.generated.d.ts"
+
+    assert generated_path.is_file() and generated_path.stat().st_size > 0, (
+        "Expected generated OpenAPI TypeScript contract at src/lib/api/openapi.generated.d.ts"
+    )
+    assert "./openapi.generated" in schema_src, (
+        "src/lib/api/schema.d.ts must import and anchor to ./openapi.generated"
+    )
+    assert "VerifiedLegacyPaths" in schema_src, (
+        "src/lib/api/schema.d.ts must compile-time verify legacy paths against GeneratedPaths"
+    )
+    assert "./openapi.generated" in client_src, (
+        "src/lib/api/client.ts must wire the generated OpenAPI contract"
+    )
+
+
+def test_frontend_utils_have_no_petrophysical_zero_null_coercion():
+    """Frontend utility modules must preserve null/NaN via numericGuards.ts instead of `|| 0`."""
+    # Standalone HTML export template emits UI track pixel widths (non-petrophysical).
+    ui_width_allowlist = {"wellPlotExport.ts"}
+    zero_fallback_re = re.compile(r"\|\|\s*0(?:\.0+)?\b")
+    violations: List[str] = []
+
+    for ts_file in sorted((FRONTEND_LIB_DIR / "utils").glob("*.ts")):
+        if ts_file.name in ui_width_allowlist:
+            continue
+        for lineno, line in enumerate(
+            ts_file.read_text(encoding="utf-8").splitlines(), start=1
+        ):
+            stripped = line.strip()
+            if stripped.startswith("//") or "qpp-allow-zero-fallback" in line:
+                continue
+            if zero_fallback_re.search(line):
+                violations.append(
+                    f"{ts_file.relative_to(REPO_ROOT)}:{lineno}: {stripped}"
+                )
+    assert not violations, (
+        "Null-to-zero coercion (`|| 0`) detected in frontend utils; use numericGuards.ts "
+        "(toFiniteNumber / toFiniteOrNull) instead (see AGENTS.md Section 1):\n"
+        + "\n".join(violations)
+    )
+
+
+def test_frontend_plots_never_bridge_null_depth_gaps():
+    """Plotly traces must never set `connectgaps: true` across unlogged depth gaps or nulls."""
+    connectgaps_true_re = re.compile(r"\bconnectgaps\s*:\s*true\b")
+    violations: List[str] = []
+
+    for path in sorted(FRONTEND_SRC_DIR.rglob("*")):
+        if path.suffix not in {".ts", ".js", ".svelte"} or not path.is_file():
+            continue
+        for lineno, line in enumerate(
+            path.read_text(encoding="utf-8").splitlines(), start=1
+        ):
+            if connectgaps_true_re.search(line):
+                violations.append(
+                    f"{path.relative_to(REPO_ROOT)}:{lineno}: {line.strip()}"
+                )
+    assert not violations, (
+        "Forbidden `connectgaps: true` found in frontend source (see AGENTS.md Section 2):\n"
+        + "\n".join(violations)
+    )
+
+
+def test_frontend_svelte_check_enforces_zero_warnings_and_a11y():
+    """Frontend `npm run check` must pass `--fail-on-warnings` so TS + Svelte a11y warnings fail CI."""
+    pkg = json.loads((FRONTEND_DIR / "package.json").read_text(encoding="utf-8"))
+    check_script = pkg.get("scripts", {}).get("check", "")
+    assert "svelte-check" in check_script and "--fail-on-warnings" in check_script, (
+        "quick_pp/app/frontend/package.json scripts.check must run "
+        "`svelte-check ... --fail-on-warnings` to enforce zero warnings and Svelte a11y checks."
+    )
+
+
+def test_backend_mutation_audit_middleware_and_nginx_proxy_parity():
+    """FastAPI must register HTTP mutation audit middleware and Nginx must proxy /quick_pp & /api/v1."""
+    main_src = (REPO_ROOT / "quick_pp" / "app" / "backend" / "main.py").read_text(
+        encoding="utf-8"
+    )
+    assert "mutation_audit_middleware" in main_src, (
+        "quick_pp/app/backend/main.py must register mutation_audit_middleware for API auditability."
+    )
+
+    nginx_src = (REPO_ROOT / "quick_pp" / "app" / "docker" / "nginx.conf").read_text(
+        encoding="utf-8"
+    )
+    assert "quick_pp" in nginx_src and "api/v1" in nginx_src, (
+        "quick_pp/app/docker/nginx.conf must proxy both /quick_pp and /api/v1."
+    )

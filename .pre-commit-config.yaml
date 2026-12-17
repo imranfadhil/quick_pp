@@ -20,6 +20,10 @@ repos:
       - id: ruff
         args: [--fix]
         files: "^(quick_pp|tests)/.*\\.py$"
+      - id: ruff
+        name: ruff security checks (core, v1 API, MLflow, storage)
+        args: [--select, S]
+        files: "^(quick_pp/core/|quick_pp/constants\\.py|quick_pp/app/backend/api/v1/|quick_pp/app/backend/fastapi_mlflow/|quick_pp/app/backend/utils/json_sanitize\\.py|quick_pp/database/parquet_store\\.py)"
 
   - repo: local
     hooks:

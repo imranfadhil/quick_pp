@@ -276,7 +276,10 @@ export function resolveFluidResistivities(
 			? envParams.tempGrad
 			: DEFAULT_GEOTHERMAL_GRADIENT_F_PER_100FT,
 		offshore: Boolean(envParams.offshore),
-		waterDepthM: envParams.offshore ? Math.max(0, envParams.waterDepth || 0) : 0,
+		waterDepthM:
+			envParams.offshore && isFiniteNum(envParams.waterDepth)
+				? Math.max(0, envParams.waterDepth)
+				: 0,
 		seabedTempC: isFiniteNum(envParams.seabedTempC) ? envParams.seabedTempC : null
 	});
 	const gradCPerKm = geo.gradientCPerKm;
