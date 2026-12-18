@@ -45,9 +45,19 @@
 		}
 	});
 
+	function formatDisplayValue(raw: number): string {
+		if (!Number.isFinite(raw)) return '';
+		if (decimals !== undefined) {
+			return String(Number(raw.toFixed(decimals)) + 0);
+		}
+		return String(Number(raw.toPrecision(12)) + 0);
+	}
+
+	let displayValue = $derived(formatDisplayValue(value));
+
 	$effect(() => {
 		if (!isFocused) {
-			draftText = Number.isFinite(value) ? String(value) : '';
+			draftText = displayValue;
 		}
 	});
 
@@ -110,7 +120,7 @@
 
 	function handleFocus() {
 		isFocused = true;
-		draftText = Number.isFinite(value) ? String(value) : '';
+		draftText = displayValue;
 	}
 
 	function handleInput(e: Event) {
@@ -130,7 +140,7 @@
 			value = clampAndRound(parsed);
 			onchange?.(value);
 		}
-		draftText = Number.isFinite(value) ? String(value) : '';
+		draftText = formatDisplayValue(value);
 	}
 
 	function handleKeyDown(e: KeyboardEvent) {
@@ -183,7 +193,7 @@
 				{min}
 				{max}
 				{disabled}
-				value={isFocused ? draftText : value}
+				value={isFocused ? draftText : displayValue}
 				onfocus={handleFocus}
 				oninput={handleInput}
 				onblur={commitDraft}

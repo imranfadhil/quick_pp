@@ -1,6 +1,9 @@
 <script lang="ts">
 	import { untrack } from 'svelte';
 	import ParameterSection from '$lib/components/workbench/ParameterSection.svelte';
+	import CalculationProvenanceDrawer, {
+		type CalculationProvenanceEnvelope
+	} from '$lib/components/workbench/CalculationProvenanceDrawer.svelte';
 	import {
 		densityToGradient,
 		fpt,
@@ -17,6 +20,34 @@
 	import { workbench } from '$lib/state/workbench.svelte';
 	import { depthFromMeters } from '$lib/utils/depthUnits';
 	import { fmtNum } from '$lib/utils/formatters';
+
+	let fptProvenanceEnvelope = $derived.by((): CalculationProvenanceEnvelope => {
+		const backendEnv = projectData.getModuleProvenance('fpt');
+		if (backendEnv) return backendEnv;
+		return {
+			module: 'fpt',
+			method: `fpt_${fpt.method}`,
+			ssot_anchor: 'mw-standalone-fpt',
+			ssot_anchors: [
+				'mw-standalone-fpt',
+				'method-fpt-compartments',
+				'method-fpt-remarks-qc'
+			],
+			triggered_by: 'ui',
+			saved: null,
+			params_used: {
+				regression_method: { value: fpt.method, origin: 'user' },
+				group_mode: { value: fpt.groupMode, origin: 'user' },
+				excess_reference_mode: { value: fpt.excessRefMode, origin: 'user' },
+				shared_regional_water: { value: Boolean(fpt.sharedRegionalWater), origin: 'user' }
+			},
+			units: {
+				pressure: fpt.pressureUnit,
+				depth: fpt.depthUnit
+			},
+			datum: { tvd_source: 'TVDSS (KB/DFE + offshore water depth)' }
+		};
+	});
 
 	let owcName = $state<'FWL' | 'OWC' | 'GWC'>('FWL');
 	let confirmWrite = $state(false);
@@ -1664,6 +1695,16 @@
 				</div>
 			</div>
 		</ParameterSection>
+
+		<div class="m-2">
+			<CalculationProvenanceDrawer
+				envelope={fptProvenanceEnvelope}
+				title="FPT Gradients & Contacts Provenance"
+				scopeLevel="project"
+				runHistory={projectData.getModuleRunHistory('fpt')}
+				onRerun={() => void fpt.analyze()}
+			/>
+		</div>
 
 		{#if res?.warnings?.length}
 			<div

@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
-	import { API_BASE, postJson } from '$lib/api/client';
+	import { API_BASE, applyAssistantPreview, postJson } from '$lib/api/client';
 	import { appStatus } from '$lib/state/status.svelte';
 	import {
 		workbench,
@@ -9,6 +9,7 @@
 	} from '$lib/state/workbench.svelte';
 	import { wellData } from '$lib/state/wellData.svelte';
 	import { projectData } from '$lib/state/projectData.svelte';
+	import { normalizeAssistantMath } from '$lib/utils/mathFormat';
 
 	interface ProviderInfo {
 		id: string;
@@ -26,11 +27,22 @@
 		summary: Record<string, any>;
 	}
 
+	interface PendingApplyAction {
+		tool_name: string;
+		arguments: Record<string, any>;
+		agent_tool_call_id?: string | null;
+		well_name?: string | null;
+		project_id?: number | null;
+		applied?: boolean;
+		error?: string | null;
+	}
+
 	interface ChatMessage {
 		role: 'user' | 'assistant';
 		text: string;
 		provider?: string;
 		toolCalls?: ToolCallRecord[];
+		pendingApplyActions?: PendingApplyAction[];
 		quickActions?: Array<{ label: string; prompt: string; description?: string }>;
 		timestamp: string;
 	}
@@ -119,6 +131,7 @@
 
 	let chatInput = $state<string>('');
 	let chatLoading = $state<boolean>(false);
+	let applyingActionKey = $state<string | null>(null);
 	let messagesContainer = $state<HTMLDivElement | null>(null);
 
 	let chatMessages = $state<ChatMessage[]>([
@@ -303,6 +316,13 @@
 					text: data.reply || 'Evaluation completed.',
 					provider: data.provider || selectedProvider,
 					toolCalls: data.tool_calls || [],
+					pendingApplyActions: Array.isArray(data.pending_apply_actions)
+						? data.pending_apply_actions.map((a: any) => ({
+								...a,
+								applied: false,
+								error: null
+							}))
+						: [],
 					quickActions: Array.isArray(data.quick_actions) ? data.quick_actions : [],
 					timestamp: new Date().toLocaleTimeString([], {
 						hour: '2-digit',
@@ -332,6 +352,54 @@
 		}
 	}
 
+	async function confirmApplyPreview(msgIndex: number, actionIndex: number) {
+		const msg = chatMessages[msgIndex];
+		const action = msg?.pendingApplyActions?.[actionIndex];
+		if (!action || action.applied) return;
+		const key = `${msgIndex}:${actionIndex}`;
+		if (applyingActionKey) return;
+		applyingActionKey = key;
+		try {
+			const res = await applyAssistantPreview({
+				tool_name: action.tool_name,
+				arguments: action.arguments ?? {},
+				agent_tool_call_id: action.agent_tool_call_id ?? null
+			});
+			if (res?.computed_curves && Object.keys(res.computed_curves).length > 0) {
+				wellData.mergeComputedCurves(res.computed_curves, res.stats);
+			}
+			chatMessages = chatMessages.map((m, mi) =>
+				mi !== msgIndex
+					? m
+					: {
+							...m,
+							pendingApplyActions: (m.pendingApplyActions ?? []).map((a, ai) =>
+								ai !== actionIndex ? a : { ...a, applied: true, error: null }
+							)
+						}
+			);
+			appStatus.success(
+				`Applied AI preview: ${TOOL_LABELS[action.tool_name] || action.tool_name}`,
+				workbench.wellId ?? undefined
+			);
+			void wellData.refreshStaleCurves();
+		} catch (e: any) {
+			const errMsg = e?.message || 'Failed to apply AI preview';
+			chatMessages = chatMessages.map((m, mi) =>
+				mi !== msgIndex
+					? m
+					: {
+							...m,
+							pendingApplyActions: (m.pendingApplyActions ?? []).map((a, ai) =>
+								ai !== actionIndex ? a : { ...a, error: errMsg }
+							)
+						}
+			);
+		} finally {
+			applyingActionKey = null;
+		}
+	}
+
 	/**
 	 * Parse depth references like `1005.0 m` or `1000–1005 m` into clickable buttons
 	 * that scroll the LogTrackCanvas directly to that depth.
@@ -347,20 +415,8 @@
 		return Number.isFinite(val) ? val : undefined;
 	}
 
-	function normalizeMathAndCleanup(raw: string): string {
-		return raw
-			.replace(/\s*\(Project\s+`?None`?\)/gi, '')
-			.replace(/\$\\hat\{q\}_\{1-\\alpha\}\$/g, 'q̂₁₋ₐ')
-			.replace(/\$\\hat\{\\sigma\}\(x\)\$/g, 'σ̂(x)')
-			.replace(
-				/\$\\sum\s*V_\{\\text\{mineral\}\}\s*\+\s*\\text\{PHIT\}\s*=\s*1\.0\$/g,
-				'∑ V_mineral + PHIT = 1.0'
-			)
-			.replace(/\$([^$]+)\$/g, '$1');
-	}
-
 	function parseInlineTokens(text: string): InlineToken[] {
-		const cleaned = normalizeMathAndCleanup(text);
+		const cleaned = normalizeAssistantMath(text);
 		const tokens: InlineToken[] = [];
 		const regex = /(\*\*([^*]+)\*\*|`([^`]+)`|\*([^*]+)\*)/g;
 		let lastIndex = 0;
@@ -450,7 +506,7 @@
 	}
 
 	function parseMarkdownBlocks(rawText: string): MarkdownBlock[] {
-		const lines = normalizeMathAndCleanup(rawText).split(/\r?\n/);
+		const lines = normalizeAssistantMath(rawText).split(/\r?\n/);
 		const blocks: MarkdownBlock[] = [];
 		let i = 0;
 
@@ -805,7 +861,7 @@
 
 	<!-- Messages & Tool Execution Stream -->
 	<div bind:this={messagesContainer} class="flex-1 space-y-2.5 overflow-y-auto p-2.5 text-xs">
-		{#each chatMessages as msg}
+		{#each chatMessages as msg, msgIndex}
 			<div
 				class="rounded-sm border p-3 shadow-2xs {msg.role === 'user'
 					? 'ml-6 border-blue-200 bg-blue-50/80 text-blue-950'
@@ -1014,6 +1070,52 @@
 							{/if}
 						{/each}
 					</div>
+
+					<!-- Human Confirmation Gate for Mutating AI Previews -->
+					{#if msg.pendingApplyActions && msg.pendingApplyActions.length > 0}
+						<div class="mt-2.5 space-y-1.5 border-t border-[var(--border-hairline)] pt-2">
+							{#each msg.pendingApplyActions as act, actIndex}
+								{@const actionKey = `${msgIndex}:${actIndex}`}
+								<div
+									class="rounded-xs border px-2.5 py-2 text-[10.5px] {act.applied
+										? 'border-emerald-200 bg-emerald-50/70 text-emerald-900'
+										: 'border-amber-300 bg-amber-50/80 text-amber-950'}"
+								>
+									<div class="flex items-center justify-between gap-2">
+										<div class="min-w-0">
+											<div class="font-semibold">
+												{act.applied
+													? `✓ Applied to Well: ${TOOL_LABELS[act.tool_name] || act.tool_name}`
+													: `Preview Only — Confirm to Persist: ${TOOL_LABELS[act.tool_name] || act.tool_name}`}
+											</div>
+											{#if act.agent_tool_call_id}
+												<div class="mono-num text-[9.5px] opacity-75">
+													CalcRun audit ref: {act.agent_tool_call_id}
+												</div>
+											{/if}
+										</div>
+										{#if !act.applied}
+											<button
+												type="button"
+												disabled={applyingActionKey !== null}
+												onclick={() => confirmApplyPreview(msgIndex, actIndex)}
+												class="shrink-0 rounded-xs bg-amber-600 px-2 py-1 text-[10px] font-semibold text-white shadow-2xs transition-colors hover:bg-amber-700 disabled:opacity-50"
+											>
+												{applyingActionKey === actionKey
+													? 'Applying...'
+													: 'Apply Preview to Well'}
+											</button>
+										{/if}
+									</div>
+									{#if act.error}
+										<div class="mt-1 text-[10px] font-medium text-red-700">
+											{act.error}
+										</div>
+									{/if}
+								</div>
+							{/each}
+						</div>
+					{/if}
 
 					<!-- Interactive Preset Quick Actions embedded in Assistant Message -->
 					{#if msg.quickActions && msg.quickActions.length > 0}

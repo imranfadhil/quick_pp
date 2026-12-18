@@ -144,6 +144,43 @@ test('buildRhobReconQcPlot builds 5-track depth view, 2D N-D recovery xplot, and
 	assert.match(String(nphiRes.layout.xaxis.title.text), /ΔNPHI/);
 });
 
+test('buildRhobReconQcPlot connects badhole trace to k-1/k+1 anchors and adds boundary/coverage assertions', () => {
+	const { depths, curves, params, indices } = buildDataset();
+	// Mark index 4 as missing-data infill (flag == 2) while index 3 is badhole (flag == 1)
+	const flaggedCurves = {
+		...curves,
+		DEN_CORR_FLAG: [0, 0, 0, 1, 2, 0, 0],
+		NEU_CORR_FLAG: [0, 0, 0, 1, 2, 0, 0]
+	};
+	const summary = computeRhobReconQcSummary(flaggedCurves, depths, indices, params);
+	assert.ok(summary.assertions.some((a) => a.id === 'boundary_continuity'));
+	assert.ok(summary.assertions.some((a) => a.id === 'gap_coverage'));
+
+	const depthPlot = buildRhobReconQcPlot({
+		curves: flaggedCurves,
+		depthsMeters: depths,
+		indices,
+		depthUnit: 'm',
+		viewMode: 'depth',
+		impactTrack: 'phit',
+		params
+	});
+	const rhobTrace = depthPlot.traces.find((t) => t.name === 'RHOB_DEN_CORR (Badhole)');
+	assert.ok(rhobTrace);
+	// Repaired run is indices 3..4 -> anchor vertices 2 and 5 must be connected with marker size 0
+	assert.equal(rhobTrace.x[1], null);
+	assert.equal(rhobTrace.x[2], curves.RHOB[2]);
+	assert.equal(rhobTrace.x[3], curves.RHOB_DEN_CORR[3]);
+	assert.equal(rhobTrace.x[4], curves.RHOB_DEN_CORR[4]);
+	assert.equal(rhobTrace.x[5], curves.RHOB[5]);
+	assert.equal(rhobTrace.x[6], null);
+	assert.equal(rhobTrace.marker.size[2], 0);
+	assert.equal(rhobTrace.marker.size[3], 4);
+	assert.equal(rhobTrace.marker.symbol[3], 'circle');
+	assert.equal(rhobTrace.marker.symbol[4], 'diamond');
+	assert.equal(rhobTrace.marker.size[5], 0);
+});
+
 test('computeRhobReconQcSummary and buildRhobReconQcPlot support DTC and DTS QC + Vp/Vs bounds', () => {
 	const { depths, curves, params, indices } = buildDataset();
 	const sonicCurves = {
@@ -194,4 +231,45 @@ test('computeRhobReconQcSummary and buildRhobReconQcPlot support DTC and DTS QC 
 		params
 	});
 	assert.match(String(dtsRes.layout.xaxis.title.text), /ΔDTS/);
+
+	// Sonic Depth QC track group shows Borehole (+DRHO), GR, DTC, DTS, and Vp/Vs tracks
+	const sonicWithDrho = {
+		...sonicCurves,
+		DRHO: [0.01, -0.02, 0.03, 0.22, 0.19, 0.01, 0.02]
+	};
+	const sonicDepth = buildRhobReconQcPlot({
+		curves: sonicWithDrho,
+		depthsMeters: depths,
+		indices,
+		depthUnit: 'm',
+		viewMode: 'depth',
+		depthTrackGroup: 'sonic',
+		impactTrack: 'phit',
+		params
+	});
+	assert.equal(sonicDepth.headerTracks.length, 5);
+	assert.deepEqual(
+		sonicDepth.headerTracks.map((t) => t.key),
+		['borehole', 'gr', 'dtc', 'dts', 'sonic_impact']
+	);
+	assert.ok(sonicDepth.traces.some((t) => t.name === 'DTC_CORR (Badhole)'));
+	assert.ok(sonicDepth.traces.some((t) => t.name === 'DTS_CORR (Badhole)'));
+	assert.ok(sonicDepth.traces.some((t) => t.name === 'Vp/Vs (Reconstructed)'));
+	assert.ok(sonicDepth.traces.some((t) => String(t.name).startsWith('DRHO')));
+
+	// Nuclear Depth QC also overlays DTC_CORR on Track 2 and DRHO on Track 1
+	const nucDepth = buildRhobReconQcPlot({
+		curves: sonicWithDrho,
+		depthsMeters: depths,
+		indices,
+		depthUnit: 'm',
+		viewMode: 'depth',
+		depthTrackGroup: 'nuclear',
+		impactTrack: 'phit',
+		params
+	});
+	assert.ok(nucDepth.traces.some((t) => t.name === 'DTC_CORR (Badhole)'));
+	assert.ok(nucDepth.traces.some((t) => String(t.name).startsWith('DRHO')));
+	assert.equal(summary.hasRawDtc, true);
+	assert.equal(summary.hasRawDts, true);
 });

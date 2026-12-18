@@ -6,7 +6,7 @@ test('LogTrackCanvas renders dual depth track header and ticks when TVDSS is pre
 	const previousCancelAnimationFrame = globalThis.cancelAnimationFrame;
 	globalThis.cancelAnimationFrame = () => {};
 	const server = await createServer({
-		server: { middlewareMode: true },
+		server: { middlewareMode: true, hmr: false },
 		appType: 'custom'
 	});
 
@@ -48,7 +48,7 @@ test('LogTrackCanvas handles TVDSS with leading/trailing NaNs and partial interv
 	const previousCancelAnimationFrame = globalThis.cancelAnimationFrame;
 	globalThis.cancelAnimationFrame = () => {};
 	const server = await createServer({
-		server: { middlewareMode: true },
+		server: { middlewareMode: true, hmr: false },
 		appType: 'custom'
 	});
 
@@ -81,7 +81,7 @@ test('LogTrackCanvas handles TVDSS with leading/trailing NaNs and partial interv
 
 test('trajectory Minimum Curvature and depth grid interpolation works correctly', async () => {
 	const server = await createServer({
-		server: { middlewareMode: true },
+		server: { middlewareMode: true, hmr: false },
 		appType: 'custom'
 	});
 
@@ -125,7 +125,7 @@ test('trajectory Minimum Curvature and depth grid interpolation works correctly'
 
 test('InspectorAncillary displays TVDSS when datum elevation is present and TVDDF when missing', async () => {
 	const server = await createServer({
-		server: { middlewareMode: true },
+		server: { middlewareMode: true, hmr: false },
 		appType: 'custom'
 	});
 

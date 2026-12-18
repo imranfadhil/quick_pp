@@ -3,7 +3,8 @@ import type {
 	PermTransformExtraPredictor,
 	PermTransformFitEntry
 } from '$lib/state/projectData.svelte';
-import { fmtNum } from './formatters';
+import { fmtNum } from './formatters.ts';
+import { toFiniteOrNull } from './numericGuards.ts';
 
 export const PERM_EXTRA_PREDICTOR_ORDER: readonly PermTransformExtraPredictor[] = [
 	'VSHALE',
@@ -25,10 +26,12 @@ export function getFitExtraCoeffs(
 	if (!extraPredictors.length) return out;
 	const raw = fit?.extra_coeffs ?? {};
 	for (const p of extraPredictors) {
-		if (p in raw && Number.isFinite(Number(raw[p]))) {
-			out[p] = Number(raw[p]);
-		} else if (p === 'VSHALE' && fit?.c !== undefined && fit?.c !== null && Number.isFinite(Number(fit.c))) {
-			out[p] = Number(fit.c);
+		const rawVal = p in raw ? toFiniteOrNull(raw[p]) : null;
+		const cVal = p === 'VSHALE' ? toFiniteOrNull(fit?.c) : null;
+		if (rawVal !== null) {
+			out[p] = rawVal;
+		} else if (cVal !== null) {
+			out[p] = cVal;
 		} else {
 			out[p] = 0;
 		}

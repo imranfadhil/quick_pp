@@ -185,3 +185,75 @@ def test_dead_oil_density_is_continuous_and_consistent_with_obm_filtrate():
     rho_o0 = 141.5 / (35.0 + 131.5)
     expected_obm = float(obm_filtrate_density(120.0, 30.0, base_oil_density=rho_o0))
     assert float(dead["RHO_O"]) == pytest.approx(expected_obm, abs=1e-3)
+
+
+def test_batzle_wang_bubble_point_gor_capping_and_monotonic_live_oil_hi():
+    """Verify exact Batzle & Wang (1992) Eq. 21a Rs_max capping and physical live-oil HI."""
+    # Shallow low-pressure oil (5 MPa, 60 C): excess GOR=500 Sm3/Sm3 must cap at Rs_max
+    low_p_hi_gor = estimate_fluid_properties(
+        tvd=0.0,
+        surf_temp=60.0,
+        temp_grad=0.0,
+        surf_pres=5.0,
+        pres_grad=0.0,
+        oil_api=32.0,
+        gas_gravity=0.80,
+        gor=500.0,
+    )
+    low_p_very_hi_gor = estimate_fluid_properties(
+        tvd=0.0,
+        surf_temp=60.0,
+        temp_grad=0.0,
+        surf_pres=5.0,
+        pres_grad=0.0,
+        oil_api=32.0,
+        gas_gravity=0.80,
+        gor=1500.0,
+    )
+    # Both exceed bubble-point Rs_max (~22 Sm3/Sm3), so in-situ oil density must be identical
+    assert float(low_p_hi_gor["RHO_O"]) == pytest.approx(
+        float(low_p_very_hi_gor["RHO_O"]), abs=1e-6
+    )
+
+    # Heather-like 32 API oil @ 112.4 C, 29.8 MPa, 450 scf/STB (~80 Sm3/Sm3), 20k ppm brine:
+    # HI_O must stay realistic (~0.90-0.96) and strictly below HI_W (0.96), preventing >90 deg angle
+    heather = estimate_fluid_properties(
+        tvd=0.0,
+        surf_temp=112.4,
+        temp_grad=0.0,
+        surf_pres=29.8,
+        pres_grad=0.0,
+        oil_api=32.0,
+        gas_gravity=0.80,
+        gor=450.0 * 0.1781076,
+        salinity_ppm=20_000.0,
+    )
+    assert 0.88 <= float(heather["HI_O"]) <= 0.96
+    assert float(heather["HI_O"]) < float(heather["HI_W"])
+    assert "RHO_W_APP" in heather
+    assert float(heather["RHO_W_APP"]) == pytest.approx(
+        (1.188 - 0.163 * 0.02) * float(heather["RHO_W"]) - 0.1883, abs=1e-6
+    )
+
+    # Heavy oil (15 API) must have lower hydrogen mass fraction than light oil (45 API)
+    from quick_pp.fluid_type import live_oil_hydrogen_mass_fraction
+
+    assert (
+        float(live_oil_hydrogen_mass_fraction(15.0))
+        < float(live_oil_hydrogen_mass_fraction(32.0))
+        < float(live_oil_hydrogen_mass_fraction(45.0))
+    )
+
+
+def test_apparent_gas_density_allows_physical_negative_values_at_low_pressure():
+    """Ellis & Singer (2007): Compton apparent density of low-pressure gas is < 0 g/cc."""
+    shallow = estimate_fluid_properties(
+        tvd=0.0,
+        surf_temp=50.0,
+        temp_grad=0.0,
+        surf_pres=5.0,
+        pres_grad=0.0,
+        gas_gravity=0.60,
+    )
+    assert float(shallow["RHO_G"]) < 0.06
+    assert -0.1883 < float(shallow["RHO_G_APP"]) < 0.0

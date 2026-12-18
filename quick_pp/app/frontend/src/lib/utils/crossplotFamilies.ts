@@ -92,20 +92,27 @@ export const FAMILIES: readonly FamilyDefinition[] = [
 		label: 'Correction QC',
 		scope: 'single-well',
 		group: 'Step 2 · Data & QAQC',
-		views: ['env-corr-qc', 'rhob-recon-qc', 'hc-corr-qc', 'enhanced-vs-raw', 'depth-alignment-qc']
+		views: [
+			'imputation-qc',
+			'env-corr-qc',
+			'rhob-recon-qc',
+			'hc-corr-qc',
+			'enhanced-vs-raw',
+			'depth-alignment-qc'
+		]
 	},
 	{
 		id: 'method-comparison',
 		label: 'Method Comparison',
 		scope: 'single-well',
 		group: 'Steps 3–5 · Method Comparison',
-		views: ['porosity-comparison', 'permeability-comparison', 'sw-comparison']
+		views: ['porosity-comparison', 'permeability-comparison', 'perm-buckles', 'sw-comparison']
 	},
 	{
 		id: 'saturation-diagnostics',
 		label: 'Saturation Diagnostics',
 		scope: 'single-well',
-		group: 'Step 5 · Saturation',
+		group: 'Step 4 · Saturation',
 		views: ['pickett', 'bqv', 'water-leg-m', 'fluid-typing', 'bulk-vol-qc']
 	},
 	{
@@ -246,6 +253,11 @@ export const VIEW_META: Readonly<Record<CrossplotId, ViewMeta>> = {
 		description: 'Badhole RHOB, NPHI and sonic reconstruction QC.',
 		brush: 'none'
 	},
+	'imputation-qc': {
+		shortLabel: 'Imputation',
+		description: 'Missing-data imputation depth QC, blind holdout parity, and distributions.',
+		brush: 'none'
+	},
 	'hc-corr-qc': {
 		shortLabel: 'HC Corr',
 		description: 'Hydrocarbon correction of neutron and density logs.',
@@ -268,8 +280,13 @@ export const VIEW_META: Readonly<Record<CrossplotId, ViewMeta>> = {
 	},
 	'permeability-comparison': {
 		shortLabel: 'Perm',
-		description: 'Permeability methods against depth with core overlay.',
+		description: '4-track permeability composite (Vsh/Clay, Porosity, Swirr/Fluid, Permeability) with core overlay.',
 		brush: 'none'
+	},
+	'perm-buckles': {
+		shortLabel: 'Buckles Swi',
+		description: 'Buckles (Φ vs Sw) irreducibility check and live Swirr/BVW_irr visualization for permeability.',
+		brush: 'lasso'
 	},
 	'sw-comparison': {
 		shortLabel: 'Sw Composite',

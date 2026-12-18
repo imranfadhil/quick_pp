@@ -1,0 +1,60 @@
+{
+  "description": "Cross-language golden vectors for univariate and multivariate porosity-permeability transforms.",
+  "rtol": 1e-06,
+  "atol": 1e-06,
+  "cases": [
+    {
+      "name": "semilog_exp_univariate",
+      "eq_type": "semilog_exp",
+      "phi": 0.2,
+      "a": 0.05,
+      "b": 15.0,
+      "extra_predictors": [],
+      "extra_coeffs": {},
+      "extra_vals": {},
+      "expected_k": 49.99999999999999
+    },
+    {
+      "name": "power_law_univariate",
+      "eq_type": "power_law",
+      "phi": 0.22,
+      "a": 50000.0,
+      "b": 4.2,
+      "extra_predictors": [],
+      "extra_coeffs": {},
+      "extra_vals": {},
+      "expected_k": 86.52572835700198
+    },
+    {
+      "name": "semilog_exp_with_vshale_and_swirr",
+      "eq_type": "semilog_exp",
+      "phi": 0.18,
+      "a": 0.1,
+      "b": 14.0,
+      "extra_predictors": [
+        "VSHALE",
+        "SWIRR"
+      ],
+      "extra_coeffs": {
+        "VSHALE": -2.5,
+        "SWIRR": -1.2
+      },
+      "extra_vals": {
+        "VSHALE": 0.15,
+        "SWIRR": 0.2
+      },
+      "expected_k": 96.33054230374302
+    },
+    {
+      "name": "zero_porosity_returns_null",
+      "eq_type": "power_law",
+      "phi": 0.0,
+      "a": 1000.0,
+      "b": 3.0,
+      "extra_predictors": [],
+      "extra_coeffs": {},
+      "extra_vals": {},
+      "expected_k": null
+    }
+  ]
+}

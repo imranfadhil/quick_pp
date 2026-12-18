@@ -1,0 +1,91 @@
+{
+  "description": "Cross-language golden vectors for Bateman-Konen Gen-9 Rw, Arps shift, halite-saturated Rw, and Hill-Shirley-Klein Qv.",
+  "rtol": 1e-06,
+  "atol": 1e-06,
+  "rw_gen9": [
+    {
+      "temp_c": 25.0,
+      "salinity_ppm": 35000.0,
+      "expected_rw": 0.17490435689497438,
+      "expected_salinity_roundtrip": 34999.999999999985
+    },
+    {
+      "temp_c": 75.0,
+      "salinity_ppm": 35000.0,
+      "expected_rw": 0.08431684397244636,
+      "expected_salinity_roundtrip": 34999.99999999998
+    },
+    {
+      "temp_c": 110.0,
+      "salinity_ppm": 120000.0,
+      "expected_rw": 0.022016126922128315,
+      "expected_salinity_roundtrip": 119999.99999999993
+    },
+    {
+      "temp_c": 40.0,
+      "salinity_ppm": 5000.0,
+      "expected_rw": 0.7991229213659627,
+      "expected_salinity_roundtrip": 4999.999999999998
+    },
+    {
+      "temp_c": 95.0,
+      "salinity_ppm": 250000.0,
+      "expected_rw": 0.01474441088198622,
+      "expected_salinity_roundtrip": 249999.9999999998
+    }
+  ],
+  "arps_shift": [
+    {
+      "rw_ref": 0.18,
+      "ref_temp_c": 25.0,
+      "target_temp_c": 85.0,
+      "expected_rw_fahrenheit_form": 0.07862856546905145,
+      "expected_rw_celsius_form": 0.07859154929577464
+    },
+    {
+      "rw_ref": 0.05,
+      "ref_temp_c": 75.0,
+      "target_temp_c": 120.0,
+      "expected_rw_fahrenheit_form": 0.03410330886682106,
+      "expected_rw_celsius_form": 0.03409893992932862
+    },
+    {
+      "rw_ref": 0.42,
+      "ref_temp_c": 20.0,
+      "target_temp_c": 60.0,
+      "expected_rw_fahrenheit_form": 0.21396334400763095,
+      "expected_rw_celsius_form": 0.21386503067484663
+    }
+  ],
+  "halite_rw": [
+    {
+      "temp_c": 25.0,
+      "expected_rw": 0.0355731581617622
+    },
+    {
+      "temp_c": 75.0,
+      "expected_rw": 0.017148894856481665
+    },
+    {
+      "temp_c": 125.0,
+      "expected_rw": 0.011297582967019826
+    }
+  ],
+  "qv_from_swb": [
+    {
+      "swb": 0.15,
+      "salinity_ppm": 35000.0,
+      "expected_qv": 0.5
+    },
+    {
+      "swb": 0.35,
+      "salinity_ppm": 80000.0,
+      "expected_qv": 1.1666666666666667
+    },
+    {
+      "swb": 0.05,
+      "salinity_ppm": 150000.0,
+      "expected_qv": 0.16666666666666669
+    }
+  ]
+}

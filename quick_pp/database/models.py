@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 from sqlalchemy import (
@@ -6,6 +6,7 @@ from sqlalchemy import (
     REAL,
     Boolean,
     CheckConstraint,
+    DateTime,
     ForeignKey,
     Integer,
     String,
@@ -13,6 +14,11 @@ from sqlalchemy import (
     UniqueConstraint,
 )
 from sqlalchemy.orm import Mapped, declarative_base, mapped_column, relationship
+
+
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
 
 Base = declarative_base()
 
@@ -95,6 +101,12 @@ class Project(Base):
 
     fluid_systems: Mapped[List["FluidSystem"]] = relationship(
         "FluidSystem",
+        back_populates="project",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+    )
+    electrical_zones: Mapped[List["ElectricalZone"]] = relationship(
+        "ElectricalZone",
         back_populates="project",
         cascade="all, delete-orphan",
         passive_deletes=True,
@@ -254,6 +266,9 @@ class FluidSystem(Base):
     formation_water_salinity_ppm: Mapped[Optional[float]] = mapped_column(
         REAL, nullable=True
     )
+    rw_ref: Mapped[Optional[float]] = mapped_column(REAL, nullable=True)
+    rw_ref_temp_c: Mapped[Optional[float]] = mapped_column(REAL, nullable=True)
+    salinity_source: Mapped[Optional[str]] = mapped_column(String(50), nullable=True)
     oil_api: Mapped[Optional[float]] = mapped_column(REAL, nullable=True)
     gor_scf_stb: Mapped[Optional[float]] = mapped_column(REAL, nullable=True)
     gas_sg: Mapped[Optional[float]] = mapped_column(REAL, nullable=True)
@@ -268,6 +283,50 @@ class FluidSystem(Base):
         return (
             f"<FluidSystem(id={self.fluid_system_id}, project_id={self.project_id}, "
             f"name='{self.name}')>"
+        )
+
+
+class ElectricalZone(Base):
+    """Project-level Archie / shaly-sand electrical parameters per stratigraphic zone
+    (joined to ``formation_tops.name`` / ``ZONES`` by case-insensitive name). All property
+    fields are optional; blank fields fall back to well/request defaults or correlations."""
+
+    __tablename__ = "electrical_zones"
+
+    electrical_zone_id: Mapped[int] = mapped_column(
+        Integer, primary_key=True, autoincrement=True
+    )
+    project_id: Mapped[int] = mapped_column(
+        ForeignKey("projects.project_id", ondelete="CASCADE"), nullable=False
+    )
+    zone_name: Mapped[str] = mapped_column(String(255), nullable=False)
+    a: Mapped[Optional[float]] = mapped_column(REAL, nullable=True)
+    m_mode: Mapped[Optional[str]] = mapped_column(String(50), nullable=True)
+    m: Mapped[Optional[float]] = mapped_column(REAL, nullable=True)
+    m_slope: Mapped[Optional[float]] = mapped_column(REAL, nullable=True)
+    m_intercept: Mapped[Optional[float]] = mapped_column(REAL, nullable=True)
+    n: Mapped[Optional[float]] = mapped_column(REAL, nullable=True)
+    m_source: Mapped[Optional[str]] = mapped_column(String(50), nullable=True)
+    n_source: Mapped[Optional[str]] = mapped_column(String(50), nullable=True)
+    exponent_basis: Mapped[Optional[str]] = mapped_column(String(30), nullable=True)
+    wettability: Mapped[Optional[str]] = mapped_column(String(30), nullable=True)
+    net_stress_psi: Mapped[Optional[float]] = mapped_column(REAL, nullable=True)
+    remarks: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+
+    project: Mapped["Project"] = relationship(
+        "Project", back_populates="electrical_zones"
+    )
+
+    __table_args__ = (
+        UniqueConstraint(
+            "project_id", "zone_name", name="uq_project_id_electrical_zone_name"
+        ),
+    )
+
+    def __repr__(self):
+        return (
+            f"<ElectricalZone(id={self.electrical_zone_id}, project_id={self.project_id}, "
+            f"zone_name='{self.zone_name}', m_mode='{self.m_mode}', m={self.m}, n={self.n})>"
         )
 
 
@@ -517,6 +576,13 @@ class Curve(Base):
     data_type: Mapped[str] = mapped_column(
         String(50), nullable=False, default="numeric"
     )
+    version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    last_calc_run_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    content_sha256: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    is_stale: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    updated_at_utc: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True, default=_utcnow
+    )
 
     __table_args__ = (
         UniqueConstraint("well_id", "mnemonic", name="uq_well_id_mnemonic"),
@@ -602,10 +668,9 @@ class CoreSample(Base):
         cascade="all, delete-orphan",
         passive_deletes=True,
     )
-    relperm_conditions: Mapped[Optional["RelpermConditions"]] = relationship(
+    relperm_conditions: Mapped[List["RelpermConditions"]] = relationship(
         "RelpermConditions",
         back_populates="sample",
-        uselist=False,
         cascade="all, delete-orphan",
         passive_deletes=True,
     )
@@ -656,6 +721,9 @@ class RelativePermeability(Base):
     sample_id: Mapped[int] = mapped_column(
         ForeignKey("core_samples.sample_id", ondelete="CASCADE"), nullable=False
     )
+    fluid_system: Mapped[str] = mapped_column(
+        String(30), nullable=False, default="water_oil"
+    )  # 'water_oil', 'gas_oil', 'gas_water'
     saturation: Mapped[float] = mapped_column(REAL, nullable=False)
     kr: Mapped[float] = mapped_column(REAL, nullable=False)  # Relative Permeability
     phase: Mapped[str] = mapped_column(
@@ -674,12 +742,17 @@ class RelativePermeability(Base):
 
     __table_args__ = (
         UniqueConstraint(
-            "sample_id", "phase", "saturation", "process", name="uq_relperm_point"
+            "sample_id",
+            "fluid_system",
+            "phase",
+            "saturation",
+            "process",
+            name="uq_relperm_point",
         ),
     )
 
     def __repr__(self):
-        return f"<RelativePermeability(sample_id={self.sample_id}, sat={self.saturation}, kr_{self.phase}={self.kr})>"
+        return f"<RelativePermeability(sample_id={self.sample_id}, fs='{self.fluid_system}', sat={self.saturation}, kr_{self.phase}={self.kr})>"
 
 
 class RelpermConditions(Base):
@@ -693,14 +766,18 @@ class RelpermConditions(Base):
     sample_id: Mapped[int] = mapped_column(
         ForeignKey("core_samples.sample_id", ondelete="CASCADE"),
         nullable=False,
-        unique=True,
     )
+    fluid_system: Mapped[str] = mapped_column(
+        String(30), nullable=False, default="water_oil"
+    )  # 'water_oil', 'gas_oil', 'gas_water'
     base_perm_md: Mapped[Optional[float]] = mapped_column(REAL)
     base_perm_type: Mapped[Optional[str]] = mapped_column(
         String(50)
-    )  # 'ko_swc', 'kw_sor', 'kair', 'klinkenberg', 'kw'
+    )  # 'ko_swc', 'kw_sor', 'kair', 'klinkenberg', 'kw', 'k_abs'
     mu_w_cp: Mapped[Optional[float]] = mapped_column(REAL)
     mu_o_cp: Mapped[Optional[float]] = mapped_column(REAL)
+    mu_g_cp: Mapped[Optional[float]] = mapped_column(REAL)
+    swc_test: Mapped[Optional[float]] = mapped_column(REAL)
     temperature_c: Mapped[Optional[float]] = mapped_column(REAL)
     net_stress_psi: Mapped[Optional[float]] = mapped_column(REAL)
     amott_index: Mapped[Optional[float]] = mapped_column(REAL)  # Amott-Harvey, -1..1
@@ -714,8 +791,18 @@ class RelpermConditions(Base):
         "CoreSample", back_populates="relperm_conditions"
     )
 
+    __table_args__ = (
+        UniqueConstraint(
+            "sample_id",
+            "fluid_system",
+            name="uq_relperm_conditions_sample_fs",
+        ),
+    )
+
     def __repr__(self):
-        return f"<RelpermConditions(sample_id={self.sample_id})>"
+        return (
+            f"<RelpermConditions(sample_id={self.sample_id}, fs='{self.fluid_system}')>"
+        )
 
 
 class CapillaryPressure(Base):
@@ -797,3 +884,102 @@ class WellSurvey(Base):
 
     def __repr__(self):
         return f"<WellSurvey(well_id={self.well_id}, md={self.md}, inc={self.inc}, azim={self.azim})>"
+
+
+class CalcRun(Base):
+    """Immutable calculation & override provenance ledger (SPE-PRMS / OSDU auditability)."""
+
+    __tablename__ = "calc_runs"
+
+    run_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    project_id: Mapped[Optional[int]] = mapped_column(
+        ForeignKey("projects.project_id", ondelete="CASCADE"), nullable=True
+    )
+    well_id: Mapped[Optional[int]] = mapped_column(
+        ForeignKey("wells.well_id", ondelete="CASCADE"), nullable=True
+    )
+    user_id: Mapped[Optional[int]] = mapped_column(
+        ForeignKey("users.user_id", ondelete="SET NULL"), nullable=True
+    )
+    triggered_by: Mapped[str] = mapped_column(
+        String(20), nullable=False, default="api"
+    )  # ui | api | cli | mcp_agent
+    agent_tool_call_id: Mapped[Optional[str]] = mapped_column(
+        String(128), nullable=True
+    )
+    ts_utc: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow
+    )
+    module: Mapped[str] = mapped_column(String(64), nullable=False)
+    method: Mapped[str] = mapped_column(String(128), nullable=False)
+    ssot_anchor: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
+    params_resolved: Mapped[Optional[Dict[str, Any]]] = mapped_column(
+        JSON, nullable=True
+    )
+    input_curve_hashes: Mapped[Optional[Dict[str, str]]] = mapped_column(
+        JSON, nullable=True
+    )
+    output_curve_names: Mapped[Optional[List[str]]] = mapped_column(JSON, nullable=True)
+    output_curve_ids: Mapped[Optional[List[int]]] = mapped_column(JSON, nullable=True)
+    seed: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    code_version: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="0.0.0"
+    )
+    git_sha: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    qc_summary: Mapped[Optional[Dict[str, Any]]] = mapped_column(JSON, nullable=True)
+    warnings: Mapped[Optional[List[str]]] = mapped_column(JSON, nullable=True)
+    override_metadata: Mapped[Optional[Dict[str, Any]]] = mapped_column(
+        JSON, nullable=True
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            triggered_by.in_(["ui", "api", "cli", "mcp_agent"]),
+            name="calc_runs_triggered_by_check",
+        ),
+    )
+
+    def __repr__(self):
+        return (
+            f"<CalcRun(run_id='{self.run_id}', module='{self.module}', "
+            f"method='{self.method}', triggered_by='{self.triggered_by}')>"
+        )
+
+
+class ParameterSet(Base):
+    """Append-only versioned parameter history per well/module (never overwrites history)."""
+
+    __tablename__ = "parameter_sets"
+
+    param_set_id: Mapped[int] = mapped_column(
+        Integer, primary_key=True, autoincrement=True
+    )
+    project_id: Mapped[Optional[int]] = mapped_column(
+        ForeignKey("projects.project_id", ondelete="CASCADE"), nullable=True
+    )
+    well_id: Mapped[Optional[int]] = mapped_column(
+        ForeignKey("wells.well_id", ondelete="CASCADE"), nullable=True
+    )
+    module: Mapped[str] = mapped_column(String(64), nullable=False)
+    version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    params_json: Mapped[Dict[str, Any]] = mapped_column(JSON, nullable=False)
+    origin: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="user"
+    )  # user | zone | calibrated | project | default | mcp_agent
+    user_id: Mapped[Optional[int]] = mapped_column(
+        ForeignKey("users.user_id", ondelete="SET NULL"), nullable=True
+    )
+    triggered_by: Mapped[str] = mapped_column(String(20), nullable=False, default="api")
+    calc_run_id: Mapped[Optional[str]] = mapped_column(
+        ForeignKey("calc_runs.run_id", ondelete="SET NULL"), nullable=True
+    )
+    ts_utc: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow
+    )
+    comment: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+
+    def __repr__(self):
+        return (
+            f"<ParameterSet(id={self.param_set_id}, well_id={self.well_id}, "
+            f"module='{self.module}', v={self.version})>"
+        )

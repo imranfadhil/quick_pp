@@ -1,0 +1,63 @@
+{
+  "description": "Cross-language golden vectors for Gaymard-Poupon HC hydrogen index and NPHI-RHOB theoretical HC correction angle.",
+  "rtol": 1e-06,
+  "atol": 1e-06,
+  "cases": [
+    {
+      "rho_hc": 0.15,
+      "fluid_type": "auto",
+      "rho_water": 1.0,
+      "hi_water": 1.0,
+      "expected_hi_hc": 0.33,
+      "expected_angle_deg": 51.753574035530995
+    },
+    {
+      "rho_hc": 0.25,
+      "fluid_type": "auto",
+      "rho_water": 1.0,
+      "hi_water": 1.0,
+      "expected_hi_hc": 0.55,
+      "expected_angle_deg": 59.03624346792648
+    },
+    {
+      "rho_hc": 0.65,
+      "fluid_type": "auto",
+      "rho_water": 1.0,
+      "hi_water": 1.0,
+      "expected_hi_hc": 0.95,
+      "expected_angle_deg": 81.86989764584402
+    },
+    {
+      "rho_hc": 0.85,
+      "fluid_type": "auto",
+      "rho_water": 1.0,
+      "hi_water": 1.0,
+      "expected_hi_hc": 1.0,
+      "expected_angle_deg": 90.0
+    },
+    {
+      "rho_hc": 0.3,
+      "fluid_type": "gas",
+      "rho_water": 1.0,
+      "hi_water": 1.0,
+      "expected_hi_hc": 0.66,
+      "expected_angle_deg": 64.09349200048563
+    },
+    {
+      "rho_hc": 0.2,
+      "fluid_type": "oil",
+      "rho_water": 1.0,
+      "hi_water": 1.0,
+      "expected_hi_hc": 0.5,
+      "expected_angle_deg": 57.9946167919165
+    },
+    {
+      "rho_hc": 0.8,
+      "fluid_type": "oil",
+      "rho_water": 1.0,
+      "hi_water": 1.0,
+      "expected_hi_hc": 1.0,
+      "expected_angle_deg": 90.0
+    }
+  ]
+}

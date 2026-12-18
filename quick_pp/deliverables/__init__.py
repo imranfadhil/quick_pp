@@ -31,6 +31,7 @@ from quick_pp.deliverables.static_model import (
     build_shf_parameter_table,
     build_static_model_deliverables,
     build_static_reservoir_summaries,
+    condition_curves_for_geomodel,
     generate_upscaling_qc_spec_md,
     select_clean_cpi_columns,
 )
@@ -73,6 +74,7 @@ __all__ = [
     "build_shf_parameter_table",
     "build_static_model_deliverables",
     "build_static_reservoir_summaries",
+    "condition_curves_for_geomodel",
     "compute_static_dynamic_reconciliation",
     "generate_upscaling_qc_spec_md",
     "get_unit_spec",

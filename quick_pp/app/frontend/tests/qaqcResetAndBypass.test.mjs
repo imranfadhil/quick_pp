@@ -3,12 +3,12 @@ import test from 'node:test';
 import { createServer } from 'vite';
 
 test('QAQC curve reset restores *_ORI backups and comparisonRequest forwards bypass flags', async () => {
-	const server = await createServer({ server: { middlewareMode: true }, appType: 'custom' });
+	const server = await createServer({ server: { middlewareMode: true, hmr: false }, appType: 'custom' });
 	const originalFetch = globalThis.fetch;
 	try {
 		const { wellData } = await server.ssrLoadModule('/src/lib/state/wellData.svelte.ts');
 		const { workbench } = await server.ssrLoadModule('/src/lib/state/workbench.svelte.ts');
-		const { comparisonRequest } = await server.ssrLoadModule('/src/lib/utils/methodComparison.ts');
+		const { comparisonRequest, comparisonKey } = await server.ssrLoadModule('/src/lib/utils/methodComparison.ts');
 
 		const depths = [1000, 1001, 1002];
 		wellData.curves = {
@@ -17,6 +17,8 @@ test('QAQC curve reset restores *_ORI backups and comparisonRequest forwards byp
 			GR_ORI: [40, 50, 60],
 			NPHI: [0.22, 0.24, 0.26],
 			NPHI_ORI: [0.18, 0.20, 0.22],
+			RHOB_IMP: [2.35, 2.36, 2.37],
+			RHOB_IMP_FLAG: [0, 1, 0],
 			CPORE: [0.15, NaN, 0.18],
 			CPORE_ORI: [0.16, NaN, 0.19]
 		};
@@ -30,6 +32,7 @@ test('QAQC curve reset restores *_ORI backups and comparisonRequest forwards byp
 
 		// Toggle off upstream conditioning & manual overrides non-destructively
 		workbench.lithoParams.useEditedLogs = false;
+		workbench.lithoParams.useImputedLogs = true;
 		workbench.lithoParams.useNormalizedLogs = true;
 		workbench.lithoParams.bypassManualOverrides = true;
 		workbench.lithoParams.manualOverrides = [
@@ -40,10 +43,16 @@ test('QAQC curve reset restores *_ORI backups and comparisonRequest forwards byp
 
 		const poroReq = comparisonRequest('porosity');
 		assert.equal(poroReq.use_raw_ori_logs, true);
+		assert.equal(poroReq.use_imputed_logs, true);
 		assert.equal(poroReq.use_normalized_logs, true);
 		assert.equal(poroReq.use_env_corrected, false);
 		assert.equal(poroReq.confidence_weighting, false);
 		assert.equal(poroReq.manual_overrides, undefined);
+		assert.equal(workbench.qcInputFlags.use_imputed_logs, true);
+
+		const keyBeforeImpEdit = comparisonKey('porosity');
+		wellData.curves = { ...wellData.curves, RHOB_IMP: [2.35, 2.42, 2.37] };
+		assert.notEqual(comparisonKey('porosity'), keyBeforeImpEdit);
 
 		// Restore all edited raw curves via /qaqc/reset
 		const calls = [];

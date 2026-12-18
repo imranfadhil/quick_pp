@@ -179,3 +179,7 @@ except RuntimeError:
     tc_mod.TestClient = _ASGITestClient
     sys.modules["fastapi.testclient"] = tc_mod
     sys.modules["starlette.testclient"] = tc_mod
+except ImportError:
+    # Lightweight guardrail runs (e.g. `uvx pytest tests/test_repository_guardrails.py`)
+    # do not install FastAPI; skip TestClient fallback registration cleanly.
+    pass

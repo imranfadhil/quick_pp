@@ -19,9 +19,26 @@
 		type LithologyTrackSpec
 	} from '$lib/utils/petrophysicsColors';
 	import { fmtNum, fmtPerm } from '$lib/utils/formatters';
+	import { classifyIntervalOverlay } from '$lib/utils/dataGrid';
 	import { depthAxisTicks, depthFromMeters, depthToMeters } from '$lib/utils/depthUnits';
-	import { analyzeTiePointSegments, type TieSegmentSeverity } from '$lib/utils/coreDepthShift';
-	import { scaleLithologyForPlot, stackFluidPoreVolumes } from '$lib/utils/lithologyPlot';
+	import {
+		analyzeTiePointSegments,
+		clampTieLogDepthForMonotonicDrag,
+		previewTiePointInsertion,
+		selectCorePlugSnapCandidate,
+		type CorePlugSnapInput,
+		type CorePlugSnapMatch,
+		type TieSegmentSeverity
+	} from '$lib/utils/coreDepthShift';
+	import { findNearestLogIndex } from '$lib/utils/corePlugMerge';
+	import {
+		TIGHT_CEMENT_CURVES,
+		evaluateLithologyClosureQc,
+		hasPositiveNonTightCurve,
+		isDuplicatePositiveCurve,
+		scaleLithologyForPlot,
+		stackFluidPoreVolumes
+	} from '$lib/utils/lithologyPlot';
 	import {
 		buildMobilityPoints,
 		buildMobilityTrace,
@@ -43,6 +60,7 @@
 	} from '$lib/utils/trackLayout';
 	import {
 		BULK_VOL_COLORS,
+		BULK_VOL_RESIDUAL_PATTERNS,
 		BULK_VOL_SCALE_PRESETS,
 		DEFAULT_BULK_VOL_SCALE,
 		buildBulkVolumeTraces,
@@ -508,6 +526,14 @@
 				return typeof v === 'number' && Number.isFinite(v) ? v : null;
 			});
 		};
+		const pickStrVis = (mnem: string): (string | null)[] => {
+			const arr = curves[mnem] as unknown[] | undefined;
+			if (!arr || arr.length === 0) return [];
+			return vis.map((idx) => {
+				const v = arr[idx];
+				return typeof v === 'string' && v.trim() ? v : null;
+			});
+		};
 		const deptArr = curves['DEPT'] ?? curves['DEPTH'] ?? [];
 		const depthsVis = vis.map((idx) => {
 			const v = deptArr[idx];
@@ -531,10 +557,14 @@
 			gasFlag: pickVis('GAS_FLAG'),
 			oilFlag: pickVis('OIL_FLAG'),
 			uncFlag: pickVis('UNC_FLAG'),
+			hcFlag: pickVis('HC_FLAG'),
+			fluidType: pickStrVis('FLUID_TYPE'),
+			sourceRockFlag: pickVis('SOURCE_ROCK_FLAG'),
+			coalFlag: pickVis('COAL_FLAG'),
 			vgas: pickVis('VGAS'),
 			voil: pickVis('VOIL'),
 			vunc: pickVis('VUNC'),
-			swirr: pickVis('SWIRR'),
+			swirr: pickVis('SWIRR').some((v) => v !== null) ? pickVis('SWIRR') : pickVis('SWIRR_BUCKLES'),
 			swirrBasis: activeModelSat.basis,
 			holeSections: wellData.holeSections,
 			headerMudType: typeof headerMud === 'string' ? headerMud : null
@@ -849,7 +879,7 @@
 	let hasTocCurves = $derived(hasToc || hasDeltaLogR);
 	let activeModelSat = $derived(satCurvesForMethod(workbench.saturationParams.method));
 	let hasActiveModelSw = $derived(hasCurveData([activeModelSat.sw]));
-	let hasSwirr = $derived(hasCurveData(['SWIRR']));
+	let hasSwirr = $derived(hasCurveData(['SWIRR', 'SWIRR_BUCKLES']));
 	let hasShf = $derived(hasCurveData(['SHF', 'SW_SHF']));
 	let activeSxoMnem = $derived(
 		activeModelSat.basis === 'effective' && hasCurveData(['SXOE'])
@@ -907,16 +937,49 @@
 	let showEnhancedOverlay = $state(true);
 	let enhancedOverlayActive = $derived(hasEnhancedLogs && showEnhancedOverlay);
 
+	const IMPUTED_CURVES = [
+		'GR_IMP',
+		'RHOB_IMP',
+		'NPHI_IMP',
+		'DTC_IMP',
+		'DTS_IMP',
+		'RT_IMP',
+		'PEF_IMP'
+	] as const;
+	let hasImputedLogs = $derived(hasCurveData(IMPUTED_CURVES));
+	let imputedOverlayActive = $derived(
+		hasImputedLogs &&
+			(workbench.imputationPreviewActive ||
+				workbench.lithoParams.useImputedLogs ||
+				workbench.singleWellStep === 'qaqc')
+	);
+
 	let hasHcCorrection = $derived(
 		workbench.lithoParams.enableHcCorrection && hasCurveData(['NPHI_HC', 'RHOB_HC'])
 	);
 	let hcCorrectionActive = $derived(hasHcCorrection && showHcCorrection);
 
 	let hasLogBlocking = $derived(
-		hasCurveData(['PHIT_BLK', `${activeModelSat.sw}_BLK`]) ||
+		hasCurveData(['PHIT_BLK', 'PHIE_BLK', `${activeModelSat.sw}_BLK`]) ||
 			hasCurveData(['PERM_BLK'], (v) => v > 0)
 	);
 	let logBlockingActive = $derived(hasLogBlocking && showLogBlocking);
+
+	let hasCpiUncertainty = $derived(
+		hasCurveData([
+			'PHIT_P10',
+			'PHIT_P90',
+			'PHIE_P10',
+			'PHIE_P90',
+			'SW_P10',
+			'SW_P90',
+			'SWE_P10',
+			'SWE_P90',
+			'PERM_P10',
+			'PERM_P90'
+		])
+	);
+	let cpiUncertaintyActive = $derived(hasCpiUncertainty && workbench.logShowUncertainty);
 
 	let tsOverlayActive = $derived(workbench.tsParams.enabled && showTsOverlay && hasTsComputed);
 	let mobilityData = $derived.by(() =>
@@ -974,6 +1037,16 @@
 		persistPinnedLayers([]);
 	}
 
+	let hasCoreGhostData = $derived(
+		wellData.getBaseCorePlugs().some(
+			(p) =>
+				Number.isFinite(p.raw_depth) &&
+				wellData.isDepthInActiveFilter(p.raw_depth) &&
+				((p.porosity !== null && Number.isFinite(p.porosity) && p.porosity > 0) ||
+					(p.permeability !== null && Number.isFinite(p.permeability) && p.permeability > 0))
+		)
+	);
+
 	let layerAvailable = $derived<Record<WellPlotLayerId, boolean>>({
 		dualDepth: hasTvdss,
 		fptTrack: hasFptInActiveZone || (fptOverlayScope === 'field' && fptOverlayLoading),
@@ -985,14 +1058,17 @@
 		fluidInPore: hasFluidToggle,
 		toc: hasTocCurves,
 		mobility: mobilityData.points.length > 0 || mobilityData.outsideRange > 0,
-		sxo: hasSxoCurve,
+		sxo: hasSxoCurve || (hasBulkVolData && bulkVolumeAnalysis.provenance !== 'obm'),
 		envCorr: hasEnvCorrections,
 		hcCorr: hasHcCorrection,
 		enhancedLogs: hasEnhancedLogs,
 		logBlocking: hasLogBlocking,
+		cpiUncertainty: hasCpiUncertainty,
 		tsOverlay: workbench.tsParams.enabled && hasTsComputed,
 		contacts: hasContactsInActiveZone,
-		fptContacts: hasFptContactsInActiveZone
+		fptContacts: hasFptContactsInActiveZone,
+		coreTies: wellData.coreTiePoints.length > 0 || workbench.coreTiePick.active,
+		coreGhost: hasCoreGhostData
 	});
 
 	let layerValues = $derived<Record<WellPlotLayerId, boolean>>({
@@ -1011,9 +1087,12 @@
 		hcCorr: showHcCorrection,
 		enhancedLogs: showEnhancedOverlay,
 		logBlocking: showLogBlocking,
+		cpiUncertainty: workbench.logShowUncertainty,
 		tsOverlay: showTsOverlay,
 		contacts: workbench.logShowContacts,
-		fptContacts: showFptContacts
+		fptContacts: showFptContacts,
+		coreTies: workbench.coreTiePick.showTieOverlay || workbench.coreTiePick.active,
+		coreGhost: workbench.coreTiePick.showUnshiftedGhost
 	});
 
 	let contextLayerIds = $derived(
@@ -1067,6 +1146,9 @@
 			case 'logBlocking':
 				showLogBlocking = next;
 				break;
+			case 'cpiUncertainty':
+				workbench.logShowUncertainty = next;
+				break;
 			case 'tsOverlay':
 				showTsOverlay = next;
 				break;
@@ -1075,6 +1157,21 @@
 				break;
 			case 'fptContacts':
 				showFptContacts = next;
+				break;
+			case 'coreTies':
+				if (!next && workbench.coreTiePick.active) {
+					workbench.cancelCoreTiePick();
+				}
+				workbench.coreTiePick = {
+					...workbench.coreTiePick,
+					showTieOverlay: next
+				};
+				break;
+			case 'coreGhost':
+				workbench.coreTiePick = {
+					...workbench.coreTiePick,
+					showUnshiftedGhost: next
+				};
 				break;
 		}
 	}
@@ -1095,7 +1192,11 @@
 
 	function resetAllLayers() {
 		for (const [id, val] of Object.entries(DEFAULT_LAYER_VALUES) as [WellPlotLayerId, boolean][]) {
-			setPlotLayer(id, val);
+			if (id === 'coreTies' || id === 'coreGhost') {
+				if (layerAvailable[id]) setPlotLayer(id, val);
+			} else {
+				setPlotLayer(id, val);
+			}
 		}
 	}
 
@@ -1111,29 +1212,26 @@
 	let selectingInterval = $state<{ startDepth: number; currentDepth: number } | null>(null);
 
 	// Interactive Core Depth-Matching tie-point picking, dragging & unshifted ghost state
-	let showCoreUnshiftedGhost = $derived(
-		workbench.coreTiePick.showUnshiftedGhost || workbench.coreTiePick.active
-	);
+	let showCoreUnshiftedGhost = $derived(workbench.coreTiePick.showUnshiftedGhost);
 	let showCoreTieOverlay = $derived(
 		workbench.coreTiePick.active ||
-			(workbench.coreTiePick.showTieOverlay &&
-				wellData.coreTiePoints.length > 0 &&
-				(workbench.singleWellStep === 'scal' ||
-					wellData.coreShiftMode === 'tie-points' ||
-					wellData.coreShiftDirty))
+			(workbench.coreTiePick.showTieOverlay && wellData.coreTiePoints.length > 0)
 	);
 	let tieSegmentAnalyses = $derived(analyzeTiePointSegments(wellData.coreTiePoints));
 	let pickHoverState = $state<{
 		plotDepth: number;
 		mdDepth: number;
 		pct: number;
-		snappedPlug: { rawDepth: number; displayedDepth: number; label: string } | null;
+		snappedPlug: CorePlugSnapMatch | null;
+		altKey: boolean;
 	} | null>(null);
 	let pickDragState = $state<{
 		startClientY: number;
 		coreRawDepth: number;
 		coreDisplayDepth: number;
 		plugLabel: string | null;
+		plugSource: 'shifted' | 'ghost' | null;
+		dotXPct: number | null;
 		currentLogMd: number;
 		moved: boolean;
 	} | null>(null);
@@ -1375,13 +1473,15 @@
 			const lo = Math.min(tPlot, bPlot);
 			const hi = Math.max(tPlot, bPlot);
 			if (!Number.isFinite(lo) || !Number.isFinite(hi)) return null;
-			const status = hi < viewMin ? 'above' : lo > viewMax ? 'below' : 'in-view';
+			const metrics = classifyIntervalOverlay(lo, hi, viewMin, viewMax);
+			if (!metrics) return null;
 			return {
 				kind: 'interval' as const,
 				top: lo,
 				bottom: hi,
 				label: target.label,
-				status,
+				status: metrics.status,
+				metrics,
 				target
 			};
 		}
@@ -1466,20 +1566,6 @@
 		return intervals;
 	});
 
-	function isDuplicateOf(a: (number | null)[], b: (number | null)[]): boolean {
-		if (a.length === 0 || a.length !== b.length) return false;
-		let validPairs = 0;
-		for (let i = 0; i < a.length; i++) {
-			const va = a[i];
-			const vb = b[i];
-			if (va !== null && vb !== null) {
-				validPairs++;
-				if (Math.abs(va - vb) > 1e-4) return false;
-			}
-		}
-		return validPairs > 0;
-	}
-
 	function resolveActiveLithoSpecs(indices: number[]): Array<{
 		spec: LithologyTrackSpec;
 		arr: (number | null)[];
@@ -1499,17 +1585,27 @@
 			return indices.map((i) => (Number.isFinite(arr[i]) ? arr[i] : null));
 		};
 
+		const tightFlag = pick('TIGHT_FLAG');
+		const hasTightFlagRows = tightFlag.some((v) => v !== null && v >= 0.5);
+		const tightEnabled =
+			hasTightFlagRows ||
+			Boolean(workbench.lithoParams.enableTightFlagging) ||
+			(workbench.lithoParams.manualOverrides ?? []).some(
+				(o) => o.enabled !== false && o.tightMode === 'flag'
+			);
+		const tightMineralCols: readonly string[] = tightEnabled ? TIGHT_CEMENT_CURVES : [];
+
 		const vcalcCheck = pick('VCALC');
 		const vdoloCheck = pick('VDOLO');
-		const hasCarbonateCols =
-			vcalcCheck.some((v) => v !== null && v > 1e-4) ||
-			vdoloCheck.some((v) => v !== null && v > 1e-4);
+		const hasNonTightCarbonateCols =
+			hasPositiveNonTightCurve(vcalcCheck, tightFlag, 1e-4) ||
+			hasPositiveNonTightCurve(vdoloCheck, tightFlag, 1e-4);
 
-		const hasComplexCols = LITHOLOGY_TRACK_SPECS.some((s) => {
+		const hasNonTightComplexCols = LITHOLOGY_TRACK_SPECS.some((s) => {
 			if (['VCLAY', 'VSILT', 'VSAND', 'VCOAL', 'VCALC', 'VDOLO'].includes(s.mnemonic))
 				return false;
 			const a = pick(s.mnemonic);
-			return a.some((v) => v !== null && v > 1e-4);
+			return hasPositiveNonTightCurve(a, tightFlag, 1e-4);
 		});
 
 		const activeModel = workbench.lithoParams.model;
@@ -1521,6 +1617,9 @@
 		);
 		if (coalEnabled) {
 			allowedMultiMinSet.add('VCOAL');
+		}
+		for (const tm of tightMineralCols) {
+			allowedMultiMinSet.add(tm);
 		}
 
 		const out: Array<{ spec: LithologyTrackSpec; arr: (number | null)[] }> = [];
@@ -1535,17 +1634,15 @@
 			}
 			if (
 				activeModel === 'ssc' &&
-				!hasCarbonateCols &&
-				!hasComplexCols &&
-				!['VCLAY', 'VSILT', 'VSAND', ...(coalEnabled ? ['VCOAL'] : [])].includes(
-					spec.mnemonic
-				)
+				!hasNonTightCarbonateCols &&
+				!hasNonTightComplexCols &&
+				!['VCLAY', 'VSILT', 'VSAND', 'VCOAL', ...tightMineralCols].includes(spec.mnemonic)
 			) {
 				continue;
 			}
 			if (
 				activeModel === 'carbonate' &&
-				!['VCLAY', 'VCALC', 'VDOLO', ...(coalEnabled ? ['VCOAL'] : [])].includes(spec.mnemonic)
+				!['VCLAY', 'VCALC', 'VDOLO', 'VCOAL', ...tightMineralCols].includes(spec.mnemonic)
 			) {
 				continue;
 			}
@@ -1554,9 +1651,9 @@
 					activeModel === 'vsh_nd' ||
 					activeModel === 'vsh_gr' ||
 					activeModel === 'vsh_bulk') &&
-				!hasCarbonateCols &&
-				!hasComplexCols &&
-				!['VCLAY', 'VSAND', ...(coalEnabled ? ['VCOAL'] : [])].includes(spec.mnemonic)
+				!hasNonTightCarbonateCols &&
+				!hasNonTightComplexCols &&
+				!['VCLAY', 'VSAND', 'VCOAL', ...tightMineralCols].includes(spec.mnemonic)
 			) {
 				continue;
 			}
@@ -1571,16 +1668,16 @@
 			if (
 				spec.mnemonic === 'VSAND' &&
 				activeModel !== 'ssc' &&
-				vcalcCheck.some((v) => v !== null && v > 1e-4) &&
-				isDuplicateOf(arr, vcalcCheck)
+				hasPositiveNonTightCurve(vcalcCheck, tightFlag, 1e-4) &&
+				isDuplicatePositiveCurve(arr, vcalcCheck)
 			) {
 				continue;
 			}
 			if (
 				spec.mnemonic === 'VSILT' &&
 				activeModel !== 'ssc' &&
-				vdoloCheck.some((v) => v !== null && v > 1e-4) &&
-				isDuplicateOf(arr, vdoloCheck)
+				hasPositiveNonTightCurve(vdoloCheck, tightFlag, 1e-4) &&
+				isDuplicatePositiveCurve(arr, vdoloCheck)
 			) {
 				continue;
 			}
@@ -1657,8 +1754,25 @@
 		void projectData.activeDrtCutoffs;
 		void projectData.rockTypingResult;
 		void workbench.lithoParams.enableCoalFlagging;
+		void workbench.lithoParams.enableTightFlagging;
+		void workbench.lithoParams.manualOverrides;
 		void tsOverlayActive;
 		return resolveActiveLithoSpecs(wellData.visibleIndices);
+	});
+
+	let lithoClosureQc = $derived.by(() => {
+		const specs = activeLithoSpecs;
+		if (specs.length === 0) {
+			return evaluateLithologyClosureQc([], []);
+		}
+		const phitCurve = wellData.curves['PHIT'];
+		const visiblePhit = wellData.visibleIndices.map((i) =>
+			phitCurve && Number.isFinite(phitCurve[i]) ? phitCurve[i] : null
+		);
+		return evaluateLithologyClosureQc(
+			specs.map((s) => s.arr),
+			visiblePhit
+		);
 	});
 
 	function resolveRockTypeSeries(indices: number[]): {
@@ -1937,7 +2051,12 @@
 		const cpermY: number[] = [];
 		const cpermCustom: Array<[number, string]> = [];
 
-		// Prefer discrete core plug records (exact plug depths + sample IDs, updated live on depth shift)
+		// Union discrete core plug records (exact plug depths + sample IDs, updated live on depth shift)
+		// with any uncovered log-grid CPORE / CPERM curve plugs so partial SCAL/RCA rows never hide LAS core.
+		const mdDeptAll = wellData.curves['DEPT'] ?? wellData.curves['DEPTH'] ?? [];
+		const coveredPoroIdx = new Set<number>();
+		const coveredPermIdx = new Set<number>();
+
 		if (wellData.coreSamples.length > 0) {
 			const seenPoro = new Set<string>();
 			const seenPerm = new Set<string>();
@@ -1950,7 +2069,19 @@
 				const label = `${formatLogDepth(d, 2)}${sName ? ` • ${sName}` : ''}`;
 
 				const p = Number(s.porosity ?? s.CPORE ?? s.poro);
-				if (Number.isFinite(p) && p > 0) {
+				const hasP = Number.isFinite(p) && p > 0;
+				const k = Number(s.permeability ?? s.CPERM ?? s.perm);
+				const hasK = Number.isFinite(k) && k > 0;
+
+				if ((hasP || hasK) && mdDeptAll.length > 0) {
+					const { idx } = findNearestLogIndex(mdDeptAll, rawD, 0.5);
+					if (idx >= 0) {
+						if (hasP) coveredPoroIdx.add(idx);
+						if (hasK) coveredPermIdx.add(idx);
+					}
+				}
+
+				if (hasP) {
 					const normP = p > 1 ? p / 100 : p;
 					const key = `${d.toFixed(3)}_${normP.toFixed(5)}`;
 					if (!seenPoro.has(key)) {
@@ -1961,8 +2092,7 @@
 					}
 				}
 
-				const k = Number(s.permeability ?? s.CPERM ?? s.perm);
-				if (Number.isFinite(k) && k > 0) {
+				if (hasK) {
 					const key = `${d.toFixed(3)}_${k.toPrecision(6)}`;
 					if (!seenPerm.has(key)) {
 						seenPerm.add(key);
@@ -1972,23 +2102,25 @@
 					}
 				}
 			}
-		} else {
-			// Fallback to log-grid CPORE / CPERM curves when discrete coreSamples are unavailable,
-			// collapsing any consecutive identical merge_asof duplicate rows jointly as a (CPORE, CPERM) plug pair
-			const cporeRaw = wellData.curves['CPORE'] ?? wellData.curves['CORE_PORO'];
-			const cpermRaw = wellData.curves['CPERM'] ?? wellData.curves['CORE_PERM'];
-			const rawPairs: Array<{ d: number; p: number | null; k: number | null }> = [];
+		}
+
+		// Always scan log-grid CPORE / CPERM curves for any plug indices not already covered by
+		// discrete coreSamples, collapsing legacy consecutive merge_asof duplicate rows jointly.
+		const cporeRaw = wellData.curves['CPORE'] ?? wellData.curves['CORE_PORO'];
+		const cpermRaw = wellData.curves['CPERM'] ?? wellData.curves['CORE_PERM'];
+		if (cporeRaw || cpermRaw) {
+			const rawPairs: Array<{ idx: number; d: number; p: number | null; k: number | null }> = [];
 			for (const i of indices) {
 				const d = plotDepthsAll[i];
 				if (!Number.isFinite(d)) continue;
-				const pVal = cporeRaw ? cporeRaw[i] : Number.NaN;
-				const kVal = cpermRaw ? cpermRaw[i] : Number.NaN;
+				const pVal = cporeRaw && !coveredPoroIdx.has(i) ? cporeRaw[i] : Number.NaN;
+				const kVal = cpermRaw && !coveredPermIdx.has(i) ? cpermRaw[i] : Number.NaN;
 				const p =
 					typeof pVal === 'number' && Number.isFinite(pVal) && pVal > 0 ? pVal : null;
 				const k =
 					typeof kVal === 'number' && Number.isFinite(kVal) && kVal > 0 ? kVal : null;
 				if (p !== null || k !== null) {
-					rawPairs.push({ d, p, k });
+					rawPairs.push({ idx: i, d, p, k });
 				}
 			}
 			const sameNullable = (a: number | null, b: number | null): boolean => {
@@ -2141,6 +2273,23 @@
 		// while preserving exact segment boundaries and inserting dual gap-sentinel rows at
 		// [prevEndDepth, nextStartDepth] so lines break (null) and fills pinch horizontally to 0.
 		const svgStride = depth.length > 2500 ? Math.ceil(depth.length / 2500) : 1;
+		// Preserve badhole/infill splice transition indices and their immediate good-hole anchors
+		// even when svgStride > 1 so Track 3 overlays always connect cleanly at washout shoulders.
+		const pinVisIndices = new Set<number>();
+		if (svgStride > 1) {
+			const denFlagPin = pick('DEN_CORR_FLAG');
+			const neuFlagPin = pick('NEU_CORR_FLAG');
+			for (const flgArr of [denFlagPin, neuFlagPin]) {
+				for (let k = 0; k < flgArr.length; k++) {
+					const curOn = flgArr[k] !== null && (flgArr[k] as number) >= 0.5;
+					const prevOn = k > 0 && flgArr[k - 1] !== null && (flgArr[k - 1] as number) >= 0.5;
+					if (curOn !== prevOn) {
+						pinVisIndices.add(k);
+						if (k > 0) pinVisIndices.add(k - 1);
+					}
+				}
+			}
+		}
 		const sampleGrid: Array<{ depth: number; visIdx: number; visEndIdx: number }> = [];
 		for (let s = 0; s < segments.length; s++) {
 			const seg = segments[s];
@@ -2153,6 +2302,13 @@
 			for (let i = seg.start; i <= seg.end; i += svgStride) {
 				const endIdx = Math.min(seg.end + 1, i + svgStride);
 				sampleGrid.push({ depth: depth[i], visIdx: i, visEndIdx: endIdx });
+				if (pinVisIndices.size > 0 && svgStride > 1) {
+					for (let j = i + 1; j < endIdx; j++) {
+						if (pinVisIndices.has(j)) {
+							sampleGrid.push({ depth: depth[j], visIdx: j, visEndIdx: j + 1 });
+						}
+					}
+				}
 			}
 			if (sampleGrid[sampleGrid.length - 1].visIdx !== seg.end) {
 				sampleGrid.push({ depth: depth[seg.end], visIdx: seg.end, visEndIdx: seg.end + 1 });
@@ -2322,6 +2478,66 @@
 					line: { color: '#16A34A', width: 1.1 },
 					hovertemplate: 'GR_ENH: %{x:.1f} gAPI<extra></extra>'
 				});
+			}
+			if (imputedOverlayActive) {
+				const grImp = pick('GR_IMP');
+				const grImpFlag = pick('GR_IMP_FLAG');
+				if (grImp.some((v) => v !== null) && grImpFlag.some((v) => v !== null && v >= 0.5)) {
+					const grRawBase = pick('GR');
+					const grImpMasked = grImp.map((val, k) => {
+						const isF = grImpFlag[k] !== null && grImpFlag[k]! >= 0.5;
+						if (isF) return val;
+						const adj =
+							(k > 0 && grImpFlag[k - 1] !== null && grImpFlag[k - 1]! >= 0.5) ||
+							(k + 1 < grImp.length && grImpFlag[k + 1] !== null && grImpFlag[k + 1]! >= 0.5);
+						return adj ? (grRawBase[k] !== null ? grRawBase[k] : val) : null;
+					});
+					traces.push({
+						type: 'scatter',
+						mode: 'lines',
+						name: 'GR_IMP',
+						x: decimateSvg(grImpMasked),
+						y: svgDepth,
+						xaxis: 'x',
+						yaxis: 'y',
+						connectgaps: false,
+						line: { color: '#0284C7', width: 2.0, dash: '4px,2px' },
+						hovertemplate: 'GR_IMP (Imputed): %{x:.1f} gAPI<extra></extra>'
+					});
+				}
+			}
+			const showVshBaselines =
+				workbench.singleWellStep === 'litho-poro' ||
+				workbench.crossplotTemplateOverride === 'vsh-qc';
+			if (showVshBaselines) {
+				const grCleanLine = pick('GR_CLEAN_LINE');
+				const grShaleLine = pick('GR_SHALE_LINE');
+				if (grCleanLine.some((v) => v !== null)) {
+					traces.push({
+						type: 'scatter',
+						mode: 'lines',
+						name: 'GR_CLEAN',
+						x: decimateSvg(grCleanLine),
+						y: svgDepth,
+						xaxis: 'x',
+						yaxis: 'y',
+						line: { color: '#D97706', width: 1.4, dash: 'dash' },
+						hovertemplate: 'GR Clean: %{x:.1f} gAPI<extra></extra>'
+					});
+				}
+				if (grShaleLine.some((v) => v !== null)) {
+					traces.push({
+						type: 'scatter',
+						mode: 'lines',
+						name: 'GR_SHALE',
+						x: decimateSvg(grShaleLine),
+						y: svgDepth,
+						xaxis: 'x',
+						yaxis: 'y',
+						line: { color: '#059669', width: 1.4, dash: 'dash' },
+						hovertemplate: 'GR Shale: %{x:.1f} gAPI<extra></extra>'
+					});
+				}
 			}
 		}
 
@@ -2727,6 +2943,38 @@
 			});
 		}
 
+		if (imputedOverlayActive) {
+			const rtImp = pick('RT_IMP');
+			const rtImpFlag = pick('RT_IMP_FLAG');
+			if (
+				rtImp.some((v) => v !== null && v > 0) &&
+				rtImpFlag.some((v) => v !== null && v >= 0.5)
+			) {
+				const rtBase = pick('RT');
+				const rtImpMasked = rtImp.map((val, k) => {
+					const isF = rtImpFlag[k] !== null && rtImpFlag[k]! >= 0.5;
+					if (isF) return val !== null && val > 0 ? val : null;
+					const adj =
+						(k > 0 && rtImpFlag[k - 1] !== null && rtImpFlag[k - 1]! >= 0.5) ||
+						(k + 1 < rtImp.length && rtImpFlag[k + 1] !== null && rtImpFlag[k + 1]! >= 0.5);
+					const b = rtBase[k];
+					return adj ? (b !== null && b > 0 ? b : val !== null && val > 0 ? val : null) : null;
+				});
+				traces.push({
+					type: 'scatter',
+					mode: 'lines',
+					name: 'RT_IMP',
+					x: decimateSvg(rtImpMasked),
+					y: svgDepth,
+					xaxis: 'x2',
+					yaxis: 'y',
+					connectgaps: false,
+					line: { color: '#0284C7', width: 2.0, dash: '4px,2px' },
+					hovertemplate: 'RT_IMP (Imputed): %{x:.2f} ohm.m<extra></extra>'
+				});
+			}
+		}
+
 		if (tsOverlayActive) {
 			const rtMod = pick('RT_MOD');
 			if (rtMod.some((v) => v !== null && v > 0)) {
@@ -3075,6 +3323,22 @@
 				});
 			}
 		}
+		// Helper: mask reconstructed curve strictly to repaired intervals + 1 anchor vertex on each
+		// shoulder so Track 3 stays uncluttered in good hole while connecting cleanly at boundaries.
+		const maskReconWithAnchors = (
+			corrVals: (number | null)[],
+			baseVals: (number | null)[],
+			flagVals: (number | null)[]
+		): (number | null)[] => {
+			const nV = corrVals.length;
+			const isRep = flagVals.map((f) => f !== null && f >= 0.5);
+			return corrVals.map((val, k) => {
+				if (isRep[k]) return val;
+				const adjRep = (k > 0 && isRep[k - 1]) || (k + 1 < nV && isRep[k + 1]);
+				if (adjRep) return baseVals[k] !== null ? baseVals[k] : val;
+				return null;
+			});
+		};
 		// Overlay badhole-reconstructed RHOB_DEN_CORR and continuous RHOB_SYN QC curve on Track 3 when present
 		const rhobDenCorr = pick('RHOB_DEN_CORR');
 		const denCorrFlag = pick('DEN_CORR_FLAG');
@@ -3098,7 +3362,9 @@
 					hovertemplate: 'RHOB_SYN (QC): %{customdata:.3f} g/cc<extra></extra>'
 				});
 			}
-			const rhobDenDec = decimateSvg(rhobDenCorr);
+			const rhobAnchorSrc = hcCorrectionActive && pick('RHOB_HC').some((v) => v !== null) ? pick('RHOB_HC') : rhob;
+			const rhobDenAnchored = maskReconWithAnchors(rhobDenCorr, rhobAnchorSrc, denCorrFlag);
+			const rhobDenDec = decimateSvg(rhobDenAnchored);
 			traces.push({
 				type: 'scatter',
 				mode: 'lines',
@@ -3108,7 +3374,8 @@
 				y: svgDepth,
 				xaxis: 'x3',
 				yaxis: 'y',
-				line: { color: '#D97706', width: 1.35, dash: '4px,2px' },
+				connectgaps: false,
+				line: { color: '#D97706', width: 1.5, dash: '4px,2px' },
 				hovertemplate: 'RHOB_DEN_CORR: %{customdata:.3f} g/cc<extra></extra>'
 			});
 		}
@@ -3133,17 +3400,90 @@
 					hovertemplate: 'NPHI_SYN (QC): %{x:.3f} v/v<extra></extra>'
 				});
 			}
+			const nphiAnchorSrc = hcCorrectionActive && pick('NPHI_HC').some((v) => v !== null) ? pick('NPHI_HC') : nphi;
+			const nphiNeuAnchored = maskReconWithAnchors(nphiNeuCorr, nphiAnchorSrc, neuCorrFlag);
 			traces.push({
 				type: 'scatter',
 				mode: 'lines',
 				name: 'NPHI_NEU_CORR',
-				x: decimateSvg(nphiNeuCorr),
+				x: decimateSvg(nphiNeuAnchored),
 				y: svgDepth,
 				xaxis: 'x3',
 				yaxis: 'y',
-				line: { color: '#0284C7', width: 1.35, dash: '4px,2px' },
+				connectgaps: false,
+				line: { color: '#0284C7', width: 1.5, dash: '4px,2px' },
 				hovertemplate: 'NPHI_NEU_CORR: %{x:.3f} v/v<extra></extra>'
 			});
+		}
+		// Overlay QA/QC Missing-Data Imputed segments (*_IMP masked to *_IMP_FLAG == 1) on Track 3
+		if (imputedOverlayActive) {
+			const rhobImp = pick('RHOB_IMP');
+			const rhobImpFlag = pick('RHOB_IMP_FLAG');
+			if (
+				rhobImp.some((v) => v !== null) &&
+				rhobImpFlag.some((v) => v !== null && v >= 0.5)
+			) {
+				const rhobImpAnchored = maskReconWithAnchors(rhobImp, rhob, rhobImpFlag);
+				const rhobImpDec = decimateSvg(rhobImpAnchored);
+				traces.push({
+					type: 'scatter',
+					mode: 'lines',
+					name: 'RHOB_IMP',
+					x: rhobImpDec.map((r) => rhobToTrack3X(r, rhobScale)),
+					customdata: rhobImpDec,
+					y: svgDepth,
+					xaxis: 'x3',
+					yaxis: 'y',
+					connectgaps: false,
+					line: { color: '#E11D48', width: 2.0, dash: '4px,2px' },
+					hovertemplate: 'RHOB_IMP (Imputed): %{customdata:.3f} g/cc<extra></extra>'
+				});
+			}
+			const nphiImp = pick('NPHI_IMP');
+			const nphiImpFlag = pick('NPHI_IMP_FLAG');
+			if (
+				nphiImp.some((v) => v !== null) &&
+				nphiImpFlag.some((v) => v !== null && v >= 0.5)
+			) {
+				const nphiImpAnchored = maskReconWithAnchors(nphiImp, nphi, nphiImpFlag);
+				traces.push({
+					type: 'scatter',
+					mode: 'lines',
+					name: 'NPHI_IMP',
+					x: decimateSvg(nphiImpAnchored),
+					y: svgDepth,
+					xaxis: 'x3',
+					yaxis: 'y',
+					connectgaps: false,
+					line: { color: '#0891B2', width: 2.0, dash: '4px,2px' },
+					hovertemplate: 'NPHI_IMP (Imputed): %{x:.3f} v/v<extra></extra>'
+				});
+			}
+			const dtcImp = pick('DTC_IMP');
+			const dtcImpFlag = pick('DTC_IMP_FLAG');
+			if (
+				showDtc &&
+				dtcImp.some((v) => v !== null && v > 0) &&
+				dtcImpFlag.some((v) => v !== null && v >= 0.5)
+			) {
+				const dtcImpAnchored = maskReconWithAnchors(dtcImp, dtc, dtcImpFlag);
+				const dtcImpDec = decimateSvg(dtcImpAnchored);
+				traces.push({
+					type: 'scatter',
+					mode: 'lines',
+					name: 'DTC_IMP',
+					x: dtcImpDec.map((d) =>
+						d !== null && d > 0 ? 0.45 - ((140 - d) / (140 - 40)) * 0.6 : null
+					),
+					customdata: dtcImpDec,
+					y: svgDepth,
+					xaxis: 'x3',
+					yaxis: 'y',
+					connectgaps: false,
+					line: { color: '#059669', width: 2.0, dash: '4px,2px' },
+					hovertemplate: 'DTC_IMP (Imputed): %{customdata:.1f} µs/ft<extra></extra>'
+				});
+			}
 		}
 		// Overlay badhole-reconstructed DTC_CORR on Track 3 when DTC is shown and repaired
 		const dtcCorr = pick('DTC_CORR');
@@ -3392,6 +3732,86 @@
 		// customdata always carries the true v/v value for hover precision.
 		const poroTrackX = (arr: (number | null)[]): (number | null)[] => arr;
 
+		// Shaded P90–P10 porosity uncertainty ribbon rendered underneath PHIT/PHIE & core plugs
+		// so core-vs-uncertainty calibration is immediately legible.
+		// Uses buildPairPinchedFill so null gaps pinch to zero area instead of drawing
+		// stray vertical tonextx return chords across the track.
+		if (cpiUncertaintyActive) {
+			const useEffUnc = workbench.resSumParams.satBasis === 'effective';
+			const phiP10Key = useEffUnc ? 'PHIE_P10' : 'PHIT_P10';
+			const phiP90Key = useEffUnc ? 'PHIE_P90' : 'PHIT_P90';
+			const phiUncLabel = useEffUnc ? 'PHIE' : 'PHIT';
+			const phiP10 = pick(phiP10Key);
+			const phiP90 = pick(phiP90Key);
+			if (phiP10.some((v) => v !== null) && phiP90.some((v) => v !== null)) {
+				const phiLowDec = decimateSvg(phiP10); // 10th stat pct = PRMS P90 (Low)
+				const phiHighDec = decimateSvg(phiP90); // 90th stat pct = PRMS P10 (High)
+				const phiBandLow = phiLowDec.map((lo, idx) => {
+					const hi = phiHighDec[idx];
+					return lo !== null && Number.isFinite(lo) && hi !== null && Number.isFinite(hi)
+						? Math.min(lo, hi)
+						: null;
+				});
+				const phiBandHigh = phiHighDec.map((hi, idx) => {
+					const lo = phiLowDec[idx];
+					return lo !== null && Number.isFinite(lo) && hi !== null && Number.isFinite(hi)
+						? Math.max(lo, hi)
+						: null;
+				});
+				const phiPinched = buildPairPinchedFill(phiBandLow, phiBandHigh, svgDepth, 0);
+				traces.push({
+					type: 'scatter',
+					mode: 'lines',
+					name: `${phiUncLabel}_UNC_BASE`,
+					x: phiPinched.baseX,
+					y: phiPinched.y,
+					xaxis: 'x5',
+					yaxis: 'y',
+					line: { width: 0, color: 'rgba(0,0,0,0)' },
+					hoverinfo: 'skip',
+					showlegend: false
+				});
+				traces.push({
+					type: 'scatter',
+					mode: 'lines',
+					name: `${phiUncLabel}_UNC_BAND`,
+					x: phiPinched.topX,
+					y: phiPinched.y,
+					xaxis: 'x5',
+					yaxis: 'y',
+					fill: 'tonextx',
+					fillcolor: 'rgba(99, 102, 241, 0.22)',
+					line: { width: 0, color: 'rgba(0,0,0,0)' },
+					hoverinfo: 'skip',
+					showlegend: false
+				});
+				traces.push({
+					type: 'scatter',
+					mode: 'lines',
+					name: `${phiUncLabel}_P90_LOW`,
+					x: poroTrackX(phiBandLow),
+					customdata: phiBandLow,
+					y: svgDepth,
+					xaxis: 'x5',
+					yaxis: 'y',
+					line: { color: 'rgba(79, 70, 229, 0.55)', width: 0.9 },
+					hovertemplate: `${phiUncLabel} P90 (Low): %{customdata:.3f} v/v<extra></extra>`
+				});
+				traces.push({
+					type: 'scatter',
+					mode: 'lines',
+					name: `${phiUncLabel}_P10_HIGH`,
+					x: poroTrackX(phiBandHigh),
+					customdata: phiBandHigh,
+					y: svgDepth,
+					xaxis: 'x5',
+					yaxis: 'y',
+					line: { color: 'rgba(79, 70, 229, 0.55)', width: 0.9 },
+					hovertemplate: `${phiUncLabel} P10 (High): %{customdata:.3f} v/v<extra></extra>`
+				});
+			}
+		}
+
 		if (phit.some((v) => v !== null)) {
 			const phitDec = decimateSvg(phit);
 			traces.push({
@@ -3440,6 +3860,38 @@
 				line: { color: PETRO_COLORS.phie, width: 1.2, dash: '4px,3px' },
 				hovertemplate: 'PHIE: %{customdata:.3f} v/v<extra></extra>'
 			});
+		}
+
+		if (imputedOverlayActive) {
+			const rtImp = pick('RT_IMP');
+			const rtImpFlag = pick('RT_IMP_FLAG');
+			if (
+				rtImp.some((v) => v !== null && v > 0) &&
+				rtImpFlag.some((v) => v !== null && v >= 0.5)
+			) {
+				const rtBase = pick('RT');
+				const rtImpMasked = rtImp.map((val, k) => {
+					const isF = rtImpFlag[k] !== null && rtImpFlag[k]! >= 0.5;
+					if (isF) return val !== null && val > 0 ? val : null;
+					const adj =
+						(k > 0 && rtImpFlag[k - 1] !== null && rtImpFlag[k - 1]! >= 0.5) ||
+						(k + 1 < rtImp.length && rtImpFlag[k + 1] !== null && rtImpFlag[k + 1]! >= 0.5);
+					const b = rtBase[k];
+					return adj ? (b !== null && b > 0 ? b : val !== null && val > 0 ? val : null) : null;
+				});
+				traces.push({
+					type: 'scatter',
+					mode: 'lines',
+					name: 'RT_IMP',
+					x: decimateSvg(rtImpMasked),
+					y: svgDepth,
+					xaxis: 'x2',
+					yaxis: 'y',
+					connectgaps: false,
+					line: { color: '#0284C7', width: 2.0, dash: '4px,2px' },
+					hovertemplate: 'RT_IMP (Imputed): %{x:.2f} ohm.m<extra></extra>'
+				});
+			}
 		}
 
 		if (tsOverlayActive) {
@@ -3516,58 +3968,28 @@
 			}
 		}
 
-		// Upscaled blocked porosity & P10/P90 uncertainty on Track 5 (true v/v)
+		// Upscaled blocked porosity on Track 5 (true v/v)
 		if (logBlockingActive) {
-			const phitBlk = pick('PHIT_BLK');
+			const phiBlkMnem =
+				workbench.resSumParams.satBasis === 'effective' && pick('PHIE_BLK').some((v) => v !== null)
+					? 'PHIE_BLK'
+					: 'PHIT_BLK';
+			const phitBlk = pick(phiBlkMnem);
 			if (phitBlk.some((v) => v !== null)) {
 				const phitBlkDec = decimateSvg(phitBlk);
 				traces.push({
 					type: 'scatter',
 					mode: 'lines',
-					name: 'PHIT_BLK',
+					name: phiBlkMnem,
 					x: poroTrackX(phitBlkDec),
 					customdata: phitBlkDec,
 					y: svgDepth,
 					xaxis: 'x5',
 					yaxis: 'y',
 					line: { color: '#0F172A', width: 1.5, shape: 'hv' },
-					hovertemplate: 'PHIT_BLK: %{customdata:.3f} v/v<extra></extra>'
+					hovertemplate: `${phiBlkMnem}: %{customdata:.3f} v/v<extra></extra>`
 				});
 			}
-		}
-		const useEffUnc = workbench.resSumParams.satBasis === 'effective';
-		const phiP10Key = useEffUnc ? 'PHIE_P10' : 'PHIT_P10';
-		const phiP90Key = useEffUnc ? 'PHIE_P90' : 'PHIT_P90';
-		const phiUncLabel = useEffUnc ? 'PHIE' : 'PHIT';
-		const phiP10 = pick(phiP10Key);
-		const phiP90 = pick(phiP90Key);
-		if (phiP10.some((v) => v !== null) && phiP90.some((v) => v !== null)) {
-			const phiP10Dec = decimateSvg(phiP10);
-			const phiP90Dec = decimateSvg(phiP90);
-			traces.push({
-				type: 'scatter',
-				mode: 'lines',
-				name: phiP10Key,
-				x: poroTrackX(phiP10Dec),
-				customdata: phiP10Dec,
-				y: svgDepth,
-				xaxis: 'x5',
-				yaxis: 'y',
-				line: { color: '#6366F1', width: 1.0, dash: 'dot' },
-				hovertemplate: `${phiUncLabel} P10: %{customdata:.3f}<extra></extra>`
-			});
-			traces.push({
-				type: 'scatter',
-				mode: 'lines',
-				name: phiP90Key,
-				x: poroTrackX(phiP90Dec),
-				customdata: phiP90Dec,
-				y: svgDepth,
-				xaxis: 'x5',
-				yaxis: 'y',
-				line: { color: '#6366F1', width: 1.0, dash: 'dot' },
-				hovertemplate: `${phiUncLabel} P90: %{customdata:.3f}<extra></extra>`
-			});
 		}
 
 		// Core porosity plugs plotted on the porosity axis (true v/v, same 0 -> 0.5 scale).
@@ -3702,33 +4124,70 @@
 				hovertemplate: 'PERM_TRANS: %{x:.2f} mD<extra></extra>'
 			});
 		}
-		const permP10 = pick('PERM_P10');
-		const permP90 = pick('PERM_P90');
-		if (permP10.some((v) => v !== null && v > 0) && permP90.some((v) => v !== null && v > 0)) {
-			const permP10Dec = decimateSvg(permP10);
-			const permP90Dec = decimateSvg(permP90);
-			traces.push({
-				type: 'scatter',
-				mode: 'lines',
-				name: 'PERM_P10',
-				x: permP10Dec.map((v) => (v !== null && v > 0 ? v : null)),
-				y: svgDepth,
-				xaxis: 'x6',
-				yaxis: 'y',
-				line: { color: '#D97706', width: 1.0, dash: 'dot' },
-				hovertemplate: 'PERM P10: %{x:.2f} mD<extra></extra>'
-			});
-			traces.push({
-				type: 'scatter',
-				mode: 'lines',
-				name: 'PERM_P90',
-				x: permP90Dec.map((v) => (v !== null && v > 0 ? v : null)),
-				y: svgDepth,
-				xaxis: 'x6',
-				yaxis: 'y',
-				line: { color: '#D97706', width: 1.0, dash: 'dot' },
-				hovertemplate: 'PERM P90: %{x:.2f} mD<extra></extra>'
-			});
+		if (cpiUncertaintyActive) {
+			const permP10 = pick('PERM_P10');
+			const permP90 = pick('PERM_P90');
+			if (permP10.some((v) => v !== null && v > 0) && permP90.some((v) => v !== null && v > 0)) {
+				const permP10Dec = decimateSvg(permP10);
+				const permP90Dec = decimateSvg(permP90);
+				const permBandLow = permP10Dec.map((lo, idx) => {
+					const hi = permP90Dec[idx];
+					return lo !== null && hi !== null && lo > 0 && hi > 0 ? Math.min(lo, hi) : null;
+				});
+				const permBandHigh = permP90Dec.map((hi, idx) => {
+					const lo = permP10Dec[idx];
+					return lo !== null && hi !== null && lo > 0 && hi > 0 ? Math.max(lo, hi) : null;
+				});
+				const permPinched = buildPairPinchedFill(permBandLow, permBandHigh, svgDepth, 0.01);
+				traces.push({
+					type: 'scatter',
+					mode: 'lines',
+					name: 'PERM_UNC_BASE',
+					x: permPinched.baseX,
+					y: permPinched.y,
+					xaxis: 'x6',
+					yaxis: 'y',
+					line: { width: 0, color: 'rgba(0,0,0,0)' },
+					hoverinfo: 'skip',
+					showlegend: false
+				});
+				traces.push({
+					type: 'scatter',
+					mode: 'lines',
+					name: 'PERM_UNC_BAND',
+					x: permPinched.topX,
+					y: permPinched.y,
+					xaxis: 'x6',
+					yaxis: 'y',
+					fill: 'tonextx',
+					fillcolor: 'rgba(217, 119, 6, 0.16)',
+					line: { width: 0, color: 'rgba(0,0,0,0)' },
+					hoverinfo: 'skip',
+					showlegend: false
+				});
+				traces.push({
+					type: 'scatter',
+					mode: 'lines',
+					name: 'PERM_P90_LOW',
+					x: permBandLow,
+					y: svgDepth,
+					xaxis: 'x6',
+					yaxis: 'y',
+					line: { color: 'rgba(217, 119, 6, 0.55)', width: 0.9 },
+					hovertemplate: 'PERM P90 (Low): %{x:.2f} mD<extra></extra>'
+				});
+				traces.push({
+					type: 'scatter',
+					mode: 'lines',
+					name: 'PERM_P10_HIGH',
+					x: permBandHigh,
+					y: svgDepth,
+					xaxis: 'x6',
+					yaxis: 'y',
+					line: { color: 'rgba(217, 119, 6, 0.55)', width: 0.9 },
+					hovertemplate: 'PERM P10 (High): %{x:.2f} mD<extra></extra>'
+				});
+			}
 		}
 		if (logBlockingActive) {
 			const permBlk = pick('PERM_BLK');
@@ -3961,107 +4420,138 @@
 			const oilFlagDec = bridgeFlagDropouts(decimateSvg(pick('OIL_FLAG')));
 			const uncFlagDec = bridgeFlagDropouts(decimateSvg(pick('UNC_FLAG')));
 
-			if (gasFlagDec.some((v) => v === 1)) {
-				const gasBase = swClamped.map((_, i) => (gasFlagDec[i] === 1 ? 1.0 : null));
-				const gasTop = swClamped.map((sw, i) =>
-					gasFlagDec[i] === 1 && sw !== null ? sw : null
-				);
-				const gasPinched = buildPairPinchedFill(gasBase, gasTop, svgDepth, 1.0);
-				traces.push({
-					type: 'scatter',
-					mode: 'lines',
-					name: 'GAS_BASE',
-					x: gasPinched.baseX,
-					y: gasPinched.y,
-					xaxis: 'x8',
-					yaxis: 'y',
-					line: { width: 0, color: 'rgba(0,0,0,0)' },
-					hoverinfo: 'skip',
-					showlegend: false
-				});
-				traces.push({
-					type: 'scatter',
-					mode: 'lines',
-					name: 'GAS_PAY_SHADE',
-					x: gasPinched.topX,
-					y: gasPinched.y,
-					xaxis: 'x8',
-					yaxis: 'y',
-					fill: 'tonextx',
-					fillcolor: 'rgba(239, 68, 68, 0.65)',
-					line: { width: 0, color: 'rgba(0,0,0,0)' },
-					hoverinfo: 'skip',
-					showlegend: false
-				});
-			}
+			// Align Track 8 HC shading with Bulk Volumes: when Sxo is active (WBM), split each fluid
+			// phase into solid vivid Movable HC (Sw -> Sxo) and dark hatched Residual HC (Sxo -> 1.0).
+			const track8SxoDec =
+				showSxo && activeSxoMnem && !hasObmHoleSection
+					? decimateSvg(pick(activeSxoMnem)).map((v, i) => {
+							const sw = swClamped[i];
+							if (sw === null || v === null || !Number.isFinite(v)) return null;
+							return Math.max(sw, Math.min(1, v));
+						})
+					: null;
+			const splitTrack8Sxo = Boolean(track8SxoDec && track8SxoDec.some((v) => v !== null));
 
-			if (oilFlagDec.some((v) => v === 1)) {
-				const oilBase = swClamped.map((_, i) => (oilFlagDec[i] === 1 ? 1.0 : null));
-				const oilTop = swClamped.map((sw, i) =>
-					oilFlagDec[i] === 1 && sw !== null ? sw : null
-				);
-				const oilPinched = buildPairPinchedFill(oilBase, oilTop, svgDepth, 1.0);
-				traces.push({
-					type: 'scatter',
-					mode: 'lines',
-					name: 'OIL_BASE',
-					x: oilPinched.baseX,
-					y: oilPinched.y,
-					xaxis: 'x8',
-					yaxis: 'y',
-					line: { width: 0, color: 'rgba(0,0,0,0)' },
-					hoverinfo: 'skip',
-					showlegend: false
-				});
-				traces.push({
-					type: 'scatter',
-					mode: 'lines',
-					name: 'OIL_PAY_SHADE',
-					x: oilPinched.topX,
-					y: oilPinched.y,
-					xaxis: 'x8',
-					yaxis: 'y',
-					fill: 'tonextx',
-					fillcolor: 'rgba(34, 197, 94, 0.65)',
-					line: { width: 0, color: 'rgba(0,0,0,0)' },
-					hoverinfo: 'skip',
-					showlegend: false
-				});
-			}
+			const pushTrack8PhaseFill = (
+				flagDec: (number | null)[],
+				phaseKey: 'gas' | 'oil' | 'unconfirmed',
+				tag: string
+			) => {
+				if (!flagDec.some((v) => v === 1)) return;
+				if (splitTrack8Sxo && track8SxoDec) {
+					// 1. Residual (immobile) HC: Sxo -> 1.0 (dark hatched)
+					const resBase = swClamped.map((sw, i) =>
+						flagDec[i] === 1 && sw !== null ? 1.0 : null
+					);
+					const resTop = swClamped.map((sw, i) => {
+						if (flagDec[i] !== 1 || sw === null) return null;
+						const sxo = track8SxoDec[i];
+						return sxo !== null ? sxo : sw;
+					});
+					const resPinched = buildPairPinchedFill(resBase, resTop, svgDepth, 1.0);
+					traces.push({
+						type: 'scatter',
+						mode: 'lines',
+						name: `${tag}_RES_BASE`,
+						x: resPinched.baseX,
+						y: resPinched.y,
+						xaxis: 'x8',
+						yaxis: 'y',
+						line: { width: 0, color: 'rgba(0,0,0,0)' },
+						hoverinfo: 'skip',
+						showlegend: false
+					});
+					traces.push({
+						type: 'scatter',
+						mode: 'lines',
+						name: `${tag}_RES_SHADE`,
+						x: resPinched.topX,
+						y: resPinched.y,
+						xaxis: 'x8',
+						yaxis: 'y',
+						fill: 'tonextx',
+						fillcolor: BULK_VOL_COLORS.res[phaseKey],
+						fillpattern: BULK_VOL_RESIDUAL_PATTERNS[phaseKey],
+						line: { width: 0, color: 'rgba(0,0,0,0)' },
+						hoverinfo: 'skip',
+						showlegend: false
+					});
 
-			if (uncFlagDec.some((v) => v === 1)) {
-				const uncBase = swClamped.map((_, i) => (uncFlagDec[i] === 1 ? 1.0 : null));
-				const uncTop = swClamped.map((sw, i) =>
-					uncFlagDec[i] === 1 && sw !== null ? sw : null
-				);
-				const uncPinched = buildPairPinchedFill(uncBase, uncTop, svgDepth, 1.0);
-				traces.push({
-					type: 'scatter',
-					mode: 'lines',
-					name: 'UNC_BASE',
-					x: uncPinched.baseX,
-					y: uncPinched.y,
-					xaxis: 'x8',
-					yaxis: 'y',
-					line: { width: 0, color: 'rgba(0,0,0,0)' },
-					hoverinfo: 'skip',
-					showlegend: false
-				});
-				traces.push({
-					type: 'scatter',
-					mode: 'lines',
-					name: 'UNC_PAY_SHADE',
-					x: uncPinched.topX,
-					y: uncPinched.y,
-					xaxis: 'x8',
-					yaxis: 'y',
-					fill: 'tonextx',
-					fillcolor: 'rgba(245, 158, 11, 0.55)',
-					line: { width: 0, color: 'rgba(0,0,0,0)' },
-					hoverinfo: 'skip',
-					showlegend: false
-				});
-			}
+					// 2. Movable HC: Sw -> Sxo (solid vivid)
+					const movBase = swClamped.map((sw, i) => {
+						if (flagDec[i] !== 1 || sw === null) return null;
+						const sxo = track8SxoDec[i];
+						return sxo !== null ? sxo : 1.0;
+					});
+					const movTop = swClamped.map((sw, i) =>
+						flagDec[i] === 1 && sw !== null ? sw : null
+					);
+					const movPinched = buildPairPinchedFill(movBase, movTop, svgDepth, 1.0);
+					traces.push({
+						type: 'scatter',
+						mode: 'lines',
+						name: `${tag}_BASE`,
+						x: movPinched.baseX,
+						y: movPinched.y,
+						xaxis: 'x8',
+						yaxis: 'y',
+						line: { width: 0, color: 'rgba(0,0,0,0)' },
+						hoverinfo: 'skip',
+						showlegend: false
+					});
+					traces.push({
+						type: 'scatter',
+						mode: 'lines',
+						name: `${tag}_PAY_SHADE`,
+						x: movPinched.topX,
+						y: movPinched.y,
+						xaxis: 'x8',
+						yaxis: 'y',
+						fill: 'tonextx',
+						fillcolor: BULK_VOL_COLORS.mov[phaseKey],
+						line: { width: 0, color: 'rgba(0,0,0,0)' },
+						hoverinfo: 'skip',
+						showlegend: false
+					});
+				} else {
+					// Unified Total HC fill: Sw -> 1.0
+					const base = swClamped.map((_, i) => (flagDec[i] === 1 ? 1.0 : null));
+					const top = swClamped.map((sw, i) =>
+						flagDec[i] === 1 && sw !== null ? sw : null
+					);
+					const pinched = buildPairPinchedFill(base, top, svgDepth, 1.0);
+					traces.push({
+						type: 'scatter',
+						mode: 'lines',
+						name: `${tag}_BASE`,
+						x: pinched.baseX,
+						y: pinched.y,
+						xaxis: 'x8',
+						yaxis: 'y',
+						line: { width: 0, color: 'rgba(0,0,0,0)' },
+						hoverinfo: 'skip',
+						showlegend: false
+					});
+					traces.push({
+						type: 'scatter',
+						mode: 'lines',
+						name: `${tag}_PAY_SHADE`,
+						x: pinched.topX,
+						y: pinched.y,
+						xaxis: 'x8',
+						yaxis: 'y',
+						fill: 'tonextx',
+						fillcolor: BULK_VOL_COLORS.obmHc[phaseKey],
+						line: { width: 0, color: 'rgba(0,0,0,0)' },
+						hoverinfo: 'skip',
+						showlegend: false
+					});
+				}
+			};
+
+			pushTrack8PhaseFill(gasFlagDec, 'gas', 'GAS');
+			pushTrack8PhaseFill(oilFlagDec, 'oil', 'OIL');
+			pushTrack8PhaseFill(uncFlagDec, 'unconfirmed', 'UNC');
 
 			const swPinched = buildZeroPinchedFill(swClamped, svgDepth, 0);
 			traces.push({
@@ -4108,33 +4598,76 @@
 				});
 			}
 		}
-		const swP10Key = satB.basis === 'effective' ? 'SWE_P10' : 'SW_P10';
-		const swP90Key = satB.basis === 'effective' ? 'SWE_P90' : 'SW_P90';
-		const swP10 = pick(swP10Key);
-		const swP90 = pick(swP90Key);
-		if (swP10.some((v) => v !== null) && swP90.some((v) => v !== null)) {
-			traces.push({
-				type: 'scatter',
-				mode: 'lines',
-				name: swP10Key,
-				x: decimateSvg(swP10),
-				y: svgDepth,
-				xaxis: 'x8',
-				yaxis: 'y',
-				line: { color: '#7C3AED', width: 1.0, dash: 'dot' },
-				hovertemplate: `${satB.sw} P10: %{x:.3f}<extra></extra>`
-			});
-			traces.push({
-				type: 'scatter',
-				mode: 'lines',
-				name: swP90Key,
-				x: decimateSvg(swP90),
-				y: svgDepth,
-				xaxis: 'x8',
-				yaxis: 'y',
-				line: { color: '#7C3AED', width: 1.0, dash: 'dot' },
-				hovertemplate: `${satB.sw} P90: %{x:.3f}<extra></extra>`
-			});
+		if (cpiUncertaintyActive) {
+			const swP10Key = satB.basis === 'effective' ? 'SWE_P10' : 'SW_P10';
+			const swP90Key = satB.basis === 'effective' ? 'SWE_P90' : 'SW_P90';
+			const swP10 = pick(swP10Key);
+			const swP90 = pick(swP90Key);
+			if (swP10.some((v) => v !== null) && swP90.some((v) => v !== null)) {
+				const swLowDec = decimateSvg(swP10); // low Sw = PRMS P10 (High HC)
+				const swHighDec = decimateSvg(swP90); // high Sw = PRMS P90 (Low HC)
+				const swBandLow = swLowDec.map((lo, idx) => {
+					const hi = swHighDec[idx];
+					return lo !== null && Number.isFinite(lo) && hi !== null && Number.isFinite(hi)
+						? Math.min(lo, hi)
+						: null;
+				});
+				const swBandHigh = swHighDec.map((hi, idx) => {
+					const lo = swLowDec[idx];
+					return lo !== null && Number.isFinite(lo) && hi !== null && Number.isFinite(hi)
+						? Math.max(lo, hi)
+						: null;
+				});
+				const swPinched = buildPairPinchedFill(swBandLow, swBandHigh, svgDepth, 1.0);
+				traces.push({
+					type: 'scatter',
+					mode: 'lines',
+					name: `${satB.sw}_UNC_BASE`,
+					x: swPinched.baseX,
+					y: swPinched.y,
+					xaxis: 'x8',
+					yaxis: 'y',
+					line: { width: 0, color: 'rgba(0,0,0,0)' },
+					hoverinfo: 'skip',
+					showlegend: false
+				});
+				traces.push({
+					type: 'scatter',
+					mode: 'lines',
+					name: `${satB.sw}_UNC_BAND`,
+					x: swPinched.topX,
+					y: swPinched.y,
+					xaxis: 'x8',
+					yaxis: 'y',
+					fill: 'tonextx',
+					fillcolor: 'rgba(49, 46, 129, 0.20)',
+					line: { width: 0, color: 'rgba(0,0,0,0)' },
+					hoverinfo: 'skip',
+					showlegend: false
+				});
+				traces.push({
+					type: 'scatter',
+					mode: 'lines',
+					name: `${satB.sw}_P10_HIGH_HC`,
+					x: swBandLow,
+					y: svgDepth,
+					xaxis: 'x8',
+					yaxis: 'y',
+					line: { color: 'rgba(49, 46, 129, 0.78)', width: 0.95, dash: '3px,2px' },
+					hovertemplate: `${satB.sw} P10 (High HC): %{x:.3f} v/v<extra></extra>`
+				});
+				traces.push({
+					type: 'scatter',
+					mode: 'lines',
+					name: `${satB.sw}_P90_LOW_HC`,
+					x: swBandHigh,
+					y: svgDepth,
+					xaxis: 'x8',
+					yaxis: 'y',
+					line: { color: 'rgba(49, 46, 129, 0.78)', width: 0.95, dash: '3px,2px' },
+					hovertemplate: `${satB.sw} P90 (Low HC): %{x:.3f} v/v<extra></extra>`
+				});
+			}
 		}
 		const shf = pick('SHF').length ? pick('SHF') : pick('SW_SHF');
 		const shfMnem = pick('SHF').length ? 'SHF' : 'SW_SHF';
@@ -4151,18 +4684,21 @@
 				hovertemplate: `${shfMnem}: %{x:.3f} v/v<extra></extra>`
 			});
 		}
-		const swirr = pick('SWIRR');
+		const rawSwirr = pick('SWIRR');
+		const hasPrimarySwirr = rawSwirr.some((v) => v !== null);
+		const swirr = hasPrimarySwirr ? rawSwirr : pick('SWIRR_BUCKLES');
+		const swirrLabel = hasPrimarySwirr ? 'SWIRR' : 'SWIRR_BUCKLES';
 		if (swirr.some((v) => v !== null)) {
 			traces.push({
 				type: 'scatter',
 				mode: 'lines',
-				name: 'SWIRR',
+				name: swirrLabel,
 				x: decimateSvg(swirr),
 				y: svgDepth,
 				xaxis: 'x8',
 				yaxis: 'y',
 				line: { color: '#D97706', width: 1.35, dash: '2px,2px' },
-				hovertemplate: 'SWIRR: %{x:.3f} v/v<extra></extra>'
+				hovertemplate: `${swirrLabel}: %{x:.3f} v/v<extra></extra>`
 			});
 		}
 		if (showSxo && activeSxoMnem && !hasObmHoleSection) {
@@ -4416,6 +4952,14 @@
 			const headerMud =
 				(wellData.header as Record<string, any> | null | undefined)?.mud_type ?? null;
 			const mdDepthDec = decimateSvg(pick('DEPT').length ? pick('DEPT') : pick('DEPTH'));
+			const fluidTypeArr = wellData.curves['FLUID_TYPE'] as unknown[] | undefined;
+			const fluidTypeVis =
+				fluidTypeArr && fluidTypeArr.length > 0
+					? indices.map((i) => {
+							const v = fluidTypeArr[i];
+							return typeof v === 'string' && v.trim() ? v : null;
+						})
+					: [];
 			const bvSeriesDec = computeBulkVolumeSeries({
 				depths: mdDepthDec,
 				phit: decimateSvg(pick('PHIT')),
@@ -4432,15 +4976,24 @@
 				gasFlag: decimateSvg(pick('GAS_FLAG')),
 				oilFlag: decimateSvg(pick('OIL_FLAG')),
 				uncFlag: decimateSvg(pick('UNC_FLAG')),
+				hcFlag: decimateSvg(pick('HC_FLAG')),
+				fluidType: decimateSvg(fluidTypeVis),
+				sourceRockFlag: decimateSvg(pick('SOURCE_ROCK_FLAG')),
+				coalFlag: decimateSvg(pick('COAL_FLAG')),
 				vgas: decimateSvg(pick('VGAS')),
 				voil: decimateSvg(pick('VOIL')),
 				vunc: decimateSvg(pick('VUNC')),
-				swirr: decimateSvg(pick('SWIRR')),
+				swirr: decimateSvg(swirr),
 				swirrBasis: satB.basis,
 				holeSections: wellData.holeSections,
 				headerMudType: typeof headerMud === 'string' ? headerMud : null
 			});
-			traces.push(...buildBulkVolumeTraces(bvSeriesDec, svgDepth, { xaxis: 'x11' }));
+			traces.push(
+				...buildBulkVolumeTraces(bvSeriesDec, svgDepth, {
+					xaxis: 'x11',
+					splitMovableResidual: showSxo
+				})
+			);
 			bulkVolAxisConfig = {
 				...axisCommon,
 				domain: trackLayout.bulkVol.domain,
@@ -4554,6 +5107,8 @@
 		'DEPTH',
 		'GR',
 		'GR_ENV_CORR',
+		'GR_CLEAN_LINE',
+		'GR_SHALE_LINE',
 		'CGR',
 		'POTA',
 		'POTA.',
@@ -4657,6 +5212,7 @@
 		'PHIE',
 		'PHIT_SAND',
 		'PHIT_BLK',
+		'PHIE_BLK',
 		'PHIT_P10',
 		'PHIT_P90',
 		'PHIE_P10',
@@ -4701,9 +5257,11 @@
 		'SW_P90',
 		'SWE_P10',
 		'SWE_P90',
+		'PAY_PROB',
 		'SHF',
 		'SW_SHF',
 		'SWIRR',
+		'SWIRR_BUCKLES',
 		'PAY_FLAGS',
 		'VOIL',
 		'VGAS',
@@ -4772,8 +5330,12 @@
 			showDualDepth,
 			tsOverlayActive,
 			enhancedOverlayActive,
+			imputedOverlayActive,
+			workbench.imputationPreviewActive,
+			workbench.lithoParams.useImputedLogs,
 			hcCorrectionActive,
 			logBlockingActive,
+			cpiUncertaintyActive,
 			workbench.lithoParams.enableHcCorrection,
 			workbench.lithoParams.model,
 			workbench.lithoParams.minerals,
@@ -5038,77 +5600,91 @@
 		return worst;
 	}
 
+	function poroValueToPlotXPct(poro: number): number | null {
+		if (!Number.isFinite(poro) || poro <= 0) return null;
+		const normP = poro > 1 ? poro / 100 : poro;
+		const r0 = Number(POROSITY_TRACK_RANGE[0]);
+		const r1 = Number(POROSITY_TRACK_RANGE[1]);
+		const span = r1 - r0;
+		if (span === 0) return null;
+		const frac = Math.min(1, Math.max(0, (normP - r0) / span));
+		const [d0, d1] = trackLayout.porosity.domain;
+		return (d0 + frac * (d1 - d0)) * 100;
+	}
+
+	function permValueToPlotXPct(perm: number): number | null {
+		if (!Number.isFinite(perm) || perm <= 0) return null;
+		const log0 = Math.log10(PERMEABILITY_TRACK_RANGE[0]);
+		const log1 = Math.log10(PERMEABILITY_TRACK_RANGE[1]);
+		if (log1 === log0) return null;
+		const frac = Math.min(1, Math.max(0, (Math.log10(perm) - log0) / (log1 - log0)));
+		const [d0, d1] = trackLayout.perm.domain;
+		return (d0 + frac * (d1 - d0)) * 100;
+	}
+
 	function findNearestVisibleCorePlug(
 		clientY: number,
+		clientX: number,
 		plotTop: number,
 		plotHeight: number,
+		plotLeft: number,
+		plotWidth: number,
 		viewMin: number,
 		viewMax: number,
-		maxPx: number = 16
-	): { rawDepth: number; displayedDepth: number; label: string } | null {
+		maxPx: number = 14,
+		allowGhostSnap: boolean = false
+	): CorePlugSnapMatch | null {
 		const span = viewMax - viewMin;
 		if (!Number.isFinite(span) || span <= 0 || plotHeight <= 0) return null;
-		const pxPerM = plotHeight / span;
+
+		const xRel = plotWidth > 0 ? (clientX - plotLeft) / plotWidth : -1;
+		const preferTrack: 'porosity' | 'perm' | null =
+			xRel >= trackLayout.porosity.domain[0] && xRel <= trackLayout.porosity.domain[1]
+				? 'porosity'
+				: xRel >= trackLayout.perm.domain[0] && xRel <= trackLayout.perm.domain[1]
+					? 'perm'
+					: null;
+
 		const basePlugs = wellData.getBaseCorePlugs();
-		const samples = wellData.coreSamples;
-		type SnapCandidate = {
-			rawDepth: number;
-			displayedDepth: number;
-			label: string;
-			distPx: number;
-		};
-		let best: SnapCandidate | null = null;
+		const inputs: CorePlugSnapInput[] = [];
 
-		const consider = (cand: SnapCandidate) => {
-			if (cand.distPx <= maxPx && (!best || cand.distPx < best.distPx)) {
-				best = cand;
-			}
-		};
-
-		const checkCandidate = (rawD: number, dispD: number, label: string) => {
-			if (!Number.isFinite(rawD) || !Number.isFinite(dispD)) return;
-			const plotD = mdToPlotDepth(dispD);
-			if (plotD < viewMin || plotD > viewMax) return;
-			const yPx = plotTop + ((plotD - viewMin) / span) * plotHeight;
-			consider({ rawDepth: rawD, displayedDepth: dispD, label, distPx: Math.abs(clientY - yPx) });
-			// Also allow snapping directly to the unshifted ghost marker when visible
-			if (showCoreUnshiftedGhost && Math.abs(rawD - dispD) > 0.05) {
-				const rawPlotD = mdToPlotDepth(rawD);
-				if (rawPlotD >= viewMin && rawPlotD <= viewMax) {
-					const rawYPx = plotTop + ((rawPlotD - viewMin) / span) * plotHeight;
-					consider({
-						rawDepth: rawD,
-						displayedDepth: rawD,
-						label: `${label} (raw)`,
-						distPx: Math.abs(clientY - rawYPx)
-					});
-				}
-			}
-		};
-
-		if (samples.length > 0) {
-			for (let i = 0; i < samples.length; i++) {
-				const s = samples[i];
-				const dispD = Number(s.depth ?? s.DEPTH);
-				const rawD = Number(s.raw_depth ?? basePlugs[i]?.raw_depth ?? dispD);
-				const lbl = String(s.sample_name ?? s.Sample ?? `Plug-${i + 1}`).trim();
-				checkCandidate(rawD, dispD, lbl);
-			}
-		} else if (basePlugs.length > 0) {
-			for (const p of basePlugs) {
-				const dispD = wellData.computeShiftedCoreDepth(p.raw_depth);
-				checkCandidate(p.raw_depth, dispD, p.sample_name);
-			}
+		for (const p of basePlugs) {
+			const dispD = wellData.computeShiftedCoreDepth(p.raw_depth);
+			const filterD = allowGhostSnap ? p.raw_depth : dispD;
+			if (!Number.isFinite(filterD) || !wellData.isDepthInActiveFilter(filterD)) continue;
+			const xPoroPct =
+				p.porosity !== null && Number.isFinite(p.porosity) && p.porosity > 0
+					? poroValueToPlotXPct(p.porosity)
+					: null;
+			const xPermPct =
+				p.permeability !== null && Number.isFinite(p.permeability) && p.permeability > 0
+					? permValueToPlotXPct(p.permeability)
+					: null;
+			inputs.push({
+				rawDepth: p.raw_depth,
+				displayedDepth: dispD,
+				label: p.sample_name,
+				xPoroPct,
+				xPermPct,
+				hasVisibleMarker: xPoroPct !== null || xPermPct !== null
+			});
 		}
 
-		const picked = best as SnapCandidate | null;
-		return picked
-			? {
-					rawDepth: picked.rawDepth,
-					displayedDepth: picked.displayedDepth,
-					label: picked.label
-				}
-			: null;
+		return selectCorePlugSnapCandidate({
+			plugs: inputs,
+			cursorY: clientY,
+			cursorX: clientX,
+			plotTop,
+			plotHeight,
+			plotLeft,
+			plotWidth,
+			viewMin,
+			viewMax,
+			mdToPlotDepth,
+			maxPx,
+			allowGhostSnap,
+			preferTrack
+		});
 	}
 
 	function startTiePointDrag(e: PointerEvent, idx: number) {
@@ -5133,9 +5709,11 @@
 		const onMove = (moveEvent: PointerEvent) => {
 			const relY = Math.min(1, Math.max(0, (moveEvent.clientY - plotTop) / plotHeight));
 			const plotD = viewMin + relY * (viewMax - viewMin);
-			const nextMd = Number(
-				(effectiveDepthIndex === 'TVDSS' ? tvdssToMd(plotD) : plotD).toFixed(3)
-			);
+			const rawNextMd = effectiveDepthIndex === 'TVDSS' ? tvdssToMd(plotD) : plotD;
+			const clampedMd = moveEvent.shiftKey
+				? rawNextMd
+				: clampTieLogDepthForMonotonicDrag(wellData.coreTiePoints, idx, rawNextMd);
+			const nextMd = Number(clampedMd.toFixed(3));
 			tieDragState = { idx, depthMd: nextMd };
 			workbench.cursorDepth = nextMd;
 			if (dragRaf) cancelAnimationFrame(dragRaf);
@@ -5149,11 +5727,18 @@
 			});
 		};
 
-		const onUp = () => {
+		const cleanup = () => {
 			if (dragRaf) {
 				cancelAnimationFrame(dragRaf);
 				dragRaf = 0;
 			}
+			window.removeEventListener('pointermove', onMove);
+			window.removeEventListener('pointerup', onUp);
+			window.removeEventListener('pointercancel', onCancel);
+		};
+
+		const onUp = () => {
+			cleanup();
 			if (tieDragState) {
 				wellData.updateCoreTiePoint(
 					idx,
@@ -5162,12 +5747,16 @@
 				);
 			}
 			tieDragState = null;
-			window.removeEventListener('pointermove', onMove);
-			window.removeEventListener('pointerup', onUp);
+		};
+
+		const onCancel = () => {
+			cleanup();
+			tieDragState = null;
 		};
 
 		window.addEventListener('pointermove', onMove);
 		window.addEventListener('pointerup', onUp);
+		window.addEventListener('pointercancel', onCancel);
 	}
 
 	interface GutterTick {
@@ -5663,10 +6252,14 @@
 		if (targetEl?.closest('[data-overlay-interactive="true"], .modebar')) return;
 
 		if (workbench.coreTiePick.active) {
+			const rect = plotContainer.getBoundingClientRect();
+			const plotLeft = rect.left + plotAreaLeft;
+			const plotWidth = Math.max(1, rect.width - plotAreaLeft - plotAreaRight);
+			if (e.clientX < plotLeft) return;
+
 			e.preventDefault();
 			e.stopPropagation();
 
-			const rect = plotContainer.getBoundingClientRect();
 			const plotTop = rect.top + 6;
 			const plotHeight = Math.max(1, rect.height - 14);
 			const [maxD, minD] = yRange;
@@ -5682,18 +6275,28 @@
 
 			const clickedMd = clientYToMd(e.clientY);
 			const pick = workbench.coreTiePick;
+			const allowGhostSnap = showCoreUnshiftedGhost && e.altKey;
 
 			// Case 1: Re-picking a single field of an existing tie-point row
 			if (pick.editingIdx !== null && pick.editingField !== null) {
 				if (pick.editingField === 'coreDepth') {
 					const snap = findNearestVisibleCorePlug(
 						e.clientY,
+						e.clientX,
 						plotTop,
 						plotHeight,
+						plotLeft,
+						plotWidth,
 						viewMin,
-						viewMax
+						viewMax,
+						14,
+						allowGhostSnap
 					);
-					const rawD = snap ? snap.rawDepth : wellData.invertShiftedCoreDepth(clickedMd);
+					const rawD = snap
+						? snap.rawDepth
+						: allowGhostSnap
+							? clickedMd
+							: wellData.invertShiftedCoreDepth(clickedMd);
 					wellData.updateCoreTiePoint(
 						pick.editingIdx,
 						{ coreDepth: rawD },
@@ -5718,7 +6321,9 @@
 					step: 'core',
 					pendingCoreRawDepth: null,
 					pendingCoreDisplayDepth: null,
-					pendingPlugLabel: null
+					pendingPlugLabel: null,
+					pendingPlugSource: null,
+					pendingDotXPct: null
 				};
 				return;
 			}
@@ -5726,24 +6331,42 @@
 			// Case 3: Step 1 (core feature pick) — supports BOTH Click->Click and Press->Drag->Release
 			const snap = findNearestVisibleCorePlug(
 				e.clientY,
+				e.clientX,
 				plotTop,
 				plotHeight,
+				plotLeft,
+				plotWidth,
 				viewMin,
-				viewMax
+				viewMax,
+				14,
+				allowGhostSnap
 			);
-			const coreRawDepth = snap ? snap.rawDepth : wellData.invertShiftedCoreDepth(clickedMd);
+			const coreRawDepth = snap
+				? snap.rawDepth
+				: allowGhostSnap
+					? clickedMd
+					: wellData.invertShiftedCoreDepth(clickedMd);
 			const coreDisplayDepth = snap ? snap.displayedDepth : clickedMd;
 			const plugLabel = snap ? snap.label : null;
+			const plugSource: 'shifted' | 'ghost' = snap
+				? snap.source
+				: allowGhostSnap
+					? 'ghost'
+					: 'shifted';
+			const dotXPct = snap ? snap.dotXPct : null;
 
 			pickDragState = {
 				startClientY: e.clientY,
 				coreRawDepth,
 				coreDisplayDepth,
 				plugLabel,
+				plugSource,
+				dotXPct,
 				currentLogMd: clickedMd,
 				moved: false
 			};
 
+			const DRAG_THRESHOLD_PX = 8;
 			const onMove = (moveEvent: PointerEvent) => {
 				if (!pickDragState) return;
 				const dy = Math.abs(moveEvent.clientY - pickDragState.startClientY);
@@ -5751,19 +6374,25 @@
 				pickDragState = {
 					...pickDragState,
 					currentLogMd: curMd,
-					moved: pickDragState.moved || dy >= 6
+					moved: dy >= DRAG_THRESHOLD_PX
 				};
 				workbench.cursorDepth = curMd;
+			};
+
+			const cleanup = () => {
+				window.removeEventListener('pointermove', onMove);
+				window.removeEventListener('pointerup', onUp);
+				window.removeEventListener('pointercancel', onCancel);
 			};
 
 			const onUp = (upEvent: PointerEvent) => {
 				const st = pickDragState;
 				pickDragState = null;
-				window.removeEventListener('pointermove', onMove);
-				window.removeEventListener('pointerup', onUp);
+				cleanup();
 				if (!st) return;
 
-				if (st.moved) {
+				const didDrag = Math.abs(upEvent.clientY - st.startClientY) >= DRAG_THRESHOLD_PX;
+				if (didDrag) {
 					const endLogMd = clientYToMd(upEvent.clientY);
 					wellData.addCoreTiePoint(st.coreRawDepth, endLogMd, true);
 					workbench.coreTiePick = {
@@ -5771,7 +6400,9 @@
 						step: 'core',
 						pendingCoreRawDepth: null,
 						pendingCoreDisplayDepth: null,
-						pendingPlugLabel: null
+						pendingPlugLabel: null,
+						pendingPlugSource: null,
+						pendingDotXPct: null
 					};
 				} else {
 					workbench.coreTiePick = {
@@ -5779,13 +6410,21 @@
 						step: 'log',
 						pendingCoreRawDepth: st.coreRawDepth,
 						pendingCoreDisplayDepth: st.coreDisplayDepth,
-						pendingPlugLabel: st.plugLabel
+						pendingPlugLabel: st.plugLabel,
+						pendingPlugSource: st.plugSource,
+						pendingDotXPct: st.dotXPct
 					};
 				}
 			};
 
+			const onCancel = () => {
+				pickDragState = null;
+				cleanup();
+			};
+
 			window.addEventListener('pointermove', onMove);
 			window.addEventListener('pointerup', onUp);
+			window.addEventListener('pointercancel', onCancel);
 			return;
 		}
 
@@ -6010,6 +6649,12 @@
 		if (!plotContainer) return;
 		if (workbench.coreTiePick.active && !pickDragState && !tieDragState) {
 			const rect = plotContainer.getBoundingClientRect();
+			const plotLeft = rect.left + plotAreaLeft;
+			const plotWidth = Math.max(1, rect.width - plotAreaLeft - plotAreaRight);
+			if (e.clientX < plotLeft) {
+				pickHoverState = null;
+				return;
+			}
 			const plotTop = rect.top + 6;
 			const plotHeight = Math.max(1, rect.height - 14);
 			const [maxD, minD] = yRange;
@@ -6021,14 +6666,26 @@
 				const mdDepth = Number(
 					(effectiveDepthIndex === 'TVDSS' ? tvdssToMd(plotDepth) : plotDepth).toFixed(3)
 				);
+				const allowGhostSnap = showCoreUnshiftedGhost && e.altKey;
 				const snappedPlug =
 					workbench.coreTiePick.step === 'core'
-						? findNearestVisibleCorePlug(e.clientY, plotTop, plotHeight, viewMin, viewMax)
+						? findNearestVisibleCorePlug(
+								e.clientY,
+								e.clientX,
+								plotTop,
+								plotHeight,
+								plotLeft,
+								plotWidth,
+								viewMin,
+								viewMax,
+								14,
+								allowGhostSnap
+							)
 						: null;
 				const pct = snappedPlug
 					? (depthToPercent(mdToPlotDepth(snappedPlug.displayedDepth)) ?? relY * 100)
 					: relY * 100;
-				pickHoverState = { plotDepth, mdDepth, pct, snappedPlug };
+				pickHoverState = { plotDepth, mdDepth, pct, snappedPlug, altKey: allowGhostSnap };
 				workbench.cursorDepth = mdDepth;
 			}
 			return;
@@ -6849,7 +7506,17 @@
 							class="mono-num flex items-center justify-between text-[8px] leading-none font-semibold whitespace-nowrap text-slate-700"
 						>
 							<span>0</span>
-							<span class="font-sans text-[8px] font-bold">LITHOLOGY ►</span>
+							<span class="inline-flex items-center gap-1 font-sans text-[8px] font-bold">
+								<span>LITHOLOGY ►</span>
+								{#if lithoClosureQc.hasIssue && lithoClosureQc.badgeLabel}
+									<span
+										class="rounded-2xs border border-amber-400/90 bg-amber-50 px-1 py-0 text-[7px] leading-tight font-semibold text-amber-800"
+										title={lithoClosureQc.tooltip ?? undefined}
+									>
+										⚠ {lithoClosureQc.badgeLabel}
+									</span>
+								{/if}
+							</span>
 							<span>1.0</span>
 						</div>
 						{#if activeLithoSpecs.length > 0}
@@ -7432,7 +8099,7 @@
 								style="background: {BULK_VOL_COLORS.bvwStroke}"
 								title="BVW water/HC boundary (solid blue)"
 							></div>
-							{#if bulkVolumeAnalysis.provenance !== 'obm'}
+							{#if showSxo && bulkVolumeAnalysis.provenance !== 'obm'}
 								<div
 									class="h-0 flex-1 border-t-[1.5px] border-dashed"
 									style="border-color: {BULK_VOL_COLORS.bvwXoStroke}"
@@ -7464,10 +8131,12 @@
 							></span>
 							<span>Eff W</span>
 						</span>
-						{#if bulkVolumeAnalysis.provenance === 'obm'}
+						{#if !showSxo || bulkVolumeAnalysis.provenance === 'obm'}
 							<span
 								class="rounded-2xs inline-flex items-center gap-0.5 border border-slate-200/80 bg-white/95 px-1 py-0 text-[6.5px] leading-tight font-semibold text-slate-700 shadow-2xs"
-								title="Total Hydrocarbon (OBM/SBM collapses Residual & Movable HC into BVHC, phase-colored: green Oil, red Gas)"
+								title={bulkVolumeAnalysis.provenance === 'obm'
+									? 'Total Hydrocarbon (OBM/SBM collapses Residual & Movable HC into BVHC, phase-colored: green Oil, red Gas)'
+									: 'Total Hydrocarbon (enable Sxo layer to split Residual vs. Movable HC)'}
 							>
 								<span class="inline-flex overflow-hidden rounded-2xs">
 									<span class="h-1.5 w-1" style="background: {BULK_VOL_COLORS.movHex.oil}"></span>
@@ -7478,21 +8147,27 @@
 						{:else}
 							<span
 								class="rounded-2xs inline-flex items-center gap-0.5 border border-slate-200/80 bg-white/95 px-1 py-0 text-[6.5px] leading-tight font-semibold text-slate-700 shadow-2xs"
-								title="Residual Hydrocarbon (dark green Oil / dark red Gas / dark amber Unconfirmed)"
+								title="Residual / Immobile Hydrocarbon (diagonal hatched: dark green Oil / dark red Gas / dark amber Unconfirmed)"
 							>
-								<span class="inline-flex overflow-hidden rounded-2xs">
-									<span class="h-1.5 w-1" style="background: {BULK_VOL_COLORS.resHex.oil}"></span>
-									<span class="h-1.5 w-1" style="background: {BULK_VOL_COLORS.resHex.gas}"></span>
+								<span class="inline-flex overflow-hidden rounded-2xs border border-slate-300/70">
+									<span
+										class="h-1.5 w-1.5"
+										style="background: repeating-linear-gradient(-45deg, {BULK_VOL_COLORS.resHex.oil}, {BULK_VOL_COLORS.resHex.oil} 1.5px, rgba(22,101,52,0.2) 1.5px, rgba(22,101,52,0.2) 3px)"
+									></span>
+									<span
+										class="h-1.5 w-1.5"
+										style="background: repeating-linear-gradient(-45deg, {BULK_VOL_COLORS.resHex.gas}, {BULK_VOL_COLORS.resHex.gas} 1.5px, rgba(239,68,68,0.2) 1.5px, rgba(239,68,68,0.2) 3px)"
+									></span>
 								</span>
 								<span>Res</span>
 							</span>
 							<span
 								class="rounded-2xs inline-flex items-center gap-0.5 border border-slate-200/80 bg-white/95 px-1 py-0 text-[6.5px] leading-tight font-semibold text-slate-700 shadow-2xs"
-								title="Movable Hydrocarbon (bright green Oil / bright red Gas / amber Unconfirmed)"
+								title="Movable Hydrocarbon (solid vivid: bright green Oil / bright red Gas / amber Unconfirmed)"
 							>
 								<span class="inline-flex overflow-hidden rounded-2xs">
-									<span class="h-1.5 w-1" style="background: {BULK_VOL_COLORS.movHex.oil}"></span>
-									<span class="h-1.5 w-1" style="background: {BULK_VOL_COLORS.movHex.gas}"></span>
+									<span class="h-1.5 w-1.5" style="background: {BULK_VOL_COLORS.movHex.oil}"></span>
+									<span class="h-1.5 w-1.5" style="background: {BULK_VOL_COLORS.movHex.gas}"></span>
 								</span>
 								<span>Mov</span>
 							</span>
@@ -7511,14 +8186,20 @@
 								>{/if}
 						</span>
 						<span
-							class="rounded-2xs px-1 py-0 font-bold {bulkVolumeAnalysis.provenance === 'rxo'
-								? 'bg-emerald-100 text-emerald-800'
-								: bulkVolumeAnalysis.provenance === 'obm'
-									? 'bg-amber-100 text-amber-900'
-									: 'bg-slate-200/90 text-slate-700'}"
-							title={bulkVolumeAnalysis.provenanceTitle}
+							class="rounded-2xs px-1 py-0 font-bold {!showSxo && bulkVolumeAnalysis.provenance !== 'obm'
+								? 'bg-slate-200/90 text-slate-600'
+								: bulkVolumeAnalysis.provenance === 'rxo'
+									? 'bg-emerald-100 text-emerald-800'
+									: bulkVolumeAnalysis.provenance === 'obm'
+										? 'bg-amber-100 text-amber-900'
+										: 'bg-slate-200/90 text-slate-700'}"
+							title={!showSxo && bulkVolumeAnalysis.provenance !== 'obm'
+								? 'Sxo split hidden via Layers → Sxo toggle (showing Total HC)'
+								: bulkVolumeAnalysis.provenanceTitle}
 						>
-							{bulkVolumeAnalysis.provenanceLabel}
+							{!showSxo && bulkVolumeAnalysis.provenance !== 'obm'
+								? 'Sxo off'
+								: bulkVolumeAnalysis.provenanceLabel}
 						</span>
 					</div>
 				</div>
@@ -7756,18 +8437,79 @@
 				{/if}
 			{/each}
 
+			{#if workbench.qaqcTrimPreviewBands.length > 0}
+				{#each workbench.qaqcTrimPreviewBands as tBand, tIdx (tIdx)}
+					{@const plotTop =
+						effectiveDepthIndex === 'TVDSS' && hasTvdss ? mdToTvdss(tBand.top) : tBand.top}
+					{@const plotBot =
+						effectiveDepthIndex === 'TVDSS' && hasTvdss
+							? mdToTvdss(tBand.bottom)
+							: tBand.bottom}
+					{@const tBox = intervalToOverlayBox(
+						Math.min(plotTop, plotBot),
+						Math.max(plotTop, plotBot)
+					)}
+					{#if tBox !== null}
+						<div
+							style="top: {tBox.topPct}%; height: {tBox.heightPct}%; min-height: 4px; background-image: repeating-linear-gradient(-45deg, rgba(220, 38, 38, 0.2), rgba(220, 38, 38, 0.2) 6px, rgba(254, 226, 226, 0.14) 6px, rgba(254, 226, 226, 0.14) 12px);"
+							class="pointer-events-none absolute right-0 left-0 border-y-2 border-l-4 border-red-600/90 border-l-red-600"
+						>
+							<span
+								class="mono-num absolute top-1 right-2 rounded-xs bg-red-600/90 px-1.5 py-0.5 text-[9px] font-bold tracking-wide text-white shadow-xs"
+							>
+								{tBand.label || 'DELETE PREVIEW'}
+							</span>
+						</div>
+					{/if}
+				{/each}
+			{/if}
+
 			<!-- Passive indicator for selected table row (never moves the viewport unless clicked when off-screen) -->
 			{#if focusedTableOverlay}
 				{#if focusedTableOverlay.status === 'in-view'}
 					{#if focusedTableOverlay.kind === 'interval'}
-						{@const selBox = intervalToOverlayBox(
-							focusedTableOverlay.top,
-							focusedTableOverlay.bottom
-						)}
-						{#if selBox !== null}
+						{@const m = focusedTableOverlay.metrics}
+						{#if m.useEdgeBracketOnly}
+							<!-- Wide/enclosing interval: show slim left-edge bracket + dismissible chip instead of washing the whole plot blue -->
 							<div
-								style="top: {selBox.topPct}%; height: {selBox.heightPct}%; min-height: 3px;"
-								class="pointer-events-none absolute right-0 left-0 z-15 border-y border-dashed border-sky-500/75 bg-sky-400/10"
+								style="top: {m.topPct}%; height: {m.heightPct}%; min-height: 4px;"
+								class="pointer-events-none absolute left-0 z-15 w-[3px] bg-sky-500/80"
+							></div>
+							{#if m.topInView}
+								<div
+									style="top: {m.topPct}%;"
+									class="pointer-events-none absolute right-0 left-0 z-15 border-t border-dashed border-sky-500/75"
+								></div>
+							{/if}
+							{#if m.bottomInView}
+								<div
+									style="top: {m.topPct + m.heightPct}%;"
+									class="pointer-events-none absolute right-0 left-0 z-15 border-t border-dashed border-sky-500/75"
+								></div>
+							{/if}
+							<div
+								class="mono-num pointer-events-auto absolute top-1.5 left-2 z-25 flex items-center gap-1 rounded-full border border-sky-400/80 bg-sky-50/90 px-2 py-0.5 text-[9.5px] font-semibold text-sky-900 shadow-xs backdrop-blur-xs"
+							>
+								<span>
+									{focusedTableOverlay.label ? `${focusedTableOverlay.label} · ` : 'Interval: '}
+									{formatLogDepth(focusedTableOverlay.top)}–{formatLogDepth(focusedTableOverlay.bottom)}
+								</span>
+								<button
+									type="button"
+									onclick={() => workbench.setFocusedTableDepth(null)}
+									title="Clear depth highlight"
+									aria-label="Clear depth highlight"
+									class="ml-0.5 inline-flex h-3.5 w-3.5 cursor-pointer items-center justify-center rounded-full text-sky-700 hover:bg-sky-200/80 hover:text-sky-950"
+								>
+									×
+								</button>
+							</div>
+						{:else}
+							<div
+								style="top: {m.topPct}%; height: {m.heightPct}%; min-height: 3px;"
+								class="pointer-events-none absolute right-0 left-0 z-15 border-l-2 border-l-sky-500/80 bg-sky-400/8 {m.topInView
+									? 'border-t border-dashed border-t-sky-500/75'
+									: ''} {m.bottomInView ? 'border-b border-dashed border-b-sky-500/75' : ''}"
 							></div>
 						{/if}
 					{:else}
@@ -7780,23 +8522,36 @@
 						{/if}
 					{/if}
 				{:else}
-					<button
-						type="button"
-						onclick={panToFocusedTableTarget}
-						title="Selected table row is outside the current depth window. Click to navigate."
-						class="mono-num pointer-events-auto absolute left-2 z-25 flex cursor-pointer items-center gap-1 rounded-full border border-sky-400/80 bg-sky-50/95 px-2 py-0.5 text-[9.5px] font-semibold text-sky-900 shadow-xs backdrop-blur-xs transition-colors hover:bg-sky-100 {focusedTableOverlay.status ===
+					<div
+						class="mono-num pointer-events-auto absolute left-2 z-25 flex items-center gap-1 rounded-full border border-sky-400/80 bg-sky-50/95 px-2 py-0.5 text-[9.5px] font-semibold text-sky-900 shadow-xs backdrop-blur-xs {focusedTableOverlay.status ===
 						'above'
 							? 'top-1.5'
 							: 'bottom-1.5'}"
 					>
-						<span>{focusedTableOverlay.status === 'above' ? '↑' : '↓'}</span>
-						<span>
-							{focusedTableOverlay.label ? `${focusedTableOverlay.label} · ` : 'Selected: '}
-							{focusedTableOverlay.kind === 'interval'
-								? `${formatLogDepth(focusedTableOverlay.top)}–${formatLogDepth(focusedTableOverlay.bottom)}`
-								: formatLogDepth(focusedTableOverlay.depth)}
-						</span>
-					</button>
+						<button
+							type="button"
+							onclick={panToFocusedTableTarget}
+							title="Selected table row is outside the current depth window. Click to navigate."
+							class="flex cursor-pointer items-center gap-1 hover:text-sky-700"
+						>
+							<span>{focusedTableOverlay.status === 'above' ? '↑' : '↓'}</span>
+							<span>
+								{focusedTableOverlay.label ? `${focusedTableOverlay.label} · ` : 'Selected: '}
+								{focusedTableOverlay.kind === 'interval'
+									? `${formatLogDepth(focusedTableOverlay.top)}–${formatLogDepth(focusedTableOverlay.bottom)}`
+									: formatLogDepth(focusedTableOverlay.depth)}
+							</span>
+						</button>
+						<button
+							type="button"
+							onclick={() => workbench.setFocusedTableDepth(null)}
+							title="Clear depth highlight"
+							aria-label="Clear depth highlight"
+							class="ml-0.5 inline-flex h-3.5 w-3.5 cursor-pointer items-center justify-center rounded-full text-sky-700 hover:bg-sky-200/80 hover:text-sky-950"
+						>
+							×
+						</button>
+					</div>
 				{/if}
 			{/if}
 
@@ -8087,7 +8842,9 @@
 						</span>
 					{:else}
 						<span>
-							Step 1/2: Click a <strong>Core Plug / Feature</strong> (or press &amp; drag directly to target log depth)
+							Step 1/2: Click a <strong>Shifted Core Plug</strong> (or press &amp; drag directly to target log depth){#if showCoreUnshiftedGhost}
+								<span class="ml-1 text-amber-200">(Hold Alt to snap raw ghost)</span>
+							{/if}
 						</span>
 					{/if}
 					<button
@@ -8108,6 +8865,12 @@
 						pickDragState?.coreDisplayDepth ??
 						workbench.coreTiePick.pendingCoreDisplayDepth ??
 						anchorCoreRaw}
+					{@const anchorLabel =
+						pickDragState?.plugLabel ?? workbench.coreTiePick.pendingPlugLabel}
+					{@const anchorSource =
+						pickDragState?.plugSource ?? workbench.coreTiePick.pendingPlugSource ?? 'shifted'}
+					{@const anchorDotXPct =
+						pickDragState?.dotXPct ?? workbench.coreTiePick.pendingDotXPct}
 					{@const targetLogMd =
 						pickDragState?.currentLogMd ??
 						pickHoverState?.mdDepth ??
@@ -8119,65 +8882,140 @@
 					{@const anchorPct = depthToPercent(mdToPlotDepth(anchorDispMd))}
 					{@const targetPct = depthToPercent(mdToPlotDepth(targetLogMd))}
 					{@const liveShiftM = targetLogMd - anchorCoreRaw}
+					{@const livePreview = previewTiePointInsertion(wellData.coreTiePoints, {
+						coreDepth: anchorCoreRaw,
+						logDepth: targetLogMd
+					})}
+					{@const isShiftedAnchor =
+						anchorSource !== 'ghost' && Math.abs(anchorDispMd - anchorCoreRaw) > 0.05}
 					{#if band !== null}
 						<div
 							style="top: {band.topPct}%; height: {band.heightPct}%;"
-							class="pointer-events-none absolute right-0 left-0 z-25 bg-blue-500/16"
+							class="pointer-events-none absolute right-0 left-0 z-25 {livePreview.worstSeverity ===
+							'bad'
+								? 'bg-red-500/18'
+								: livePreview.worstSeverity === 'warn'
+									? 'bg-amber-500/16'
+									: 'bg-blue-500/16'}"
 						></div>
 					{/if}
 					{#if anchorPct !== null}
 						<div
 							style="top: {anchorPct}%;"
-							class="pointer-events-none absolute right-0 left-0 z-25 -translate-y-1/2 border-t-2 border-dashed border-amber-500"
+							class="pointer-events-none absolute right-0 left-0 z-25 -translate-y-1/2 border-t-2 border-dashed {anchorSource ===
+							'ghost'
+								? 'border-amber-500'
+								: 'border-sky-500'}"
 						>
+							{#if anchorDotXPct !== null}
+								<span
+									style="left: {anchorDotXPct}%;"
+									class="absolute top-0 h-3.5 w-3.5 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 shadow-xs {anchorSource ===
+									'ghost'
+										? 'border-amber-500 bg-amber-400/25'
+										: 'border-sky-500 bg-sky-400/25'}"
+								></span>
+							{/if}
 							<span
-								class="mono-num absolute -top-2.5 left-2 rounded-2xs border border-amber-300 bg-amber-950/90 px-1.5 py-0 text-[9px] font-semibold text-amber-200"
+								class="mono-num absolute -top-2.5 left-2 rounded-2xs border px-1.5 py-0 text-[9px] font-semibold {anchorSource ===
+								'ghost'
+									? 'border-amber-300 bg-amber-950/90 text-amber-200'
+									: 'border-sky-300 bg-slate-900/92 text-sky-100'}"
 							>
-								Core Raw: {formatLogDepth(mdToPlotDepth(anchorCoreRaw), 2)}
+								{#if anchorSource === 'ghost'}
+									Ghost {anchorLabel ?? 'Core'} · Raw {formatLogDepth(
+										mdToPlotDepth(anchorCoreRaw),
+										2
+									)}
+								{:else if isShiftedAnchor}
+									{anchorLabel ? `${anchorLabel} · ` : ''}@ {formatLogDepth(
+										mdToPlotDepth(anchorDispMd),
+										2
+									)} (Raw {formatLogDepth(mdToPlotDepth(anchorCoreRaw), 2)})
+								{:else}
+									{anchorLabel ? `${anchorLabel} · ` : ''}Core {formatLogDepth(
+										mdToPlotDepth(anchorCoreRaw),
+										2
+									)}
+								{/if}
 							</span>
 						</div>
 					{/if}
 					{#if targetPct !== null}
 						<div
 							style="top: {targetPct}%;"
-							class="pointer-events-none absolute right-0 left-0 z-25 -translate-y-1/2 border-t-2 border-blue-600"
+							class="pointer-events-none absolute right-0 left-0 z-25 -translate-y-1/2 border-t-2 {livePreview.worstSeverity ===
+							'bad'
+								? 'border-red-600'
+								: livePreview.worstSeverity === 'warn'
+									? 'border-amber-600'
+									: 'border-blue-600'}"
 						>
 							<span
-								class="mono-num absolute -top-2.5 right-2 rounded-2xs border border-blue-300 bg-blue-950/92 px-1.5 py-0 text-[9px] font-bold text-white shadow-xs"
+								class="mono-num absolute -top-2.5 right-2 rounded-2xs border px-1.5 py-0 text-[9px] font-bold text-white shadow-xs {livePreview.worstSeverity ===
+								'bad'
+									? 'border-red-300 bg-red-950/95'
+									: livePreview.worstSeverity === 'warn'
+										? 'border-amber-300 bg-amber-950/95 text-amber-100'
+										: 'border-blue-300 bg-blue-950/92'}"
 							>
 								→ Log {formatLogDepth(mdToPlotDepth(targetLogMd), 2)} (Δ {formatDeltaDisplay(
 									liveShiftM
-								)})
+								)}){#if livePreview.summary}
+									{' · '}{livePreview.summary}
+								{/if}{#if livePreview.replaced}
+									{' · Updates tie'}
+								{/if}
 							</span>
 						</div>
 					{/if}
 				{:else if pickHoverState}
 					<!-- Step 1 Hover Crosshair + Core Plug Snap Indicator -->
+					{@const snap = pickHoverState.snappedPlug}
+					{@const isGhostHover = snap?.source === 'ghost' || pickHoverState.altKey}
 					<div
 						style="top: {pickHoverState.pct}%;"
-						class="pointer-events-none absolute right-0 left-0 z-25 -translate-y-1/2 border-t-[1.5px] {pickHoverState.snappedPlug
-							? 'border-amber-500 shadow-[0_0_6px_rgba(245,158,11,0.5)]'
-							: 'border-dashed border-amber-500/80'}"
+						class="pointer-events-none absolute right-0 left-0 z-25 -translate-y-1/2 border-t-[1.5px] {snap
+							? isGhostHover
+								? 'border-amber-500 shadow-[0_0_6px_rgba(245,158,11,0.5)]'
+								: 'border-sky-500 shadow-[0_0_6px_rgba(14,165,233,0.5)]'
+							: 'border-dashed border-sky-500/75'}"
 					>
+						{#if snap && snap.dotXPct !== null}
+							<span
+								style="left: {snap.dotXPct}%;"
+								class="absolute top-0 h-3.5 w-3.5 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 shadow-xs {isGhostHover
+									? 'border-amber-500 bg-amber-400/25'
+									: 'border-sky-500 bg-sky-400/25'}"
+							></span>
+						{/if}
 						<span
-							class="mono-num absolute -top-2.5 right-2 rounded-2xs border px-1.5 py-0 text-[9px] font-semibold shadow-xs {pickHoverState.snappedPlug
-								? 'border-amber-300 bg-amber-950/92 text-amber-200'
+							class="mono-num absolute -top-2.5 right-2 rounded-2xs border px-1.5 py-0 text-[9px] font-semibold shadow-xs {snap
+								? isGhostHover
+									? 'border-amber-300 bg-amber-950/92 text-amber-200'
+									: 'border-sky-300 bg-slate-900/92 text-sky-100'
 								: 'border-slate-300 bg-slate-900/88 text-white'}"
 						>
 							{#if workbench.coreTiePick.editingField === 'logDepth'}
 								Target Log {formatLogDepth(pickHoverState.plotDepth, 2)}
-							{:else if pickHoverState.snappedPlug}
-								◎ Snap {pickHoverState.snappedPlug.label} · Raw {formatLogDepth(
-									mdToPlotDepth(pickHoverState.snappedPlug.rawDepth),
-									2
-								)}
+							{:else if snap}
+								{#if snap.source === 'ghost'}
+									◎ Ghost {snap.label} · Raw {formatLogDepth(mdToPlotDepth(snap.rawDepth), 2)}
+								{:else if Math.abs(snap.displayedDepth - snap.rawDepth) > 0.05}
+									◎ Snap {snap.label} @ {formatLogDepth(
+										mdToPlotDepth(snap.displayedDepth),
+										2
+									)} (Raw {formatLogDepth(mdToPlotDepth(snap.rawDepth), 2)})
+								{:else}
+									◎ Snap {snap.label} · Raw {formatLogDepth(mdToPlotDepth(snap.rawDepth), 2)}
+								{/if}
+							{:else if pickHoverState.altKey}
+								Raw Core {formatLogDepth(pickHoverState.plotDepth, 2)}
 							{:else}
-								Core Raw {formatLogDepth(
-									mdToPlotDepth(
-										wellData.invertShiftedCoreDepth(pickHoverState.mdDepth)
-									),
+								Core @ {formatLogDepth(pickHoverState.plotDepth, 2)} (Raw {formatLogDepth(
+									mdToPlotDepth(wellData.invertShiftedCoreDepth(pickHoverState.mdDepth)),
 									2
-								)}
+								)})
 							{/if}
 						</span>
 					</div>
@@ -8694,14 +9532,26 @@
 								>
 							</div>
 						{/if}
-						{#if logBlockingActive && readout.PHIT_BLK !== null && readout.PHIT_BLK !== undefined}
+						{#if logBlockingActive && (readout.PHIT_BLK ?? readout.PHIE_BLK) !== null && (readout.PHIT_BLK ?? readout.PHIE_BLK) !== undefined}
 							<div class="flex items-center justify-between text-slate-700">
-								<span class="font-bold">PHIT_BLK</span>
+								<span class="font-bold">{readout.PHIE_BLK != null && workbench.resSumParams.satBasis === 'effective' ? 'PHIE_BLK' : 'PHIT_BLK'}</span>
 								<span class="mono-num font-semibold"
-									>{fmtNum(readout.PHIT_BLK, 3)}
+									>{fmtNum(workbench.resSumParams.satBasis === 'effective' ? (readout.PHIE_BLK ?? readout.PHIT_BLK) : readout.PHIT_BLK, 3)}
 									<span class="text-[7px]">v/v</span></span
 								>
 							</div>
+						{/if}
+						{#if cpiUncertaintyActive}
+							{@const phiLowVal = workbench.resSumParams.satBasis === 'effective' ? readout.PHIE_P10 : readout.PHIT_P10}
+							{@const phiHighVal = workbench.resSumParams.satBasis === 'effective' ? readout.PHIE_P90 : readout.PHIT_P90}
+							{#if phiLowVal !== null && phiLowVal !== undefined && phiHighVal !== null && phiHighVal !== undefined}
+								<div class="flex items-center justify-between text-indigo-700">
+									<span class="font-bold">P90–P10</span>
+									<span class="mono-num font-semibold"
+										>{fmtNum(phiLowVal, 3)}–{fmtNum(phiHighVal, 3)}</span
+									>
+								</div>
+							{/if}
 						{/if}
 						{#if (readout.CPORE ?? readout.CORE_PORO) !== null && (readout.CPORE ?? readout.CORE_PORO) !== undefined}
 							<div class="flex items-center justify-between text-cyan-700">
@@ -8892,6 +9742,26 @@
 								>
 							</div>
 						{/if}
+						{#if cpiUncertaintyActive}
+							{@const swLowHcVal = activeModelSat.basis === 'effective' ? readout.SWE_P90 : readout.SW_P90}
+							{@const swHighHcVal = activeModelSat.basis === 'effective' ? readout.SWE_P10 : readout.SW_P10}
+							{#if swLowHcVal !== null && swLowHcVal !== undefined && swHighHcVal !== null && swHighHcVal !== undefined}
+								<div class="flex items-center justify-between text-indigo-800">
+									<span class="font-bold">P90–P10</span>
+									<span class="mono-num font-semibold"
+										>{fmtNum(swLowHcVal, 3)}–{fmtNum(swHighHcVal, 3)}</span
+									>
+								</div>
+							{/if}
+							{#if readout.PAY_PROB !== null && readout.PAY_PROB !== undefined}
+								<div class="flex items-center justify-between text-emerald-700">
+									<span class="font-bold">P(Pay)</span>
+									<span class="mono-num font-semibold"
+										>{Math.round(Number(readout.PAY_PROB) * 100)}%</span
+									>
+								</div>
+							{/if}
+						{/if}
 						{#if (readout.SHF ?? readout.SW_SHF) !== null && (readout.SHF ?? readout.SW_SHF) !== undefined}
 							<div class="flex items-center justify-between text-red-700">
 								<span class="font-bold">SHF</span>
@@ -8916,7 +9786,7 @@
 								>
 							</div>
 						{/if}
-						{#if Number(readout.PAY_FLAGS ?? readout.PAY_FLAG ?? 0) > 0 || currentDepthOverride || currentDepthLithoOverride || Number(readout.BADHOLE ?? 0) >= 0.5}
+						{#if Number(readout.PAY_FLAGS ?? readout.PAY_FLAG ?? 0) > 0 || currentDepthOverride || currentDepthLithoOverride || Number(readout.BADHOLE ?? 0) >= 0.5 || Number(readout.TIGHT_FLAG ?? 0) >= 0.5}
 							<div
 								class="mt-0.5 flex flex-wrap items-center gap-1 border-t border-slate-200/80 pt-0.5"
 							>
@@ -8952,6 +9822,23 @@
 											OVR: NO_COAL
 										</span>
 									{/if}
+									{#if currentDepthLithoOverride.tightMode === 'flag'}
+										<span
+											class="rounded-2xs inline-flex items-center gap-0.5 bg-sky-700 px-1 py-0 text-[7px] font-bold text-white shadow-2xs"
+											title="Manual Lithology Override: Tight / Cement ({currentDepthLithoOverride.tightMineral ?? 'CALCITE'})"
+										>
+											OVR: {currentDepthLithoOverride.tightMineral && currentDepthLithoOverride.tightMineral !== 'KEEP'
+												? currentDepthLithoOverride.tightMineral
+												: 'TIGHT'}
+										</span>
+									{:else if currentDepthLithoOverride.tightMode === 'clear'}
+										<span
+											class="rounded-2xs inline-flex items-center gap-0.5 bg-sky-500 px-1 py-0 text-[7px] font-bold text-white shadow-2xs"
+											title="Manual Lithology Override: Clear Tight Streak"
+										>
+											OVR: NO_TIGHT
+										</span>
+									{/if}
 									{#if currentDepthLithoOverride.badholeMode === 'flag'}
 										<span
 											class="rounded-2xs inline-flex items-center gap-0.5 bg-red-700 px-1 py-0 text-[7px] font-bold text-white shadow-2xs"
@@ -8967,6 +9854,14 @@
 											OVR: GOOD_HOLE
 										</span>
 									{/if}
+								{/if}
+								{#if Number(readout.TIGHT_FLAG ?? 0) >= 0.5}
+									<span
+										class="rounded-2xs bg-sky-700/90 px-1 py-0 text-[7px] font-bold text-white"
+										title="Tight / Cement Streak Flagged"
+									>
+										TIGHT
+									</span>
 								{/if}
 								{#if Number(readout.BADHOLE ?? 0) >= 0.5}
 									<span
@@ -9057,9 +9952,19 @@
 							>
 								<span>BULK VOL</span>
 								{#if bulkVolCursorInfo}
-									{#if bulkVolCursorInfo.isObm}
+									{#if bulkVolCursorInfo.phase === 'non_reservoir'}
+										<span
+											class="rounded-2xs bg-slate-200 px-1 py-0 text-[6.5px] font-bold text-slate-700"
+											title="Non-reservoir / source-rock / non-pay interval"
+											>Non-Res</span
+										>
+									{:else if bulkVolCursorInfo.isObm}
 										<span class="rounded-2xs bg-amber-100 px-1 py-0 text-[6.5px] font-bold text-amber-900"
 											>OBM</span
+										>
+									{:else if !showSxo}
+										<span class="rounded-2xs bg-slate-200 px-1 py-0 text-[6.5px] font-bold text-slate-600"
+											>Tot HC</span
 										>
 									{:else if bulkVolCursorInfo.movablePct !== null}
 										<span
@@ -9089,7 +9994,17 @@
 										<span>{bulkVolCursorInfo.bvwFree.toFixed(3)}</span>
 									</div>
 								{/if}
-								{#if bulkVolCursorInfo.isObm}
+								{#if bulkVolCursorInfo.phase === 'non_reservoir'}
+									<div class="mono-num flex items-center justify-between border-t border-slate-200/80 pt-0.5">
+										<span
+											class="font-semibold"
+											style="color: {BULK_VOL_COLORS.nonResHex}"
+											title="Apparent PHIT - BVW gap in non-reservoir / organic-shale rock (excluded from pay)"
+											>Non-Res Gap</span
+										>
+										<span class="text-slate-600">{bulkVolCursorInfo.bvhc.toFixed(3)}</span>
+									</div>
+								{:else if bulkVolCursorInfo.isObm || !showSxo}
 									<div class="mono-num flex items-center justify-between border-t border-slate-200/80 pt-0.5">
 										<span
 											class="font-bold"
@@ -9153,6 +10068,63 @@
 		>
 			<div class="flex items-center gap-1">
 				{#if workbench.scope === 'single-well'}
+					{#if workbench.singleWellStep === 'litho-poro'}
+						<select
+							value=""
+							title="Split brushed depths into contiguous intervals and apply a manual lithology flag override"
+							onchange={(e) => {
+								const v = e.currentTarget.value;
+								e.currentTarget.value = '';
+								if (!v) return;
+								if (v.startsWith('tight:')) {
+									workbench.requestLithoQuickFlag({
+										tightMode: 'flag',
+										tightMineral: v.slice(6) as any,
+										clearSelectionAfter: true
+									});
+								} else if (v === 'clear-tight') {
+									workbench.requestLithoQuickFlag({
+										tightMode: 'clear',
+										clearSelectionAfter: true
+									});
+								} else if (v === 'coal') {
+									workbench.requestLithoQuickFlag({
+										coalMode: 'flag',
+										clearSelectionAfter: true
+									});
+								} else if (v === 'clear-coal') {
+									workbench.requestLithoQuickFlag({
+										coalMode: 'clear',
+										clearSelectionAfter: true
+									});
+								} else if (v === 'badhole') {
+									workbench.requestLithoQuickFlag({
+										badholeMode: 'flag',
+										clearSelectionAfter: true
+									});
+								} else if (v === 'clear-badhole') {
+									workbench.requestLithoQuickFlag({
+										badholeMode: 'clear',
+										clearSelectionAfter: true
+									});
+								}
+							}}
+							class="h-5 rounded-xs border border-sky-300 bg-white px-1.5 text-[10px] font-semibold text-sky-900 hover:border-sky-500"
+						>
+							<option value="" disabled>Flag selection ▾</option>
+							<option value="tight:CALCITE">💎 Tight: Calcite (VCALC)</option>
+							<option value="tight:DOLOMITE">💎 Tight: Dolomite (VDOLO)</option>
+							<option value="tight:ANHYDRITE">💎 Tight: Anhydrite (VANHY)</option>
+							<option value="tight:ANKERITE">💎 Tight: Ankerite (VANKE)</option>
+							<option value="tight:SIDERITE">💎 Tight: Siderite (VSIDE)</option>
+							<option value="tight:KEEP">💎 Tight (Keep Litho)</option>
+							<option value="coal">⬛ Coal (VCOAL)</option>
+							<option value="badhole">🔴 Badhole</option>
+							<option value="clear-tight">⚪ Clear Tight</option>
+							<option value="clear-coal">⚪ Clear Coal</option>
+							<option value="clear-badhole">🟢 Clear Badhole</option>
+						</select>
+					{/if}
 					<label
 						class="flex items-center gap-1 rounded-xs border px-1.5 py-0.5 text-[10px] font-medium {workbench.useBrushedCalculationFilter
 							? 'border-amber-300 bg-amber-100 text-amber-900'

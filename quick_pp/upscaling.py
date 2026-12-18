@@ -26,7 +26,6 @@ import numpy as np
 import pandas as pd
 
 from quick_pp import logger
-from quick_pp.ressum import flag_interval
 
 __all__ = [
     "arith_upscale",
@@ -43,6 +42,107 @@ __all__ = [
     "upscale_logs",
     "upscale_permeability",
 ]
+
+
+# Physical shale background permeability floor [mD] preventing a single zero-mD
+# tight streak from collapsing harmonic vertical permeability kv of an entire grid block to 0.
+DEFAULT_SHALE_PERM_FLOOR_MD: float = 1e-5
+
+
+def verify_hcpv_conservation(
+    fine_df: pd.DataFrame,
+    upscaled_df: pd.DataFrame,
+    *,
+    depth_col: str = "DEPTH",
+    phi_col: str = "PHIT",
+    sw_col: str = "SWT",
+    net_only: bool = False,
+    net_flag_col: Optional[str] = None,
+    rtol: float = 1e-6,
+) -> Dict[str, Any]:
+    """Verify fine-scale vs. upscaled Hydrocarbon Pore Volume (HCPV) conservation.
+
+    Checks ``sum_fine(phi_i * (1 - Sw_i) * dz_i) == sum_cells(phi_cell * (1 - Sw_cell) * h_domain)``
+    within relative tolerance ``rtol`` (default ``1e-6``).
+    """
+    if (
+        phi_col not in fine_df.columns
+        or sw_col not in fine_df.columns
+        or phi_col not in upscaled_df.columns
+        or sw_col not in upscaled_df.columns
+    ):
+        return {
+            "conserved": True,
+            "fine_hcpv": None,
+            "upscaled_hcpv": None,
+            "rel_error": None,
+            "averaging_domain": "net_only" if net_only else "gross_interval",
+        }
+
+    if "_h" in fine_df.columns:
+        h_fine = pd.to_numeric(fine_df["_h"], errors="coerce").to_numpy(dtype=float)
+    else:
+        d_col_eff = _find_col(
+            fine_df, [depth_col, "DEPTH", "DEPT", "TVD", "TVDSS", "depth"]
+        )
+        if d_col_eff is None:
+            return {
+                "conserved": True,
+                "fine_hcpv": None,
+                "upscaled_hcpv": None,
+                "rel_error": None,
+                "averaging_domain": "net_only" if net_only else "gross_interval",
+            }
+        h_fine = _infer_sample_thickness(fine_df[d_col_eff].to_numpy(dtype=float))
+    phi_f = pd.to_numeric(fine_df[phi_col], errors="coerce").to_numpy(dtype=float)
+    sw_f = pd.to_numeric(fine_df[sw_col], errors="coerce").to_numpy(dtype=float)
+    mask_f = np.isfinite(phi_f) & np.isfinite(sw_f) & np.isfinite(h_fine) & (h_fine > 0)
+    if net_only and net_flag_col and net_flag_col in fine_df.columns:
+        mask_f &= (
+            pd.to_numeric(fine_df[net_flag_col], errors="coerce").fillna(0).to_numpy()
+            > 0.5
+        )
+    fine_hcpv = float(np.sum(phi_f[mask_f] * (1.0 - sw_f[mask_f]) * h_fine[mask_f]))
+
+    phi_u = pd.to_numeric(upscaled_df[phi_col], errors="coerce").to_numpy(dtype=float)
+    sw_u = pd.to_numeric(upscaled_df[sw_col], errors="coerce").to_numpy(dtype=float)
+    if net_only:
+        net_h_col = (
+            "NET_PAY"
+            if net_flag_col == "_pay_flag" and "NET_PAY" in upscaled_df.columns
+            else "NET_ROCK"
+            if net_flag_col == "_rock_flag" and "NET_ROCK" in upscaled_df.columns
+            else "NET"
+            if "NET" in upscaled_df.columns
+            else "NET_RES"
+            if "NET_RES" in upscaled_df.columns
+            else "GROSS"
+        )
+        h_u = pd.to_numeric(upscaled_df[net_h_col], errors="coerce").to_numpy(
+            dtype=float
+        )
+    elif "VALID_H" in upscaled_df.columns:
+        h_u = pd.to_numeric(upscaled_df["VALID_H"], errors="coerce").to_numpy(
+            dtype=float
+        )
+    elif "GROSS" in upscaled_df.columns:
+        h_u = pd.to_numeric(upscaled_df["GROSS"], errors="coerce").to_numpy(dtype=float)
+    else:
+        h_u = np.ones_like(phi_u)
+    mask_u = np.isfinite(phi_u) & np.isfinite(sw_u) & np.isfinite(h_u) & (h_u > 0)
+    up_hcpv = float(np.sum(phi_u[mask_u] * (1.0 - sw_u[mask_u]) * h_u[mask_u]))
+
+    denom = max(abs(fine_hcpv), 1e-12)
+    rel_err = (
+        abs(up_hcpv - fine_hcpv) / denom if fine_hcpv > 0 else abs(up_hcpv - fine_hcpv)
+    )
+    return {
+        "conserved": bool(rel_err <= float(rtol)),
+        "fine_hcpv": fine_hcpv,
+        "upscaled_hcpv": up_hcpv,
+        "rel_error": float(rel_err),
+        "averaging_domain": "net_only" if net_only else "gross_interval",
+    }
 
 
 def _infer_sample_thickness(
@@ -81,6 +181,10 @@ def _infer_sample_thickness(
     if n > 2:
         dh[1:-1] = 0.5 * np.abs(depth_arr[2:] - depth_arr[:-2])
     dh = np.where(np.isfinite(dh) & (dh > 0), dh, median_step)
+    # Cap sample thickness across unlogged run gaps at <= 1.5 * median_step so
+    # unlogged intervals never inflate cellular gross/net thickness or HCPV.
+    if median_step > 0:
+        dh = np.minimum(dh, 1.5 * median_step)
     return dh
 
 
@@ -545,6 +649,8 @@ def upscale_logs(
         (vsh_c is not None) and (flag_phi_c is not None) and (flag_sw_c is not None)
     )
     if has_flag_inputs:
+        from quick_pp.ressum import flag_interval
+
         r_flag, res_flag, p_flag = flag_interval(
             work[vsh_c].to_numpy(dtype=float),
             work[flag_phi_c].to_numpy(dtype=float),
@@ -784,12 +890,19 @@ def upscale_logs(
         h_act = h_full[act_idx] if has_act else np.empty(0, dtype=float)
 
         mid_d = 0.5 * (top_d + bot_d)
+        valid_h = gross_h
+        if phi_full is not None and sw_full is not None and has_act:
+            v_h_mask = np.isfinite(phi_full[act_idx]) & np.isfinite(sw_full[act_idx])
+            valid_h = float(np.nansum(h_act[v_h_mask]))
+        elif phi_full is not None and has_act:
+            valid_h = float(np.nansum(h_act[np.isfinite(phi_full[act_idx])]))
         row: Dict[str, Any] = {
             "CELL_ID": cid,
             "TOP": round(top_d, 4),
             "BOTTOM": round(bot_d, 4),
             d_col: round(mid_d, 4),
             "GROSS": round(gross_h, 4),
+            "VALID_H": round(valid_h, 4),
             "NET": round(net_res_h, 4),
             "NET_PAY": round(net_pay_h, 4),
             "NTG": round(ntg_res, 4) if np.isfinite(ntg_res) else np.nan,
@@ -914,6 +1027,7 @@ def upscale_logs(
                 )
 
         # Cell-level flags (preserve discrete ROCK_FLAG rock-type curve if present in input)
+        row["AVERAGING_DOMAIN"] = "net_only" if net_only else "gross_interval"
         row["NET_ROCK_FLAG"] = int(net_rock_h > 0)
         if "ROCK_FLAG" not in disc_arrays:
             row["ROCK_FLAG"] = int(net_rock_h > 0)
@@ -957,9 +1071,26 @@ def upscale_logs(
         return step_df.drop(columns=drop_temp)
 
     out_df = pd.DataFrame(records)
+    averaging_domain = "net_only" if net_only else "gross_interval"
+    out_df.attrs["averaging_domain"] = averaging_domain
+    if phi_c is not None and sw_c is not None and not out_df.empty:
+        net_col = {
+            "rock": "_rock_flag",
+            "reservoir": "_res_flag",
+            "pay": "_pay_flag",
+        }.get(net_flag_type, "_res_flag")
+        out_df.attrs["hcpv_conservation"] = verify_hcpv_conservation(
+            work,
+            out_df,
+            depth_col=d_col,
+            phi_col=phi_c,
+            sw_col=sw_c,
+            net_only=net_only,
+            net_flag_col=net_col if net_col in work.columns else None,
+        )
     logger.debug(
         f"Upscaled {len(work)} fine-scale log samples into {len(out_df)} grid blocks "
-        f"(perm_method={perm_method}, omega={omega}, net_only={net_only})"
+        f"(perm_method={perm_method}, omega={omega}, averaging_domain={averaging_domain})"
     )
     return out_df
 

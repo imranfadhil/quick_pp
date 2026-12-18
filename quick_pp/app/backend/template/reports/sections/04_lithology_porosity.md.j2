@@ -118,6 +118,15 @@ $$V_{sand} + V_{silt} + V_{clay} = 1, \quad \phi_D = \frac{\rho_{ma} - \rho_b}{\
 | **{{ wp.well_name }}** | `{{ wp.poro_curve|default('PHIE') }}` | {{ wp.n_plugs }} | {{ "%+.2f"|format(wp.mean_shift_m) }} | {{ "%.2f"|format(wp.r2_phie) }} | {{ "%.2f"|format(wp.r2_phit) }} | {{ "%.3f"|format(wp.rmse_phi) }} | {{ "%+.3f"|format(wp.bias_phi) }} | {{ "%.0f"|format(wp.within_2pu_pct|default(0.0)) }}% | **{{ wp.status }}** | {{ wp.recommendation }} |
 {% endfor %}
 {% endif %}
+{% if well_zone_core_parity and not is_single_well %}
+#### Well × Zone Core-to-Log Porosity Parity & Root-Cause Triage
+
+| Well | Zone | Curve | $n$ | Bias (v/v) | RMSE (v/v) | CCC | $\pm 2\text{ p.u.}$ | Best Lag (m) | Status | Root-Cause Diagnosis |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+{% for cz in well_zone_core_parity %}
+| **{{ cz.well_name }}** | {{ cz.zone }} | `{{ cz.poro_curve }}` | {{ cz.n_plugs }} | {% if cz.bias is not none %}{{ "%+.3f"|format(cz.bias) }}{% else %}—{% endif %} | {% if cz.rmse is not none %}{{ "%.3f"|format(cz.rmse) }}{% else %}—{% endif %} | {% if cz.ccc is not none %}{{ "%.2f"|format(cz.ccc) }}{% else %}—{% endif %} | {% if cz.within_2pu_pct is not none %}{{ "%.0f"|format(cz.within_2pu_pct) }}%{% else %}—{% endif %} | {% if cz.best_lag_m is not none %}{{ "%+.2f"|format(cz.best_lag_m) }}{% else %}—{% endif %} | **{{ cz.status }}** | {{ cz.diagnosis }}{% if cz.top_hint %} — {{ cz.top_hint }}{% endif %} |
+{% endfor %}
+{% endif %}
 
 {% if poro_params.core_shift_applied %}
 > **Core-to-Log Depth Matching Lineage:** Driller's core plug depths were depth-matched to wireline logs using **{{ poro_params.core_shift_mode_label }}** ($\Delta d = {{ "%+.2f"|format(poro_params.core_shift_delta) }}\text{ m}$, stretch factor $s = {{ "%.4f"|format(poro_params.core_stretch_factor) }}\times${% if poro_params.core_pivot_depth %}, anchor pivot $d_{ref} = {{ "%.1f"|format(poro_params.core_pivot_depth) }}\text{ m}${% endif %}, mean plug shift $= {{ "%+.2f"|format(poro_params.core_shift_mean_m) }}\text{ m}$). Original unshifted driller's depths (`RAW_DEPTH`) and per-plug shifts (`SHIFT_M`) are preserved on every RCA sample, while unshifted log-grid curves are retained as `CPORE_UNSHIFTED` and `CPERM_UNSHIFTED`.

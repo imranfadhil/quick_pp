@@ -23,7 +23,7 @@
 * **Light-Hydrocarbon Invasion Correction:** Not applied on active project curves (`NPHI_HC` / `RHOB_HC` absent).
 {% endif %}
 {% if qaqc_params.qc_input_flags %}
-* **Input Conditioning Lineage:** Env-corrected inputs `{{ 'Enabled' if qaqc_params.qc_input_flags.get('use_env_corrected', True) else 'Bypassed' }}`, QC confidence weighting `{{ 'Enabled' if qaqc_params.qc_input_flags.get('confidence_weighting', True) else 'Disabled' }}`, normalized logs `{{ 'Active' if qaqc_params.qc_input_flags.get('use_normalized_logs') else 'Off' }}`, raw `*_ORI` bypass `{{ 'Active' if qaqc_params.qc_input_flags.get('use_raw_ori_logs') else 'Off' }}`.
+* **Input Conditioning Lineage:** Imputed `*_IMP` inputs `{{ 'Active' if qaqc_params.qc_input_flags.get('use_imputed_logs') else 'Off' }}`, env-corrected inputs `{{ 'Enabled' if qaqc_params.qc_input_flags.get('use_env_corrected', True) else 'Bypassed' }}`, QC confidence weighting `{{ 'Enabled' if qaqc_params.qc_input_flags.get('confidence_weighting', True) else 'Disabled' }}`, normalized logs `{{ 'Active' if qaqc_params.qc_input_flags.get('use_normalized_logs') else 'Off' }}`, raw `*_ORI` bypass `{{ 'Active' if qaqc_params.qc_input_flags.get('use_raw_ori_logs') else 'Off' }}`.
 {% endif %}
 {% if depth_alignment_summary is defined and depth_alignment_summary.evaluated %}
 * **Inter-Log Depth Alignment & Run Tie-In QC:** Gap-masked bed-boundary gradient (`|df/dz|`) normalized cross-correlation against `{{ depth_alignment_summary.reference_curve }}` (search window $\pm {{ "%.1f"|format(depth_alignment_summary.max_shift_m|default(3.0)) }}\text{ m}$, sliding drift window ${{ "%.0f"|format(depth_alignment_summary.window_size_m|default(40.0)) }}\text{ m}$).

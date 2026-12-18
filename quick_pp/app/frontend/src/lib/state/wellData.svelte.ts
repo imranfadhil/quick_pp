@@ -1,11 +1,53 @@
-import { api, getJson, postJson, saveAncillaryItems } from '$lib/api/client';
+import {
+	api,
+	fetchWellCalcRunsSilent,
+	fetchWellStaleCurves,
+	getJson,
+	postJson,
+	recordWellCalcRun,
+	saveAncillaryItems
+} from '$lib/api/client';
+import {
+	normalizeProvenanceModuleKey,
+	type CalculationProvenanceEnvelope
+} from '$lib/utils/provenanceHelpers';
+import {
+	resolveCurveEditInfo,
+	type CurveEditBadgeInfo,
+	type CurveProvenanceEntry
+} from '$lib/utils/curveProvenance';
 import type { CoreComparisonMetrics, CurveSummaryStats } from '$lib/api/schema';
 import { appStatus } from './status.svelte';
-import { workbench, type FluidSwtOverride, type LithoOverride } from './workbench.svelte';
+import {
+	workbench,
+	type FluidSwtOverride,
+	type LithoOverride,
+	type VshBaselineInterval,
+	type VshGrTransform
+} from './workbench.svelte';
 import { normalizeAndSortOverrides } from '$lib/utils/manualOverrides';
 import { satCurvesForMethod } from '$lib/utils/satBasis';
 import type { MudGasPeakItem } from '$lib/utils/mudGas';
-import { calibrateGamma, gammaEndpoints, gammaKey, gammaLabel, selectedGamma, setGammaEndpoints, syncHeaderToLithoParams } from '$lib/utils/lithology';
+import {
+	applyVshGrTransform,
+	calibrateGamma,
+	evaluateGammaBaselines,
+	gammaBottomEndpoints,
+	gammaEndpoints,
+	gammaKey,
+	gammaLabel,
+	selectedGamma,
+	setGammaBottomEndpoints,
+	setGammaEndpoints,
+	syncHeaderToLithoParams,
+	VSH_GR_TRANSFORM_OPTIONS
+} from '$lib/utils/lithology';
+import { sanitizeLoadedLithologyCurves } from '$lib/utils/lithologyPlot';
+import {
+	gapSafeDepthShiftClient,
+	type DepthIntervalCondition,
+	type DepthIntervalMode
+} from '$lib/utils/depthIntervalUtils';
 import { syncHeaderToEnvParams } from '$lib/utils/envCorrQc';
 import {
 	selectSpliceInterval,
@@ -27,11 +69,18 @@ import {
 	VSH_NARROW_STD_THRESHOLD
 } from '$lib/utils/coreParityMetrics';
 import {
+	extractLasCoreBaseline,
+	findNearestLogIndex,
+	overlayCoreSamplesOntoCurves,
+	type LasCoreBaseline
+} from '$lib/utils/corePlugMerge';
+import {
 	computeLagCorrelogram,
 	detectCoreRuns,
 	evaluateCoreDepthShift,
 	invertCoreDepthShift,
 	normalizeTiePoints,
+	upsertCoreTiePoint,
 	type CoreShiftMode,
 	type CoreShiftScope,
 	type CoreTiePoint,
@@ -39,6 +88,7 @@ import {
 } from '$lib/utils/coreDepthShift';
 import { depthDisplay } from './depthDisplay.svelte';
 import { depthFromMeters } from '$lib/utils/depthUnits';
+import { fmtDepth } from '$lib/utils/formatters';
 import {
 	clone,
 	extractWellManualOverrides,
@@ -50,34 +100,50 @@ import {
 	type ParamModuleKey
 } from './moduleParams.svelte';
 
-/** QC flags and measured end points for one rel-perm test (one plug, one process). */
+/** QC flags and measured end points for one rel-perm test (one plug, fluid system, process). */
 export interface KrTestQc {
 	well_name?: string;
 	sample_name: string;
 	depth: number;
+	fluid_system?: 'water_oil' | 'gas_oil' | 'gas_water' | string;
 	process: string;
 	n_points: number;
 	endpoints: {
-		swc: number | null;
-		sw_max: number | null;
-		sor: number | null;
-		krw_at_sor: number | null;
-		kro_at_swc: number | null;
-		n_krw: number;
-		n_kro: number;
+		fluid_system?: string;
+		swc?: number | null;
+		swcr?: number | null;
+		sw_max?: number | null;
+		sor?: number | null;
+		krw_at_sor?: number | null;
+		kro_at_swc?: number | null;
+		n_krw?: number;
+		n_kro?: number;
+		sgc?: number | null;
+		sg_max?: number | null;
+		sorg?: number | null;
+		krg_at_sorg?: number | null;
+		krog_at_sg0?: number | null;
+		n_krg?: number;
+		n_krog?: number;
+		sgr?: number | null;
+		krw_at_sgr?: number | null;
+		krg_at_swc?: number | null;
 	};
 	flags: Array<{ code: string; severity: 'error' | 'warning' | 'info'; message: string }>;
 }
 
-/** Stable key for one rel-perm test: `well|sample|depth|process`. */
+/** Stable key for one rel-perm test: `well|sample|depth|process` (plus `|fluidSystem` for non-water-oil). */
 export function krTestKey(
 	well: string | null | undefined,
 	sample: string | null | undefined,
 	depth: number | string | null | undefined,
-	process: string | null | undefined
+	process: string | null | undefined,
+	fluidSystem?: string | null
 ): string {
 	const d = Number(depth);
-	return `${well ?? ''}|${String(sample ?? '').trim()}|${Number.isFinite(d) ? d.toFixed(2) : ''}|${String(process || 'drainage').toLowerCase()}`;
+	const base = `${well ?? ''}|${String(sample ?? '').trim()}|${Number.isFinite(d) ? d.toFixed(2) : ''}|${String(process || 'drainage').toLowerCase()}`;
+	const fs = String(fluidSystem || 'water_oil').toLowerCase();
+	return fs === 'water_oil' ? base : `${base}|${fs}`;
 }
 
 export interface FormationTop {
@@ -195,8 +261,88 @@ export type CurveEditOperation =
 	| 'linear'
 	| 'clip'
 	| 'null_outside'
+	| 'nullify'
 	| 'depth_shift'
 	| 'smooth';
+
+export interface DepthIntervalAffectedCurve {
+	curve: string;
+	samples_removed: number;
+	remaining_samples: number;
+	old_top_m: number | null;
+	old_bottom_m: number | null;
+	new_top_m: number | null;
+	new_bottom_m: number | null;
+}
+
+export interface DepthTrimSnapshotEntry {
+	curve_version: number;
+	created_at?: string | null;
+	mode?: string;
+	condition?: string;
+	top_m?: number | null;
+	bottom_m?: number | null;
+	removed_samples?: number;
+	affected_curves?: string[];
+	affected_curve_count?: number;
+	previous_range_m?: { min: number | null; max: number | null };
+	new_range_m?: { min: number | null; max: number | null };
+	summary?: string;
+}
+
+export interface DepthIntervalPreviewResponse {
+	project_id: number;
+	well_id: number;
+	well_name: string;
+	mode: DepthIntervalMode;
+	condition: DepthIntervalCondition;
+	inclusive: boolean;
+	resolved_bounds_m: { top_m: number | null; bottom_m: number | null };
+	include_ori_backups: boolean;
+	target_curves_count: number;
+	affected_curves: DepthIntervalAffectedCurve[];
+	total_samples_removed: number;
+	rows_removed: number;
+	remaining_rows: number;
+	would_empty_well: boolean;
+	previous_range_m: {
+		min: number | null;
+		max: number | null;
+		all_curves_min: number | null;
+		all_curves_max: number | null;
+	};
+	new_range_m: {
+		min: number | null;
+		max: number | null;
+		all_curves_min: number | null;
+		all_curves_max: number | null;
+	};
+	ancillary_in_interval: {
+		counts: Record<string, number>;
+		total: number;
+		prunable_total: number;
+		examples: Record<string, string[]>;
+	};
+	existing_snapshots: DepthTrimSnapshotEntry[];
+}
+
+export interface DepthIntervalApplyResponse extends DepthIntervalPreviewResponse {
+	applied: boolean;
+	snapshot_version: number | null;
+	ancillary_pruned: Record<string, number>;
+	stale_curves: string[];
+	message: string;
+}
+
+export interface DepthSnapshotRestoreResponse {
+	project_id: number;
+	well_id: number;
+	well_name: string;
+	restored_version: number;
+	row_count: number;
+	restored_curves: string[];
+	message: string;
+}
 
 export type CurveSpliceOverlapMode = 'blend' | 'splice_depth' | 'keep_first' | 'keep_last' | 'mean';
 
@@ -212,10 +358,15 @@ export const CALCULATED_CURVE_GROUPS: Record<
 		curves: [
 			'BADHOLE',
 			'BADHOLE_BASE',
+			'BADHOLE_SEV',
+			'BADHOLE_REASON',
 			'BAD_HOLE',
 			'BAD_HOLE_FLAG',
 			'BS',
 			'DCALI',
+			'CALI_OVALITY',
+			'RHOB_DTC_PRED',
+			'RHOB_DTC_RESID',
 			'GR_ENV_CORR',
 			'NPHI_ENV_CORR',
 			'RHOB_ENV_CORR',
@@ -264,7 +415,10 @@ export const CALCULATED_CURVE_GROUPS: Record<
 			'DTS_CORR_FLAG',
 			'CALI_FLAG',
 			'DRHO_FLAG',
+			'BOUNDS_FLAG',
 			'RUGOSITY_FLAG',
+			'RHOB_DTC_FLAG',
+			'OVALITY_FLAG',
 			'GR_ENH',
 			'NPHI_ENH',
 			'RHOB_ENH',
@@ -369,6 +523,7 @@ export const CALCULATED_CURVE_GROUPS: Record<
 		shortLabel: 'Perm & RT',
 		curves: [
 			'PERM',
+			'SWIRR_BUCKLES',
 			'PERM_TRANS',
 			'PERM_CLOUD_P10',
 			'PERM_CLOUD_P50',
@@ -582,6 +737,10 @@ class WellDataState {
 	wellLoadGeneration = $state<number>(0);
 	lastError = $state<string | null>(null);
 	lastSavedMessage = $state<string | null>(null);
+	staleCurveNames = $state<string[]>([]);
+	staleCurvesMeta = $state.raw<Record<string, any>>({});
+	latestProvenanceByModule = $state.raw<Record<string, CalculationProvenanceEnvelope>>({});
+	calcRunHistory = $state.raw<CalculationProvenanceEnvelope[]>([]);
 
 	private _activeWellLoadTask: {
 		taskId: string;
@@ -615,6 +774,7 @@ class WellDataState {
 	mudGasPeaks = $state<MudGasPeakItem[]>([]);
 	coreSamples = $state<Record<string, any>[]>([]);
 	originalCoreSamples = $state.raw<Record<string, any>[]>([]);
+	private lasCoreBaseline: LasCoreBaseline = { cpore: null, cperm: null, qv: null };
 	originalScalPc = $state.raw<Record<string, any>[]>([]);
 	coreShiftMode = $state<CoreShiftMode>('affine');
 	coreShiftScope = $state<CoreShiftScope>('all');
@@ -655,6 +815,8 @@ class WellDataState {
 	projectScalKr = $state.raw<Record<string, any>[]>([]);
 	/** Project-wide per-test QC flags (each tagged with well_name). */
 	projectScalKrQc = $state.raw<KrTestQc[]>([]);
+	/** Project-wide per-plug test conditions and wettability (each tagged with well_name). */
+	projectScalKrConditions = $state.raw<Record<string, any>[]>([]);
 
 	/** Store a `/scal_kr` response (GET or POST) for the active well. */
 	applyScalKrResponse(res: {
@@ -673,6 +835,57 @@ class WellDataState {
 	header = $state<Record<string, any>>({});
 	config = $state<Record<string, any>>({});
 	renamedCurves = $state<Record<string, string>>({});
+	curveProvenance = $state<Record<string, CurveProvenanceEntry>>({});
+	pendingCurveProvenance = $state<Record<string, CurveProvenanceEntry>>({});
+	lastUnitWarning = $state<string | null>(null);
+
+	private syncProvenanceFromServer(
+		res:
+			| {
+					curve_provenance?: Record<string, CurveProvenanceEntry>;
+					stale_curves?: string[];
+					unit_warning?: string | null;
+					unit_warnings?: string[];
+			  }
+			| null
+			| undefined,
+		clearedPendingCols: string[] = []
+	) {
+		if (res?.curve_provenance && typeof res.curve_provenance === 'object') {
+			this.curveProvenance = { ...res.curve_provenance };
+			this.header = { ...this.header, curve_provenance: { ...res.curve_provenance } };
+			const nextRenames: Record<string, string> = {};
+			for (const [k, entry] of Object.entries(res.curve_provenance)) {
+				const primary = entry?.sources?.[0] || entry?.root_source;
+				if (primary && primary !== k) nextRenames[k] = primary;
+			}
+			this.renamedCurves = nextRenames;
+		}
+		if (clearedPendingCols.length > 0) {
+			const nextPending = { ...this.pendingCurveProvenance };
+			for (const col of clearedPendingCols) {
+				delete nextPending[col.trim().toUpperCase()];
+			}
+			this.pendingCurveProvenance = nextPending;
+		}
+		const warning =
+			res?.unit_warning ??
+			(Array.isArray(res?.unit_warnings) && res.unit_warnings.length > 0
+				? res.unit_warnings[0]
+				: null);
+		this.lastUnitWarning = warning || null;
+		if (warning) {
+			appStatus.warn(warning, workbench.wellId ?? undefined);
+		}
+		if (
+			Array.isArray(res?.stale_curves) &&
+			res.stale_curves.length > 0 &&
+			workbench.projectId &&
+			workbench.wellId
+		) {
+			void this.refreshStaleCurves(workbench.projectId, workbench.wellId);
+		}
+	}
 
 	get datumElevationInfo() {
 		const h = (this.header || {}) as Record<string, any>;
@@ -731,6 +944,8 @@ class WellDataState {
 
 	// Unsaved computed curve mnemonics per single-well module (cleared on well load or after saving that module)
 	pendingModuleCurves = $state<Record<string, string[]>>({});
+	/** Row indices modified by each pending module (null = full well; Set = scoped depth-filtered/brushed rows). */
+	pendingModuleRowIndices: Record<string, Set<number> | null> = {};
 	/** Parameter + selection snapshots captured when each module was last computed (persisted on Save). */
 	pendingParamSnapshots: Partial<Record<ParamModuleKey, ModuleParamsSnapshot>> = {};
 	private _overrideSaveInFlight: Record<string, boolean> = {};
@@ -987,14 +1202,71 @@ class WellDataState {
 
 	depthRange = $derived.by(() => {
 		const dept = this.deptCurve;
-		const valid = dept.filter((d) => typeof d === 'number' && Number.isFinite(d));
-		if (valid.length === 0) return { min: 0, max: 1000 };
-		let min = valid[0];
-		let max = valid[0];
-		for (let i = 1; i < valid.length; i++) {
-			if (valid[i] < min) min = valid[i];
-			if (valid[i] > max) max = valid[i];
+		if (dept.length === 0) return { min: 0, max: 1000 };
+
+		// Prefer active (non-*_ORI, non-survey-trajectory) log bounds so backup curves or
+		// 0.0 m surface survey tie-in stations never stretch the displayed log depth range
+		let activeMin = Infinity;
+		let activeMax = -Infinity;
+		const ignoredRangeCols = new Set([
+			'DEPT',
+			'DEPTH',
+			'MD',
+			'WELL_NAME',
+			'ZONES',
+			'TOP_NAME',
+			'TVD',
+			'TVDSS',
+			'TVD_M',
+			'TVDSS_M',
+			'INC',
+			'INCL',
+			'AZI',
+			'AZIM',
+			'DLS',
+			'NORTH',
+			'EAST',
+			'NS',
+			'EW',
+			'X',
+			'Y'
+		]);
+		const activeCols = Object.keys(this.curves).filter(
+			(k) => !ignoredRangeCols.has(k.toUpperCase()) && !k.endsWith('_ORI')
+		);
+		if (activeCols.length > 0) {
+			for (let i = 0; i < dept.length; i++) {
+				const d = dept[i];
+				if (typeof d !== 'number' || !Number.isFinite(d)) continue;
+				let hasActive = false;
+				for (let c = 0; c < activeCols.length; c++) {
+					const arr = this.curves[activeCols[c]];
+					const v = arr ? arr[i] : Number.NaN;
+					if (typeof v === 'number' && Number.isFinite(v)) {
+						hasActive = true;
+						break;
+					}
+				}
+				if (hasActive) {
+					if (d < activeMin) activeMin = d;
+					if (d > activeMax) activeMax = d;
+				}
+			}
 		}
+		if (Number.isFinite(activeMin) && Number.isFinite(activeMax) && activeMax >= activeMin) {
+			return { min: activeMin, max: activeMax };
+		}
+
+		let min = Infinity;
+		let max = -Infinity;
+		for (let i = 0; i < dept.length; i++) {
+			const d = dept[i];
+			if (typeof d === 'number' && Number.isFinite(d)) {
+				if (d < min) min = d;
+				if (d > max) max = d;
+			}
+		}
+		if (!Number.isFinite(min) || !Number.isFinite(max)) return { min: 0, max: 1000 };
 		return { min, max };
 	});
 
@@ -1022,122 +1294,22 @@ class WellDataState {
 	});
 
 	/**
-	 * Determines whether a curve has been edited (renamed, in-place edited, core shifted, etc.)
-	 * and returns provenance information such as the source mnemonic it was renamed from.
+	 * Determines whether a curve has been edited or mapped (LAS alias, duplicate,
+	 * rename, math edit, splice, core depth shift, etc.) from canonical
+	 * `curveProvenance` + `pendingCurveProvenance` (with read-only legacy fallback
+	 * to `header.curve_lineage`, never heuristic guessing).
 	 */
-	isCurveEdited(c: string): { edited: boolean; reason?: string; source?: string } {
-		if (!c) return { edited: false };
-		const up = c.trim().toUpperCase();
-
-		// 1. In-place edit with _ORI backup (e.g. GR modified while GR_ORI exists)
-		if (!up.endsWith('_ORI') && this.curves[`${up}_ORI`]) {
-			return { edited: true, reason: 'in-place edit', source: `${up}_ORI` };
-		}
-
-		// 2. Tracked runtime renames (e.g. RT renamed from RDEEP)
-		if (this.renamedCurves[up]) {
-			return { edited: true, reason: 'renamed', source: this.renamedCurves[up] };
-		}
-
-		// 3. Saved renames in well config
-		const cfgRenames = (this.config as any)?.renamed_curves;
-		if (cfgRenames && typeof cfgRenames === 'object' && cfgRenames[up]) {
-			return { edited: true, reason: 'renamed', source: cfgRenames[up] };
-		}
-
-		// 4. Imported LAS curve lineage (stored_curve !== source_mnemonic)
-		const lineage = this.header?.curve_lineage;
-		if (Array.isArray(lineage)) {
-			for (const entry of lineage) {
-				const stored = String(entry.stored_curve || '').trim().toUpperCase();
-				const src = String(entry.source_mnemonic || entry.raw_curve || '').trim().toUpperCase();
-				if (stored === up && src && src !== up) {
-					return { edited: true, reason: 'renamed', source: src };
-				}
-			}
-		}
-
-		// 5. Mnemonic aliasing when the raw source curve is also present in the well
-		// (e.g. RT renamed from RDEEP; RDEEP is kept as raw curve in data)
-		if (up === 'RT') {
-			const rawCandidate = ['RDEEP', 'RTRUE', 'RD', 'LLD', 'ILD', 'HRLD', 'AT90', 'RLA5'].find(
-				(r) => r !== up && Boolean(this.curves[r])
-			);
-			if (rawCandidate) {
-				return { edited: true, reason: 'renamed', source: rawCandidate };
-			}
-		}
-		if (up === 'RM') {
-			const rawCandidate = ['RMED', 'ILM', 'RILM', 'LLM', 'RLA3', 'AT30', 'AT60'].find(
-				(r) => r !== up && Boolean(this.curves[r])
-			);
-			if (rawCandidate) {
-				return { edited: true, reason: 'renamed', source: rawCandidate };
-			}
-		}
-		if (up === 'RS') {
-			const rawCandidate = ['RSHAL', 'RSHA', 'LLS', 'SFL', 'RLA1', 'AT10'].find(
-				(r) => r !== up && Boolean(this.curves[r])
-			);
-			if (rawCandidate) {
-				return { edited: true, reason: 'renamed', source: rawCandidate };
-			}
-		}
-		if (up === 'RXO') {
-			const rawCandidate = ['MSFL', 'RXOZ', 'RMLL', 'MLL', 'MCFL', 'RFOC'].find(
-				(r) => r !== up && Boolean(this.curves[r])
-			);
-			if (rawCandidate) {
-				return { edited: true, reason: 'renamed', source: rawCandidate };
-			}
-		}
-		if (up === 'GR') {
-			const rawCandidate = ['GRD', 'CGR', 'SGR', 'GAM', 'GMAX'].find(
-				(r) => r !== up && Boolean(this.curves[r])
-			);
-			if (rawCandidate) {
-				return { edited: true, reason: 'renamed', source: rawCandidate };
-			}
-		}
-		if (up === 'RHOB') {
-			const rawCandidate = ['DEN', 'RHOZ', 'RHO8', 'BD', 'RHOB_RAW'].find(
-				(r) => r !== up && Boolean(this.curves[r])
-			);
-			if (rawCandidate) {
-				return { edited: true, reason: 'renamed', source: rawCandidate };
-			}
-		}
-		if (up === 'NPHI') {
-			const rawCandidate = ['CNL', 'TNPH', 'NPHZ', 'NPHI_RAW'].find(
-				(r) => r !== up && Boolean(this.curves[r])
-			);
-			if (rawCandidate) {
-				return { edited: true, reason: 'renamed', source: rawCandidate };
-			}
-		}
-		if (up === 'DT' || up === 'DTC') {
-			const rawCandidate = ['AC', 'DT24', 'DTP', 'DTCO'].find(
-				(r) => r !== up && Boolean(this.curves[r])
-			);
-			if (rawCandidate) {
-				return { edited: true, reason: 'renamed', source: rawCandidate };
-			}
-		}
-
-		// 6. Modified in qaqc-edit module
-		if (this.pendingModuleCurves['qaqc-edit']?.includes(up)) {
-			return { edited: true, reason: 'edited in QAQC' };
-		}
-
-		// 7. Core depth shift applied to core log curves
-		if (
-			this.coreShiftApplied &&
-			(up === 'CPORE' || up === 'CPERM' || up === 'CPOR' || up === 'CKHA' || up === 'CKVA')
-		) {
-			return { edited: true, reason: 'core depth shifted' };
-		}
-
-		return { edited: false };
+	isCurveEdited(c: string): CurveEditBadgeInfo {
+		return resolveCurveEditInfo(c, {
+			curveProvenance: this.curveProvenance,
+			pendingCurveProvenance: this.pendingCurveProvenance,
+			curveLineage: Array.isArray(this.header?.curve_lineage)
+				? this.header.curve_lineage
+				: null,
+			curves: this.curves,
+			pendingQaqcEditCurves: this.pendingModuleCurves['qaqc-edit'] ?? null,
+			coreShiftApplied: this.coreShiftApplied
+		});
 	}
 
 	availableZones = $derived.by(() => {
@@ -1318,8 +1490,11 @@ class WellDataState {
 
 		const cfgOverburden = Boolean(this.config?.core_corrected);
 
-		// Prefer discrete coreSamples as the SSOT when present (exact depth-matched &
-		// overburden-corrected plug records, linearly interpolated to exact plug depth).
+		// Union discrete coreSamples (exact plug depths + sample IDs + live depth shifts)
+		// with any uncovered LAS-imported CPORE/CPERM curve plugs so adding a partial
+		// SCAL or RCA subset never drops LAS core points from calibration QC.
+		const coveredCalibPoro = new Set<number>();
+		const coveredCalibPerm = new Set<number>();
 		if (this.coreSamples.length > 0 && dept.length > 0) {
 			const sortedPlugs = this.coreSamples
 				.map((s, sIdx) => ({ s, sIdx, sd: Number(s.depth ?? s.DEPTH) }))
@@ -1339,6 +1514,8 @@ class WellDataState {
 				});
 				const bestIdx = phieSample.nearestIdx;
 				if (bestIdx < 0 || !visibleSet.has(bestIdx)) continue;
+				if (sp !== null) coveredCalibPoro.add(bestIdx);
+				if (sk !== null) coveredCalibPerm.add(bestIdx);
 				if (flagAtIdx(bestIdx) === 'coal') continue;
 
 				const phitSample = sampleLogCurveAtDepth(dept, phitArr, sd, {
@@ -1375,15 +1552,16 @@ class WellDataState {
 					}
 				);
 			}
-		} else {
+		}
+		if (dept.length > 0 && (cporeArr.length > 0 || cpermArr.length > 0)) {
 			let autoSampleCounter = 1;
 			for (const idx of indices) {
 				const d = dept[idx];
 				if (!Number.isFinite(d)) continue;
 				if (flagAtIdx(idx) === 'coal') continue;
 
-				const cp = normPoro(cporeArr[idx]);
-				const ck = normPerm(cpermArr[idx]);
+				const cp = coveredCalibPoro.has(idx) ? null : normPoro(cporeArr[idx]);
+				const ck = coveredCalibPerm.has(idx) ? null : normPerm(cpermArr[idx]);
 				if (cp === null && ck === null) continue;
 
 				buildRow(
@@ -1395,6 +1573,9 @@ class WellDataState {
 					ck,
 					Boolean(this.curves['CPORE_AMB'] || cfgOverburden)
 				);
+			}
+			if (coveredCalibPoro.size > 0 || coveredCalibPerm.size > 0) {
+				rows.sort((a, b) => a.DEPTH - b.DEPTH);
 			}
 		}
 
@@ -1721,20 +1902,71 @@ class WellDataState {
 	vshComparison = $derived.by(() => {
 		const baseRows = this.vshDnBaseRows;
 		const lp = workbench.lithoParams;
-		const { clean: grClean, shale: grClay } = gammaEndpoints(lp);
-		const grSpan = Math.abs(grClay - grClean) > 1e-4 ? grClay - grClean : 100.0;
+		const dept = this.curves['DEPT'] ?? this.curves['DEPTH'] ?? [];
+		const tvdArr =
+			this.curves['TVD'] ?? this.curves['TVDSS'] ?? this.curves['TVD_SS'] ?? undefined;
+		const { cleanLine, shaleLine, transforms: ivTransforms } = evaluateGammaBaselines(
+			lp,
+			dept,
+			tvdArr
+		);
+		const activeTransform: VshGrTransform = lp.vshGrTransform ?? 'linear';
+		const rhoShale = Number.isFinite(lp.vshGrRhoShale) ? lp.vshGrRhoShale : 2.65;
+		const compositeMode = lp.vshGrCompositeMode ?? 'none';
 		const scope = workbench.vshCalibScope;
 		const brushed = scope === 'brushed' ? workbench.brushedDepthIndices : null;
 
+		const coreClayCurveName = [
+			'VCLAY_CORE',
+			'VSH_CORE',
+			'XRD_CLAY',
+			'CLAY_VOL',
+			'CLAY_CORE'
+		].find((c) => Array.isArray(this.curves[c]) && this.curves[c].some(Number.isFinite));
+		const coreClayArr = coreClayCurveName ? this.curves[coreClayCurveName] : null;
+		const badholeArr = this.curves['BADHOLE'] ?? [];
+		const coalArr = this.curves['COAL_FLAG'] ?? [];
+		const hcFlagArr = this.curves['HC_FLAG'] ?? [];
+
 		const rows = baseRows.map((b) => {
-			const vshGr =
-				Math.round(Math.max(0.0, Math.min(1.0, (b.GR - grClean) / grSpan)) * 10000) / 10000;
+			const idx = b.logIndex;
+			const cVal = Number.isFinite(cleanLine[idx]) ? cleanLine[idx] : gammaEndpoints(lp).clean;
+			const sVal = Number.isFinite(shaleLine[idx]) ? shaleLine[idx] : gammaEndpoints(lp).shale;
+			const span = Math.abs(sVal - cVal) > 1e-4 ? sVal - cVal : 100.0;
+			const igr = Math.max(0.0, Math.min(1.0, (b.GR - cVal) / span));
+			const rowTr: VshGrTransform = ivTransforms[idx] ?? activeTransform;
+			let vshGrRaw =
+				lp.gammaSource === 'sp'
+					? igr
+					: applyVshGrTransform(igr, rowTr, b.RHOB, rhoShale);
+			if (compositeMode === 'min_gr_dn' && Number.isFinite(b.VSH_DN)) {
+				const isBh = Number.isFinite(badholeArr[idx]) && badholeArr[idx] > 0.5;
+				const isCoal = Number.isFinite(coalArr[idx]) && coalArr[idx] > 0.5;
+				const isHc = Number.isFinite(hcFlagArr[idx]) && hcFlagArr[idx] > 0.5;
+				const phidEst = (2.65 - b.RHOB) / 1.65;
+				const gasXover = phidEst - b.NPHI > 0.06;
+				if (!isBh && !isCoal && !isHc && !gasXover) {
+					vshGrRaw = Math.min(vshGrRaw, b.VSH_DN);
+				}
+			}
+			const vshGr = Math.round(Math.max(0.0, Math.min(1.0, vshGrRaw)) * 10000) / 10000;
 			const errVsh = Math.round((vshGr - b.VSH_DN) * 10000) / 10000;
+			const rawCore = coreClayArr ? coreClayArr[idx] : Number.NaN;
+			const coreClay =
+				Number.isFinite(rawCore) && rawCore >= 0
+					? rawCore > 1.0 && rawCore <= 100.0
+						? rawCore / 100.0
+						: Math.min(1.0, rawCore)
+					: null;
 			return {
 				...b,
+				IGR: Math.round(igr * 10000) / 10000,
+				GR_CLEAN: Math.round(cVal * 100) / 100,
+				GR_SHALE: Math.round(sVal * 100) / 100,
 				VSH_GR: vshGr,
 				ERR_VSH: errVsh,
-				ABS_ERR_VSH: Math.abs(errVsh)
+				ABS_ERR_VSH: Math.abs(errVsh),
+				CORE_VCLAY: coreClay
 			};
 		});
 
@@ -1831,13 +2063,71 @@ class WellDataState {
 			activeRows = goodHoleRows;
 		}
 
+		// Compare all candidate nonlinear transforms on active rows using current IGR baselines
+		const transformMatrix = VSH_GR_TRANSFORM_OPTIONS.map((opt) => {
+			if (activeRows.length === 0) {
+				return {
+					value: opt.value,
+					label: opt.shortLabel,
+					rmse: null as number | null,
+					bias: null as number | null,
+					ccc: null as number | null
+				};
+			}
+			let sq = 0;
+			let bs = 0;
+			const preds: number[] = [];
+			const refs: number[] = [];
+			for (const r of activeRows) {
+				const pred = applyVshGrTransform(r.IGR, opt.value, r.RHOB, rhoShale);
+				const diff = pred - r.VSH_DN;
+				sq += diff * diff;
+				bs += diff;
+				preds.push(pred);
+				refs.push(r.VSH_DN);
+			}
+			const ag = activeRows.length > 1 ? computeAgreementStats(refs, preds) : null;
+			return {
+				value: opt.value,
+				label: opt.shortLabel,
+				rmse: Number(Math.sqrt(sq / activeRows.length).toFixed(4)),
+				bias: Number((bs / activeRows.length).toFixed(3)),
+				ccc: ag?.ccc ?? null
+			};
+		});
+
+		const coreRows = rows.filter((r) => r.CORE_VCLAY !== null);
+		let coreParity: {
+			curveName: string | null;
+			count: number;
+			rmse: number | null;
+			bias: number | null;
+		} = { curveName: coreClayCurveName ?? null, count: coreRows.length, rmse: null, bias: null };
+		if (coreRows.length > 0) {
+			let sq = 0;
+			let bs = 0;
+			for (const r of coreRows) {
+				const diff = r.VSH_GR - (r.CORE_VCLAY as number);
+				sq += diff * diff;
+				bs += diff;
+			}
+			coreParity = {
+				curveName: coreClayCurveName ?? null,
+				count: coreRows.length,
+				rmse: Number(Math.sqrt(sq / coreRows.length).toFixed(4)),
+				bias: Number((bs / coreRows.length).toFixed(3))
+			};
+		}
+
 		return {
 			rows,
 			activeRows,
 			active: computeRegimeStats(activeRows),
 			shale: computeRegimeStats(shaleRows),
 			sand: computeRegimeStats(sandRows),
-			allGood: computeRegimeStats(goodHoleRows)
+			allGood: computeRegimeStats(goodHoleRows),
+			transformMatrix,
+			coreParity
 		};
 	});
 
@@ -1904,24 +2194,29 @@ class WellDataState {
 		}
 	}
 
-	/** Load measured SCAL relative permeability rows for every well in the project. */
+	/** Load measured SCAL relative permeability rows and conditions for every well in the project. */
 	async loadProjectScalKr(projectId: string | number) {
 		if (!projectId) return;
 		try {
-			const res = await getJson<{ scal_kr?: Record<string, any>[]; qc?: KrTestQc[] }>(
-				`/quick_pp/database/projects/${encodeURIComponent(String(projectId))}/scal_kr`
-			);
+			const res = await getJson<{
+				scal_kr?: Record<string, any>[];
+				qc?: KrTestQc[];
+				conditions?: Record<string, any>[];
+			}>(`/quick_pp/database/projects/${encodeURIComponent(String(projectId))}/scal_kr`);
 			this.projectScalKr = res.scal_kr || [];
 			this.projectScalKrQc = res.qc || [];
+			this.projectScalKrConditions = res.conditions || [];
 		} catch {
 			this.projectScalKr = [];
 			this.projectScalKrQc = [];
+			this.projectScalKrConditions = [];
 		}
 	}
 
 	async loadWellBundle(projectId: string | number, wellName: string) {
 		if (!projectId || !wellName) return;
 		const gen = ++this.wellLoadGeneration;
+		workbench.qaqcTrimPreviewBands = [];
 		this.porosityComparison = null;
 		this.permeabilityComparison = null;
 		this.porosityComparisonError = null;
@@ -2011,84 +2306,32 @@ class WellDataState {
 			}
 
 			// Detect carbonate / multi-mineral curves on well load and clean up legacy duplicate VSAND==VCALC / VSILT==VDOLO
-			const hasPositiveCurve = (col: string) =>
-				Array.isArray(numericCurves[col]) &&
-				numericCurves[col].some((v) => Number.isFinite(v) && v > 1e-3);
-			const isDuplicateArray = (a?: number[], b?: number[]) => {
-				if (!a || !b || a.length === 0 || a.length !== b.length) return false;
-				let compared = 0;
-				for (let i = 0; i < a.length; i += Math.max(1, Math.floor(a.length / 25))) {
-					if (Number.isFinite(a[i]) && Number.isFinite(b[i])) {
-						compared++;
-						if (Math.abs(a[i] - b[i]) > 1e-4) return false;
-					}
+			// without misclassifying clastic tight-cement streaks (TIGHT_FLAG) or matching zeros across depth filters.
+			const lithoSanitize = sanitizeLoadedLithologyCurves(
+				numericCurves,
+				data.config?.litho_model_key,
+				workbench.lithoParams.model
+			);
+			for (const [col, cleanedArr] of Object.entries(lithoSanitize.zeroedCurves)) {
+				numericCurves[col] = cleanedArr;
+				origCopy[col] = [...cleanedArr];
+				committedCopy[col] = [...cleanedArr];
+			}
+			if (lithoSanitize.inferredModel === 'carbonate') {
+				workbench.lithoParams.model = 'carbonate';
+				if (lithoSanitize.carbonateModel) {
+					workbench.lithoParams.carbonateModel = lithoSanitize.carbonateModel;
 				}
-				return compared > 0;
-			};
-
-			const hasMultiMineralCurves =
-				hasPositiveCurve('VCALC') ||
-				hasPositiveCurve('VDOLO') ||
-				hasPositiveCurve('VANHY') ||
-				hasPositiveCurve('VHALI') ||
-				hasPositiveCurve('VGLAUC') ||
-				hasPositiveCurve('VMUSC') ||
-				hasPositiveCurve('VBIOT');
-			if (hasMultiMineralCurves) {
-				if (isDuplicateArray(numericCurves['VSAND'], numericCurves['VCALC'])) {
-					numericCurves['VSAND'] = new Array(numericCurves['VSAND'].length).fill(0);
-					origCopy['VSAND'] = [...numericCurves['VSAND']];
+				if (lithoSanitize.carbonateType) {
+					workbench.lithoParams.carbonateType = lithoSanitize.carbonateType;
 				}
-				if (isDuplicateArray(numericCurves['VSILT'], numericCurves['VDOLO'])) {
-					numericCurves['VSILT'] = new Array(numericCurves['VSILT'].length).fill(0);
-					origCopy['VSILT'] = [...numericCurves['VSILT']];
+			} else if (lithoSanitize.inferredModel === 'multi_mineral') {
+				workbench.lithoParams.model = 'multi_mineral';
+				if (lithoSanitize.detectedMinerals && lithoSanitize.detectedMinerals.length > 0) {
+					workbench.lithoParams.minerals = lithoSanitize.detectedMinerals;
 				}
-				const detectedMinerals: string[] = [];
-				if (hasPositiveCurve('VSAND')) detectedMinerals.push('QUARTZ');
-				if (hasPositiveCurve('VCALC')) detectedMinerals.push('CALCITE');
-				if (hasPositiveCurve('VDOLO')) detectedMinerals.push('DOLOMITE');
-				if (hasPositiveCurve('VCLAY') || hasPositiveCurve('VSHALE'))
-					detectedMinerals.push('SHALE');
-				if (hasPositiveCurve('VANHY')) detectedMinerals.push('ANHYDRITE');
-				if (hasPositiveCurve('VHALI')) detectedMinerals.push('HALITE');
-				if (hasPositiveCurve('VKAOL')) detectedMinerals.push('KAOLINITE');
-				if (hasPositiveCurve('VFELD')) detectedMinerals.push('FELDSPAR');
-				if (hasPositiveCurve('VGYPS')) detectedMinerals.push('GYPSUM');
-				if (hasPositiveCurve('VPYRI')) detectedMinerals.push('PYRITE');
-				if (hasPositiveCurve('VCOAL')) detectedMinerals.push('COAL');
-				if (hasPositiveCurve('VILLI')) detectedMinerals.push('ILLITE');
-				if (hasPositiveCurve('VSMEC')) detectedMinerals.push('SMECTITE');
-				if (hasPositiveCurve('VCHLO')) detectedMinerals.push('CHLORITE');
-				if (hasPositiveCurve('VGLAUC')) detectedMinerals.push('GLAUCONITE');
-				if (hasPositiveCurve('VMUSC')) detectedMinerals.push('MUSCOVITE');
-				if (hasPositiveCurve('VBIOT')) detectedMinerals.push('BIOTITE');
-				if (hasPositiveCurve('VKFELD')) detectedMinerals.push('KFELD');
-				if (hasPositiveCurve('VALBI')) detectedMinerals.push('ALBITE');
-				if (hasPositiveCurve('VSIDE')) detectedMinerals.push('SIDERITE');
-				if (hasPositiveCurve('VANKE')) detectedMinerals.push('ANKERITE');
-				if (hasPositiveCurve('VKERO')) detectedMinerals.push('KEROGEN');
-				if (detectedMinerals.length > 0) {
-					const pureCarbonate = detectedMinerals.every((m) =>
-						['CALCITE', 'DOLOMITE', 'SHALE', 'COAL'].includes(m)
-					);
-					if (pureCarbonate && (data.config?.litho_model_key === 'carbonate' || !hasPositiveCurve('VSAND'))) {
-						workbench.lithoParams.model = 'carbonate';
-						workbench.lithoParams.carbonateModel =
-							hasPositiveCurve('VCALC') && hasPositiveCurve('VDOLO') ? 'double' : 'single';
-						if (!hasPositiveCurve('VCALC') && hasPositiveCurve('VDOLO')) {
-							workbench.lithoParams.carbonateType = 'dolostone';
-						} else {
-							workbench.lithoParams.carbonateType = 'limestone';
-						}
-					} else {
-						workbench.lithoParams.model = 'multi_mineral';
-						workbench.lithoParams.minerals = detectedMinerals;
-					}
-				}
-			} else if (hasPositiveCurve('VSAND') || hasPositiveCurve('VSILT')) {
-				if (workbench.lithoParams.model === 'multi_mineral') {
-					workbench.lithoParams.model = 'ssc';
-				}
+			} else if (lithoSanitize.inferredModel === 'ssc') {
+				workbench.lithoParams.model = 'ssc';
 			}
 
 			const rawCoreList = (data.core_samples || []).map((s: any) => ({
@@ -2096,76 +2339,10 @@ class WellDataState {
 				raw_depth: Number(s.raw_depth ?? s.depth ?? s.DEPTH)
 			}));
 
-			// Ensure CPORE and CPERM curves are populated on the log depth grid from core_samples on initial load
-			// (1-to-1 nearest log row per discrete plug pair, keeping CPORE and CPERM strictly paired)
+			// Clean up any legacy merge_asof duplicate core values across consecutive log rows
+			// jointly as an intact (CPORE, CPERM) plug pair before overlaying discrete core_samples
 			const baseDeptGrid = numericCurves['DEPT'] ?? numericCurves['DEPTH'] ?? [];
-			if (rawCoreList.length > 0 && baseDeptGrid.length > 0) {
-				const cporeGrid = new Array(baseDeptGrid.length).fill(Number.NaN);
-				const cpermGrid = new Array(baseDeptGrid.length).fill(Number.NaN);
-				const qvGrid = new Array(baseDeptGrid.length).fill(Number.NaN);
-				const bestDistPlug = new Array(baseDeptGrid.length).fill(Number.POSITIVE_INFINITY);
-				let hasCpore = false;
-				let hasCperm = false;
-				let hasQv = false;
-
-				for (const s of rawCoreList) {
-					const sd = Number(s.depth ?? s.DEPTH ?? s.raw_depth);
-					if (!Number.isFinite(sd)) continue;
-					const rawP = Number(s.porosity ?? s.CPORE ?? s.poro);
-					const pVal =
-						Number.isFinite(rawP) && rawP > 0
-							? rawP > 1.0
-								? rawP / 100.0
-								: rawP
-							: null;
-					const rawK = Number(s.permeability ?? s.CPERM ?? s.perm);
-					const kVal = Number.isFinite(rawK) && rawK > 0 ? rawK : null;
-					const rawQv = Number(s.qv ?? s.QV ?? s.qv_core ?? s.QV_CORE);
-					const qvVal = Number.isFinite(rawQv) && rawQv >= 0 ? rawQv : null;
-					if (pVal === null && kVal === null && qvVal === null) continue;
-
-					let lo = 0;
-					let hi = baseDeptGrid.length - 1;
-					while (lo < hi) {
-						const mid = (lo + hi) >> 1;
-						if (baseDeptGrid[mid] < sd) lo = mid + 1;
-						else hi = mid;
-					}
-					if (
-						lo > 0 &&
-						Math.abs(baseDeptGrid[lo - 1] - sd) < Math.abs(baseDeptGrid[lo] - sd)
-					) {
-						lo = lo - 1;
-					}
-					const dist = Math.abs(baseDeptGrid[lo] - sd);
-					if (dist <= 0.5 && dist <= bestDistPlug[lo]) {
-						bestDistPlug[lo] = dist;
-						cporeGrid[lo] = pVal !== null ? pVal : Number.NaN;
-						cpermGrid[lo] = kVal !== null ? kVal : Number.NaN;
-						qvGrid[lo] = qvVal !== null ? qvVal : Number.NaN;
-						if (pVal !== null) hasCpore = true;
-						if (kVal !== null) hasCperm = true;
-						if (qvVal !== null) hasQv = true;
-					}
-				}
-				if (hasCpore) {
-					numericCurves['CPORE'] = cporeGrid;
-					origCopy['CPORE'] = [...cporeGrid];
-					committedCopy['CPORE'] = [...cporeGrid];
-				}
-				if (hasCperm) {
-					numericCurves['CPERM'] = cpermGrid;
-					origCopy['CPERM'] = [...cpermGrid];
-					committedCopy['CPERM'] = [...cpermGrid];
-				}
-				if (hasQv) {
-					numericCurves['QV_CORE'] = qvGrid;
-					origCopy['QV_CORE'] = [...qvGrid];
-					committedCopy['QV_CORE'] = [...qvGrid];
-				}
-			} else if (baseDeptGrid.length > 1) {
-				// Clean up any legacy merge_asof duplicate core values across consecutive log rows
-				// jointly as an intact (CPORE, CPERM) plug pair so a plug's porosity and permeability stay paired at the same depth
+			if (baseDeptGrid.length > 1) {
 				const cpArr = numericCurves['CPORE'];
 				const ckArr = numericCurves['CPERM'];
 				const hasCp = Boolean(cpArr && cpArr.length === baseDeptGrid.length);
@@ -2226,6 +2403,45 @@ class WellDataState {
 							committedCopy['CPERM'] = [...ckClean];
 						}
 					}
+				}
+			}
+
+			// Capture the non-coreSamples LAS core baseline so subsequent SCAL/RCA edits
+			// preserve all LAS-imported CPORE/CPERM points while allowing pure-RCA deletions.
+			this.lasCoreBaseline = extractLasCoreBaseline(
+				baseDeptGrid,
+				numericCurves['CPORE'],
+				numericCurves['CPERM'],
+				numericCurves['QV_CORE'],
+				rawCoreList
+			);
+
+			// Overlay discrete core_samples onto existing CPORE/CPERM/QV_CORE curves without
+			// wiping LAS-imported plugs when core_samples only contains a subset (e.g. SCAL).
+			if (rawCoreList.length > 0 && baseDeptGrid.length > 0) {
+				const overlaid = overlayCoreSamplesOntoCurves(
+					baseDeptGrid,
+					{
+						cpore: numericCurves['CPORE'],
+						cperm: numericCurves['CPERM'],
+						qv: numericCurves['QV_CORE']
+					},
+					rawCoreList
+				);
+				if (overlaid.hasCpore) {
+					numericCurves['CPORE'] = overlaid.cpore;
+					origCopy['CPORE'] = [...overlaid.cpore];
+					committedCopy['CPORE'] = [...overlaid.cpore];
+				}
+				if (overlaid.hasCperm) {
+					numericCurves['CPERM'] = overlaid.cperm;
+					origCopy['CPERM'] = [...overlaid.cperm];
+					committedCopy['CPERM'] = [...overlaid.cperm];
+				}
+				if (overlaid.hasQv) {
+					numericCurves['QV_CORE'] = overlaid.qv;
+					origCopy['QV_CORE'] = [...overlaid.qv];
+					committedCopy['QV_CORE'] = [...overlaid.qv];
 				}
 			}
 
@@ -2429,23 +2645,23 @@ class WellDataState {
 				...(data.config || {})
 			};
 
-			// Initialize renamed curves mapping from config, header, and curve lineage
-			const initRenames: Record<string, string> = {
-				...((data.config as any)?.renamed_curves || {}),
-				...((this.header as any)?.renamed_curves || {})
-			};
-			const lineage = (this.header as any)?.curve_lineage || (data as any).header?.curve_lineage;
-			if (Array.isArray(lineage)) {
-				for (const entry of lineage) {
-					const stored = String(entry.stored_curve || '').trim().toUpperCase();
-					const src = String(entry.source_mnemonic || entry.raw_curve || '').trim().toUpperCase();
-					if (stored && src && stored !== src) {
-						initRenames[stored] = src;
-					}
-				}
+			// Initialize canonical curve provenance from backend SSOT (never overwritten by legacy lineage)
+			const loadedProv =
+				((this.header as any)?.curve_provenance as Record<string, CurveProvenanceEntry>) ||
+				((data as any).header?.curve_provenance as Record<string, CurveProvenanceEntry>) ||
+				{};
+			this.curveProvenance = { ...loadedProv };
+			this.pendingCurveProvenance = {};
+			this.lastUnitWarning = null;
+
+			const initRenames: Record<string, string> = {};
+			for (const [k, entry] of Object.entries(loadedProv)) {
+				const primary = entry?.sources?.[0] || entry?.root_source;
+				if (primary && primary !== k) initRenames[k] = primary;
 			}
 			this.renamedCurves = initRenames;
 			this.pendingModuleCurves = {};
+			this.pendingModuleRowIndices = {};
 			this.pendingParamSnapshots = {};
 			moduleParams.reset();
 			workbench.brushedDepthIndices = new Set();
@@ -2781,6 +2997,8 @@ class WellDataState {
 					detail
 				});
 			}
+			void this.refreshStaleCurves(projectId, wellName);
+			void this.refreshCalcRunHistory(projectId, wellName);
 		} catch (e: any) {
 			const errMsg = e?.message || 'Error loading well data';
 			this.lastError = errMsg;
@@ -2805,7 +3023,7 @@ class WellDataState {
 		computedData: Record<string, (number | string | null)[]>,
 		newStats?: Record<string, CurveSummaryStats>,
 		targetIndices?: ReadonlySet<number> | null
-	) {
+	): Set<number> | null {
 		const baseDept = this.curves['DEPT'] ?? this.curves['DEPTH'] ?? [];
 		const incomingDept = (computedData['DEPTH'] ?? computedData['DEPT'] ?? []) as (
 			| number
@@ -2817,6 +3035,7 @@ class WellDataState {
 		}
 
 		const updated = { ...this.curves };
+		let modifiedIndices: Set<number> | null = null;
 
 		if (
 			!selectedIndices &&
@@ -2843,6 +3062,7 @@ class WellDataState {
 			baseDept.forEach((d, idx) => {
 				if (Number.isFinite(d)) depthToIdx.set(Number(d.toFixed(4)), idx);
 			});
+			modifiedIndices = new Set<number>();
 
 			for (const [col, vals] of Object.entries(computedData)) {
 				if (col === 'DEPTH' || col === 'DEPT' || col === 'WELL_NAME' || col === 'ZONES')
@@ -2865,7 +3085,11 @@ class WellDataState {
 						targetIdx !== undefined &&
 						(!selectedIndices || selectedIndices.has(targetIdx))
 					) {
-						const v = vals[i];
+						modifiedIndices.add(targetIdx);
+						const v =
+							positionalRows && incomingDept.length > 0 && incomingDept.length < baseDept.length
+								? vals[targetIdx]
+								: vals[i];
 						if (col === 'FLUID_TYPE') {
 							targetArr[targetIdx] =
 								v !== null && v !== undefined && String(v).trim() !== '' && String(v) !== 'NaN'
@@ -2904,6 +3128,7 @@ class WellDataState {
 			}
 		}
 		this.stats = mergedStats;
+		return modifiedIndices;
 	}
 
 	getBrushedCalculationIndices(): Set<number> | null {
@@ -2920,6 +3145,7 @@ class WellDataState {
 		'qaqc-edit',
 		'qaqc-align',
 		'qaqc-badhole',
+		'qaqc-imputation',
 		'qaqc-env',
 		'source_rock',
 		'litho-poro',
@@ -2933,6 +3159,7 @@ class WellDataState {
 		'qaqc-edit': 'QAQC Edits',
 		'qaqc-align': 'Depth Alignment',
 		'qaqc-badhole': 'Badhole Flags',
+		'qaqc-imputation': 'Missing Data Imputation',
 		'qaqc-env': 'Env Corrections',
 		source_rock: 'Source Rock & TOC',
 		'litho-poro': 'Litho & Poro',
@@ -2969,7 +3196,11 @@ class WellDataState {
 	 * Record curve mnemonics produced by a module's `Run` action so the module's `Save` button
 	 * becomes enabled and can persist them directly without re-running the calculation.
 	 */
-	markModuleComputed(moduleKey: string, computedDataOrCols: Record<string, unknown> | string[]) {
+	markModuleComputed(
+		moduleKey: string,
+		computedDataOrCols: Record<string, unknown> | string[],
+		modifiedIndices?: ReadonlySet<number> | null
+	) {
 		const rawCols = Array.isArray(computedDataOrCols)
 			? computedDataOrCols
 			: Object.keys(computedDataOrCols || {});
@@ -2994,6 +3225,52 @@ class WellDataState {
 			...this.pendingModuleCurves,
 			[moduleKey]: Array.from(existing)
 		};
+
+		// Track modified row indices so depth-filtered / brushed runs only persist their
+		// evaluated interval instead of overwriting out-of-filter depths across the whole well.
+		let resolvedIndices: Set<number> | null = null;
+		if (modifiedIndices !== undefined) {
+			resolvedIndices = modifiedIndices ? new Set(modifiedIndices) : null;
+		} else if (!Array.isArray(computedDataOrCols) && computedDataOrCols) {
+			const baseDept = this.curves['DEPT'] ?? this.curves['DEPTH'] ?? [];
+			const incDept = (computedDataOrCols['DEPTH'] ?? computedDataOrCols['DEPT']) as
+				| (number | null)[]
+				| undefined;
+			if (
+				Array.isArray(incDept) &&
+				incDept.length > 0 &&
+				baseDept.length > 0 &&
+				incDept.length < baseDept.length
+			) {
+				const depthToIdx = new Map<number, number>();
+				for (let i = 0; i < baseDept.length; i++) {
+					if (Number.isFinite(baseDept[i])) {
+						depthToIdx.set(Number(baseDept[i].toFixed(4)), i);
+					}
+				}
+				const mapped = new Set<number>();
+				for (const d of incDept) {
+					if (typeof d === 'number' && Number.isFinite(d)) {
+						const idx = depthToIdx.get(Number(d.toFixed(4)));
+						if (idx !== undefined) mapped.add(idx);
+					}
+				}
+				if (mapped.size > 0) resolvedIndices = mapped;
+			}
+		}
+
+		const hasPrior = Object.prototype.hasOwnProperty.call(
+			this.pendingModuleRowIndices,
+			moduleKey
+		);
+		const prior = this.pendingModuleRowIndices[moduleKey];
+		if (!hasPrior) {
+			this.pendingModuleRowIndices[moduleKey] = resolvedIndices;
+		} else if (prior === null || resolvedIndices === null) {
+			this.pendingModuleRowIndices[moduleKey] = null;
+		} else {
+			for (const idx of resolvedIndices) prior.add(idx);
+		}
 	}
 
 	hasPendingComputed(moduleKey: string): boolean {
@@ -3030,19 +3307,47 @@ class WellDataState {
 		const deptArr = this.curves['DEPT'] ?? this.curves['DEPTH'] ?? [];
 		if (deptArr.length === 0) return false;
 
+		// Determine whether all pending modules are scoped to specific evaluated row indices
+		// (e.g. depth filter or brushed selection); if so, persist only those rows so
+		// out-of-filter depths cannot be overwritten by stale/client-side values.
+		let scopedRowIndices: number[] | null = null;
+		if (!includeCoreShift && pendingModules.length > 0) {
+			const union = new Set<number>();
+			let allScoped = true;
+			for (const mk of pendingModules) {
+				const rowSet = this.pendingModuleRowIndices[mk];
+				if (!(rowSet instanceof Set) || rowSet.size === 0) {
+					allScoped = false;
+					break;
+				}
+				for (const idx of rowSet) {
+					if (idx >= 0 && idx < deptArr.length) union.add(idx);
+				}
+			}
+			if (allScoped && union.size > 0 && union.size < deptArr.length) {
+				scopedRowIndices = Array.from(union).sort((a, b) => a - b);
+			}
+		}
+
+		const mapCurveForSave = (col: string, arr: any[]): (number | string | null)[] => {
+			const fmt: (v: any) => number | string | null =
+				col === 'FLUID_TYPE'
+					? (v: any) =>
+							v !== null && v !== undefined && String(v).trim() !== '' && String(v) !== 'NaN'
+								? String(v)
+								: null
+					: (v: any) => (Number.isFinite(v) ? (v as number) : null);
+			if (scopedRowIndices) {
+				return scopedRowIndices.map((idx) => fmt(arr[idx]));
+			}
+			return arr.map((v) => fmt(v));
+		};
+
 		const curvesPayload: Record<string, (number | string | null)[]> = {};
 		for (const col of cols) {
 			const arr = this.curves[col];
 			if (arr && arr.length === deptArr.length) {
-				if (col === 'FLUID_TYPE') {
-					curvesPayload[col] = arr.map((v) =>
-						v !== null && v !== undefined && String(v).trim() !== '' && String(v) !== 'NaN'
-							? String(v)
-							: null
-					);
-				} else {
-					curvesPayload[col] = arr.map((v) => (Number.isFinite(v) ? (v as number) : null));
-				}
+				curvesPayload[col] = mapCurveForSave(col, arr);
 			}
 		}
 		if (includeCoreShift) {
@@ -3086,14 +3391,43 @@ class WellDataState {
 			}
 
 			if (Object.keys(curvesPayload).length > 0) {
-				await postJson(
+				const depthsToSend = scopedRowIndices
+					? scopedRowIndices.map((idx) => (Number.isFinite(deptArr[idx]) ? deptArr[idx] : null))
+					: deptArr.map((d) => (Number.isFinite(d) ? d : null));
+				const pendingProvPayload: Record<string, CurveProvenanceEntry> = {};
+				for (const col of Object.keys(curvesPayload)) {
+					const pEntry = this.pendingCurveProvenance[col];
+					if (pEntry) pendingProvPayload[col] = pEntry;
+				}
+				const saveRes = await postJson<{
+					curve_provenance?: Record<string, CurveProvenanceEntry>;
+					stale_curves?: string[];
+					unit_warnings?: string[];
+				}>(
 					`/quick_pp/workspace/projects/${encodeURIComponent(pid)}/wells/${encodeURIComponent(wid)}/save_computed`,
 					{
 						module: moduleKey,
-						depths: deptArr.map((d) => (Number.isFinite(d) ? d : null)),
-						curves: curvesPayload
+						depths: depthsToSend,
+						curves: curvesPayload,
+						curve_provenance:
+							Object.keys(pendingProvPayload).length > 0 ? pendingProvPayload : undefined
 					}
 				);
+				this.syncProvenanceFromServer(saveRes, Object.keys(curvesPayload));
+
+				const nextCommitted = { ...this.committedBaseCurves };
+				for (const col of Object.keys(curvesPayload)) {
+					const curArr = this.curves[col];
+					if (!curArr) continue;
+					if (scopedRowIndices && nextCommitted[col]?.length === curArr.length) {
+						const merged = [...nextCommitted[col]];
+						for (const idx of scopedRowIndices) merged[idx] = curArr[idx];
+						nextCommitted[col] = merged;
+					} else {
+						nextCommitted[col] = [...curArr];
+					}
+				}
+				this.committedBaseCurves = nextCommitted;
 			}
 
 			if (includeCoreShift) {
@@ -3136,6 +3470,7 @@ class WellDataState {
 			const nextPending = { ...this.pendingModuleCurves };
 			for (const k of pendingModules) {
 				delete nextPending[k];
+				delete this.pendingModuleRowIndices[k];
 			}
 			this.pendingModuleCurves = nextPending;
 
@@ -3167,12 +3502,143 @@ class WellDataState {
 			} else {
 				this.lastSavedMessage = `${finalLabel.replace(/\s*✓$/, '')} (curves saved; parameters failed)`;
 			}
+			// Persist any previewed CalculationProvenanceEnvelope for saved modules into CalcRun
+			for (const mk of paramModules) {
+				const norm = normalizeProvenanceModuleKey(mk);
+				const prevEnv = this.latestProvenanceByModule[norm];
+				if (prevEnv && prevEnv.saved === false) {
+					try {
+						const persisted = await recordWellCalcRun(pid, wid, {
+							module: norm,
+							method: prevEnv.method || norm,
+							ssot_anchor: prevEnv.ssot_anchor ?? null,
+							ssot_anchors: prevEnv.ssot_anchors ?? [],
+							params_used: prevEnv.params_used ?? {},
+							output_curves: prevEnv.output_curves ?? [],
+							input_curve_hashes: prevEnv.inputs ?? {},
+							inputs_used: prevEnv.inputs_used ?? [],
+							units: prevEnv.units ?? {},
+							qc: prevEnv.qc ?? {},
+							warnings: prevEnv.warnings ?? [],
+							basis: prevEnv.basis ?? null,
+							scope: prevEnv.scope ?? null,
+							closure_checks: prevEnv.closure_checks ?? [],
+							core_parity: prevEnv.core_parity ?? null,
+							datum: prevEnv.datum ?? null,
+							triggered_by: 'ui'
+						});
+						this.setModuleProvenance(norm, persisted as CalculationProvenanceEnvelope);
+					} catch {
+						// Non-fatal provenance commit failure; curves are already persisted
+					}
+				}
+			}
+
+			void this.refreshStaleCurves(pid, wid);
+			void this.refreshCalcRunHistory(pid, wid);
 			return true;
 		} catch (e: any) {
 			this.lastError = e?.message || 'Failed to save computed curves';
 			return false;
 		} finally {
 			this.isSaving = false;
+		}
+	}
+
+	/**
+	 * Refresh the list of downstream curves currently flagged STALE in the backend
+	 * CalcRun dependency DAG for the active well.
+	 */
+	async refreshStaleCurves(
+		projectId?: string | number | null,
+		wellName?: string | null
+	): Promise<string[]> {
+		const pid = projectId ?? workbench.projectId;
+		const wid = wellName ?? workbench.wellId;
+		if (!pid || !wid) {
+			this.staleCurveNames = [];
+			this.staleCurvesMeta = {};
+			return [];
+		}
+		try {
+			const res = await fetchWellStaleCurves(pid, wid);
+			const names = Array.isArray(res?.stale_curve_names) ? res.stale_curve_names : [];
+			this.staleCurveNames = names;
+			this.staleCurvesMeta = res?.stale_curves ?? {};
+			return names;
+		} catch {
+			return this.staleCurveNames;
+		}
+	}
+
+	/**
+	 * Store the latest backend provenance envelope (preview or persisted CalcRun) for a module.
+	 */
+	setModuleProvenance(
+		moduleKey: string,
+		envelope: CalculationProvenanceEnvelope | null | undefined
+	): void {
+		if (!envelope || typeof envelope !== 'object') return;
+		const norm = normalizeProvenanceModuleKey(moduleKey);
+		this.latestProvenanceByModule = {
+			...this.latestProvenanceByModule,
+			[norm]: { ...envelope, module: norm }
+		};
+	}
+
+	/**
+	 * Return the latest backend provenance envelope for a module (accepting alias keys).
+	 */
+	getModuleProvenance(moduleKey: string): CalculationProvenanceEnvelope | null {
+		const norm = normalizeProvenanceModuleKey(moduleKey);
+		return this.latestProvenanceByModule[norm] ?? null;
+	}
+
+	/**
+	 * Return immutable CalcRun history filtered to one or more module keys.
+	 */
+	getModuleRunHistory(moduleKeys: string | string[]): CalculationProvenanceEnvelope[] {
+		const keys = new Set(
+			(Array.isArray(moduleKeys) ? moduleKeys : [moduleKeys]).map(normalizeProvenanceModuleKey)
+		);
+		return this.calcRunHistory.filter((r) =>
+			keys.has(normalizeProvenanceModuleKey(String(r.module ?? '')))
+		);
+	}
+
+	/**
+	 * Hydrate immutable CalcRun history and per-module provenance envelopes for the active well.
+	 */
+	async refreshCalcRunHistory(
+		projectId?: string | number | null,
+		wellName?: string | null
+	): Promise<CalculationProvenanceEnvelope[]> {
+		const pid = projectId ?? workbench.projectId;
+		const wid = wellName ?? workbench.wellId;
+		if (!pid || !wid) {
+			this.calcRunHistory = [];
+			this.latestProvenanceByModule = {};
+			return [];
+		}
+		try {
+			const res = await fetchWellCalcRunsSilent(pid, wid);
+			const runs = Array.isArray(res?.runs) ? (res.runs as CalculationProvenanceEnvelope[]) : [];
+			this.calcRunHistory = runs;
+			const nextMap = { ...this.latestProvenanceByModule };
+			for (const run of runs) {
+				const norm = normalizeProvenanceModuleKey(String(run.module ?? ''));
+				if (!norm) continue;
+				const existing = nextMap[norm];
+				// Keep an unsaved in-memory preview unless a newer persisted run supersedes it
+				if (existing && existing.saved === false) continue;
+				if (!existing) {
+					nextMap[norm] = { ...run, module: norm, saved: true };
+				}
+			}
+			this.latestProvenanceByModule = nextMap;
+			return runs;
+		} catch {
+			return this.calcRunHistory;
 		}
 	}
 
@@ -3389,7 +3855,9 @@ class WellDataState {
 		minVal?: number | null;
 		maxVal?: number | null;
 		window?: number;
-		scope?: 'full' | 'filtered' | 'brushed';
+		scope?: 'full' | 'filtered' | 'brushed' | 'interval';
+		minDepthM?: number | null;
+		maxDepthM?: number | null;
 		persist?: boolean;
 	}) {
 		const src = opts.sourceCurve.trim().toUpperCase();
@@ -3420,6 +3888,22 @@ class WellDataState {
 			targetIdxSet = new Set(workbench.brushedDepthIndices);
 		} else if (scope === 'filtered') {
 			targetIdxSet = new Set(this.visibleIndices);
+		} else if (scope === 'interval') {
+			const lo =
+				opts.minDepthM !== null && opts.minDepthM !== undefined && Number.isFinite(opts.minDepthM)
+					? opts.minDepthM
+					: -Infinity;
+			const hi =
+				opts.maxDepthM !== null && opts.maxDepthM !== undefined && Number.isFinite(opts.maxDepthM)
+					? opts.maxDepthM
+					: Infinity;
+			targetIdxSet = new Set<number>();
+			for (let i = 0; i < deptArr.length; i++) {
+				const d = deptArr[i];
+				if (typeof d === 'number' && Number.isFinite(d) && d >= lo && d <= hi) {
+					targetIdxSet.add(i);
+				}
+			}
 		} else {
 			targetIdxSet = new Set(deptArr.map((_, i) => i));
 		}
@@ -3429,7 +3913,7 @@ class WellDataState {
 			scope !== 'full' && dst !== src && this.curves[dst]
 				? [...this.curves[dst]]
 				: [...srcArr];
-		const result = [...baseTarget];
+		let result = [...baseTarget];
 
 		const op = opts.operation;
 		const val = Number(opts.value ?? 0);
@@ -3442,42 +3926,14 @@ class WellDataState {
 		const win = Math.max(3, Math.round(Number(opts.window ?? 5)));
 
 		if (op === 'depth_shift') {
-			// Interpolate shifted curve onto the original depth grid
-			const validPairs: Array<{ d: number; v: number }> = [];
-			for (let i = 0; i < deptArr.length; i++) {
-				if (Number.isFinite(deptArr[i]) && Number.isFinite(srcArr[i])) {
-					validPairs.push({ d: deptArr[i] + val, v: srcArr[i] });
-				}
+			// Gap-safe linear shift (never interpolates straight lines across unlogged gaps)
+			const shifted = gapSafeDepthShiftClient(deptArr, srcArr, val, targetIdxSet);
+			for (const idx of targetIdxSet) {
+				result[idx] = shifted[idx];
 			}
-			validPairs.sort((a, b) => a.d - b.d);
-
-			if (validPairs.length >= 2) {
-				for (const idx of targetIdxSet) {
-					const targetD = deptArr[idx];
-					if (!Number.isFinite(targetD)) continue;
-					if (
-						targetD < validPairs[0].d ||
-						targetD > validPairs[validPairs.length - 1].d
-					) {
-						result[idx] = Number.NaN;
-						continue;
-					}
-					// Binary search interval
-					let lo = 0;
-					let hi = validPairs.length - 1;
-					while (lo < hi - 1) {
-						const mid = (lo + hi) >> 1;
-						if (validPairs[mid].d <= targetD) lo = mid;
-						else hi = mid;
-					}
-					const p0 = validPairs[lo];
-					const p1 = validPairs[hi];
-					const span = p1.d - p0.d;
-					result[idx] =
-						Math.abs(span) < 1e-9
-							? p0.v
-							: p0.v + ((targetD - p0.d) / span) * (p1.v - p0.v);
-				}
+		} else if (op === 'nullify') {
+			for (const idx of targetIdxSet) {
+				result[idx] = Number.NaN;
 			}
 		} else if (op === 'smooth') {
 			const half = Math.floor(win / 2);
@@ -3543,11 +3999,49 @@ class WellDataState {
 		this.stats = nextStats;
 		workbench.selectedQaqcCurve = dst;
 
+		const opSummary =
+			op === 'add'
+				? `shift ${val >= 0 ? '+' : ''}${val}`
+				: op === 'subtract'
+					? `shift -${val}`
+					: op === 'multiply'
+						? `×${val}`
+						: op === 'divide'
+							? `÷${val}`
+							: op === 'linear'
+								? `${scale}·X${offset >= 0 ? '+' : ''}${offset}`
+								: op === 'depth_shift'
+									? `depth shift ${val >= 0 ? '+' : ''}${val}m`
+									: op === 'smooth'
+										? `smooth (${win}pts)`
+										: op;
+		const priorDstProv = this.pendingCurveProvenance[dst] ?? this.curveProvenance[dst];
+		const priorSrcProv = this.pendingCurveProvenance[src] ?? this.curveProvenance[src];
+		const resolvedRoot =
+			dst === src
+				? (priorDstProv?.root_source ?? priorDstProv?.sources?.[0] ?? src)
+				: (priorSrcProv?.root_source ?? src);
+		const localProvEntry: CurveProvenanceEntry = {
+			origin: 'transform',
+			sources: [src],
+			root_source: resolvedRoot,
+			operation: opSummary,
+			backup_curve: dst === src && oriName && nextCurves[oriName] ? oriName : priorDstProv?.backup_curve ?? null,
+			backup_source:
+				dst === src && oriName && nextCurves[oriName]
+					? (priorDstProv?.backup_source ?? resolvedRoot)
+					: priorDstProv?.backup_source ?? null
+		};
+
 		if (opts.persist && workbench.projectId && workbench.wellId) {
 			this.isCalculating = true;
 			try {
 				const oriToSave = dst === src && oriName ? nextCurves[oriName] : null;
-				await postJson(
+				const res = await postJson<{
+					curve_provenance?: Record<string, CurveProvenanceEntry>;
+					stale_curves?: string[];
+					unit_warning?: string | null;
+				}>(
 					`/quick_pp/workspace/projects/${encodeURIComponent(workbench.projectId)}/wells/${encodeURIComponent(workbench.wellId)}/curve_edit`,
 					{
 						action: 'save_values',
@@ -3559,9 +4053,12 @@ class WellDataState {
 						ori_values: oriToSave
 							? oriToSave.map((v) => (Number.isFinite(v) ? v : null))
 							: null,
+						provenance_origin: 'transform',
+						operation_summary: opSummary,
 						save: true
 					}
 				);
+				this.syncProvenanceFromServer(res, [dst]);
 				const nextPending = { ...this.pendingModuleCurves };
 				delete nextPending['qaqc-edit'];
 				this.pendingModuleCurves = nextPending;
@@ -3577,6 +4074,10 @@ class WellDataState {
 				this.isCalculating = false;
 			}
 		} else {
+			this.pendingCurveProvenance = {
+				...this.pendingCurveProvenance,
+				[dst]: localProvEntry
+			};
 			const editedCols = [dst];
 			if (dst === src && oriName && nextCurves[oriName]) {
 				editedCols.push(oriName);
@@ -3591,7 +4092,12 @@ class WellDataState {
 		}
 	}
 
-	async duplicateCurve(sourceCurve: string, targetCurve: string, persist: boolean = true) {
+	async duplicateCurve(
+		sourceCurve: string,
+		targetCurve: string,
+		persist: boolean = true,
+		preserveOri: boolean = false
+	) {
 		const src = sourceCurve.trim().toUpperCase();
 		const dst = targetCurve.trim().toUpperCase().replace(/\s+/g, '_');
 		if (!dst) throw new Error('Please enter a new curve mnemonic.');
@@ -3603,24 +4109,67 @@ class WellDataState {
 
 		const deptArr = this.curves['DEPT'] ?? this.curves['DEPTH'] ?? [];
 		const copyArr = [...srcArr];
-		this.curves = { ...this.curves, [dst]: copyArr };
+		const existingDst = this.curves[dst];
+		const oriName =
+			preserveOri && existingDst && dst !== src && !dst.endsWith('_ORI')
+				? `${dst}_ORI`
+				: null;
+
+		const nextCurves: Record<string, number[]> = { ...this.curves, [dst]: copyArr };
+		const nextStats: Record<string, CurveSummaryStats> = {
+			...this.stats,
+			[dst]: computeSummaryStats(copyArr, deptArr)
+		};
+		if (oriName && existingDst && !nextCurves[oriName]) {
+			const oriCopy = [...existingDst];
+			nextCurves[oriName] = oriCopy;
+			nextStats[oriName] = computeSummaryStats(oriCopy, deptArr);
+		}
+		this.curves = nextCurves;
 		this.originalCurves = { ...this.originalCurves, [dst]: [...copyArr] };
-		this.stats = { ...this.stats, [dst]: computeSummaryStats(copyArr, deptArr) };
+		this.stats = nextStats;
+
+		// Optimistically update canonical curve provenance (never mutates immutable curve_lineage)
+		const srcProv = this.pendingCurveProvenance[src] ?? this.curveProvenance[src];
+		const priorDstProv = this.curveProvenance[dst];
+		const rootSrc = srcProv?.root_source ?? src;
+		const optimisticEntry: CurveProvenanceEntry = {
+			origin: 'duplicate',
+			sources: [src],
+			root_source: rootSrc,
+			operation: `Duplicated from ${src}`,
+			backup_curve: oriName && nextCurves[oriName] ? oriName : priorDstProv?.backup_curve ?? null,
+			backup_source:
+				oriName && nextCurves[oriName]
+					? (priorDstProv?.backup_source ?? priorDstProv?.root_source ?? priorDstProv?.sources?.[0] ?? dst)
+					: priorDstProv?.backup_source ?? null
+		};
+		this.curveProvenance = { ...this.curveProvenance, [dst]: optimisticEntry };
+		this.renamedCurves = { ...this.renamedCurves, [dst]: src };
 		workbench.selectedQaqcCurve = dst;
 
 		if (persist && workbench.projectId && workbench.wellId) {
 			this.isCalculating = true;
 			try {
-				await postJson(
+				const res = await postJson<{
+					curve_provenance?: Record<string, CurveProvenanceEntry>;
+					stale_curves?: string[];
+					unit_warning?: string | null;
+					ori_curve?: string | null;
+				}>(
 					`/quick_pp/workspace/projects/${encodeURIComponent(workbench.projectId)}/wells/${encodeURIComponent(workbench.wellId)}/curve_edit`,
 					{
 						action: 'duplicate',
 						curve: src,
 						target_curve: dst,
+						preserve_ori: preserveOri,
 						save: true
 					}
 				);
-				this.lastSavedMessage = `Duplicated ${src} → ${dst} ✓`;
+				this.syncProvenanceFromServer(res, [dst]);
+				this.lastSavedMessage = res?.ori_curve
+					? `Duplicated ${src} → ${dst} (kept ${res.ori_curve}) ✓`
+					: `Duplicated ${src} → ${dst} ✓`;
 				appStatus.success(`Duplicated curve ${src} → ${dst}`, workbench.wellId);
 			} finally {
 				this.isCalculating = false;
@@ -3628,7 +4177,12 @@ class WellDataState {
 		}
 	}
 
-	async renameCurve(sourceCurve: string, targetCurve: string, persist: boolean = true) {
+	async renameCurve(
+		sourceCurve: string,
+		targetCurve: string,
+		persist: boolean = true,
+		preserveOri: boolean = false
+	) {
 		const src = sourceCurve.trim().toUpperCase();
 		const dst = targetCurve.trim().toUpperCase().replace(/\s+/g, '_');
 		if (!dst || dst === src) throw new Error('Please enter a different target curve mnemonic.');
@@ -3642,15 +4196,23 @@ class WellDataState {
 		if (!srcArr) throw new Error(`Curve ${src} not found.`);
 
 		const deptArr = this.curves['DEPT'] ?? this.curves['DEPTH'] ?? [];
-		const nextCurves = { ...this.curves, [dst]: [...srcArr] };
-		delete nextCurves[src];
-		this.curves = nextCurves;
+		const existingDst = this.curves[dst];
+		const oriName =
+			preserveOri && existingDst && !dst.endsWith('_ORI') ? `${dst}_ORI` : null;
 
-		const nextStats = {
+		const nextCurves: Record<string, number[]> = { ...this.curves, [dst]: [...srcArr] };
+		delete nextCurves[src];
+		const nextStats: Record<string, CurveSummaryStats> = {
 			...this.stats,
 			[dst]: this.stats[src] ?? computeSummaryStats(srcArr, deptArr)
 		};
 		delete nextStats[src];
+		if (oriName && existingDst && !nextCurves[oriName]) {
+			const oriCopy = [...existingDst];
+			nextCurves[oriName] = oriCopy;
+			nextStats[oriName] = computeSummaryStats(oriCopy, deptArr);
+		}
+		this.curves = nextCurves;
 		this.stats = nextStats;
 
 		if (this.originalCurves[src]) {
@@ -3659,43 +4221,57 @@ class WellDataState {
 			this.originalCurves = nextOrig;
 		}
 
-		// Record the rename mapping
-		const originalSource = this.renamedCurves[src] || src;
-		this.renamedCurves = { ...this.renamedCurves, [dst]: originalSource };
-		const currentLineage = Array.isArray(this.header?.curve_lineage)
-			? [...this.header.curve_lineage]
-			: [];
-		const nextLineage = currentLineage.filter(
-			(entry: any) => String(entry.stored_curve || '').toUpperCase() !== src
-		);
-		nextLineage.push({
-			filename: 'Curve Editor',
-			source_mnemonic: originalSource,
-			stored_curve: dst,
-			raw_curve: src
-		});
-		this.header = { ...this.header, curve_lineage: nextLineage };
-		const nextConfigRenames = {
-			...((this.config?.renamed_curves as Record<string, string>) || {}),
-			[dst]: originalSource
+		// Update canonical curve provenance without mutating immutable header.curve_lineage
+		const srcProv = this.pendingCurveProvenance[src] ?? this.curveProvenance[src];
+		const priorDstProv = this.curveProvenance[dst];
+		const rootSrc = srcProv?.root_source ?? src;
+		const nextProv = { ...this.curveProvenance };
+		delete nextProv[src];
+		nextProv[dst] = {
+			origin: 'rename',
+			sources: [src],
+			root_source: rootSrc,
+			operation: `Renamed from ${src}`,
+			backup_curve: oriName && nextCurves[oriName] ? oriName : priorDstProv?.backup_curve ?? null,
+			backup_source:
+				oriName && nextCurves[oriName]
+					? (priorDstProv?.backup_source ?? priorDstProv?.root_source ?? priorDstProv?.sources?.[0] ?? dst)
+					: priorDstProv?.backup_source ?? null
 		};
-		this.config = { ...this.config, renamed_curves: nextConfigRenames };
+		this.curveProvenance = nextProv;
+		const nextPendingProv = { ...this.pendingCurveProvenance };
+		delete nextPendingProv[src];
+		this.pendingCurveProvenance = nextPendingProv;
+
+		const nextRenames = { ...this.renamedCurves };
+		delete nextRenames[src];
+		nextRenames[dst] = src;
+		this.renamedCurves = nextRenames;
 
 		workbench.selectedQaqcCurve = dst;
 
 		if (persist && workbench.projectId && workbench.wellId) {
 			this.isCalculating = true;
 			try {
-				await postJson(
+				const res = await postJson<{
+					curve_provenance?: Record<string, CurveProvenanceEntry>;
+					stale_curves?: string[];
+					unit_warning?: string | null;
+					ori_curve?: string | null;
+				}>(
 					`/quick_pp/workspace/projects/${encodeURIComponent(workbench.projectId)}/wells/${encodeURIComponent(workbench.wellId)}/curve_edit`,
 					{
 						action: 'rename',
 						curve: src,
 						target_curve: dst,
+						preserve_ori: preserveOri,
 						save: true
 					}
 				);
-				this.lastSavedMessage = `Renamed ${src} → ${dst} ✓`;
+				this.syncProvenanceFromServer(res, [src, dst]);
+				this.lastSavedMessage = res?.ori_curve
+					? `Renamed ${src} → ${dst} (kept ${res.ori_curve}) ✓`
+					: `Renamed ${src} → ${dst} ✓`;
 				appStatus.success(`Renamed curve ${src} → ${dst}`, workbench.wellId);
 			} finally {
 				this.isCalculating = false;
@@ -3718,6 +4294,18 @@ class WellDataState {
 		delete nextStats[src];
 		this.stats = nextStats;
 
+		const nextProv = { ...this.curveProvenance };
+		delete nextProv[src];
+		this.curveProvenance = nextProv;
+
+		const nextPendingProv = { ...this.pendingCurveProvenance };
+		delete nextPendingProv[src];
+		this.pendingCurveProvenance = nextPendingProv;
+
+		const nextRenames = { ...this.renamedCurves };
+		delete nextRenames[src];
+		this.renamedCurves = nextRenames;
+
 		if (workbench.selectedQaqcCurve === src) {
 			const remaining = Object.keys(nextCurves).filter(
 				(k) => k !== 'DEPT' && k !== 'DEPTH' && k !== 'WELL_NAME' && k !== 'ZONES'
@@ -3728,7 +4316,10 @@ class WellDataState {
 		if (persist && workbench.projectId && workbench.wellId) {
 			this.isCalculating = true;
 			try {
-				await postJson(
+				const res = await postJson<{
+					curve_provenance?: Record<string, CurveProvenanceEntry>;
+					stale_curves?: string[];
+				}>(
 					`/quick_pp/workspace/projects/${encodeURIComponent(workbench.projectId)}/wells/${encodeURIComponent(workbench.wellId)}/curve_edit`,
 					{
 						action: 'delete',
@@ -3736,11 +4327,120 @@ class WellDataState {
 						save: true
 					}
 				);
+				this.syncProvenanceFromServer(res, [src]);
 				this.lastSavedMessage = `Deleted ${src} ✓`;
 				appStatus.success(`Deleted curve ${src}`, workbench.wellId);
 			} finally {
 				this.isCalculating = false;
 			}
+		}
+	}
+
+	async previewDepthInterval(opts: {
+		mode: DepthIntervalMode;
+		condition: DepthIntervalCondition;
+		topDepth?: number | null;
+		bottomDepth?: number | null;
+		depthUnit: string;
+		inclusive?: boolean;
+		curves?: string[];
+		includeOriBackups?: boolean;
+	}): Promise<DepthIntervalPreviewResponse> {
+		const pid = workbench.projectId;
+		const wid = workbench.wellId;
+		if (!pid || !wid) throw new Error('No active project or well selected.');
+		return postJson<DepthIntervalPreviewResponse>(
+			`/api/v1/wells/projects/${encodeURIComponent(pid)}/wells/${encodeURIComponent(wid)}/depth-interval/preview`,
+			{
+				mode: opts.mode,
+				condition: opts.condition,
+				top_depth: opts.topDepth ?? null,
+				bottom_depth: opts.bottomDepth ?? null,
+				depth_unit: opts.depthUnit,
+				inclusive: Boolean(opts.inclusive),
+				curves: opts.curves ?? null,
+				include_ori_backups:
+					opts.includeOriBackups !== undefined ? opts.includeOriBackups : null
+			}
+		);
+	}
+
+	async applyDepthInterval(opts: {
+		mode: DepthIntervalMode;
+		condition: DepthIntervalCondition;
+		topDepth?: number | null;
+		bottomDepth?: number | null;
+		depthUnit: string;
+		inclusive?: boolean;
+		curves?: string[];
+		includeOriBackups?: boolean;
+		snapshotBeforeDelete?: boolean;
+		pruneAncillary?: boolean;
+		confirm: boolean;
+	}): Promise<DepthIntervalApplyResponse> {
+		const pid = workbench.projectId;
+		const wid = workbench.wellId;
+		if (!pid || !wid) throw new Error('No active project or well selected.');
+		this.isCalculating = true;
+		try {
+			const res = await postJson<DepthIntervalApplyResponse>(
+				`/api/v1/wells/projects/${encodeURIComponent(pid)}/wells/${encodeURIComponent(wid)}/depth-interval/apply`,
+				{
+					mode: opts.mode,
+					condition: opts.condition,
+					top_depth: opts.topDepth ?? null,
+					bottom_depth: opts.bottomDepth ?? null,
+					depth_unit: opts.depthUnit,
+					inclusive: Boolean(opts.inclusive),
+					curves: opts.curves ?? null,
+					include_ori_backups:
+						opts.includeOriBackups !== undefined ? opts.includeOriBackups : null,
+					snapshot_before_delete: opts.snapshotBeforeDelete !== false,
+					prune_ancillary: Boolean(opts.pruneAncillary),
+					confirm: opts.confirm
+				}
+			);
+			if (res.applied) {
+				await this.loadWellBundle(pid, wid);
+				this.lastSavedMessage = res.snapshot_version
+					? `${res.message} (backup v${res.snapshot_version}) ✓`
+					: `${res.message} ✓`;
+				appStatus.success(res.message, wid);
+			}
+			return res;
+		} finally {
+			this.isCalculating = false;
+		}
+	}
+
+	async listDepthSnapshots(): Promise<DepthTrimSnapshotEntry[]> {
+		const pid = workbench.projectId;
+		const wid = workbench.wellId;
+		if (!pid || !wid) return [];
+		const res = await getJson<{ snapshots?: DepthTrimSnapshotEntry[] }>(
+			`/api/v1/wells/projects/${encodeURIComponent(pid)}/wells/${encodeURIComponent(wid)}/depth-interval/snapshots`
+		);
+		return Array.isArray(res.snapshots) ? res.snapshots : [];
+	}
+
+	async restoreDepthSnapshot(curveVersion?: number | null): Promise<DepthSnapshotRestoreResponse> {
+		const pid = workbench.projectId;
+		const wid = workbench.wellId;
+		if (!pid || !wid) throw new Error('No active project or well selected.');
+		this.isCalculating = true;
+		try {
+			const res = await postJson<DepthSnapshotRestoreResponse>(
+				`/api/v1/wells/projects/${encodeURIComponent(pid)}/wells/${encodeURIComponent(wid)}/depth-interval/restore`,
+				{
+					curve_version: curveVersion ?? null
+				}
+			);
+			await this.loadWellBundle(pid, wid);
+			this.lastSavedMessage = `Restored Parquet snapshot v${res.restored_version} ✓`;
+			appStatus.success(res.message, wid);
+			return res;
+		} finally {
+			this.isCalculating = false;
 		}
 	}
 
@@ -4042,10 +4742,19 @@ class WellDataState {
 			if (rem.length > 0) nextPending[mKey] = rem;
 		}
 		this.pendingModuleCurves = nextPending;
+		const nextPendingProv = { ...this.pendingCurveProvenance };
+		delete nextPendingProv[src];
+		this.pendingCurveProvenance = nextPendingProv;
 
 		if (persist && workbench.projectId && workbench.wellId) {
 			if (oriName) {
-				await postJson(
+				const res = await postJson<{
+					well_summaries?: Array<{
+						well_name: string;
+						curve_provenance?: Record<string, CurveProvenanceEntry>;
+						stale_curves?: string[];
+					}>;
+				}>(
 					`/quick_pp/workspace/projects/${encodeURIComponent(workbench.projectId)}/qaqc/reset`,
 					{
 						action: 'restore_ori',
@@ -4055,8 +4764,13 @@ class WellDataState {
 						save: true
 					}
 				);
+				const summary = res?.well_summaries?.[0];
+				if (summary) this.syncProvenanceFromServer(summary, [src]);
 			} else {
-				await postJson(
+				const res = await postJson<{
+					curve_provenance?: Record<string, CurveProvenanceEntry>;
+					stale_curves?: string[];
+				}>(
 					`/quick_pp/workspace/projects/${encodeURIComponent(workbench.projectId)}/wells/${encodeURIComponent(workbench.wellId)}/curve_edit`,
 					{
 						action: 'save_values',
@@ -4064,9 +4778,11 @@ class WellDataState {
 						target_curve: src,
 						depths: deptArr,
 						values: orig.map((v) => (Number.isFinite(v) ? v : null)),
+						operation_summary: 'Restored original values',
 						save: true
 					}
 				);
+				this.syncProvenanceFromServer(res, [src]);
 			}
 			this.lastSavedMessage = `Restored ${src} ✓`;
 		}
@@ -4115,11 +4831,20 @@ class WellDataState {
 			if (rem.length > 0) nextPending[mKey] = rem;
 		}
 		this.pendingModuleCurves = nextPending;
+		const nextPendingProv = { ...this.pendingCurveProvenance };
+		for (const b of restored) delete nextPendingProv[b];
+		this.pendingCurveProvenance = nextPendingProv;
 
 		if (persist && workbench.projectId && workbench.wellId) {
 			this.isCalculating = true;
 			try {
-				await postJson(
+				const res = await postJson<{
+					well_summaries?: Array<{
+						well_name: string;
+						curve_provenance?: Record<string, CurveProvenanceEntry>;
+						stale_curves?: string[];
+					}>;
+				}>(
 					`/quick_pp/workspace/projects/${encodeURIComponent(workbench.projectId)}/qaqc/reset`,
 					{
 						action: 'restore_ori',
@@ -4129,6 +4854,8 @@ class WellDataState {
 						save: true
 					}
 				);
+				const summary = res?.well_summaries?.[0];
+				if (summary) this.syncProvenanceFromServer(summary, restored);
 			} finally {
 				this.isCalculating = false;
 			}
@@ -4348,15 +5075,35 @@ class WellDataState {
 		this.stats = nextStats;
 		workbench.selectedQaqcCurve = dst;
 
+		const spliceOpLabel = `Splice (${ovMode})`;
+		const priorDstProv = this.curveProvenance[dst];
+		const localSpliceProv: CurveProvenanceEntry = {
+			origin: 'splice',
+			sources: [...validSources],
+			root_source: null,
+			operation: spliceOpLabel,
+			backup_curve: existingDst && oriName && nextCurves[oriName] ? oriName : priorDstProv?.backup_curve ?? null,
+			backup_source:
+				existingDst && oriName && nextCurves[oriName]
+					? (priorDstProv?.backup_source ?? priorDstProv?.root_source ?? priorDstProv?.sources?.[0] ?? dst)
+					: priorDstProv?.backup_source ?? null
+		};
+
 		if (opts.persist && workbench.projectId && workbench.wellId) {
 			this.isCalculating = true;
 			try {
 				const oriToSave = existingDst && oriName ? nextCurves[oriName] : null;
-				await postJson(
+				const res = await postJson<{
+					curve_provenance?: Record<string, CurveProvenanceEntry>;
+					stale_curves?: string[];
+					unit_warning?: string | null;
+				}>(
 					`/quick_pp/workspace/projects/${encodeURIComponent(workbench.projectId)}/wells/${encodeURIComponent(workbench.wellId)}/curve_edit`,
 					{
 						action: 'save_values',
 						curve: validSources[0],
+						source_curves: validSources,
+						overlap_mode: ovMode,
 						target_curve: dst,
 						depths: deptArr,
 						values: acc.map((v) => (Number.isFinite(v) ? v : null)),
@@ -4364,28 +5111,53 @@ class WellDataState {
 						ori_values: oriToSave
 							? oriToSave.map((v) => (Number.isFinite(v) ? v : null))
 							: null,
+						provenance_origin: 'splice',
+						operation_summary: spliceOpLabel,
 						save: true
 					}
 				);
+				this.syncProvenanceFromServer(res, [dst]);
 				const nextPending = { ...this.pendingModuleCurves };
 				delete nextPending['qaqc-edit'];
 				this.pendingModuleCurves = nextPending;
+				const dispUnit = depthDisplay.unit;
+				const topLabel =
+					newStats.top != null
+						? fmtDepth(depthFromMeters(newStats.top, dispUnit), dispUnit)
+						: '—';
+				const botLabel =
+					newStats.bottom != null
+						? fmtDepth(depthFromMeters(newStats.bottom, dispUnit), dispUnit)
+						: '—';
 				this.lastSavedMessage = `Spliced ${validSources.join(' + ')} → ${dst} ✓`;
 				appStatus.success(
-					`Spliced ${validSources.join(' + ')} → ${dst} (${newStats.count.toLocaleString()} valid pts, ${newStats.top ?? '—'}–${newStats.bottom ?? '—'} m)`,
+					`Spliced ${validSources.join(' + ')} → ${dst} (${newStats.count.toLocaleString()} valid pts, ${topLabel}–${botLabel})`,
 					workbench.wellId
 				);
 			} finally {
 				this.isCalculating = false;
 			}
 		} else {
+			this.pendingCurveProvenance = {
+				...this.pendingCurveProvenance,
+				[dst]: localSpliceProv
+			};
 			const editedCols = [dst];
 			if (existingDst && oriName && nextCurves[oriName]) {
 				editedCols.push(oriName);
 			}
 			this.markModuleComputed('qaqc-edit', editedCols);
+			const dispUnit = depthDisplay.unit;
+			const topLabel =
+				newStats.top != null
+					? fmtDepth(depthFromMeters(newStats.top, dispUnit), dispUnit)
+					: '—';
+			const botLabel =
+				newStats.bottom != null
+					? fmtDepth(depthFromMeters(newStats.bottom, dispUnit), dispUnit)
+					: '—';
 			appStatus.success(
-				`Spliced ${validSources.join(' + ')} → ${dst} (${newStats.top ?? '—'}–${newStats.bottom ?? '—'} m)`,
+				`Spliced ${validSources.join(' + ')} → ${dst} (${topLabel}–${botLabel})`,
 				workbench.wellId ?? undefined
 			);
 		}
@@ -4454,9 +5226,12 @@ class WellDataState {
 					focus_max_depth: finalMax
 				}
 			);
-			this.lastSavedMessage = `Working Depth [${finalMin}–${finalMax}m] ✓`;
+			const dispUnit = depthDisplay.unit;
+			const dispMin = fmtDepth(depthFromMeters(finalMin, dispUnit), dispUnit);
+			const dispMax = fmtDepth(depthFromMeters(finalMax, dispUnit), dispUnit);
+			this.lastSavedMessage = `Working Depth [${dispMin}–${dispMax}] ✓`;
 			appStatus.success(
-				`Saved working depth interval: ${finalMin.toFixed(1)} – ${finalMax.toFixed(1)} m`,
+				`Saved working depth interval: ${dispMin} – ${dispMax}`,
 				wid
 			);
 		}
@@ -4569,67 +5344,6 @@ class WellDataState {
 	 * `originalCurves['CPORE']` / `originalCurves['CPERM']` if `originalCoreSamples` is empty).
 	 */
 	private baseCorePlugs = $derived.by(() => {
-		if (this.originalCoreSamples.length > 0) {
-			const liveByName = new Map<string, Record<string, any>>();
-			for (const ls of this.coreSamples) {
-				const ln = String(ls.sample_name ?? ls.Sample ?? '').trim();
-				if (ln) liveByName.set(ln, ls);
-			}
-			return this.originalCoreSamples
-				.map((s, i) => {
-					const rd = Number(s.raw_depth ?? s.depth ?? s.DEPTH);
-					if (!Number.isFinite(rd)) return null;
-					const savedD = Number(s.depth ?? s.DEPTH ?? rd);
-					const sName = String(s.sample_name ?? s.Sample ?? `Plug-${i + 1}`);
-					const liveAtIdx = this.coreSamples[i];
-					const liveMatch =
-						liveAtIdx &&
-						String(liveAtIdx.sample_name ?? liveAtIdx.Sample ?? `Plug-${i + 1}`) === sName
-							? liveAtIdx
-							: liveByName.get(sName.trim());
-					// Preserve live SCAL overburden/Klinkenberg values across depth shifts
-					// so depth-shifting after an unsaved SCAL preview never reverts to ambient.
-					const mergedExtra: Record<string, any> = liveMatch
-						? {
-								...s,
-								porosity: liveMatch.porosity ?? s.porosity,
-								permeability: liveMatch.permeability ?? s.permeability,
-								perm: liveMatch.perm ?? s.perm,
-								...(liveMatch.porosity_amb !== undefined
-									? { porosity_amb: liveMatch.porosity_amb }
-									: {}),
-								...(liveMatch.porosity_res !== undefined
-									? { porosity_res: liveMatch.porosity_res }
-									: {}),
-								...(liveMatch.perm_air !== undefined
-									? { perm_air: liveMatch.perm_air }
-									: {}),
-								...(liveMatch.perm_liquid !== undefined
-									? { perm_liquid: liveMatch.perm_liquid }
-									: {}),
-								...(liveMatch.remark !== undefined ? { remark: liveMatch.remark } : {})
-							}
-						: s;
-					const pRaw = Number(mergedExtra.porosity ?? mergedExtra.CPORE ?? mergedExtra.poro);
-					const kRaw = Number(
-						mergedExtra.permeability ?? mergedExtra.CPERM ?? mergedExtra.perm
-					);
-					return {
-						sample_name: sName,
-						raw_depth: rd,
-						saved_depth: Number.isFinite(savedD) ? savedD : rd,
-						porosity:
-							Number.isFinite(pRaw) && pRaw > 0
-								? pRaw > 1
-									? pRaw / 100
-									: pRaw
-								: null,
-						permeability: Number.isFinite(kRaw) && kRaw > 0 ? kRaw : null,
-						extra: mergedExtra
-					};
-				})
-				.filter((x): x is NonNullable<typeof x> => x !== null);
-		}
 		const dept = this.originalCurves['DEPT'] ?? this.originalCurves['DEPTH'] ?? this.deptCurve;
 		const cpArr = this.originalCurves['CPORE'] ?? this.originalCurves['CORE_PORO'] ?? [];
 		const ckArr = this.originalCurves['CPERM'] ?? this.originalCurves['CORE_PERM'] ?? [];
@@ -4640,13 +5354,85 @@ class WellDataState {
 			porosity: number | null;
 			permeability: number | null;
 			extra: Record<string, any>;
+			fromCurve?: boolean;
 		}> = [];
+
+		const coveredPoro = new Set<number>();
+		const coveredPerm = new Set<number>();
+
+		if (this.originalCoreSamples.length > 0) {
+			const liveByName = new Map<string, Record<string, any>>();
+			for (const ls of this.coreSamples) {
+				const ln = String(ls.sample_name ?? ls.Sample ?? '').trim();
+				if (ln) liveByName.set(ln, ls);
+			}
+			this.originalCoreSamples.forEach((s, i) => {
+				const rd = Number(s.raw_depth ?? s.depth ?? s.DEPTH);
+				if (!Number.isFinite(rd)) return;
+				const savedD = Number(s.depth ?? s.DEPTH ?? rd);
+				const sName = String(s.sample_name ?? s.Sample ?? `Plug-${i + 1}`);
+				const liveAtIdx = this.coreSamples[i];
+				const liveMatch =
+					liveAtIdx &&
+					String(liveAtIdx.sample_name ?? liveAtIdx.Sample ?? `Plug-${i + 1}`) === sName
+						? liveAtIdx
+						: liveByName.get(sName.trim());
+				const mergedExtra: Record<string, any> = liveMatch
+					? {
+							...s,
+							porosity: liveMatch.porosity ?? s.porosity,
+							permeability: liveMatch.permeability ?? s.permeability,
+							perm: liveMatch.perm ?? s.perm,
+							...(liveMatch.porosity_amb !== undefined
+								? { porosity_amb: liveMatch.porosity_amb }
+								: {}),
+							...(liveMatch.porosity_res !== undefined
+								? { porosity_res: liveMatch.porosity_res }
+								: {}),
+							...(liveMatch.perm_air !== undefined
+								? { perm_air: liveMatch.perm_air }
+								: {}),
+							...(liveMatch.perm_liquid !== undefined
+								? { perm_liquid: liveMatch.perm_liquid }
+								: {}),
+							...(liveMatch.remark !== undefined ? { remark: liveMatch.remark } : {})
+						}
+					: s;
+				const pRaw = Number(mergedExtra.porosity ?? mergedExtra.CPORE ?? mergedExtra.poro);
+				const kRaw = Number(
+					mergedExtra.permeability ?? mergedExtra.CPERM ?? mergedExtra.perm
+				);
+				const porosity =
+					Number.isFinite(pRaw) && pRaw > 0 ? (pRaw > 1 ? pRaw / 100 : pRaw) : null;
+				const permeability = Number.isFinite(kRaw) && kRaw > 0 ? kRaw : null;
+				const effSaved = Number.isFinite(savedD) ? savedD : rd;
+				if (dept.length > 0 && (porosity !== null || permeability !== null)) {
+					const { idx } = findNearestLogIndex(dept, effSaved, 0.5);
+					if (idx >= 0) {
+						if (porosity !== null) coveredPoro.add(idx);
+						if (permeability !== null) coveredPerm.add(idx);
+					}
+				}
+				out.push({
+					sample_name: sName,
+					raw_depth: rd,
+					saved_depth: effSaved,
+					porosity,
+					permeability,
+					extra: mergedExtra,
+					fromCurve: false
+				});
+			});
+		}
+
+		// Also include any uncovered LAS-imported CPORE/CPERM curve plugs so Core Depth Shift
+		// and Core Overburden act on the entire core dataset even when partial SCAL/RCA rows exist.
 		let n = 1;
 		for (let i = 0; i < dept.length; i++) {
 			const d = dept[i];
 			if (!Number.isFinite(d)) continue;
-			const pRaw = cpArr[i];
-			const kRaw = ckArr[i];
+			const pRaw = coveredPoro.has(i) ? Number.NaN : cpArr[i];
+			const kRaw = coveredPerm.has(i) ? Number.NaN : ckArr[i];
 			const p = Number.isFinite(pRaw) && pRaw > 0 ? (pRaw > 1 ? pRaw / 100 : pRaw) : null;
 			const k = Number.isFinite(kRaw) && kRaw > 0 ? kRaw : null;
 			if (p !== null || k !== null) {
@@ -4656,9 +5442,13 @@ class WellDataState {
 					saved_depth: d,
 					porosity: p,
 					permeability: k,
-					extra: {}
+					extra: {},
+					fromCurve: true
 				});
 			}
+		}
+		if (this.originalCoreSamples.length > 0 && n > 1) {
+			out.sort((a, b) => a.raw_depth - b.raw_depth);
 		}
 		return out;
 	});
@@ -4670,6 +5460,7 @@ class WellDataState {
 		porosity: number | null;
 		permeability: number | null;
 		extra: Record<string, any>;
+		fromCurve?: boolean;
 	}> {
 		return this.baseCorePlugs;
 	}
@@ -4681,6 +5472,7 @@ class WellDataState {
 		porosity: number | null;
 		permeability: number | null;
 		extra: Record<string, any>;
+		fromCurve?: boolean;
 	}> {
 		const plugs = this.baseCorePlugs;
 		if (!this.hasActiveFilter) return plugs;
@@ -4780,20 +5572,15 @@ class WellDataState {
 	addCoreTiePoint(coreDepthM: number, logDepthM: number, recordHistory: boolean = true): number {
 		if (!Number.isFinite(coreDepthM) || !Number.isFinite(logDepthM)) return -1;
 		if (recordHistory) this.pushCoreShiftUndoSnapshot();
-		const targetCore = Number(coreDepthM.toFixed(4));
-		const targetLog = Number(logDepthM.toFixed(4));
-		const sorted = normalizeTiePoints([
-			...this.coreTiePoints,
-			{ coreDepth: targetCore, logDepth: targetLog }
-		]);
+		const { tiePoints: sorted, index } = upsertCoreTiePoint(
+			this.coreTiePoints,
+			coreDepthM,
+			logDepthM
+		);
 		this.coreTiePoints = sorted;
 		this.coreShiftMode = 'tie-points';
 		this.applyCoreDepthTransform();
-		return sorted.findIndex(
-			(tp) =>
-				Math.abs(tp.coreDepth - targetCore) < 1e-3 &&
-				Math.abs(tp.logDepth - targetLog) < 1e-3
-		);
+		return index;
 	}
 
 	updateCoreTiePoint(
@@ -5098,7 +5885,7 @@ class WellDataState {
 
 		const restrictToActiveFilter = this.coreShiftScope === 'active-zone' && this.hasActiveFilter;
 
-		const updatedSamples = plugs.map((p) => {
+		const updatedPlugs = plugs.map((p) => {
 			const shouldShift =
 				!restrictToActiveFilter ||
 				this.isCorePlugInActiveFilter(p.raw_depth, p.saved_depth);
@@ -5113,9 +5900,16 @@ class WellDataState {
 				depth: shifted,
 				shift_m: dShift,
 				porosity: p.porosity,
-				permeability: p.permeability
+				permeability: p.permeability,
+				_fromCurve: Boolean(p.fromCurve)
 			};
 		});
+		const updatedSamples =
+			this.originalCoreSamples.length > 0
+				? updatedPlugs
+						.filter((p) => !p._fromCurve)
+						.map(({ _fromCurve: _fc, ...rest }) => rest)
+				: updatedPlugs.map(({ _fromCurve: _fc, ...rest }) => rest);
 
 		const newCpore = new Array(dept.length).fill(Number.NaN);
 		const newCperm = new Array(dept.length).fill(Number.NaN);
@@ -5143,39 +5937,35 @@ class WellDataState {
 			return { idx: dist <= 0.5 ? lo : -1, dist };
 		};
 
-		for (const s of updatedSamples) {
+		for (const s of updatedPlugs) {
 			const { idx: rawIdx, dist: rawDist } = findClosestLogIdx(s.raw_depth);
 			if (rawIdx >= 0 && rawDist <= bestRawDist[rawIdx]) {
 				bestRawDist[rawIdx] = rawDist;
-				unshiftedCpore[rawIdx] =
-					s.porosity !== null && Number.isFinite(s.porosity) ? s.porosity : Number.NaN;
-				unshiftedCperm[rawIdx] =
-					s.permeability !== null && Number.isFinite(s.permeability)
-						? s.permeability
-						: Number.NaN;
+				if (s.porosity !== null && Number.isFinite(s.porosity)) {
+					unshiftedCpore[rawIdx] = s.porosity;
+				}
+				if (s.permeability !== null && Number.isFinite(s.permeability)) {
+					unshiftedCperm[rawIdx] = s.permeability;
+				}
 			}
 			const { idx: shiftIdx, dist: shiftDist } = findClosestLogIdx(s.depth);
 			if (shiftIdx >= 0 && shiftDist <= bestShiftDist[shiftIdx]) {
 				bestShiftDist[shiftIdx] = shiftDist;
-				newCpore[shiftIdx] =
-					s.porosity !== null && Number.isFinite(s.porosity) ? s.porosity : Number.NaN;
-				newCperm[shiftIdx] =
-					s.permeability !== null && Number.isFinite(s.permeability)
-						? s.permeability
-						: Number.NaN;
+				if (s.porosity !== null && Number.isFinite(s.porosity)) {
+					newCpore[shiftIdx] = s.porosity;
+				}
+				if (s.permeability !== null && Number.isFinite(s.permeability)) {
+					newCperm[shiftIdx] = s.permeability;
+				}
 				const pAmb = Number((s as any).porosity_amb ?? (s as any).CPORE_AMB);
 				const kAir = Number((s as any).perm_air ?? (s as any).CPERM_AIR);
 				if (Number.isFinite(pAmb) && pAmb > 0) {
 					newCporeAmb[shiftIdx] = pAmb > 1 ? pAmb / 100 : pAmb;
 					hasAmb = true;
-				} else {
-					newCporeAmb[shiftIdx] = Number.NaN;
 				}
 				if (Number.isFinite(kAir) && kAir > 0) {
 					newCpermAir[shiftIdx] = kAir;
 					hasAir = true;
-				} else {
-					newCpermAir[shiftIdx] = Number.NaN;
 				}
 			}
 		}
@@ -5494,6 +6284,13 @@ class WellDataState {
 			if (this.curves['CPERM']) {
 				this.originalCurves = { ...this.originalCurves, CPERM: [...this.curves['CPERM']] };
 			}
+			this.lasCoreBaseline = extractLasCoreBaseline(
+				deptArr,
+				this.curves['CPORE'],
+				this.curves['CPERM'],
+				this.curves['QV_CORE'],
+				this.coreSamples
+			);
 			this.coreShiftDirty = false;
 			this.coreShiftApplied = Boolean(shiftExtra.core_shift_applied);
 			this.lastSavedMessage =
@@ -5530,89 +6327,27 @@ class WellDataState {
 		const dept = this.curves['DEPT'] ?? this.curves['DEPTH'] ?? [];
 		if (dept.length === 0) return;
 
-		const newCpore = new Array(dept.length).fill(Number.NaN);
-		const newCperm = new Array(dept.length).fill(Number.NaN);
-		const newQvCore = new Array(dept.length).fill(Number.NaN);
-		const newCporeAmb = new Array(dept.length).fill(Number.NaN);
-		const newCpermAir = new Array(dept.length).fill(Number.NaN);
-		let hasAmb = false;
-		let hasAir = false;
-		let hasQv = false;
-
-		for (const s of this.coreSamples) {
-			const sd = Number(s.depth ?? s.DEPTH);
-			if (!Number.isFinite(sd)) continue;
-			const pRaw = Number(s.porosity ?? s.CPORE ?? s.poro);
-			const kRaw = Number(s.permeability ?? s.CPERM ?? s.perm);
-			const qvRaw = Number(s.qv ?? s.QV ?? s.qv_core ?? s.QV_CORE);
-			const pAmbRaw = Number(s.porosity_amb ?? s.CPORE_AMB ?? s.CPORE_ORI);
-			const kAirRaw = Number(s.perm_air ?? s.CPERM_AIR ?? s.CPERM_ORI);
-			const pVal =
-				Number.isFinite(pRaw) && pRaw > 0 ? (pRaw > 1.0 ? pRaw / 100.0 : pRaw) : null;
-			const kVal = Number.isFinite(kRaw) && kRaw > 0 ? kRaw : null;
-			const qvVal = Number.isFinite(qvRaw) && qvRaw >= 0 ? qvRaw : null;
-			const pAmbVal =
-				Number.isFinite(pAmbRaw) && pAmbRaw > 0
-					? pAmbRaw > 1.0
-						? pAmbRaw / 100.0
-						: pAmbRaw
-					: null;
-			const kAirVal = Number.isFinite(kAirRaw) && kAirRaw > 0 ? kAirRaw : null;
-
-			let lo = 0;
-			let hi = dept.length - 1;
-			while (lo < hi) {
-				const mid = (lo + hi) >> 1;
-				if (dept[mid] < sd) lo = mid + 1;
-				else hi = mid;
-			}
-			if (lo > 0 && Math.abs(dept[lo - 1] - sd) < Math.abs(dept[lo] - sd)) {
-				lo = lo - 1;
-			}
-			if (Math.abs(dept[lo] - sd) <= 0.5) {
-				if (pVal !== null) newCpore[lo] = pVal;
-				if (kVal !== null) newCperm[lo] = kVal;
-				if (qvVal !== null) {
-					newQvCore[lo] = qvVal;
-					hasQv = true;
-				}
-				if (pAmbVal !== null) {
-					newCporeAmb[lo] = pAmbVal;
-					hasAmb = true;
-				}
-				if (kAirVal !== null) {
-					newCpermAir[lo] = kAirVal;
-					hasAir = true;
-				}
-			}
-		}
-
-		// Also populate from scalPc where coreSamples didn't cover
-		for (const s of this.scalPc) {
-			const sd = Number(s.depth ?? s.DEPTH);
-			if (!Number.isFinite(sd)) continue;
-			const pRaw = Number(s.porosity ?? s.CPORE ?? s.cpore);
-			const kRaw = Number(s.permeability ?? s.CPERM ?? s.cperm);
-			const pVal =
-				Number.isFinite(pRaw) && pRaw > 0 ? (pRaw > 1.0 ? pRaw / 100.0 : pRaw) : null;
-			const kVal = Number.isFinite(kRaw) && kRaw > 0 ? kRaw : null;
-			if (pVal === null && kVal === null) continue;
-
-			let lo = 0;
-			let hi = dept.length - 1;
-			while (lo < hi) {
-				const mid = (lo + hi) >> 1;
-				if (dept[mid] < sd) lo = mid + 1;
-				else hi = mid;
-			}
-			if (lo > 0 && Math.abs(dept[lo - 1] - sd) < Math.abs(dept[lo] - sd)) {
-				lo = lo - 1;
-			}
-			if (Math.abs(dept[lo] - sd) <= 0.5) {
-				if (pVal !== null && Number.isNaN(newCpore[lo])) newCpore[lo] = pVal;
-				if (kVal !== null && Number.isNaN(newCperm[lo])) newCperm[lo] = kVal;
-			}
-		}
+		// Preserve uncovered LAS-imported CPORE/CPERM points while overlaying current
+		// discrete coreSamples and scalPc (pure-RCA deletions still clear cleanly because
+		// lasCoreBaseline excludes indices covered by originalCoreSamples on load).
+		const overlaid = overlayCoreSamplesOntoCurves(
+			dept,
+			{
+				cpore: this.lasCoreBaseline.cpore,
+				cperm: this.lasCoreBaseline.cperm,
+				qv: this.lasCoreBaseline.qv
+			},
+			this.coreSamples,
+			this.scalPc
+		);
+		const newCpore = overlaid.cpore;
+		const newCperm = overlaid.cperm;
+		const newQvCore = overlaid.qv;
+		const newCporeAmb = overlaid.cporeAmb;
+		const newCpermAir = overlaid.cpermAir;
+		const hasAmb = overlaid.hasAmb;
+		const hasAir = overlaid.hasAir;
+		const hasQv = overlaid.hasQv;
 
 		const nextCurves: Record<string, number[]> = {
 			...this.curves,
@@ -5699,8 +6434,9 @@ class WellDataState {
 	}
 
 	/**
-	 * Immediately update VSH_GR and VSH_DN in `this.curves` in-memory as the user scrubs
-	 * `grClean` / `grClay` so LogTrackCanvas and CrossplotCanvas update at 60fps.
+	 * Immediately update VSH_GR, IGR, GR_CLEAN_LINE, GR_SHALE_LINE and VSH_DN in
+	 * `this.curves` in-memory as the user adjusts Vsh endpoints, baselines, or transforms
+	 * so LogTrackCanvas and CrossplotCanvas update at 60fps.
 	 */
 	applyLiveVshGr() {
 		const dept = this.curves['DEPT'] ?? this.curves['DEPTH'] ?? [];
@@ -5708,14 +6444,22 @@ class WellDataState {
 		const grArr = selectedGamma(lp, this.curves);
 		if (dept.length === 0) return;
 
-		const { clean, shale } = gammaEndpoints(lp);
-		const span = Math.abs(shale - clean) > 1e-4 ? shale - clean : 100.0;
-		const vshGrArr = dept.map((_, i) => {
-			const g = grArr[i];
-			return (
-			Number.isFinite(g) ? Math.max(0.0, Math.min(1.0, (g - clean) / span)) : Number.NaN
-			);
-		});
+		const tvdArr =
+			this.curves['TVD'] ?? this.curves['TVDSS'] ?? this.curves['TVD_SS'] ?? undefined;
+		const rhobArr = this.curves['RHOB_HC'] ?? this.curves['RHOB'] ?? [];
+		const nphiArr = this.curves['NPHI_HC'] ?? this.curves['NPHI'] ?? [];
+		const badholeArr = this.curves['BADHOLE'] ?? [];
+		const coalArr = this.curves['COAL_FLAG'] ?? [];
+		const hcFlagArr = this.curves['HC_FLAG'] ?? [];
+
+		const { cleanLine, shaleLine, transforms: ivTransforms } = evaluateGammaBaselines(
+			lp,
+			dept,
+			tvdArr
+		);
+		const activeTransform: VshGrTransform = lp.vshGrTransform ?? 'linear';
+		const rhoShale = Number.isFinite(lp.vshGrRhoShale) ? lp.vshGrRhoShale : 2.65;
+		const compositeMode = lp.vshGrCompositeMode ?? 'none';
 
 		const vshDnArr = this.curves['VSH_DN']
 			? [...this.curves['VSH_DN']]
@@ -5724,191 +6468,309 @@ class WellDataState {
 			vshDnArr[r.logIndex] = r.VSH_DN;
 		}
 
+		const igrArr = new Array<number>(dept.length).fill(Number.NaN);
+		const vshGrArr = dept.map((_, i) => {
+			const g = grArr[i];
+			const cVal = cleanLine[i];
+			const sVal = shaleLine[i];
+			if (!Number.isFinite(g) || !Number.isFinite(cVal) || !Number.isFinite(sVal)) {
+				return Number.NaN;
+			}
+			const span = Math.abs(sVal - cVal) > 1e-4 ? sVal - cVal : 100.0;
+			const igr = Math.max(0.0, Math.min(1.0, (g - cVal) / span));
+			igrArr[i] = igr;
+			const rowTr: VshGrTransform = ivTransforms[i] ?? activeTransform;
+			let vsh =
+				lp.gammaSource === 'sp'
+					? igr
+					: applyVshGrTransform(igr, rowTr, rhobArr[i], rhoShale);
+			if (compositeMode === 'min_gr_dn' && Number.isFinite(vshDnArr[i])) {
+				const isBh = Number.isFinite(badholeArr[i]) && badholeArr[i] > 0.5;
+				const isCoal = Number.isFinite(coalArr[i]) && coalArr[i] > 0.5;
+				const isHc = Number.isFinite(hcFlagArr[i]) && hcFlagArr[i] > 0.5;
+				const phidEst = Number.isFinite(rhobArr[i]) ? (2.65 - rhobArr[i]) / 1.65 : Number.NaN;
+				const gasXover =
+					Number.isFinite(phidEst) &&
+					Number.isFinite(nphiArr[i]) &&
+					phidEst - nphiArr[i] > 0.06;
+				if (!isBh && !isCoal && !isHc && !gasXover) {
+					vsh = Math.min(vsh, vshDnArr[i]);
+				}
+			}
+			return Math.max(0.0, Math.min(1.0, vsh));
+		});
+
 		this.curves = {
 			...this.curves,
 			VSH_GR: vshGrArr,
-			VSH_DN: vshDnArr
+			VSH_DN: vshDnArr,
+			IGR: igrArr,
+			GR_CLEAN_LINE: cleanLine,
+			GR_SHALE_LINE: shaleLine
 		};
 		this.markModuleComputed('litho-poro', ['VSH_GR', 'VSH_DN']);
 	}
 
 	/**
-	 * Auto-calibrate `grClean` (GR_min) and `grClay` (GR_max) so `VSH_GR` matches `VSH_DN`
-	 * in the clean shale interval and (if available & selected) the clean water-bearing sand interval.
+	 * Build good-hole, non-coal baseline intervals seeded from the well's loaded zones
+	 * (or split into upper/lower halves if no zones are defined).
+	 */
+	seedVshIntervalsFromZones(pLow = 0.05, pHigh = 0.95): VshBaselineInterval[] {
+		const dept = this.curves['DEPT'] ?? this.curves['DEPTH'] ?? [];
+		const lp = workbench.lithoParams;
+		const gamma = selectedGamma(lp, this.curves);
+		const badholeArr = this.curves['BADHOLE'] ?? [];
+		const coalArr = this.curves['COAL_FLAG'] ?? [];
+		const fallbackEp = gammaEndpoints(lp);
+
+		const calcRangePercentiles = (topD: number, botD: number) => {
+			const vals: number[] = [];
+			for (const i of this.visibleIndices) {
+				const d = dept[i];
+				const g = gamma[i];
+				if (!Number.isFinite(d) || !Number.isFinite(g) || d < topD || d > botD) continue;
+				if (Number.isFinite(badholeArr[i]) && badholeArr[i] > 0.5) continue;
+				if (Number.isFinite(coalArr[i]) && coalArr[i] > 0.5) continue;
+				vals.push(g);
+			}
+			if (vals.length < 3) {
+				return { clean: fallbackEp.clean, shale: fallbackEp.shale };
+			}
+			vals.sort((a, b) => a - b);
+			const pct = (f: number) => {
+				const pos = (vals.length - 1) * f;
+				const lo = Math.floor(pos);
+				return vals[lo] + (vals[Math.ceil(pos)] - vals[lo]) * (pos - lo);
+			};
+			const clean = Number(Math.max(0, pct(pLow)).toFixed(1));
+			const shale = Number(Math.max(clean + 1.0, pct(pHigh)).toFixed(1));
+			return { clean, shale };
+		};
+
+		const visDepths = this.visibleIndices
+			.map((i) => dept[i])
+			.filter(Number.isFinite)
+			.sort((a, b) => a - b);
+		if (visDepths.length < 2) return [];
+		const minD = visDepths[0];
+		const maxD = visDepths[visDepths.length - 1];
+
+		const zoneRanges: { zone_name: string; top_depth: number; bottom_depth: number }[] = [];
+		const sortedTops = [...(this.tops ?? [])]
+			.filter((t) => Number.isFinite(t.depth) && Boolean(t.name?.trim()))
+			.sort((a, b) => a.depth - b.depth);
+		if (sortedTops.length > 0) {
+			for (let i = 0; i < sortedTops.length; i++) {
+				const topD = sortedTops[i].depth;
+				const botD = i < sortedTops.length - 1 ? sortedTops[i + 1].depth : maxD;
+				if (botD > minD && topD < maxD && botD > topD) {
+					zoneRanges.push({
+						zone_name: sortedTops[i].name.trim(),
+						top_depth: Math.max(minD, topD),
+						bottom_depth: Math.min(maxD, botD)
+					});
+				}
+			}
+		} else if (this.zonesColumn.length > 0) {
+			const byZone = new Map<string, { min: number; max: number }>();
+			for (const i of this.visibleIndices) {
+				const d = dept[i];
+				const z = (this.zonesColumn[i] ?? '').trim();
+				if (!Number.isFinite(d) || !z) continue;
+				const cur = byZone.get(z);
+				if (!cur) byZone.set(z, { min: d, max: d });
+				else {
+					if (d < cur.min) cur.min = d;
+					if (d > cur.max) cur.max = d;
+				}
+			}
+			for (const [zName, span] of byZone.entries()) {
+				if (span.max > span.min) {
+					zoneRanges.push({
+						zone_name: zName,
+						top_depth: span.min,
+						bottom_depth: span.max
+					});
+				}
+			}
+			zoneRanges.sort((a, b) => a.top_depth - b.top_depth);
+		}
+
+		const intervals: VshBaselineInterval[] = [];
+		if (zoneRanges.length > 0) {
+			for (const z of zoneRanges) {
+				const topD = Number(z.top_depth.toFixed(2));
+				const botD = Number(z.bottom_depth.toFixed(2));
+				if (botD <= topD) continue;
+				const { clean, shale } = calcRangePercentiles(topD, botD);
+				intervals.push({
+					top_depth: topD,
+					bottom_depth: botD,
+					gr_clean_top: clean,
+					gr_clean_bottom: clean,
+					gr_shale_top: shale,
+					gr_shale_bottom: shale,
+					zone: z.zone_name,
+					transform: null
+				});
+			}
+		}
+
+		if (intervals.length === 0) {
+			const midD = Number(((minD + maxD) / 2).toFixed(2));
+			const upper = calcRangePercentiles(minD, midD);
+			const lower = calcRangePercentiles(midD, maxD);
+			intervals.push(
+				{
+					top_depth: Number(minD.toFixed(2)),
+					bottom_depth: midD,
+					gr_clean_top: upper.clean,
+					gr_clean_bottom: upper.clean,
+					gr_shale_top: upper.shale,
+					gr_shale_bottom: upper.shale,
+					zone: 'Upper Interval',
+					transform: null
+				},
+				{
+					top_depth: midD,
+					bottom_depth: Number(maxD.toFixed(2)),
+					gr_clean_top: lower.clean,
+					gr_clean_bottom: lower.clean,
+					gr_shale_top: lower.shale,
+					gr_shale_bottom: lower.shale,
+					zone: 'Lower Interval',
+					transform: null
+				}
+			);
+		}
+		return intervals;
+	}
+
+	/**
+	 * Auto-calibrate GR/CGR endpoints (constant, top-bottom trend, or per-interval) through
+	 * the active nonlinear transform so `VSH_GR` matches `VSH_DN` in the selected anchor regime.
 	 */
 	autoCalibrateVshGr(overrideScope?: 'shale_sand' | 'shale_only' | 'all' | 'brushed') {
 		const scope = overrideScope ?? workbench.vshCalibScope;
+		const lp = workbench.lithoParams;
 		const vc = this.vshComparison;
 		const shaleRows = vc.rows.filter((r) => r.REGIME === 'clean_shale');
 		const sandRows = vc.rows.filter((r) => r.REGIME === 'clean_sand');
 		const goodRows = vc.rows.filter((r) => r.REGIME !== 'excluded');
 		const brushed = workbench.brushedDepthIndices;
 		const brushedRows = brushed.size > 0 ? vc.rows.filter((r) => brushed.has(r.logIndex)) : [];
+		const activeTransform: VshGrTransform = lp.vshGrTransform ?? 'linear';
+		const rhoShale = Number.isFinite(lp.vshGrRhoShale) ? lp.vshGrRhoShale : 2.65;
 
 		if (goodRows.length < 3) {
 			appStatus.info(
-				`Not enough valid ${gammaLabel(workbench.lithoParams)} & NPHI-RHOB points to calibrate`,
+				`Not enough valid ${gammaLabel(lp)} & NPHI-RHOB points to calibrate`,
 				workbench.wellId ?? undefined
 			);
 			return;
 		}
 
-		if (gammaKey(workbench.lithoParams) !== 'gr') {
-			const holdClean = scope === 'shale_only' || (scope === 'shale_sand' && sandRows.length < 3);
+		const fitSubset = (
+			subsetRows: typeof vc.rows,
+			seed: { clean: number; shale: number },
+			tr: VshGrTransform
+		) => {
+			const subShale = subsetRows.filter((r) => r.REGIME === 'clean_shale');
+			const subSand = subsetRows.filter((r) => r.REGIME === 'clean_sand');
+			const subGood = subsetRows.filter((r) => r.REGIME !== 'excluded');
+			const subBrushed =
+				brushed.size > 0 ? subsetRows.filter((r) => brushed.has(r.logIndex)) : [];
+			const holdClean = scope === 'shale_only' || (scope === 'shale_sand' && subSand.length < 3);
 			const groups = holdClean
-				? [{ points: shaleRows.length >= 3 ? shaleRows : goodRows, weight: 1 }]
-				: scope === 'shale_sand' && shaleRows.length >= 3 && sandRows.length >= 3
-					? [{ points: shaleRows, weight: 0.5 }, { points: sandRows, weight: 0.5 }]
-					: [{ points: scope === 'brushed' && brushedRows.length >= 3 ? brushedRows : goodRows, weight: 1 }];
-			const fitted = calibrateGamma(groups, gammaEndpoints(workbench.lithoParams), holdClean);
-			setGammaEndpoints(workbench.lithoParams, fitted.clean, fitted.shale);
-			this.applyLiveVshGr();
-			appStatus.success(
-				`Calibrated ${gammaLabel(workbench.lithoParams)}: clean = ${fitted.clean} gAPI, shale = ${fitted.shale} gAPI (RMSE = ${this.vshComparison.active.rmse ?? '—'})`,
-				workbench.wellId ?? undefined
-			);
-			return;
-		}
-
-		const evalSubsetMse = (
-			pts: typeof vc.rows,
-			candClean: number,
-			candClay: number
-		): number => {
-			if (pts.length === 0) return 0;
-			const span = candClay - candClean;
-			if (span <= 10.0) return Infinity;
-			let sq = 0;
-			for (const p of pts) {
-				const vgr = Math.max(0.0, Math.min(1.0, (p.GR - candClean) / span));
-				const diff = vgr - p.VSH_DN;
-				sq += diff * diff;
-			}
-			return sq / pts.length;
+				? [{ points: subShale.length >= 3 ? subShale : subGood, weight: 1 }]
+				: scope === 'shale_sand' && subShale.length >= 3 && subSand.length >= 3
+					? [
+							{ points: subShale, weight: 0.5 },
+							{ points: subSand, weight: 0.5 }
+						]
+					: [
+							{
+								points:
+									scope === 'brushed' && subBrushed.length >= 3 ? subBrushed : subGood,
+								weight: 1
+							}
+						];
+			if (groups.every((g) => g.points.length < 2)) return seed;
+			return calibrateGamma(groups, seed, holdClean, tr, rhoShale);
 		};
 
-		let { clean: bestClean, shale: bestClay } = gammaEndpoints(workbench.lithoParams);
-
-		if (scope === 'shale_only' || (scope === 'shale_sand' && sandRows.length < 3)) {
-			// Calibrate GR_clay on Clean Shale while holding GR_clean anchored
-			const targetShale = shaleRows.length >= 3 ? shaleRows : goodRows;
-			const meanGrSh = targetShale.reduce((a, r) => a + r.GR, 0) / targetShale.length;
-			const meanDnSh = Math.max(
-				0.25,
-				targetShale.reduce((a, r) => a + r.VSH_DN, 0) / targetShale.length
+		if (lp.vshGrBaselineMode === 'intervals' && lp.vshGrIntervals.length > 0) {
+			lp.vshGrIntervals = lp.vshGrIntervals.map((iv) => {
+				const ivRows = vc.rows.filter(
+					(r) => r.DEPTH >= iv.top_depth && r.DEPTH <= iv.bottom_depth
+				);
+				if (ivRows.length < 3) return iv;
+				const ivTr: VshGrTransform = iv.transform ?? activeTransform;
+				const midDepth = (iv.top_depth + iv.bottom_depth) / 2;
+				const topRows = ivRows.filter((r) => r.DEPTH <= midDepth);
+				const botRows = ivRows.filter((r) => r.DEPTH > midDepth);
+				if (topRows.length >= 4 && botRows.length >= 4) {
+					const topFit = fitSubset(
+						topRows,
+						{ clean: iv.gr_clean_top, shale: iv.gr_shale_top },
+						ivTr
+					);
+					const botFit = fitSubset(
+						botRows,
+						{ clean: iv.gr_clean_bottom, shale: iv.gr_shale_bottom },
+						ivTr
+					);
+					return {
+						...iv,
+						gr_clean_top: topFit.clean,
+						gr_shale_top: topFit.shale,
+						gr_clean_bottom: botFit.clean,
+						gr_shale_bottom: botFit.shale
+					};
+				}
+				const fitted = fitSubset(
+					ivRows,
+					{ clean: iv.gr_clean_top, shale: iv.gr_shale_top },
+					ivTr
+				);
+				return {
+					...iv,
+					gr_clean_top: fitted.clean,
+					gr_clean_bottom: fitted.clean,
+					gr_shale_top: fitted.shale,
+					gr_shale_bottom: fitted.shale
+				};
+			});
+			this.applyLiveVshGr();
+			appStatus.success(
+				`Calibrated ${lp.vshGrIntervals.length} ${gammaLabel(lp)} intervals (${activeTransform}) → RMSE = ${this.vshComparison.active.rmse ?? '—'}`,
+				workbench.wellId ?? undefined
 			);
-			const seedClay = bestClean + (meanGrSh - bestClean) / meanDnSh;
-			let bestScore = Infinity;
-
-			const minClay = Math.max(bestClean + 20, Math.min(240, seedClay - 45));
-			const maxClay = Math.max(minClay + 10, Math.min(250, seedClay + 45));
-			for (let cClay = minClay; cClay <= maxClay + 1e-6; cClay += 0.25) {
-				const mse = evalSubsetMse(targetShale, bestClean, cClay);
-				if (mse < bestScore) {
-					bestScore = mse;
-					bestClay = cClay;
-				}
-			}
-			bestClay = Math.round(bestClay * 2) / 2;
-		} else if (scope === 'shale_sand' && shaleRows.length >= 3 && sandRows.length >= 3) {
-			// Simultaneous 2-anchor calibration on Clean Water-Bearing Sand + Clean Shale
-			const meanGrSd = sandRows.reduce((a, r) => a + r.GR, 0) / sandRows.length;
-			const meanDnSd = sandRows.reduce((a, r) => a + r.VSH_DN, 0) / sandRows.length;
-			const meanGrSh = shaleRows.reduce((a, r) => a + r.GR, 0) / shaleRows.length;
-			const meanDnSh = shaleRows.reduce((a, r) => a + r.VSH_DN, 0) / shaleRows.length;
-
-			const dVsh = Math.max(0.2, meanDnSh - meanDnSd);
-			const slope = Math.max(25.0, (meanGrSh - meanGrSd) / dVsh);
-			const seedClean = Math.max(0.0, Math.min(80.0, meanGrSd - slope * meanDnSd));
-			const seedClay = Math.max(seedClean + 25.0, Math.min(250.0, seedClean + slope));
-
-			let bestScore = Infinity;
-			for (
-				let cClean = Math.max(0, seedClean - 25);
-				cClean <= Math.min(90, seedClean + 25);
-				cClean += 1.0
-			) {
-				for (
-					let cClay = Math.max(cClean + 25, seedClay - 35);
-					cClay <= Math.min(250, seedClay + 35);
-					cClay += 1.0
-				) {
-					const mseShale = evalSubsetMse(shaleRows, cClean, cClay);
-					const mseSand = evalSubsetMse(sandRows, cClean, cClay);
-					// Equal weight between Clean Shale anchor and Clean Water Sand anchor
-					const score = 0.5 * mseShale + 0.5 * mseSand;
-					if (score < bestScore) {
-						bestScore = score;
-						bestClean = cClean;
-						bestClay = cClay;
-					}
-				}
-			}
-			// Fine 0.5 gAPI local refinement
-			const baseClean = bestClean;
-			const baseClay = bestClay;
-			for (
-				let cClean = Math.max(0, baseClean - 2);
-				cClean <= Math.min(90, baseClean + 2);
-				cClean += 0.5
-			) {
-				for (
-					let cClay = Math.max(cClean + 25, baseClay - 2);
-					cClay <= Math.min(250, baseClay + 2);
-					cClay += 0.5
-				) {
-					const score =
-						0.5 * evalSubsetMse(shaleRows, cClean, cClay) +
-						0.5 * evalSubsetMse(sandRows, cClean, cClay);
-					if (score < bestScore) {
-						bestScore = score;
-						bestClean = cClean;
-						bestClay = cClay;
-					}
-				}
-			}
-		} else {
-			// Fit across all good-hole points or brushed selection
-			const targetPts =
-				scope === 'brushed' && brushedRows.length >= 3 ? brushedRows : goodRows;
-			let bestScore = Infinity;
-			for (let cClean = 0; cClean <= 80; cClean += 2.0) {
-				for (let cClay = Math.max(50, cClean + 25); cClay <= 240; cClay += 2.5) {
-					const score = evalSubsetMse(targetPts, cClean, cClay);
-					if (score < bestScore) {
-						bestScore = score;
-						bestClean = cClean;
-						bestClay = cClay;
-					}
-				}
-			}
-			const baseClean = bestClean;
-			const baseClay = bestClay;
-			for (
-				let cClean = Math.max(0, baseClean - 3);
-				cClean <= Math.min(90, baseClean + 3);
-				cClean += 0.5
-			) {
-				for (
-					let cClay = Math.max(cClean + 25, baseClay - 4);
-					cClay <= Math.min(250, baseClay + 4);
-					cClay += 0.5
-				) {
-					const score = evalSubsetMse(targetPts, cClean, cClay);
-					if (score < bestScore) {
-						bestScore = score;
-						bestClean = cClean;
-						bestClay = cClay;
-					}
-				}
-			}
+			return;
 		}
 
-		setGammaEndpoints(workbench.lithoParams, Number(bestClean.toFixed(1)), Number(bestClay.toFixed(1)));
-		this.applyLiveVshGr();
+		if (lp.vshGrBaselineMode === 'top_bottom') {
+			const depths = goodRows.map((r) => r.DEPTH).sort((a, b) => a - b);
+			const midDepth = depths[Math.floor(depths.length / 2)];
+			const topRows = vc.rows.filter((r) => r.DEPTH <= midDepth);
+			const botRows = vc.rows.filter((r) => r.DEPTH > midDepth);
+			const topFit = fitSubset(topRows, gammaEndpoints(lp), activeTransform);
+			const botFit = fitSubset(botRows, gammaBottomEndpoints(lp), activeTransform);
+			setGammaEndpoints(lp, topFit.clean, topFit.shale);
+			setGammaBottomEndpoints(lp, botFit.clean, botFit.shale);
+			this.applyLiveVshGr();
+			appStatus.success(
+				`Calibrated ${gammaLabel(lp)} top→bottom (${activeTransform}): clean ${topFit.clean}→${botFit.clean}, shale ${topFit.shale}→${botFit.shale} gAPI (RMSE = ${this.vshComparison.active.rmse ?? '—'})`,
+				workbench.wellId ?? undefined
+			);
+			return;
+		}
 
+		const fitted = fitSubset(vc.rows, gammaEndpoints(lp), activeTransform);
+		setGammaEndpoints(lp, fitted.clean, fitted.shale);
+		this.applyLiveVshGr();
 		appStatus.success(
-			`Calibrated ${gammaLabel(workbench.lithoParams)} → VSH_DN: clean = ${bestClean.toFixed(1)} gAPI, shale = ${bestClay.toFixed(1)} gAPI (RMSE = ${this.vshComparison.active.rmse ?? '—'})`,
+			`Calibrated ${gammaLabel(lp)} (${activeTransform}) → VSH_DN: clean = ${fitted.clean.toFixed(1)} gAPI, shale = ${fitted.shale.toFixed(1)} gAPI (RMSE = ${this.vshComparison.active.rmse ?? '—'})`,
 			workbench.wellId ?? undefined
 		);
 	}
@@ -6090,6 +6952,61 @@ class WellDataState {
 		}
 
 		return out;
+	}
+
+	clearWell() {
+		this.curves = {};
+		this.originalCurves = {};
+		this.committedBaseCurves = {};
+		this.zonesColumn = [];
+		this.stats = {};
+		this.tops = [];
+		this.contacts = [];
+		this.perforations = [];
+		this.holeSections = [];
+		this.flushedZoneQc = null;
+		this.mudGasPeaks = [];
+		this.coreSamples = [];
+		this.originalCoreSamples = [];
+		this.lasCoreBaseline = { cpore: null, cperm: null, qv: null };
+		this.originalScalPc = [];
+		this.scalPc = [];
+		this.scalKr = [];
+		this.scalKrQc = [];
+		this.scalKrConditions = [];
+		this.projectScalKr = [];
+		this.projectScalKrQc = [];
+		this.projectScalKrConditions = [];
+		this.pressureTests = [];
+		this.survey = [];
+		this.header = {};
+		this.config = {};
+		this.renamedCurves = {};
+		this.curveProvenance = {};
+		this.pendingCurveProvenance = {};
+		this.lastUnitWarning = null;
+		this.porosityComparison = null;
+		this.permeabilityComparison = null;
+		this.porosityComparisonKey = '';
+		this.permeabilityComparisonKey = '';
+		this.porosityComparisonError = null;
+		this.permeabilityComparisonError = null;
+		this.staleCurveNames = [];
+		this.staleCurvesMeta = {};
+		this.latestProvenanceByModule = {};
+		this.calcRunHistory = [];
+		this.lastError = null;
+		this.lastSavedMessage = null;
+		this.pendingModuleCurves = {};
+		this.pendingModuleRowIndices = {};
+		this.pendingParamSnapshots = {};
+		this.coreShiftDelta = 0;
+		this.coreStretchFactor = 1.0;
+		this.corePivotDepth = null;
+		this.coreTiePoints = [];
+		this.coreShiftDirty = false;
+		this.coreShiftApplied = false;
+		moduleParams.reset();
 	}
 }
 

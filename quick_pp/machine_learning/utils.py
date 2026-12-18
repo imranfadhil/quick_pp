@@ -894,8 +894,11 @@ class ConformalMultiOutputRegressor(BaseEstimator, RegressorMixin):
             return self.base_estimator(random_state=self.random_state)
         return clone(self.base_estimator)
 
-    def fit(self, X, y, sample_weight=None):
-        """Fit locally weighted conformal regressors for each output target."""
+    def fit(self, X, y, sample_weight=None, groups=None):
+        """Fit locally weighted conformal regressors using blind-well GroupKFold out-of-fold
+        calibration residuals whenever well groups are supplied (or contiguous spatial blocks
+        for single-well datasets), preventing spatial-autocorrelation residual underestimation.
+        """
         if isinstance(y, pd.DataFrame):
             self.target_names_ = list(y.columns)
             y_arr = y.to_numpy(dtype=float)
@@ -931,6 +934,34 @@ class ConformalMultiOutputRegressor(BaseEstimator, RegressorMixin):
         self.n_cal_ = n_samples
         effective_cv = max(2, min(self.cv, n_samples // 2)) if n_samples >= 6 else 2
 
+        # Build blind-well / spatially-blocked GroupKFold splits for out-of-fold conformal calibration
+        from sklearn.model_selection import GroupKFold
+
+        cal_splits: list[tuple[np.ndarray, np.ndarray]] = []
+        if groups is not None:
+            grp_arr = np.asarray(groups).ravel()
+            if grp_arr.shape[0] == n_samples and len(np.unique(grp_arr)) >= 2:
+                n_grp_splits = min(effective_cv, len(np.unique(grp_arr)))
+                cal_splits = list(
+                    GroupKFold(n_splits=n_grp_splits).split(
+                        X_arr, y_arr, groups=grp_arr
+                    )
+                )
+                self.calibration_strategy_ = "group_kfold_blind_well"
+            else:
+                self.calibration_strategy_ = "in_sample_small_n"
+        elif n_samples >= 10:
+            n_blk = min(effective_cv, max(2, n_samples // 5))
+            blk_groups = np.floor(
+                np.linspace(0, n_blk, n_samples, endpoint=False)
+            ).astype(int)
+            cal_splits = list(
+                GroupKFold(n_splits=n_blk).split(X_arr, y_arr, groups=blk_groups)
+            )
+            self.calibration_strategy_ = "spatial_block_oof"
+        else:
+            self.calibration_strategy_ = "in_sample_small_n"
+
         self.estimators_ = []
         self.mapie_models_ = []
         self.conformal_q_ = []
@@ -947,10 +978,11 @@ class ConformalMultiOutputRegressor(BaseEstimator, RegressorMixin):
                 est_j.fit(X_arr, y_col)
             self.estimators_.append(est_j)
 
-            # Fit MAPIE conformal regressor if enough samples
+            # Fit MAPIE conformal regressor if enough samples and no custom blind-well groups
             mapie_j = None
             if (
-                self.cv >= 2
+                groups is None
+                and self.cv >= 2
                 and 10 <= n_samples <= 500
                 and _MapieCrossRegressor is not None
             ):
@@ -968,7 +1000,8 @@ class ConformalMultiOutputRegressor(BaseEstimator, RegressorMixin):
                     )
                     mapie_j = None
             elif (
-                self.cv >= 2
+                groups is None
+                and self.cv >= 2
                 and 10 <= n_samples <= 500
                 and _LegacyMapieRegressor is not None
             ):
@@ -984,12 +1017,31 @@ class ConformalMultiOutputRegressor(BaseEstimator, RegressorMixin):
                     logger.debug(f"Legacy MapieRegressor fallback for target {j}: {e}")
                     mapie_j = None
 
-            # Compute locally weighted normalized conformal scores: |y - y_hat| / sigma(x)
-            preds_j = est_j.predict(X_arr)
-            abs_res = np.abs(y_col - preds_j)
-            sigma_cal = _estimate_ensemble_sigma(
-                est_j, X_arr, min_sigma=self.min_sigma
-            ).ravel()
+            # Compute locally weighted normalized conformal scores: |y - y_hat_oof| / sigma(x)
+            # Using out-of-fold blind-well (or spatially blocked) predictions prevents
+            # spatial autocorrelation from collapsing conformal residuals.
+            if cal_splits:
+                oof_preds = np.empty(n_samples, dtype=float)
+                oof_sigma = np.empty(n_samples, dtype=float)
+                for tr_idx, va_idx in cal_splits:
+                    fold_est = self._make_base_estimator()
+                    sw_tr = sample_weight[tr_idx] if sample_weight is not None else None
+                    try:
+                        fold_est.fit(X_arr[tr_idx], y_col[tr_idx], sample_weight=sw_tr)
+                    except TypeError:
+                        fold_est.fit(X_arr[tr_idx], y_col[tr_idx])
+                    oof_preds[va_idx] = fold_est.predict(X_arr[va_idx])
+                    oof_sigma[va_idx] = _estimate_ensemble_sigma(
+                        fold_est, X_arr[va_idx], min_sigma=self.min_sigma
+                    ).ravel()
+                abs_res = np.abs(y_col - oof_preds)
+                sigma_cal = oof_sigma
+            else:
+                preds_j = est_j.predict(X_arr)
+                abs_res = np.abs(y_col - preds_j)
+                sigma_cal = _estimate_ensemble_sigma(
+                    est_j, X_arr, min_sigma=self.min_sigma
+                ).ravel()
             eff_res = np.maximum(abs_res, 0.5 * sigma_cal)
             norm_scores_j = eff_res / np.maximum(sigma_cal, self.min_sigma)
             if n_samples == 1 or np.allclose(norm_scores_j, np.mean(norm_scores_j)):

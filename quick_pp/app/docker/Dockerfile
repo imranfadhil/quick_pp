@@ -1,6 +1,4 @@
-# Use an official Python runtime as a parent image
-FROM python:3.11-slim
-COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /bin/
+FROM ghcr.io/astral-sh/uv:python3.11-bookworm-slim
 
 # Set the working directory in the container
 WORKDIR /code

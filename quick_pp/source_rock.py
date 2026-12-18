@@ -10,6 +10,8 @@ from typing import Any, Dict, Optional, Union
 import numpy as np
 import pandas as pd
 
+from quick_pp import logger
+
 # Default Passey scaling coefficients
 # Sonic: 50 us/ft per resistivity decade -> coeff = 1 / 50 = 0.02
 DEFAULT_SONIC_COEFF = 0.02
@@ -17,6 +19,21 @@ DEFAULT_SONIC_COEFF = 0.02
 DEFAULT_DENSITY_COEFF = -2.5
 # Neutron: 0.25 v/v (or 25 p.u.) per decade -> coeff = +4.0 (for fraction 0-1)
 DEFAULT_NEUTRON_COEFF = 4.0
+
+# Standard kerogen petrophysical defaults (Tissot & Welte; Vernik & Landis 1996; Passey et al. 2010)
+DEFAULT_KEROGEN_DENSITY = (
+    1.20  # g/cm3 (consistent with Config.MINERALS_LOG_VALUE["KEROGEN"]["RHOB"])
+)
+DEFAULT_KEROGEN_NPHI = 0.65  # v/v apparent hydrogen index
+DEFAULT_ORGANIC_CARBON_FRACTION = (
+    0.80  # k_oc: g organic carbon per g kerogen (~0.75-0.85)
+)
+DEFAULT_SOURCE_ROCK_TOC_CUTOFF = (
+    2.0  # wt% (Peters & Cassa 1994 "Very Good" source rock)
+)
+DEFAULT_SOURCE_ROCK_VSH_MIN = (
+    0.40  # Minimum shale volume gate to avoid Passey HC-sand false positives
+)
 
 
 def hood_ro_to_lom(
@@ -43,7 +60,7 @@ def hood_ro_to_lom(
     ro_safe = np.clip(ro_arr, 0.2, 5.0)
     # Natural logarithmic fit accurate across Hood's chart (R^2 > 0.99)
     lom_calc = 10.59 + 4.54 * np.log(ro_safe)
-    lom_clamped = np.clip(lom_calc, 4.0, 16.0)
+    lom_clamped = np.clip(lom_calc, 6.0, 18.0)
 
     if np.isscalar(ro):
         return float(lom_clamped)
@@ -62,7 +79,7 @@ def hood_lom_to_ro(
         Vitrinite reflectance (Ro in %).
     """
     lom_arr = np.asarray(lom, dtype=float)
-    lom_safe = np.clip(lom_arr, 4.0, 16.0)
+    lom_safe = np.clip(lom_arr, 6.0, 18.0)
     ro_calc = np.exp((lom_safe - 10.59) / 4.54)
 
     if np.isscalar(lom):
@@ -103,29 +120,23 @@ def passey_delta_log_r(
     poro_baseline: float,
     porosity_type: str = "sonic",
     scaling_coeff: Optional[float] = None,
+    porosity_unit: Optional[str] = None,
 ) -> Union[float, np.ndarray, pd.Series]:
     """Calculate Delta Log R (ΔlogR) from deep resistivity and a porosity log.
 
     Following Passey et al. (1990):
     ΔlogR = log10(R / R_baseline) + coeff * (Poro_log - Poro_baseline)
 
-    Args:
-        resistivity: Deep resistivity log (ohm.m).
-        porosity_log: Porosity log (DT in us/ft, RHOB in g/cm3, or NPHI in v/v).
-        r_baseline: Shale baseline resistivity in lean, water-saturated shale (ohm.m).
-        poro_baseline: Shale baseline porosity value in lean, water-saturated shale.
-        porosity_type: 'sonic', 'density', or 'neutron'.
-        scaling_coeff: Optional custom scaling coefficient. If None, uses defaults.
-
-    Returns:
-        Delta Log R (dimensionless log10 separation).
+    Strictly enforces canonical Passey units:
+      - ``sonic``: ``us/ft`` (converts via ``quick_pp.core.units`` when ``porosity_unit`` is supplied;
+        rejects unannotated metric ``us/m`` logs > 250 us/ft)
+      - ``density``: ``g/cm3`` (converts ``kg/m3`` when ``porosity_unit`` is supplied)
+      - ``neutron``: fractional ``v/v`` (converts ``%`` / ``p.u.`` when ``porosity_unit`` is supplied)
     """
+    from quick_pp.core.units import convert_unit
+
     if r_baseline <= 0:
         raise ValueError(f"r_baseline must be positive, got {r_baseline}")
-
-    if scaling_coeff is None:
-        p_sample = np.asarray(porosity_log) if not np.isscalar(porosity_log) else None
-        scaling_coeff = get_default_scaling_coeff(porosity_type, p_sample)
 
     is_series = isinstance(resistivity, pd.Series) or isinstance(
         porosity_log, pd.Series
@@ -134,13 +145,43 @@ def passey_delta_log_r(
 
     r_arr = np.asarray(resistivity, dtype=float)
     p_arr = np.asarray(porosity_log, dtype=float)
+    p_base = float(poro_baseline)
+    ptype = str(porosity_type or "sonic").strip().lower()
+
+    if porosity_unit is not None:
+        if "son" in ptype or "dt" in ptype:
+            p_arr = convert_unit(p_arr, porosity_unit, "us/ft", dimension="slowness")
+            p_base = float(
+                convert_unit(p_base, porosity_unit, "us/ft", dimension="slowness")
+            )
+        elif "den" in ptype or "rho" in ptype:
+            p_arr = convert_unit(p_arr, porosity_unit, "g/cm3", dimension="density")
+            p_base = float(
+                convert_unit(p_base, porosity_unit, "g/cm3", dimension="density")
+            )
+        elif "neu" in ptype or "nphi" in ptype:
+            p_arr = convert_unit(p_arr, porosity_unit, "v/v", dimension="porosity")
+            p_base = float(
+                convert_unit(p_base, porosity_unit, "v/v", dimension="porosity")
+            )
+    elif ("son" in ptype or "dt" in ptype) and scaling_coeff is None:
+        fin_p = p_arr[np.isfinite(p_arr)]
+        if fin_p.size > 0 and float(np.median(fin_p)) > 250.0:
+            raise ValueError(
+                f"Passey sonic input appears to be metric us/m (median={float(np.median(fin_p)):.1f} > 250); "
+                "pass porosity_unit='us/m' or convert to canonical us/ft prior to calling passey_delta_log_r."
+            )
+
+    if scaling_coeff is None:
+        p_sample = p_arr if not is_scalar else None
+        scaling_coeff = get_default_scaling_coeff(porosity_type, p_sample)
 
     # Resistivity must be strictly positive for log10
     with np.errstate(invalid="ignore", divide="ignore"):
         r_safe = np.where(r_arr > 0, r_arr, np.nan)
         res_ratio = r_safe / r_baseline
         log_res_term = np.log10(res_ratio)
-        poro_term = scaling_coeff * (p_arr - poro_baseline)
+        poro_term = scaling_coeff * (p_arr - p_base)
         delta_log_r = log_res_term + poro_term
 
     if is_scalar:
@@ -184,6 +225,15 @@ def estimate_toc_passey(
             lom = float(hood_ro_to_lom(ro))
         else:
             lom = 10.5  # Standard default: peak oil window
+    else:
+        raw_lom = float(lom)
+        if raw_lom < 6.0 or raw_lom > 18.0:
+            logger.warning(
+                f"LOM={raw_lom:.2f} outside valid Passey/Hood maturity window [6.0, 18.0]; clamping."
+            )
+            lom = float(np.clip(raw_lom, 6.0, 18.0))
+        else:
+            lom = raw_lom
 
     is_series = isinstance(delta_log_r, pd.Series)
     is_scalar = np.isscalar(delta_log_r)
@@ -370,3 +420,128 @@ def calibrate_toc_to_core(
         "sample_count": int(mask.sum()),
         "implied_lom": implied_lom,
     }
+
+
+def estimate_kerogen_volume(
+    toc_wt_pct: Union[float, np.ndarray, pd.Series],
+    rhob: Union[float, np.ndarray, pd.Series],
+    rho_kerogen: float = DEFAULT_KEROGEN_DENSITY,
+    k_oc: float = DEFAULT_ORGANIC_CARBON_FRACTION,
+    vshale: Optional[Union[float, np.ndarray, pd.Series]] = None,
+    vsh_min: float = DEFAULT_SOURCE_ROCK_VSH_MIN,
+    toc_min: float = 0.0,
+    coal_mask: Optional[Union[np.ndarray, pd.Series]] = None,
+    max_vkero: float = 0.50,
+) -> Union[float, np.ndarray, pd.Series]:
+    """Convert Total Organic Carbon (TOC wt%) to bulk solid kerogen volume fraction (VKERO).
+
+    Standard petrophysical mass-to-volume conversion (Vernik & Landis 1996;
+    Sondergeld et al. 2010; Passey et al. 2010):
+
+    .. math::
+
+        W_{ker} = \\frac{\\text{TOC}_{\\text{wt\\%}}}{100 \\cdot k_{oc}},
+        \\qquad
+        V_{ker} = W_{ker} \\cdot \\frac{\\rho_b}{\\rho_{ker}}
+
+    Because Passey ΔlogR also responds to movable hydrocarbons in clean reservoir
+    sands, supplying ``vshale`` gates kerogen conversion to shaly rocks
+    (``vshale >= vsh_min``) so conventional pay porosity is never stripped.
+
+    Args:
+        toc_wt_pct: Total Organic Carbon in weight percent (wt%).
+        rhob: Bulk density (g/cm3).
+        rho_kerogen: Kerogen grain density in g/cm3 (default 1.20).
+        k_oc: Organic carbon weight fraction of kerogen (default 0.80, typical 0.75-0.85).
+        vshale: Optional shale/clay volume fraction (0-1) used to gate kerogen to fine-grained rocks.
+        vsh_min: Minimum shale volume fraction for kerogen conversion when ``vshale`` is supplied.
+        toc_min: Optional minimum TOC (wt%) below which kerogen volume is treated as 0 (lean rock).
+        coal_mask: Optional boolean mask of coal beds (excluded so coal is tracked by VCOAL).
+        max_vkero: Upper bound clip for bulk kerogen volume fraction (default 0.50 v/v).
+
+    Returns:
+        Bulk kerogen volume fraction (v/v) matching the input container type.
+    """
+    if rho_kerogen <= 0:
+        raise ValueError(f"rho_kerogen must be positive, got {rho_kerogen}")
+    if not (0.0 < k_oc <= 1.0):
+        raise ValueError(f"k_oc must be in (0, 1], got {k_oc}")
+
+    is_series = isinstance(toc_wt_pct, pd.Series) or isinstance(rhob, pd.Series)
+    is_scalar = (
+        np.isscalar(toc_wt_pct)
+        and np.isscalar(rhob)
+        and vshale is None
+        and coal_mask is None
+    )
+
+    toc_a = np.asarray(toc_wt_pct, dtype=float)
+    rhob_a = np.asarray(rhob, dtype=float)
+
+    with np.errstate(invalid="ignore", divide="ignore"):
+        valid = np.isfinite(toc_a) & np.isfinite(rhob_a) & (rhob_a > 0.0)
+        w_ker = np.where(
+            valid & (toc_a >= float(toc_min)) & (toc_a > 0.0),
+            (toc_a / 100.0) / float(k_oc),
+            0.0,
+        )
+        v_ker = np.where(valid, w_ker * (rhob_a / float(rho_kerogen)), np.nan)
+
+        if vshale is not None:
+            vsh_a = np.asarray(vshale, dtype=float)
+            in_shale = np.isfinite(vsh_a) & (vsh_a >= float(vsh_min))
+            v_ker = np.where(valid, np.where(in_shale, v_ker, 0.0), np.nan)
+
+        if coal_mask is not None:
+            coal_a = np.asarray(coal_mask, dtype=bool)
+            v_ker = np.where(valid & coal_a, 0.0, v_ker)
+
+        v_ker = np.where(
+            np.isfinite(v_ker), np.clip(v_ker, 0.0, float(max_vkero)), np.nan
+        )
+
+    if is_scalar:
+        return float(v_ker)
+    if is_series:
+        idx = toc_wt_pct.index if isinstance(toc_wt_pct, pd.Series) else rhob.index
+        return pd.Series(v_ker, index=idx, name="VKERO")
+    return v_ker
+
+
+def flag_source_rock(
+    toc_wt_pct: Union[np.ndarray, pd.Series],
+    vshale: Optional[Union[np.ndarray, pd.Series]] = None,
+    toc_cutoff: float = DEFAULT_SOURCE_ROCK_TOC_CUTOFF,
+    vsh_min: float = DEFAULT_SOURCE_ROCK_VSH_MIN,
+    coal_mask: Optional[Union[np.ndarray, pd.Series]] = None,
+) -> Union[np.ndarray, pd.Series]:
+    """Flag organic-rich source-rock shales (``SOURCE_ROCK_FLAG``: 1 = source rock, 0 = other).
+
+    Follows Peters & Cassa (1994) organic richness (default ``TOC >= 2.0 wt%``)
+    gated by fine-grained rock volume (``vshale >= vsh_min``) and excluding coal seams.
+
+    Args:
+        toc_wt_pct: Total Organic Carbon in weight percent (wt%).
+        vshale: Optional shale/clay volume fraction (0-1).
+        toc_cutoff: Minimum TOC (wt%) to flag as organic-rich source rock (default 2.0).
+        vsh_min: Minimum shale volume fraction when ``vshale`` is supplied (default 0.40).
+        coal_mask: Optional boolean mask excluding coal beds.
+
+    Returns:
+        Integer 0/1 array or Series named ``SOURCE_ROCK_FLAG``.
+    """
+    is_series = isinstance(toc_wt_pct, pd.Series)
+    toc_a = np.asarray(toc_wt_pct, dtype=float)
+    flag = np.isfinite(toc_a) & (toc_a >= float(toc_cutoff))
+
+    if vshale is not None:
+        vsh_a = np.asarray(vshale, dtype=float)
+        flag = flag & np.isfinite(vsh_a) & (vsh_a >= float(vsh_min))
+
+    if coal_mask is not None:
+        flag = flag & (~np.asarray(coal_mask, dtype=bool))
+
+    out = flag.astype(int)
+    if is_series:
+        return pd.Series(out, index=toc_wt_pct.index, name="SOURCE_ROCK_FLAG")
+    return out

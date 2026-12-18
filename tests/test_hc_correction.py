@@ -65,10 +65,12 @@ def test_invaded_zone_correction_selects_best_saturation_step():
         lithology_coeff=0.0,
     )
 
-    assert saturation[0] == pytest.approx(0.32)
-    phi_dn = ((2.65 - 2.35) / 1.65 + 0.1) / 2
-    assert rhob[0] == pytest.approx(2.35 + 1.057 * phi_dn * 0.32)
-    assert nphi[0] == pytest.approx(0.1 + 0.78 * phi_dn * 0.32)
+    # Self-consistent phi(S_hi) closes gas crossover cleanly back onto the Vcl=0 sand line
+    assert 0.25 <= saturation[0] <= 0.35
+    assert nphi[0] > 0.1
+    assert rhob[0] > 2.35
+    _, vcl_after = nd_triangle_coords(nphi[0], rhob[0], SAND, CLAY, WATER)
+    assert abs(float(vcl_after)) < 0.015
     assert np.isfinite(angle[0])
 
 
@@ -547,3 +549,205 @@ def test_invaded_zone_accepts_dynamic_hi_hc_and_filtrate_arrays():
 def test_den_correction_requires_gr_or_vsh():
     with pytest.raises(ValueError):
         den_correction(0.2)
+
+
+def test_crossplot_oil_radioactive_sand_guardrails_prevent_blowup():
+    """Heather-like 32 API oil in radioactive sand: max_shc cap and shale_cutoff prevent >100% shift."""
+    from quick_pp.fluid_type import estimate_fluid_properties
+
+    fl = estimate_fluid_properties(
+        tvd=0.0,
+        surf_temp=112.4,
+        temp_grad=0.0,
+        surf_pres=29.8,
+        pres_grad=0.0,
+        oil_api=32.0,
+        gas_gravity=0.80,
+        gor=450.0 * 0.1781076,
+        salinity_ppm=20_000.0,
+    )
+    ang = float(
+        neu_den_xplot_hc_correction_angle(
+            rho_water=float(fl["RHO_W_APP"]),
+            rho_hc=float(fl["RHO_O_APP"]),
+            HI_hc=float(fl["HI_O"]),
+            HI_water=float(fl["HI_W"]),
+        )
+    )
+    # Consistent apparent densities + live-oil HI keep oil correction angle strictly < 90 deg
+    assert 70.0 < ang < 90.0
+
+    # Sample 0: radioactive sand (VSH_GR=0.37, raw N-D looks clean); Sample 1: shale (VSH_GR=0.70)
+    nphi_in = np.array([0.19, 0.32])
+    rhob_in = np.array([2.30, 2.52])
+    vsh_in = np.array([0.37, 0.70])
+    nc, rc, flag = neu_den_xplot_hc_correction(
+        nphi_in,
+        rhob_in,
+        vsh_gr=vsh_in,
+        dry_min1_point=SAND,
+        dry_clay_point=CLAY,
+        water_point=WATER,
+        corr_angle=ang,
+        flag_mode="vsh_gr",
+        target_mode="bulk",
+        shale_cutoff=0.50,
+        max_shc=0.85,
+        rho_fluid_ref=float(fl["RHO_W_APP"]),
+        rho_hc_ref=float(fl["RHO_O_APP"]),
+    )
+    # Radioactive oil sand shift is capped physically (<= ~0.045 g/cc, NOT +0.200 g/cc)
+    assert flag[0] == 1.0
+    assert 0.0 < (rc[0] - rhob_in[0]) <= 0.05
+    assert nc[0] >= nphi_in[0]
+    # Shale sample is completely protected by shale_cutoff=0.50
+    assert flag[1] == 0.0
+    assert rc[1] == pytest.approx(rhob_in[1])
+    assert nc[1] == pytest.approx(nphi_in[1])
+
+
+def test_obm_identical_fluid_zero_shift_invariant():
+    """Replacing OBM base-oil filtrate with identical oil density/HI must yield zero shift."""
+    from quick_pp.qaqc import sxo_hc_correction
+
+    nphi_in = np.array([0.20])
+    rhob_in = np.array([2.28])
+    nc_sxo, rc_sxo, _, _ = sxo_hc_correction(
+        nphi_in,
+        rhob_in,
+        sxo=np.array([0.60]),
+        rho_ma=2.65,
+        rho_mf=0.82,
+        hi_mf=1.0,
+        rho_hc=0.82,
+        hi_hc=1.0,
+        use_apparent_hc_density=True,
+        mud_type="OBM",
+        hc_fluid_type="oil",
+    )
+    assert nc_sxo[0] == pytest.approx(nphi_in[0], abs=1e-12)
+    assert rc_sxo[0] == pytest.approx(rhob_in[0], abs=1e-12)
+
+    nc_inv, rc_inv, _, _ = invaded_zone_hc_correction(
+        nphi_in,
+        rhob_in,
+        vsh_gr=np.array([0.2]),
+        rho_hc=np.array([0.82]),
+        rho_mf=0.82,
+        salinity_ppm=0.0,
+        dry_sand_point=SAND,
+        dry_clay_point=CLAY,
+        hc_flag=np.array([True]),
+        mud_type="OBM",
+        hi_mf=1.0,
+        hi_hc=1.0,
+        hc_fluid_type="oil",
+    )
+    assert nc_inv[0] == pytest.approx(nphi_in[0], abs=1e-12)
+    assert rc_inv[0] == pytest.approx(rhob_in[0], abs=1e-12)
+
+
+def test_saline_wbm_coeff_b_and_hpht_dense_gas_phase_respect():
+    """Verify freshwater-calibrated dNPHI = phi*Shc*(HI_mf - HI_hc) and explicit gas phase."""
+    from quick_pp.fluid_type import brine_apparent_density, hydrocarbon_apparent_density
+    from quick_pp.qaqc import sxo_hc_correction
+
+    # High-salinity WBM (200,000 ppm): hw = 1.14 * 0.8 = 0.912, hi_hc = 0.40
+    # With lithology_coeff=0, dNPHI must equal phi * Shc * (hw - hh), NOT (1 - hh/hw)
+    sal_ppm = 200_000.0
+    rho_mf = 1.14
+    hw = rho_mf * (1.0 - sal_ppm / 1_000_000.0)
+    hh = 0.40
+    rho_hc = 0.20
+    sxo = 0.50
+    phi_true = 0.25
+    rho_mf_app = float(brine_apparent_density(rho_mf, sal_ppm))
+    rho_hc_app = float(hydrocarbon_apparent_density(rho_hc, fluid_type="gas"))
+    rhob_meas = (1.0 - phi_true) * 2.65 + phi_true * (
+        sxo * rho_mf_app + (1.0 - sxo) * rho_hc_app
+    )
+    nphi_meas = (1.0 - phi_true) * (-0.02) + phi_true * (sxo * hw + (1.0 - sxo) * hh)
+
+    nc_sxo, rc_sxo, _, _ = sxo_hc_correction(
+        np.array([nphi_meas]),
+        np.array([rhob_meas]),
+        sxo=np.array([sxo]),
+        rho_ma=2.65,
+        rho_mf=rho_mf,
+        hi_mf=hw,
+        rho_hc=rho_hc,
+        hi_hc=hh,
+        lithology_coeff=0.0,
+        mud_type="WBM",
+        salinity_ppm=sal_ppm,
+        hc_fluid_type="gas",
+    )
+    assert nc_sxo[0] - nphi_meas == pytest.approx(
+        phi_true * (1.0 - sxo) * (hw - hh), abs=1e-6
+    )
+    assert rc_sxo[0] - rhob_meas == pytest.approx(
+        phi_true * (1.0 - sxo) * (rho_mf_app - rho_hc_app), abs=1e-6
+    )
+
+    # HPHT dense gas (rho_g = 0.32 > 0.25): explicit hc_fluid_type='gas' produces larger apparent density contrast than 'oil'
+    _, rc_gas, _, _ = sxo_hc_correction(
+        np.array([0.12]),
+        np.array([2.25]),
+        sxo=np.array([0.50]),
+        rho_hc=0.32,
+        hi_hc=0.65,
+        lithology_coeff=0.0,
+        hc_fluid_type="gas",
+    )
+    _, rc_oil, _, _ = sxo_hc_correction(
+        np.array([0.12]),
+        np.array([2.25]),
+        sxo=np.array([0.50]),
+        rho_hc=0.32,
+        hi_hc=0.65,
+        lithology_coeff=0.0,
+        hc_fluid_type="oil",
+    )
+    assert rc_gas[0] != pytest.approx(rc_oil[0])
+
+
+def test_excavation_adjusted_angle_is_shallower_in_gas():
+    base_ang = float(
+        neu_den_xplot_hc_correction_angle(1.0, 0.15, HI_hc=0.33, HI_water=1.0)
+    )
+    exc_ang = float(
+        neu_den_xplot_hc_correction_angle(
+            1.0, 0.15, HI_hc=0.33, HI_water=1.0, excavation_phi=0.25, excavation_shc=0.6
+        )
+    )
+    assert exc_ang < base_ang - 3.0
+
+
+def test_neu_den_xplot_poro_signed_does_not_fold_tight_streaks():
+    """Dense/tight points below the A-C zero-porosity rock line must return phi <= 0."""
+    from quick_pp.porosity import neu_den_xplot_poro, neu_den_xplot_poro_pt
+
+    silt = (0.14, 2.68)
+    # Tight anhydrite/calcite streak plotting well below Sand-Clay rock line (RHOB=2.85, NPHI=-0.02)
+    phi_ssc = neu_den_xplot_poro(
+        np.array([-0.02, 0.20]),
+        np.array([2.85, 2.30]),
+        model="ssc",
+        dry_min1_point=SAND,
+        dry_silt_point=silt,
+        dry_clay_point=CLAY,
+        fluid_point=WATER,
+    )
+    assert phi_ssc[0] < 0.0
+    assert 0.15 < phi_ssc[1] < 0.30
+    assert (
+        neu_den_xplot_poro_pt(
+            -0.02,
+            2.85,
+            model="ss",
+            dry_min1_point=SAND,
+            dry_clay_point=CLAY,
+            fluid_point=WATER,
+        )
+        < 0.0
+    )

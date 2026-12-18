@@ -379,3 +379,103 @@ test('resolveBaselineCurve isolates coal and clean sand from adjacent washed-out
 		assert.equal(rhobOut.values[i], 1.55);
 	}
 });
+
+test('computeHcCorrQcSummary flags ill-conditioned oil ray and tracks active PHIT RMSE alongside xplot RMSE', () => {
+	const depths = [3000, 3000.5, 3001, 3001.5];
+	const indices = [0, 1, 2, 3];
+	const curves = {
+		DEPT: depths,
+		VSH_GR: [0.35, 0.35, 0.35, 0.35],
+		NPHI: [0.19, 0.18, 0.2, 0.19],
+		RHOB: [2.3, 2.31, 2.29, 2.3],
+		// Simulated badly over-shifted crossplot oil curves (~110 deg ray, nearly parallel to sand line ~121.7 deg)
+		NPHI_HC: [0.13, 0.12, 0.14, 0.13],
+		RHOB_HC: [2.48, 2.49, 2.47, 2.48],
+		HC_FLAG: [1, 1, 1, 1],
+		// Active PHIT/PHIE from Density + Fluid (RHO_FL) on pre-HC RHOB matches core (~0.21)
+		PHIT: [0.21, 0.205, 0.215, 0.21],
+		PHIE: [0.17, 0.165, 0.175, 0.17],
+		CPORE: [0.21, 0.2, 0.22, 0.21]
+	};
+	const summary = computeHcCorrQcSummary(curves, depths, indices, {
+		...baseParams,
+		hcCorrectionMethod: 'crossplot',
+		porosityMethod: 'den',
+		fluidDensityMode: 'continuous'
+	});
+	assert.equal(summary.porosityReroutedToPreHc, true);
+	assert.ok(summary.coreRmseActivePhit !== null && summary.coreRmseActivePhit < 0.01);
+	assert.ok(summary.coreRmseHc !== null && summary.coreRmseHc > 0.08);
+	const condChk = summary.assertions.find((a) => a.id === 'hc_ray_conditioning');
+	assert.ok(condChk, 'Expected hc_ray_conditioning assertion in crossplot mode');
+	assert.equal(condChk.status, 'fail');
+});
+
+test('resolveBaselineCurve folds *_IMP gaps when useImputedLogs=true and composes with *_ENV_CORR', () => {
+	const indices = [0, 1, 2, 3];
+	const curves = {
+		RHOB: [2.3, null, null, 2.35],
+		RHOB_IMP: [2.3, 2.32, 2.33, 2.35],
+		RHOB_IMP_FLAG: [0, 1, 1, 0],
+		RHOB_ENV_CORR: [2.31, null, null, 2.36]
+	};
+
+	const rawOnly = resolveBaselineCurve(curves, 'RHOB', indices, {
+		useRawOriLogs: false,
+		useImputedLogs: false,
+		useNormalizedLogs: false,
+		useEnvCorrected: false,
+		confidenceWeighting: false,
+		coalRhobMax: 2.0,
+		coalNphiMin: 0.3
+	});
+	assert.deepEqual(rawOnly?.values, [2.3, null, null, 2.35]);
+
+	const impAndEnv = resolveBaselineCurve(curves, 'RHOB', indices, {
+		useRawOriLogs: false,
+		useImputedLogs: true,
+		useNormalizedLogs: false,
+		useEnvCorrected: true,
+		confidenceWeighting: false,
+		coalRhobMax: 2.0,
+		coalNphiMin: 0.3
+	});
+	assert.deepEqual(impAndEnv?.values, [2.31, 2.32, 2.33, 2.36]);
+});
+
+test('resolveBaselineCurve follows canonical precedence: *_NORM > *_ENV_CORR > *_IMP > raw', () => {
+	const indices = [0, 1, 2, 3];
+	const curves = {
+		GR: [40, 40, 40, 40],
+		RHOB: [2.3, 2.31, null, 2.33],
+		RHOB_IMP: [2.3, 2.31, 2.32, 2.33],
+		RHOB_IMP_FLAG: [0, 0, 1, 0],
+		RHOB_ENV_CORR: [2.4, 2.41, null, 2.43],
+		RHOB_NORM: [2.5, null, null, 2.53],
+		RHOB_QC_CONF: [0.95, 0.95, 0.95, 0.95]
+	};
+
+	const res = resolveBaselineCurve(curves, 'RHOB', indices, {
+		useRawOriLogs: false,
+		useImputedLogs: true,
+		useNormalizedLogs: true,
+		useEnvCorrected: true,
+		confidenceWeighting: false,
+		coalRhobMax: 2.0,
+		coalNphiMin: 0.3
+	});
+	assert.equal(res?.name, 'RHOB_NORM');
+	assert.deepEqual(res?.values, [2.5, 2.41, 2.32, 2.53]);
+
+	const resConf = resolveBaselineCurve(curves, 'RHOB', indices, {
+		useRawOriLogs: false,
+		useImputedLogs: true,
+		useNormalizedLogs: true,
+		useEnvCorrected: true,
+		confidenceWeighting: true,
+		coalRhobMax: 2.0,
+		coalNphiMin: 0.3
+	});
+	assert.equal(resConf?.name, 'RHOB_NORM (conf-wt)');
+	assert.deepEqual(resConf?.values, [2.5, 2.41, 2.32, 2.53]);
+});

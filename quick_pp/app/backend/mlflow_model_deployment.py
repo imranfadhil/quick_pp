@@ -7,7 +7,6 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
-from mlflow.pyfunc import load_model
 from starlette.types import Message
 
 try:
@@ -17,6 +16,7 @@ except Exception:
 
 from quick_pp import logger
 from quick_pp.app.backend.fastapi_mlflow.applications import build_app
+from quick_pp.app.backend.fastapi_mlflow.safe_loader import safe_load_mlflow_model
 from quick_pp.machine_learning.utils import get_model_info, run_mlflow_server
 
 app = FastAPI(
@@ -72,7 +72,7 @@ try:
                 f"models:/{model_info['reg_model_name']}/{model_info['version']}"
             )
             logger.info(f"Loading model: {model_uri}")
-            model = load_model(model_uri)
+            model = safe_load_mlflow_model(model_uri)
 
             model_count += 1
             # Build API for the loaded model

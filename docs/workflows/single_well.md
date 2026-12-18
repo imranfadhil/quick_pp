@@ -23,8 +23,8 @@ flowchart LR
     subgraph PrimarySeq["Primary Sequential Workflow (Steps 1–7)"]
         A["1. Well & Ancillary\n(Header, Hole Sections, Tops, Trajectory)"] --> B["2. Data & QA/QC\n(Bad-Hole, Env & Invasion Corr, Deconv, Repair)"]
         B --> C["3. Lithology & Porosity\n(Vsh, SSC, Thomas-Stieber, Multi-Mineral, Phit/Phie)"]
-        C --> D["4. Permeability\n(Choo, Kozeny-Carman, Timur, Tixier, Coates)"]
-        D --> E["5. Saturation\n(Archie, Waxman-Smits, Simandoux, Indonesian, Dual Water)"]
+        C --> D["4. Saturation\n(Archie, Waxman-Smits, Simandoux, Indonesian, Dual Water)"]
+        D --> E["5. Permeability\n(Choo, Kozeny-Carman, Timur, Tixier, Coates, Morris-Biggs)"]
         E --> F["6. Reservoir Summary\n(Cutoffs, Sensitivity, Zonal Sums, Log Blocking)"]
         F --> G["7. Well CPI Report\n(Automated CPI Dossier, QC Gate Checks, PDF)"]
     end
@@ -35,7 +35,7 @@ flowchart LR
     end
 
     LAB -.->|Depth-Aligned Core & Rho_ma| C
-    LAB -.->|Stress-Corrected Perm| D
+    LAB -.->|Stress-Corrected Perm| E
     TOC -.->|TOC & Source Flags| C
 
     style A fill:#f8fafc,stroke:#475569,stroke-width:1.5px
@@ -77,19 +77,19 @@ flowchart TD
         SSC & TB & MM --> PORO_CALC["Total & Effective Porosity\n(PHIT, PHIE) + Continuous RHO_FL & Coal/Badhole Overrides"]
     end
 
-    subgraph S4["4. Permeability Estimation (InspectorPerm)"]
-        PORO_CALC & SSC & TB --> PERM_ENGINE{"Single-Well Empirical Perm"}
-        PERM_ENGINE -->|Sand-Silt-Clay| CHOO["Choo Model: f(PHIT, VCLAY, VSILT, m, A, B, C)"]
-        PERM_ENGINE -->|Clean Sand| KC["Kozeny-Carman: f(PHIT, S)"]
-        PERM_ENGINE -->|Swirr Empirical| TIM_TIX_COA["Timur / Tixier / Coates-Dumanoir: f(PHIT, Swirr)"]
-    end
-
-    subgraph S5["5. Fluid Saturation Evaluation (InspectorSaturation)"]
+    subgraph S4["4. Fluid Saturation Evaluation (InspectorSaturation)"]
         MINCURV & HDR --> TEMP_GRAD["Geothermal Gradient & Rw(T)\nArps / Bateman-Konen Conversion"]
         PORO_CALC & TB & TEMP_GRAD --> SAT_ENGINE{"Saturation & Fluid Typing"}
         SAT_ENGINE -->|Clean / Carbonate| ARCHIE["Archie + Continuous m(φ)\n(Calibrated Water-Leg, Borai, Shell/Lucia)"]
         SAT_ENGINE -->|Shaly Sand| SHALY["Waxman-Smits / Simandoux / Indonesian / Dual Water"]
-        ARCHIE & SHALY --> FTYPE["Fluid Typing & Manual Overrides\n(FLUID_TYPE, SWT Overrides, Segregation)"]
+        ARCHIE & SHALY --> FTYPE["Fluid Typing & Manual Overrides\n(FLUID_TYPE, GAS_FLAG, SWT/SWE, Bulk Volumes)"]
+    end
+
+    subgraph S5["5. Permeability Estimation (InspectorPerm)"]
+        PORO_CALC & SSC & TB & FTYPE --> PERM_ENGINE{"Single-Well Empirical Perm"}
+        PERM_ENGINE -->|Sand-Silt-Clay| CHOO["Choo Model: f(PHIT, VCLAY, VSILT, m, A, B, C)"]
+        PERM_ENGINE -->|Clean Sand| KC["Kozeny-Carman: f(PHIT, S)"]
+        PERM_ENGINE -->|Swirr Empirical| TIM_TIX_COA["Timur / Tixier / Coates / Morris-Biggs / Mod. M-B: f(φ, Buckles/Curve Swirr, GAS_FLAG)"]
     end
 
     subgraph S6["6. Reservoir Summary & Log Blocking (InspectorResSum)"]
@@ -130,13 +130,13 @@ flowchart TD
   The Well Header configures surface/offshore elevation datums ($\text{KB}, \text{DF}, \text{GL}$, water depth, air gap, seabed temperature) and reference coordinates, while **Hole Sections** serve as the primary depth-zoned mud-program source (`top`, `bottom`, `bit_size`, `mud_type`, `mud_weight`, `mud_salinity`, `rm`, `rm_temp`, `rmf`, `rmf_temp`, `rmc`, `rmc_temp`, `bht`, `bht_depth`, `kcl_pct`, `barite`). Editing $R_{mf}$ and temperature or mud filtrate salinity synchronizes the counterpart via Bateman-Konen and Arps temperature conversion, automatically synthesizing a continuous nominal Bit Size (`BS`) curve and depth-specific mud program across casing shoes for Step 2 environmental/invasion corrections and Step 3 continuous apparent fluid density ($\rho_{fl}$).
 
 * **Core Facies, Auto-Facies from Core Descriptions & Mud-Gas Peaks (`core_samples.facies`, `quick_pp.core_description`, `mud_gas_peaks`):**
-  Routine Core Analysis (RCA) imports and ancillary tables persist geological **Core Facies** (`CORE_FACIES`, used for Multi-Well Facies vs. DRT concordance QC). When terse lithological descriptions are loaded, deterministic rule-based **Auto-Facies** classification (`classify_core_descriptions`, `parse_core_descriptions`, `Config.CORE_DESCRIPTION_VOCAB` and `Config.CORE_FACIES_GROUPS`) splits clauses, resolves "as above" / "ditto" rows by well and depth, ignores minor qualifiers (`occ`, `little`), and assigns quality-ranked facies groups (worst limiting factor wins) alongside expanded descriptive detail. Ancillary **Mud-Gas Peaks** (`TGAS`, `C1`–`C5`) feed Step 5 Haworth/Pixler fluid typing and the center-pane mud-gas analysis track.
+  Routine Core Analysis (RCA) imports and ancillary tables persist geological **Core Facies** (`CORE_FACIES`, used for Multi-Well Facies vs. DRT concordance QC). When terse lithological descriptions are loaded, deterministic rule-based **Auto-Facies** classification (`classify_core_descriptions`, `parse_core_descriptions`, `Config.CORE_DESCRIPTION_VOCAB` and `Config.CORE_FACIES_GROUPS`) splits clauses, resolves "as above" / "ditto" rows by well and depth, ignores minor qualifiers (`occ`, `little`), and assigns quality-ranked facies groups (worst limiting factor wins) alongside expanded descriptive detail. Ancillary **Mud-Gas Peaks** (`TGAS`, `C1`–`C5`) feed Step 4 Haworth/Pixler fluid typing and the center-pane mud-gas analysis track.
 
 * **Tops, Pressure Systems & Fluids:**
   Each formation top can carry a `fault_block` and a `pressure_system` tag. These tags are the single source for hydraulic grouping: every FPT point and SHF zone group resolves its compartment from the tops, so identical zone names in different blocks stay separate. The project **Fluids** table holds one row per pressure system (`formation_water_salinity_ppm`, `oil_api`, `gor_scf_stb`, `gas_sg`, matched by case-insensitive name). Blank properties, untagged intervals and unknown systems fall back to the request-level values. Fluid contacts, not the Fluids table, decide the phase.
 
-* **RCA, Perf/DST (Single & Commingled), FPT Remarks & Rel-Perm Tables:**
-  RCA samples can store the Archie $m$ and $n$ and the core drying method (see the basis-specific drying guidance in [`quick_pp.basis`](index.md#porosity-saturation-basis-contract)). The **Perf/DST** table holds single or commingled selective-perforation test intervals (`name`, `top`, `bottom`, `fluid_type`, `test_quality`) with a reported $kh$, or $k$ and $h$, or the oil rate, pressures, viscosity, FVF, $r_w$, $r_e$ and skin; rows sharing a non-empty test `name` are grouped into one logical DST without double-counting overlaps. Formation pressure test rows automatically classify service-company remarks (e.g., `"Dry Test"`, `"Seal Failure"`, `"Supercharged"`) via `quick_pp.fpt_remarks` (`qc_source`: `remark`/`rule`/`manual`, never overwriting manual edits). **Rel-Perm** holds measured $S_w$, $k_{rw}$, $k_{ro}$ tests per rock type for the multi-well [SCAL module](multi_well.md#mw-standalone-scal-relperm). Interactive `CompactDataGrid` editing supports inline cell editing, bulk paste, row depth navigation (`locate`/`zoom`/`pan` synced with center-pane log tracks), and undoable edits.
+* **RCA, Electrical Properties ($a, m, n$), Perf/DST (Single & Commingled), FPT Remarks & Rel-Perm Tables:**
+  RCA samples can store Archie $m$ and $n$ and the core drying method (see the basis-specific drying guidance in [`quick_pp.basis`](index.md#porosity-saturation-basis-contract)), and core data loaded from LAS files (`CPORE`, `CPERM`, `CGD`) is harmonized cleanly with ancillary `CoreSample` rows without introducing false depth-grid gaps. The **Electrical Properties** ancillary table (`electrical_zones`) persists depth- and zone-scoped Archie $(a, m, n)$ parameters across wells and `.qpp` handover packages for Step 4 Saturation and uncertainty propagation. The **Perf/DST** table holds single or commingled selective-perforation test intervals (`name`, `top`, `bottom`, `fluid_type`, `test_quality`) with a reported $kh$, or $k$ and $h$, or the oil rate, pressures, viscosity, FVF, $r_w$, $r_e$ and skin; rows sharing a non-empty test `name` are grouped into one logical DST without double-counting overlaps. Formation pressure test rows automatically classify service-company remarks (e.g., `"Dry Test"`, `"Seal Failure"`, `"Supercharged"`) via `quick_pp.fpt_remarks` (`qc_source`: `remark`/`rule`/`manual`, never overwriting manual edits). **Rel-Perm** holds measured multi-fluid (`water_oil`, `gas_oil`, `gas_water`) relative permeability tests per rock type for the multi-well [SCAL module](multi_well.md#mw-standalone-scal-relperm). Interactive `CompactDataGrid` editing supports inline cell editing, bulk paste, row depth navigation (`locate`/`zoom`/`pan` synced with center-pane log tracks), and undoable edits.
 
 * **Formation-test mobility:** Enter or import optional drawdown mobility with formation pressure
   tests. The well plot displays positive mobility values as pink triangles at measured depth in
@@ -157,6 +157,7 @@ flowchart TD
 
 * **Input Data:** Well Header metadata, Hole Sections table, Stratigraphic Tops & Fluid Contacts, Directional survey (`MD`, `INC`, `AZI`), Routine Core (`CPORE`, `CPERM`, `CGD`), SCAL $P_c$ tables, FPT pressure/mobility points  
 * **Output Data:** Synthesized `BS` & mud program, continuous `TVD`, `TVDSS`, `DX`, `DY`, Dogleg Severity (`DLS`), registered formation `ZONES`
+* **Method Deep-Dives (Tier 2):** [Environment & Mud-Program QC](methods/environment_and_borehole_qc.md#method-env-corrections) · [Project Fluid Systems & P-T](methods/fluid_density.md#method-fluid-systems-pt) · [Core Description Auto-Facies](methods/core_prep_and_scal.md#method-core-description-autofacies) · [FPT Remark Auto-QC](methods/fpt_and_shf.md#method-fpt-remarks-qc)
 
 ---
 
@@ -202,8 +203,8 @@ flowchart TD
       
       with normalized Huber edge-preserving penalty $\phi_\delta$, edge-replicate boundary padding, rolling bulk-volume conservation tether $\mathbf{H}_v$, and Morozov discrepancy parameter auto-tuning based on second-difference MAD sensor noise $\hat{\sigma}_n = \operatorname{MAD}(\mathbf{D}_2\mathbf{y}) / (0.6745\sqrt{6})$, capped at `noise_cap_mult` (default 3.0×) tool noise floor to protect against dense thin-bed inflation.
 
-    * **Missing Data Imputation & Synthetic Curve Repair:**
-      **Missing Data Imputation** saves selected logs as new `_IMP` curves by default, or replaces selected curves while preserving a full-well `_ORI` backup (existing backups are never overwritten). Supports mean, median, most frequent, forward/backward fill, depth-based linear interpolation (interior gaps only), KNN, or iterative multivariate imputation (requiring $\ge 2$ curves). Active depth and zone filters apply; the right-pane **Missing Matrix** shows binned missing fractions by curve. Corrupted washout intervals can also be reconstructed via multivariate regression or Random Forest models trained on in-gauge intervals ($\text{BADHOLE} = 0$).
+    * **Missing Data Imputation, Depth-Based Trimming & Curve Provenance (`quick_pp.imputation`, `quick_pp.core.depth_interval`, `quick_pp.core.curve_provenance`):**
+      **Missing Data Imputation** saves selected logs as new `_IMP` curves by default, or replaces selected curves while preserving a full-well `_ORI` backup (existing backups are never overwritten). Supports mean, median, most frequent, forward/backward fill, depth-based linear interpolation (interior gaps only), KNN, or iterative multivariate imputation (requiring $\ge 2$ curves), with a dedicated right-pane **Imputation QC** view alongside the **Missing Matrix**. **Depth-Based Data Trimming & Nullification** (`DepthIntervalTrimPanel.svelte`, `/api/v1/wells/projects/{project_id}/wells/{well_name}/depth-interval/*`) previews and applies `trim_well` (cropping the well depth grid) or `nullify_curves` across `below`, `above`, `between`, or `outside` rules with Energistics depth-unit validation, automatic pre-trim Apache Parquet snapshots with 1-click restore, and opt-in ancillary pruning. **Curve Provenance & Targeted Staleness** (`quick_pp.core.lineage_dag`) tracks curve lineage and `CalcRun` IDs, marking only affected downstream steps stale when upstream curves change, and every evaluation step exposes an interactive **Calculation Provenance Drawer** linking parameters and equations directly to SSOT anchors (`/quick_pp/reference/{anchor}`). Corrupted washout intervals can also be reconstructed via multivariate regression or Random Forest models trained on in-gauge intervals ($\text{BADHOLE} = 0$).
 
 * **Curve editing and splicing:** In Curve Editor & Management, select **View log vs depth in
   right pane** to compare the selected curve with its original backup or edit source. In **Splice
@@ -216,6 +217,7 @@ flowchart TD
 
 * **Input Curves:** `CALI`, `BS`, `GR`, `RHOB`, `DRHO`, `NPHI`, `RT`, `RMED`, `RXO`, `DTC`, Hole Sections & Header Environment  
 * **Output Curves:** `BADHOLE`, `BADHOLE_BASE`, `BS`, `DCALI`, `*_ENV_CORR`, `*_CORR_DELTA`, `*_SIGMA`, `*_QC_CONF`, `*_QC_STATUS`, `ENV_QC_REASON`, `HOLE_SEVERITY`, `ENV_TEMP_C`, `INVASION_FLAG`, `INVASION_PROFILE`, `DI_IN`, `GR_ENH`, `NPHI_ENH`, `RHOB_ENH`, `DECONV_WEIGHT`, `*_IMP`, `*_ORI`, `*_RECON`
+* **Method Deep-Dives (Tier 2):** [Environment, Borehole QC, Invasion & Depth Alignment](methods/environment_and_borehole_qc.md) · [Resolution Enhancement & Huber Deconvolution](methods/resolution_enhancement.md) · [Bad-Hole Flagging & Reconstruction](methods/badhole_and_coal.md)
 
 ---
 
@@ -281,29 +283,96 @@ flowchart TD
       
       $$\phi_e = \max\left(0, \;\phi_t - V_{\text{clay}} \cdot \phi_{\text{clay}}\right) \quad \text{or} \quad \phi_e = \phi_t (1 - V_{\text{sh}})$$
 
-* **Continuous fluid density ($\rho_{fl}$):** Offers `Static` scalar $\rho_{fl}$, `Mud & Zonal Profile` (Batzle & Wang brine for WBM or P-T corrected base oil for OBM/SBM, wired to Well Header & Hole Section `mud_type`, `rmf`, and `mud_salinity`; each section's filtrate takes its values from the section, derives the missing one of salinity / $R_{mf}$ from the other, or falls back to the manual entry), and `Auto Iterative (Rxo / Sw^0.2)` (3-tier coupled $\rho_{fl}$–$\phi_D$ solver degrading gracefully from $S_{xo}$ to Poupon $S_w^c$ to zonal $S_{hr}$). Emits QC curves `RHO_FL`, `RHO_MF`, `SXO_EST`, `PHID_RAW_100`, and `RHO_FL_TIER` displayed on the **Porosity Methods vs Depth + Core** plot.
-
-* **Coal Seam Flagging, Badhole RHOB Reconstruction, NPHI–RHOB HC Correction & Reversible Manual Overrides:**
-  Detects low-density, high-neutron coal beds (`COAL_FLAG`, `coal_flagging_from_df`) using threshold bounds (`RHOB`, `NPHI`), rolling-trend deviation, seam gap bridging, and adaptive gradient shoulder recovery so adjacent reservoir sand boundaries are not over-flagged. Candidates are rejected when they look like shale or washout rather than coal: `GR` above `gr_max` (85 API; `CGR` preferred over `GR`), `RT` below `rt_min` (5 ohm.m) or without `rt_contrast_min` contrast against its surroundings, `DTC` below `dtc_min`, `PEF` above `pef_max`, `DCALI` above `washout_dcali`, or `DRHO` above `drho_max`. Rejected samples are never recovered by bridging, buffering or shoulder tracing. Supports `badhole_treatment` (`reconstruct`, `vsh_gr`, `interpolate`, `none`, `ignore`) including a dedicated **Bad-Hole Reconstruction** chain that runs in the order `DTC` → `RHOB` / `NPHI` → `DTS`, so repaired curves anchor later ones:
-  * **`DTC`** (`reconstruct_badhole_dtc`): repairs cycle skips and washout mud arrivals using `auto` (good-hole Ridge → locally calibrated Faust → despike), `multivariate`, `faust`, or `despike`. Emits `DTC_CORR`.
-  * **`RHOB` / `NPHI`** (`reconstruct_badhole_nd`, `reconstruct_badhole_rhob`): `auto`, `multivariate` Ridge, local `gardner`, or `den_correction`, emitting `RHOB_DEN_CORR`, `RHOB_SYN`, `DEN_CORR_FLAG`. `NPHI` follows `nphi_scope`: `severe_only` (default, only where `DCALI` $\ge$ 3.5 in, `NPHI` is out of bounds or `NPHI_QC_CONF` is low), `all_badhole`, or `rhob_only`. `neu_correction` rebuilds water-filled `NPHI` from a repaired `RHOB` (inverse of `den_correction`), giving `NPHI_NEU_CORR` and `NEU_CORR_FLAG`. Raw `NPHI` is never used to predict `RHOB`, or the reverse, on the same interval.
-  * **`DTS`** (`reconstruct_badhole_dts`): Castagna mudrock line or Ridge anchored on repaired `DTC` and `RHOB`, with $V_p/V_s$ clamped to 1.42–3.0.
-  Results appear in the right-pane **Badhole Treatment QC** plot. Light-hydrocarbon invasion correction (`neu_den_xplot_hc_correction`, `invaded_zone_hc_correction` with per-depth dynamic P-T `rho_mf`/`hi_mf`/`hi_hc` profiles, and `sxo_hc_correction` with right-pane **HC Correction QC** plot) automatically skips `COAL_FLAG` and `BADHOLE` intervals so coal seams and washouts are never falsely projected. Well-scoped, interval-based **Manual Overrides** force or clear `COAL_FLAG` and `BADHOLE` non-destructively while preserving `COAL_BASE` and `BADHOLE_BASE`.
+* **Continuous Fluid Density ($\rho_{fl}$), HC Correction & Bad-Hole Treatment Modes:**
+  * **Fluid Density Modes** ([full spec](methods/fluid_density.md#method-fluid-density-modes)): `Static` scalar $\rho_{fl}$; `Mud & Zonal Profile` (Batzle & Wang brine for WBM or P-T base oil for OBM/SBM wired to Hole Sections + zonal $S_{hr}$); or `Auto Iterative (Rxo / Sw^0.2)` (coupled fixed-point $\rho_{fl}$–$\phi_D$ solver auto-degrading per sample across Tier 1 `Rxo` $\to$ Tier 2 Poupon $S_w^c$ $\to$ Tier 3 zonal $S_{hr}$, emitting `RHO_FL`, `RHO_MF`, `SXO_EST`, `PHID_RAW_100`, `RHO_FL_TIER`).
+  * **HC Correction Modes** ([full spec](methods/hc_correction.md#method-hc-correction-modes)): `Crossplot` (analytical `VSH_GR` ray projection), `Invaded Zone Standard` (`S_hi` grid search + Segesman-Liu excavation), or `Flushed Zone (Sxo)` (direct $(1-S_{xo})$ stripping without `GR` anchor, for radioactive sands/carbonates), paired with `Constant` vs. `Dynamic P-T` fluid profiles ([P-T comparison](methods/hc_correction.md#method-hc-pt-profiles)). All modes automatically skip `COAL_FLAG` and `BADHOLE`.
+  * **Coal Flagging, Tight-Streak Flagging, Source-Rock Kerogen & Multi-Stage Bad-Hole Reconstruction** ([full spec](methods/badhole_and_coal.md)): Multi-log guarded `COAL_FLAG` (rejecting high-`GR`, low-`RT`, low-`DTC`, high-`PEF`, or washout candidates); **Tight-Streak Flagging** (`TIGHT_FLAG`, `TIGHT_BASE`) isolating cemented/low-porosity non-reservoir streaks; optional **Source-Rock Kerogen** matrix-density stripping (`VKERO`, `kerogen_corrected_density_porosity`) linking standalone TOC evaluation into Step 3 porosity; `badhole_treatment` (`reconstruct`, `interpolate`, `ignore`, `none`); and ordered reconstruction chain **`DTC` $\to$ `RHOB`/`NPHI` $\to$ `DTS`** (plus RHOB–DTC bad-hole flagging) with `nphi_scope` (`severe_only` default, `all_badhole`, `rhob_only`), anti-circularity (never using raw `NPHI` to predict `RHOB` or vice versa), and reversible interval **Manual Overrides** preserving `COAL_BASE`, `TIGHT_BASE`, and `BADHOLE_BASE`.
 
 * **Vsh Calibration, Porosity Comparison (`CPORE` vs. Project-Basis Porosity) & Spectral Crossplots:**
   Select `GR`, `SGR`, `CGR`, `CGR_SYN = a_Th × THOR + a_K × POTA`, `SP`, or `min(GR, SP)` in **Vshale Calibration**. Core-to-log porosity parity (`CPORE`) uses the porosity curve of the project [basis](index.md#porosity-saturation-basis-contract) (`PHIT` by default), shown in the top bar. Use **Porosity Methods vs Depth + Core** to compare density, neutron-density crossplot, Wyllie/Hunt-Raymer sonic, and weighted/arithmetic/RMS (`avg_gaymard`) porosity methods against `CPORE` (matched within 0.5 m, excluding flagged coal and badhole samples). Spectral right-pane crossplots (`THOR` vs `POTA`, `PEF` vs `POTA`, `PEF` vs `Th/K`) provide clay mineralogical diagnostics.
 
 * **Input Curves:** `GR`, `CGR`, `SGR`, `SP`, `RHOB`, `NPHI`, `PEF`, `DTC`, `POTA`, `THOR`, `URAN`, optional `*_ENV_CORR` / `*_ENH`  
-* **Output Curves:** `VSHALE`, `VSH_SP`, `VSAND`, `VSILT`, `VCLAY`, `VCALC`, `VDOLO`, `PHIT`, `PHIE`, `PHIS`, `PHI_VUG`, `RHOM`, `COAL_FLAG`, `DTC_CORR`, `RHOB_DEN_CORR`, `RHOB_SYN`, `DEN_CORR_FLAG`, `NPHI_NEU_CORR`, `NEU_CORR_FLAG`, `PHIT_CONSTRUCTED`, `NPHI_HC`, `RHOB_HC`, optional `VSH_LAM`, `VSH_DIS`, `VSH_STR`, `PHIT_SAND`, `RSAND_TS`, `RHO_FL`, `RHO_MF`
+* **Output Curves:** `VSHALE`, `VSH_SP`, `VSAND`, `VSILT`, `VCLAY`, `VCALC`, `VDOLO`, `PHIT`, `PHIE`, `PHIS`, `PHI_VUG`, `RHOM`, `COAL_FLAG`, `TIGHT_FLAG`, `DTC_CORR`, `RHOB_DEN_CORR`, `RHOB_SYN`, `DEN_CORR_FLAG`, `NPHI_NEU_CORR`, `NEU_CORR_FLAG`, `PHIT_CONSTRUCTED`, `NPHI_HC`, `RHOB_HC`, optional `VSH_LAM`, `VSH_DIS`, `VSH_STR`, `PHIT_SAND`, `RSAND_TS`, `RHO_FL`, `RHO_MF`, `VKERO`
+* **Method Deep-Dives (Tier 2):** [Lithology, Thin Beds & Multi-Mineral](methods/lithology_and_thin_beds.md) · [Fluid Density ($\rho_{fl}$) Modes](methods/fluid_density.md) · [HC Correction Modes & Dynamic P-T](methods/hc_correction.md) · [Bad-Hole & Coal Reconstruction](methods/badhole_and_coal.md)
 
 ---
 
-### Step 4: Permeability Estimation (`InspectorPerm`) {#sw-step-4-perm}
+### Step 4: Fluid Saturation Evaluation (`InspectorSaturation`) {#sw-step-4-saturation}
 
-* **Objective:** Generate continuous single-well absolute permeability (`PERM`, in mD) profiles from evaluated porosity, clay/silt fractions, or irreducible water saturation ($S_{\text{wirr}}$), calibrated against routine core permeability (`CPERM`).
+* **Objective:** Quantify Total Water Saturation ($S_{wt}$) and Effective Water Saturation ($S_{we}$) across clean sands, carbonates, laminated thin beds, and conductive shaly formations, paired with multi-criteria reservoir fluid typing. Runs **before** Step 5 Permeability in the Single-Well pipeline because resistivity-based saturation is independent of permeability, while Step 5 empirical permeability consumes `SWT`/`SWE` (for Buckles $S_{\text{wirr}}$ estimation and DST net-pay cutoffs) and `GAS_FLAG`/`FLUID_TYPE` (for Morris-Biggs `auto` fluid constants). *(In Multi-Well Field Space, the order is intentionally reversed—Step 4 Perm Transform precedes Step 5 SHF—because capillary Leverett $J$ saturation-height modeling requires core-calibrated `PERM_TRANS`.)*
+
+* **Technical Foundation:**
+
+    * **Geothermal Gradient, Bateman-Konen Salinity & Arps Brine Resistivity ($R_w(T)$):**
+      
+      $$T(z) = T_{\text{surf}} + g_T \cdot \text{TVD}(z), \qquad R_w(T) = R_w(T_{\text{ref}}) \cdot \frac{T_{\text{ref}} + 21.5}{T(z) + 21.5} \quad (^\circ\text{C})$$
+
+    * **Archie Equation (Clean Sands & Carbonates):**
+      
+      $$S_{wt} = \left( \frac{a \cdot R_w}{\phi_t^m \cdot R_t} \right)^{\frac{1}{n}}$$
+
+    * **Waxman-Smits Shaly Sand Model:**
+      Solves for excess electrical conduction via Cation Exchange Capacity ($Q_v$, in $\text{meq/mL}$, derived from clay CEC & $\rho_{\text{dry,clay}}$, Juhasz normalized $Q_{vn}$, or crossplot calibration) and counter-ion mobility ($B$, in $\text{mho}\cdot\text{m}^2/\text{meq}$):
+      
+      $$Q_v = \frac{\text{CEC} \cdot (1 - \phi_t) \cdot \rho_{\text{ma,clay}} \cdot V_{\text{clay}}}{\phi_t}, \qquad \frac{1}{R_t} = \frac{\phi_t^{m^*} S_{wt}^{n^*}}{a^*} \left( \frac{1}{R_w} + \frac{B \cdot Q_v}{S_{wt}} \right)$$
+      
+      Solved via Newton-Raphson iteration for $S_{wt}$, followed by clay-bound water stripping:
+      
+      $$S_{we} = \text{clip}\left(\frac{S_{wt} \cdot \phi_t - V_{\text{clay}} \phi_{\text{clay}}}{\phi_e}, 0, 1\right)$$
+
+    * **Simandoux, Indonesian & Dual Water Shaly Sand Models:**
+      
+      $$\text{Simandoux (1963, default): } \frac{1}{R_t} = \frac{V_{\text{sh}}}{R_{\text{sh}}} + \frac{\phi_e^m}{a \cdot R_w} S_w^n \;\Rightarrow\; S_w = \left[\left(\frac{1}{R_t} - \frac{V_{\text{sh}}}{R_{\text{sh}}}\right)\frac{a R_w}{\phi_e^m}\right]^{1/n}$$
+
+      Where $V_{\text{sh}}/R_{\text{sh}} \ge 1/R_t$ the original form has no positive root and $S_w$ is set to 0 (its known shale over-correction). Set `simandoux_variant` to `bardon_pied` (Bardon & Pied 1969: shale term $\frac{V_{\text{sh}}}{R_{\text{sh}}} S_w$) or `modified` (clean-sand term divided by $1 - V_{\text{sh}}$, shale term $\frac{V_{\text{sh}}}{R_{\text{sh}}} S_w$) to use the Sw-dependent forms.
+      
+      $$\text{Indonesian: } \frac{1}{\sqrt{R_t}} = \left( \sqrt{\frac{V_{\text{sh}}^{2 - V_{\text{sh}}}}{R_{\text{sh}}}} + \sqrt{\frac{\phi_e^m}{a \cdot R_w}} \right) \cdot S_w^{n/2}$$
+      
+      $$\text{Dual Water: } C_t = \frac{\phi_t^m S_{wt}^n}{a} \left( \frac{1}{R_w} + \frac{S_{wb}}{S_{wt}} \left( \frac{1}{R_{wb}} - \frac{1}{R_w} \right) \right)$$
+      
+      `dual_water_saturation` uses the exact closed-form quadratic root for $n=2$ and a guaranteed-monotonic bracketed solver for general $n>0$ (reducing continuously to bound-water Archie when conductivity falls below the clay-bound floor $S_{wt} < S_{wb}$). Bound-water resistivity `estimate_rwb` supports pure-shale calibration ($R_{wb} = \phi_{t,\text{sh}}^m R_{\text{sh}} / a$) or Clavier-Arps temperature scaling ($R_{wb}(T) = 0.146 \cdot \frac{25 + 21.5}{T + 21.5}$), and Dual Water is supported in both water-leg $m_0$ calibration and Monte Carlo log uncertainty (`run_log_uncertainty`).
+      
+      Supports Thomas-Stieber thin-bed evaluation (`use_thomas_stieber=True`) using sand-lamina porosity `PHIT_SAND`, dispersed shale `VSH_DIS`, and Hagiwara horizontal/vertical tensor-inverted sand resistivity `RSAND_TS`.
+
+    * **Model-Consistent Flushed-Zone Saturation (`SXOT`/`SXOE`) & Mass-Balanced Bulk Fluid Volumes (`estimate_flushed_zone_saturation`, `compute_bulk_volumes`):**
+      Evaluates flushed-zone saturation with the active saturation model under a 3-tier guard: **Tier 1 (`SXO_TIER_RXO = 1`)** measured $R_{xo}$ + downhole $R_{mf}$ in good-hole WBM; **Tier 2 (`SXO_TIER_POUPON = 2`)** Poupon fallback ($S_{xoe} = S_{we}^c$, mapped to `SXOT` via HCPV invariance) when $R_{xo}$/$R_{mf}$ is absent or in badhole washouts; and **Tier 0 (`SXO_TIER_OBM = 0`)** in OBM/SBM where oil-based filtrate miscibly displaces mobile hydrocarbon so `SXO` is `NaN` and hydrocarbon collapses to Total `BVHC`. Partitions total porosity with exact volumetric closure:
+      
+      $$\text{CBW} + \text{BVWE} = \text{BVW}, \qquad \text{CBW} + \text{BVWE} + \text{BVHC} = \phi_t, \qquad \text{BVH\_RES} + \text{BVH\_MOV} = \text{BVHC} \;\; (\text{WBM})$$
+      
+      Displayed on the dedicated center-pane **Bulk Fluid Volume Track** (`LogTrackCanvas.svelte`, also rendering capillary-bound vs. free mobile water when `SWIRR` or `SWIRR_BUCKLES` is present) and audited in the right-pane **Bulk Volumes QC** view (`Bulk Vol`: provenance & closure audit strip, Buckles $\phi$ vs. $S_w$ plot with constant-BVW hyperbolas, and flushed-zone $S_{xo}$ vs. $S_w$ mobility QC / OBM zonal stacked breakdown).
+
+    * **Native Saturation Basis & HCPV-Conserved `SWE` $\leftrightarrow$ `SWT` Conversion (`swe_from_swt`, `swt_from_swe`):**
+      Archie, Waxman-Smits, and Dual Water evaluate natively on `PHIT` to produce `SWT`; Simandoux and Indonesian evaluate natively on `PHIE` to produce `SWE`. Both `SWT` and `SWE` are persisted using strict Hydrocarbon Pore Volume (HCPV) conservation:
+
+      $$\phi_t (1 - S_{wt}) = \phi_e (1 - S_{we}), \qquad S_{wb} = 1 - \frac{\phi_e}{\phi_t}, \qquad S_{we} = \operatorname{clip}\!\left(\frac{S_{wt} - S_{wb}}{1 - S_{wb}}, 0, 1\right)$$
+
+      The right-pane **Saturation Comparison** plot overlays every model's native curve side-by-side without basis mixing. Downstream Reservoir Summary, Volumetrics and Reports follow the project [basis](index.md#porosity-saturation-basis-contract) (`PHIT`/`SWT` by default).
+
+    * **SP Formation Water Resistivity (`estimate_rw_from_sp`), Pickett & Hingle Diagnostic Plots (`rt_phit_xplot`, `hingle_plot`):**
+      Estimates formation water resistivity $R_w$ from static spontaneous potential $\text{SSP} = -K_c(T) \log_{10}(R_{mf,e}/R_{we})$ in conductive WBM intervals. Pairs the classic log-log **Pickett Plot** ($\log R_t$ vs. $\log \phi$) with the linearized **Hingle Plot** ($R_t^{-1/m}$ vs. $\phi$, `RHOB`, or `DTC`) where iso-$S_w$ lines radiate linearly from the matrix intercept ($\phi = 0$) to visually verify matrix density/transit time and $R_o$ slope simultaneously.
+
+    * **Zoned Electrical Properties ($a, m, n$), Water-Leg $m$ Calibration & Continuous Empirical $m(\phi)$:**
+      Consumes depth/zone-scoped Archie $(a, m, n)$ parameters from Step 1 **Electrical Properties** (`electrical_zones`) when enabled, or inverts Archie or Indonesian assuming $S_w = 1.0$ across depth- or zone-filtered water legs (with optional `SWB` physical floor $S_{wt} \ge S_{wb} = 1 - \phi_e/\phi_t$):
+      
+      $$\text{Archie: } m = \frac{\ln(a \cdot R_w / R_t)}{\ln(\phi)}, \qquad \text{Indonesian: } m = \frac{2}{\ln(\phi_e)} \ln\left(\sqrt{R_w}\left(\frac{1}{\sqrt{R_t}} - \frac{V_{\text{sh}}^{1 - 0.5 V_{\text{sh}}}}{\sqrt{R_{\text{sh}}}}\right)\right)$$
+      
+      Supports continuous $m(z)$ (`compute_continuous_m`, writing `M_CALC`) via calibrated linear trend ($m = a\phi + b$), empirical **Sandstone** correlations—**Sethi (1979)** ($m = 2.05 - \phi$), **Humble / Winsauer (1952)** ($F = 0.62/\phi^{2.15}$), **Tixier**, **Unconsolidated Sandstone**, and **Byrnes & Cluff (2009)** tight-gas sandstone—and **Carbonate** correlations—**Borai (1987)** ($m = 2.2 - \frac{0.035}{\phi + 0.042}$) and **Shell / Lucia (1983)** ($m = 1.87 + \frac{0.019}{\phi}$).
+
+    * **Reservoir Fluid Typing, Revisited Mud-Gas Composition (`gas_composition_analysis`) & Manual Overrides:**
+      Differentiates `GAS`, `OIL`, `UNCONFIRMED`, and `WATER` intervals via Neutron-Density crossover ($\Delta\phi = \phi_D - \phi_N$), apparent hydrocarbon density ($\rho_{hc}$), dipole sonic $V_p/V_s$, revisited **Haworth (1985)** mud-gas Wetness ($W_h$), Balance ($B_h$), Character ($C_h$), `TGAS` Gas Quality Ratio (`GAS_GQR`, `GQ_FLAG`), and **Pixler** ($C_1/C_2$, $C_1/C_3$) ratios (with lumped `C4`/`C5` support, `HC_TYPE_FLAG` categories 0–6, and a dedicated center-pane **Mud-Gas Analysis Track**), or `oil_only`/`gas_only` constraints. Enforces gravity segregation (`fix_fluid_segregation`) within continuous compartments and supports well-scoped, compact scrollable interval **Manual Overrides** for both saturation and `FLUID_TYPE`.
+
+* **Input Curves:** `RT`, `PHIT`, `PHIE`, `VSHALE`, `VCLAY`, `TVDSS`/`TVD`, `NPHI`, `RHOB`, `SP`, optional `RSAND_TS`, `DTC`, `DTS`, `TGAS`, `C1`–`NC5` / mud-gas peaks  
+* **Output Curves:** `SWT`, `SWE`, `SXOT`, `SXOE`, `SXO_TIER`, `CBW`, `BVWE`, `BVW`, `BVW_IRR`, `BVHC`, `BVH_RES`, `BVH_MOV`, `M_CALC`, `FLUID_TYPE`, `HC_FLAG`, `HC_TYPE_FLAG`, `GQ_FLAG`, `GAS_WH`, `GAS_BH`, `GAS_CH`, `GAS_GQR`, `GAS_C1_C2`, `GAS_C1_C3`, `GAS_FLAG`, `OIL_FLAG`, `UNC_FLAG`, `RHO_HC`, `VOIL`, `VGAS`, `VUNC`
+* **Method Deep-Dive (Tier 2):** [Saturation Models, Dual Water/WS, $m(\phi)$, Flushed-Zone $S_{xo}$ & Fluid Typing](methods/saturation_and_fluid_typing.md)
+
+---
+
+### Step 5: Permeability Estimation (`InspectorPerm`) {#sw-step-5-perm}
+
+* **Objective:** Generate continuous single-well absolute permeability (`PERM`, in mD) profiles from evaluated porosity, clay/silt fractions, or depth-varying irreducible water saturation ($S_{\text{wirr}}$, defaulting to the **Buckles hyperbola** $S_{\text{wirr}}(z) = \text{BVW}_{\text{irr}}/\phi(z)$ informed by Step 4 Saturation), calibrated against routine core permeability (`CPERM`) and reconciled against DST $kh$.
 
 > [!NOTE]
-> **Scope Boundary — Single-Well Empirical Perm vs. Multi-Well Rock-Type Perm:** Single-Well Step 4 evaluates continuous log-based empirical correlations (`Choo`, `Kozeny-Carman`, `Timur`, `Tixier`, `Coates`). Discrete Hydraulic Flow Units (**Amaefule FZI / RQI**, **Winland $r_{35}$**, **Lucia RFN**) and rock-type-partitioned power-law regressions ($k = a_k \cdot \phi^{b_k}$ → `PERM_TRANS`) belong to the **Multi-Well Workflow** ([Step 3: Rock Typing](multi_well.md#mw-step-3-rock-typing) and [Step 4: Field Permeability Transforms](multi_well.md#mw-step-4-perm-transform)), where multi-well core datasets establish statistically representative flow units across the field.
+> **Scope Boundary — Single-Well Empirical Perm vs. Multi-Well Rock-Type Perm:** Single-Well Step 5 evaluates continuous log-based empirical correlations (`Choo`, `Kozeny-Carman`, `Timur`, `Tixier`, `Coates`, `Morris-Biggs`, `Modified Morris-Biggs`). Discrete Hydraulic Flow Units (**Amaefule FZI / RQI**, **Winland $r_{35}$**, **Lucia RFN**) and rock-type-partitioned power-law regressions ($k = a_k \cdot \phi^{b_k}$ → `PERM_TRANS`) belong to the **Multi-Well Workflow** ([Step 3: Rock Typing](multi_well.md#mw-step-3-rock-typing) and [Step 4: Field Permeability Transforms](multi_well.md#mw-step-4-perm-transform)), where multi-well core datasets establish statistically representative flow units across the field.
 
 * **Technical Foundation (`quick_pp.permeability`):**
 
@@ -312,7 +381,7 @@ flowchart TD
       
       $$k_{\text{Choo}} = \frac{A \cdot \phi_t^B}{10^{\left(6 V_{\text{clay}} + 3 V_{\text{silt}}\right)}}$$
       
-      where $A$ is the grain-size constant ($A \approx 0.125 \cdot r_{\text{grain}}^2 / 10$, library default $1.65 \times 10^7$, UI default $10^6$), and $B$ is the porosity compaction/cementation exponent. When $B$ is not explicitly specified, it is derived from cementation exponent $m$ (default $2.0$) and constant $C$ (default $1.78$) via:
+      where $A$ is the grain-size constant ($A \approx 0.125 \cdot r_{\text{grain}}^2 / 10$, library default $1.65 \times 10^7$, UI default $10^6$), and $B$ is the porosity compaction/cementation exponent. When $B$ is not explicitly specified, it is derived from scalar or continuous depth-varying cementation exponent $m$ (`M_CALC`, default $2.0$) and constant $C$ (default $1.78$) via:
       
       $$B = m \left( \frac{2}{C} + 1 \right) + 2$$
 
@@ -338,107 +407,31 @@ flowchart TD
       
       $$k_{\text{Coates}} = \left( \frac{100\,\phi_e^2}{a} \cdot \frac{1 - S_{\text{wirr}}}{S_{\text{wirr}}} \right)^2 \quad (a = 1 \text{ default})$$
 
-    * **Python Library API Additional Correlations:**
-      `quick_pp.permeability` also provides `morris_biggs_permeability` ($k = (C \cdot \phi_t^3 / S_{\text{wirr}})^2$, $C=250$ medium oil, $C=79$ gas), `morris_biggs_modified_permeability`, and Park Jones / Pirson relative-permeability & water-cut screening utilities (`estimate_krw`, `estimate_kro`, `estimate_wor`, `estimate_wc`) for scripting workflows.
+    * **Morris-Biggs (1967) & Modified Morris-Biggs (`morris_biggs_permeability`, `morris_biggs_modified_permeability`):**
+      Standard Morris-Biggs ($k = (C \cdot \phi^3 / S_{\text{wirr}})^2$, $C=250$ oil, $C=79$ gas, or `auto` from Step 4 `GAS_FLAG`/`FLUID_TYPE`) and Modified Morris-Biggs for shaly sands ($k = (C \cdot \phi_e^2 \cdot \max(\phi_t - V_{bwi}, 0) / V_{bwi})^2$ where $V_{bwi} = \text{CBW} + \phi_e S_{\text{wirr},e}$). `quick_pp.permeability` also provides Park Jones / Pirson relative-permeability & water-cut screening utilities (`estimate_krw`, `estimate_kro`, `estimate_wor`, `estimate_wc`) for scripting workflows.
 
-    * **Thomas-Stieber Thin-Bed Permeability Option (`use_thomas_stieber=True`):**
+    * **Buckles-First $S_{\text{wirr}}$ Hierarchy, Basis Alignment & Physical Guards:**
+      Defaults to **Buckles BVW** ($S_{\text{wirr}}(z) = \text{clip}(\text{BVW}_{\text{irr}}/\phi(z))$), with inline irreducibility, `TVDSS`/`TVD` transition-zone, and water-bearing (`Sw > swPayCutoff`) QC diagnostics, automatic `PHIE` $\leftrightarrow$ `PHIT` basis alignment (`convert_swirr_basis`), physical clay-bound water floor ($S_{\text{wirr},t} \ge S_{wb} = 1 - \phi_e/\phi_t$), and optional `SWIRR_BUCKLES` emission for Bulk Volumes free-water display. Promotes independent measured NMR or core-calibrated SCAL `SWIRR` curves when present (with a circularity guard against `PERM`-driven `SWIRR`) and keeps `Constant` (with SCAL presets) as the wet-well fallback. Collinearity-safe $\log_{10}$ core calibration (`calibrate_empirical_permeability`) holds $c$ fixed when $\log\phi$ and $\log S_{\text{wirr}}$ are collinear ($|r| \ge 0.95$).
+
+    * **Thomas-Stieber Thin-Bed, Carbonate Vug Guard & Physical Clamping:**
       When Thomas-Stieber curves (`PHIT_SAND`, `VSH_LAM`, `VSH_DIS`) are present, evaluates clean sand-lamina permeability $k_{\text{sand}}(\phi_{t,\text{sand}}, V_{\text{sh,dis}})$ and scales horizontal thin-bed permeability by net sand fraction:
       
       $$k_h = (1 - V_{\text{sh,lam}}) \cdot k_{\text{sand}}$$
       
-      Flagged coal beds (`COAL_FLAG` or `VCOAL >= 0.5`) and non-porous intervals ($\phi_t \le 0$) are clamped to $0.001\,\text{mD}$.
+      For carbonates with separate-vug porosity (`PHI_VUG`), optionally evaluates matrix permeability on $\max(\phi - \phi_{\text{vug}}, 0)$ with an applicability notice. Configurable physical bounds (`perm_min`, `perm_max`) prevent extreme outliers, and flagged coal beds (`COAL_FLAG` or `VCOAL >= 0.5`) and non-porous intervals ($\phi_t \le 0$) are clamped to $0.001\,\text{mD}$.
 
 * **DST / Perf $kh$ Calibration — Single & Commingled Intervals (`quick_pp.dst_calibration`):**
-  Groups selective-perforation rows sharing a non-empty test `name` (`group_perf_tests`, `compare_test_group`, `compare_tests`) and compares each logical DST against log $kh = \sum k\,\Delta z$ (mD·m, arithmetic sum for flow parallel to bedding) across the boolean union of perforated intervals (excluding unperforated interbeds and never double-counting overlaps). Integrates over true vertical depth step $\Delta z_{\text{TVD}}$ when a valid non-horizontal survey `TVD` is available (`thickness_basis = 'TVD'`, reporting `tvd_md_ratio`), falling back to MD otherwise, using basis-aware net samples (`build_net_mask`) when cutoffs are set and gross otherwise. The test $kh$ is taken in order of reliability: reported $kh$, then $k \cdot h$, then an oil-only pseudo-steady-state screening estimate:
+  Groups selective-perforation rows sharing a non-empty test `name` (`group_perf_tests`, `compare_test_group`, `compare_tests`) and compares each logical DST against log $kh = \sum k\,\Delta z$ (mD·m, arithmetic sum for flow parallel to bedding) across the boolean union of perforated intervals (excluding unperforated interbeds and never double-counting overlaps). Integrates over true vertical depth step $\Delta z_{\text{TVD}}$ when a valid non-horizontal survey `TVD` is available (`thickness_basis = 'TVD'`, reporting `tvd_md_ratio`), falling back to MD otherwise, using basis-aware net samples (`build_net_mask`, including Step 4 `SWT`/`SWE` net-pay cutoff) when cutoffs are set and gross otherwise. The test $kh$ is taken in order of reliability: reported $kh$, then $k \cdot h$, then an oil-only pseudo-steady-state screening estimate:
 
   $$kh\,[\text{mD·ft}] = \frac{q\,\mu\,B\,\left(\ln(r_e/r_w) - 0.75 + s\right)}{0.00708\,(\bar{p} - p_{wf})}$$
 
-  Each test returns the ratio, $\log_{10}$ residual, multiplier, per-interval `kh_share` for commingled perfs, and QC warnings when test and log $kh$ differ by more than half a log cycle or when repeated group attributes conflict. Tests marked `EXCLUDED`, `INVALID` or `FAILED`, or with fewer than 3 `PERM` samples, are not used. The multiplier is a calibration aid for dynamic-model $kh$ reconciliation, and `PERM` is not changed.
+  Each test returns the ratio, $\log_{10}$ residual, multiplier, per-interval `kh_share` for commingled perfs, and QC warnings when test and log $kh$ differ by more than half a log cycle or when repeated group attributes conflict. DST comparison runs live against either active working `PERM` or saved `PERM` without requiring a prior save. Tests marked `EXCLUDED`, `INVALID` or `FAILED`, or with fewer than 3 `PERM` samples, are not used. The multiplier is a calibration aid for dynamic-model $kh$ reconciliation, and `PERM` is not changed.
 
-* **Input Curves:** `PHIT`, `VCLAY`, `VSILT` (or `VSHALE` fallback), `SWIRR` parameter, optional `PHIT_SAND`, `VSH_LAM`, `VSH_DIS`, Core `CPERM`, Perf/DST table  
-* **Output Curves:** `PERM` (mD), Core calibration metrics ($\log_{10}\text{RMSE}$, $\log_{10}\text{MAE}$, Factor Error $10^{\text{RMSE}}$, $R^2$), per-test DST $kh$ comparison
+* **Input Curves:** `PHIT`, `PHIE`, `VCLAY`, `VSILT` (or `VSHALE` fallback), Step 4 `SWT`/`SWE` & `GAS_FLAG`/`FLUID_TYPE`, `SWIRR` / Buckles `BVW_irr`, optional `PHI_VUG`, `PHIT_SAND`, `VSH_LAM`, `VSH_DIS`, Core `CPERM`, Perf/DST table  
+* **Output Curves:** `PERM` (mD), optional `SWIRR_BUCKLES`, Core calibration metrics ($\log_{10}\text{RMSE}$, $\log_{10}\text{MAE}$, Factor Error $10^{\text{RMSE}}$, $R^2$), per-test DST $kh$ comparison (`PERM_DST`)
+* **Method Deep-Dive (Tier 2):** [Single-Well Permeability, $S_{\text{wirr}}$ Sources & DST $kh$ Calibration](methods/permeability_and_dst.md)
 
-* **Permeability comparison:** Run Permeability, then select **Permeability Methods
-  vs Depth + Core** from the Crossplot dropdown to overlay Choo, Kozeny-Carman, Timur,
-  Tixier, and Coates-Dumanoir curves against `CPERM` on a logarithmic
-  permeability axis (fixed at 0.1–100,000 mD). The first track shows `VSHALE`
-  (clay plus silt for the SSC model), matching the saturation comparison plot.
-  Use the mouse wheel to zoom depth. Toggle methods and use the emphasized active
-  method as a reference. The comparison uses the current model parameters, porosity and
-  lithology inputs, including Thomas-Stieber inputs when enabled, without
-  changing working or saved `PERM`. Only positive values are displayed or
-  included in the matched-core metrics. RMSE and bias are in $\log_{10}$ permeability
-  units; bias is $\log_{10}(\text{PERM}) - \log_{10}(\text{CPERM})$. Coal and badhole samples are
-  excluded from metrics. Core is matched to the nearest log sample within
-  0.5 m, with markers at matched log depths. Depth and zone filters apply;
-  brushed calculation selections are not supported.
-
----
-
-### Step 5: Fluid Saturation Evaluation (`InspectorSaturation`) {#sw-step-5-saturation}
-
-* **Objective:** Quantify Total Water Saturation ($S_{wt}$) and Effective Water Saturation ($S_{we}$) across clean sands, carbonates, laminated thin beds, and conductive shaly formations, paired with multi-criteria reservoir fluid typing.
-
-* **Technical Foundation:**
-
-    * **Geothermal Gradient, Bateman-Konen Salinity & Arps Brine Resistivity ($R_w(T)$):**
-      
-      $$T(z) = T_{\text{surf}} + g_T \cdot \text{TVD}(z), \qquad R_w(T) = R_w(T_{\text{ref}}) \cdot \frac{T_{\text{ref}} + 21.5}{T(z) + 21.5} \quad (^\circ\text{C})$$
-
-    * **Archie Equation (Clean Sands & Carbonates):**
-      
-      $$S_{wt} = \left( \frac{a \cdot R_w}{\phi_t^m \cdot R_t} \right)^{\frac{1}{n}}$$
-
-    * **Waxman-Smits Shaly Sand Model:**
-      Solves for excess electrical conduction via Cation Exchange Capacity ($Q_v$, in $\text{meq/mL}$, derived from clay CEC & $\rho_{\text{dry,clay}}$, Juhasz normalized $Q_{vn}$, or crossplot calibration) and counter-ion mobility ($B$, in $\text{mho}\cdot\text{m}^2/\text{meq}$):
-      
-      $$Q_v = \frac{\text{CEC} \cdot (1 - \phi_t) \cdot \rho_{\text{ma,clay}} \cdot V_{\text{clay}}}{\phi_t}, \qquad \frac{1}{R_t} = \frac{\phi_t^{m^*} S_{wt}^{n^*}}{a^*} \left( \frac{1}{R_w} + \frac{B \cdot Q_v}{S_{wt}} \right)$$
-      
-      Solved via Newton-Raphson iteration for $S_{wt}$, followed by clay-bound water stripping:
-      
-      $$S_{we} = \text{clip}\left(\frac{S_{wt} \cdot \phi_t - V_{\text{clay}} \phi_{\text{clay}}}{\phi_e}, 0, 1\right)$$
-
-    * **Simandoux, Indonesian & Dual Water Shaly Sand Models:**
-      
-      $$\text{Simandoux: } \frac{1}{R_t} = \frac{V_{\text{sh}}}{R_{\text{sh}}} S_w + \frac{\phi_e^m}{a \cdot R_w} S_w^n$$
-      
-      $$\text{Indonesian: } \frac{1}{\sqrt{R_t}} = \left( \sqrt{\frac{V_{\text{sh}}^{2 - V_{\text{sh}}}}{R_{\text{sh}}}} + \sqrt{\frac{\phi_e^m}{a \cdot R_w}} \right) \cdot S_w^{n/2}$$
-      
-      $$\text{Dual Water: } C_t = \frac{\phi_t^m S_{wt}^n}{a} \left( \frac{1}{R_w} + \frac{S_{wb}}{S_{wt}} \left( \frac{1}{R_{wb}} - \frac{1}{R_w} \right) \right)$$
-      
-      `dual_water_saturation` uses the exact closed-form quadratic root for $n=2$ and a guaranteed-monotonic bracketed solver for general $n>0$ (reducing continuously to bound-water Archie when conductivity falls below the clay-bound floor $S_{wt} < S_{wb}$). Bound-water resistivity `estimate_rwb` supports pure-shale calibration ($R_{wb} = \phi_{t,\text{sh}}^m R_{\text{sh}} / a$) or Clavier-Arps temperature scaling ($R_{wb}(T) = 0.146 \cdot \frac{25 + 21.5}{T + 21.5}$), and Dual Water is supported in both water-leg $m_0$ calibration and Monte Carlo log uncertainty (`run_log_uncertainty`).
-      
-      Supports Thomas-Stieber thin-bed evaluation (`use_thomas_stieber=True`) using sand-lamina porosity `PHIT_SAND`, dispersed shale `VSH_DIS`, and Hagiwara horizontal/vertical tensor-inverted sand resistivity `RSAND_TS`.
-
-    * **Model-Consistent Flushed-Zone Saturation (`SXOT`/`SXOE`) & Mass-Balanced Bulk Fluid Volumes (`estimate_flushed_zone_saturation`, `compute_bulk_volumes`):**
-      Evaluates flushed-zone saturation with the active saturation model under a 3-tier guard: **Tier 1 (`SXO_TIER_RXO = 1`)** measured $R_{xo}$ + downhole $R_{mf}$ in good-hole WBM; **Tier 2 (`SXO_TIER_POUPON = 2`)** Poupon fallback ($S_{xoe} = S_{we}^c$, mapped to `SXOT` via HCPV invariance) when $R_{xo}$/$R_{mf}$ is absent or in badhole washouts; and **Tier 0 (`SXO_TIER_OBM = 0`)** in OBM/SBM where oil-based filtrate miscibly displaces mobile hydrocarbon so `SXO` is `NaN` and hydrocarbon collapses to Total `BVHC`. Partitions total porosity with exact volumetric closure:
-      
-      $$\text{CBW} + \text{BVWE} = \text{BVW}, \qquad \text{CBW} + \text{BVWE} + \text{BVHC} = \phi_t, \qquad \text{BVH\_RES} + \text{BVH\_MOV} = \text{BVHC} \;\; (\text{WBM})$$
-      
-      Displayed on the dedicated center-pane **Bulk Fluid Volume Track** (`LogTrackCanvas.svelte`) and audited in the right-pane **Bulk Volumes QC** view (`Bulk Vol`: provenance & closure audit strip, Buckles $\phi$ vs. $S_w$ plot with constant-BVW hyperbolas, and flushed-zone $S_{xo}$ vs. $S_w$ mobility QC / OBM zonal stacked breakdown).
-
-    * **Native Saturation Basis & HCPV-Conserved `SWE` $\leftrightarrow$ `SWT` Conversion (`swe_from_swt`, `swt_from_swe`):**
-      Archie, Waxman-Smits, and Dual Water evaluate natively on `PHIT` to produce `SWT`; Simandoux and Indonesian evaluate natively on `PHIE` to produce `SWE`. Both `SWT` and `SWE` are persisted using strict Hydrocarbon Pore Volume (HCPV) conservation:
-
-      $$\phi_t (1 - S_{wt}) = \phi_e (1 - S_{we}), \qquad S_{wb} = 1 - \frac{\phi_e}{\phi_t}, \qquad S_{we} = \operatorname{clip}\!\left(\frac{S_{wt} - S_{wb}}{1 - S_{wb}}, 0, 1\right)$$
-
-      The right-pane **Saturation Comparison** plot overlays every model's native curve side-by-side without basis mixing. Downstream Reservoir Summary, Volumetrics and Reports follow the project [basis](index.md#porosity-saturation-basis-contract) (`PHIT`/`SWT` by default).
-
-    * **SP Formation Water Resistivity (`estimate_rw_from_sp`), Pickett & Hingle Diagnostic Plots (`rt_phit_xplot`, `hingle_plot`):**
-      Estimates formation water resistivity $R_w$ from static spontaneous potential $\text{SSP} = -K_c(T) \log_{10}(R_{mf,e}/R_{we})$ in conductive WBM intervals. Pairs the classic log-log **Pickett Plot** ($\log R_t$ vs. $\log \phi$) with the linearized **Hingle Plot** ($R_t^{-1/m}$ vs. $\phi$, `RHOB`, or `DTC`) where iso-$S_w$ lines radiate linearly from the matrix intercept ($\phi = 0$) to visually verify matrix density/transit time and $R_o$ slope simultaneously.
-
-    * **Cementation Exponent Calibration in 100% Water Leg ($m$) & Continuous Empirical $m(\phi)$:**
-      Inverts Archie or Indonesian assuming $S_w = 1.0$ across depth- or zone-filtered water legs:
-      
-      $$\text{Archie: } m = \frac{\ln(a \cdot R_w / R_t)}{\ln(\phi)}, \qquad \text{Indonesian: } m = \frac{2}{\ln(\phi_e)} \ln\left(\sqrt{R_w}\left(\frac{1}{\sqrt{R_t}} - \frac{V_{\text{sh}}^{1 - 0.5 V_{\text{sh}}}}{\sqrt{R_{\text{sh}}}}\right)\right)$$
-      
-      Supports continuous $m(z)$ (`compute_continuous_m`, writing `M_CALC`) via calibrated linear trend ($m = a\phi + b$), empirical **Sandstone** correlations—**Sethi (1979)** ($m = 2.05 - \phi$), **Humble / Winsauer (1952)** ($F = 0.62/\phi^{2.15}$), **Tixier**, **Unconsolidated Sandstone**, and **Byrnes & Cluff (2009)** tight-gas sandstone—and **Carbonate** correlations—**Borai (1987)** ($m = 2.2 - \frac{0.035}{\phi + 0.042}$) and **Shell / Lucia (1983)** ($m = 1.87 + \frac{0.019}{\phi}$).
-
-    * **Reservoir Fluid Typing, Revisited Mud-Gas Composition (`gas_composition_analysis`) & Manual Overrides:**
-      Differentiates `GAS`, `OIL`, `UNCONFIRMED`, and `WATER` intervals via Neutron-Density crossover ($\Delta\phi = \phi_D - \phi_N$), apparent hydrocarbon density ($\rho_{hc}$), dipole sonic $V_p/V_s$, revisited **Haworth (1985)** mud-gas Wetness ($W_h$), Balance ($B_h$), Character ($C_h$), `TGAS` Gas Quality Ratio (`GAS_GQR`, `GQ_FLAG`), and **Pixler** ($C_1/C_2$, $C_1/C_3$) ratios (with lumped `C4`/`C5` support, `HC_TYPE_FLAG` categories 0–6, and a dedicated center-pane **Mud-Gas Analysis Track**), or `oil_only`/`gas_only` constraints. Enforces gravity segregation (`fix_fluid_segregation`) within continuous compartments and supports well-scoped, compact scrollable interval **Manual Overrides** for both saturation and `FLUID_TYPE`.
-
-* **Input Curves:** `RT`, `PHIT`, `PHIE`, `VSHALE`, `VCLAY`, `TVDSS`/`TVD`, `NPHI`, `RHOB`, `SP`, optional `RSAND_TS`, `DTC`, `DTS`, `TGAS`, `C1`–`NC5` / mud-gas peaks  
-* **Output Curves:** `SWT`, `SWE`, `SXOT`, `SXOE`, `SXO_TIER`, `CBW`, `BVWE`, `BVW`, `BVW_IRR`, `BVHC`, `BVH_RES`, `BVH_MOV`, `M_CALC`, `FLUID_TYPE`, `HC_FLAG`, `HC_TYPE_FLAG`, `GQ_FLAG`, `GAS_WH`, `GAS_BH`, `GAS_CH`, `GAS_GQR`, `GAS_C1_C2`, `GAS_C1_C3`, `GAS_FLAG`, `OIL_FLAG`, `UNC_FLAG`, `RHO_HC`, `VOIL`, `VGAS`, `VUNC`
+* **Permeability comparison:** Run Permeability, then select **Permeability Composite vs Depth (+ Vsh, Φ, Swirr, Core)** from the Crossplot dropdown to overlay Choo, Kozeny-Carman, Timur, Tixier, Coates-Dumanoir, Morris-Biggs, and Modified Morris-Biggs curves against `CPERM` on a logarithmic permeability axis (fixed at 0.1–100,000 mD). The first track shows `VSHALE` (clay plus silt for the SSC model), matching the saturation comparison plot. Use the mouse wheel to zoom depth. Toggle methods and use the emphasized active method as a reference. The comparison uses the current model parameters, porosity and lithology inputs, including Thomas-Stieber inputs when enabled, without changing working or saved `PERM`. Only positive values are displayed or included in the matched-core metrics. RMSE and bias are in $\log_{10}$ permeability units; bias is $\log_{10}(\text{PERM}) - \log_{10}(\text{CPERM})$. Coal and badhole samples are excluded from metrics. Core is matched to the nearest log sample within 0.5 m, with markers at matched log depths. Depth and zone filters apply; brushed calculation selections are not supported.
 
 ---
 
@@ -471,11 +464,12 @@ flowchart TD
       
       $$\bar{k}_{\omega} = \left( \frac{\sum h_i k_i^{\omega}}{\sum h_i} \right)^{1/\omega} \quad (\omega \in [-1, 1]), \qquad \frac{k_v}{k_h} = \frac{\bar{k}_{\text{harm}}}{\bar{k}_{\text{arith}}}$$
 
-    * **Stochastic Single-Well Monte Carlo Uncertainty (`calc_stochastic_reservoir_summary`):**
-      Propagates input log uncertainties (including per-sample `*_SIGMA` from Step 2 environmental corrections when present) across $N$ realizations to produce P10/P50/P90 curves (`PHIT_P10..P90`, `SW_P10..P90`, `BVHC_P10..P90`) and probabilistic zonal summaries.
+    * **Base-Anchored Stochastic Single-Well Monte Carlo Uncertainty (`run_cpi_uncertainty`, `calc_stochastic_reservoir_summary`):**
+      Perturbs porosity and saturation around the evaluated deterministic base curves using input log uncertainties (including per-sample `*_SIGMA` from Step 2 environmental corrections when present) across $N$ realizations to produce P10/P50/P90 curves (`PHIT_P10..P90`, `SW_P10..P90`, `BVHC_P10..P90`) and probabilistic zonal summaries.
 
 * **Input Data:** `VCLAY`/`VSHALE`, `PHIT`/`SWT` (default) or `PHIE`/`SWE`, `PERM_TRANS`/`PERM`, `FLUID_TYPE`, Stratigraphic `ZONES`  
 * **Output Data:** `RES_FLAG`, `PAY_FLAG`, Zonal rollup table, Cutoff sensitivity curves, Blocked cellular & step-profile logs, Stochastic P10/P50/P90 CPI bands
+* **Method Deep-Dive (Tier 2):** [Reservoir Summary, PRMS Cutoffs, Log Blocking & Stochastic Uncertainty](methods/ressum_upscaling_and_volumetrics.md)
 
 ---
 
@@ -487,6 +481,7 @@ flowchart TD
   * **Borehole QC & Invasion Audit Integration:** Automatically tabulates mud-program Hole Sections, bad-hole percentages, per-sensor environmental correction deltas, `*_SIGMA` uncertainty, `*_QC_CONF` sensor reliability, documented assumptions, and radial invasion ($R_{xo}/R_t$ vs. $R_{mf}/R_w$) movable-hydrocarbon statistics alongside high-DPI QC plots.
   * **Pre-Render Subsurface Gate-Check Audit (`CHK-01`+):** Executes automated QA/QC verification gates across borehole conditioning, depth alignment, core parity, saturation physics, and uncertainty propagation, flagging anomalies with severity ratings and required handover remediation actions.
   * **Customizable Sections & Export:** Supports per-section petrophysicist notes, optional AI narrative synthesis, high-DPI composite CPI plots, and paginated A4 PDF compilation.
+* **Method Deep-Dive (Tier 2):** [Automated Subsurface Gate Checks (`CHK-01`–`CHK-13`) & Report Presets](methods/gate_checks_and_deliverables.md#method-report-gate-checks)
 
 ---
 
@@ -538,6 +533,7 @@ flowchart TD
 
 * **Input Data:** Core plugs table (`DEPTH`, `CPORE`, `CPERM`, `CGRAIN_DENSITY`), Overburden stress parameters, Lab/Reservoir IFT and contact angles, driver logs (`GR`, `CGR`, `SGR`, `RHOB`, `NPHI`, `M_LITH`, `N_LITH`, `AI`)  
 * **Output Data:** `CPOR_SHIFTED`, `CPERM_SHIFTED`, `SV_EST`, `PP_EST`, `NU_DYN`, `NCS_EST`, Stress/Klinkenberg-corrected core properties, Scaled $P_c$ curves, Project-scoped grain-density correlation (`RHOM`)
+* **Method Deep-Dive (Tier 2):** [Core Depth Shifting, Overburden/Klinkenberg, Grain Density & Auto-Facies](methods/core_prep_and_scal.md)
 
 ---
 

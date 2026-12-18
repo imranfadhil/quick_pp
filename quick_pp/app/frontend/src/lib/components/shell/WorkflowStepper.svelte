@@ -118,16 +118,16 @@
 			readyCheck: () => Boolean(wellData.curves['PHIT'])
 		},
 		{
-			id: 'perm',
-			num: 4,
-			label: 'Permeability',
-			readyCheck: () => Boolean(wellData.curves['PERM'])
-		},
-		{
 			id: 'saturation',
-			num: 5,
+			num: 4,
 			label: 'Saturation',
 			readyCheck: () => Boolean(wellData.curves['SWT'] || wellData.curves['SWE'])
+		},
+		{
+			id: 'perm',
+			num: 5,
+			label: 'Permeability',
+			readyCheck: () => Boolean(wellData.curves['PERM'])
 		},
 		{
 			id: 'ressum',
@@ -160,7 +160,9 @@
 			num: 2,
 			label: 'Data & QAQC',
 			readyCheck: () =>
-				projectData.multiWellQaqcResult !== null || projectData.stratNormReport.length > 0
+				projectData.multiWellQaqcResult !== null ||
+				projectData.multiWellCoreParityResult !== null ||
+				projectData.stratNormReport.length > 0
 		},
 		{
 			id: 'rock-typing',
@@ -201,8 +203,8 @@
 				'ancillary': 'sw-step-1-ancillary',
 				'qaqc': 'sw-step-2-qaqc',
 				'litho-poro': 'sw-step-3-litho-poro',
-				'perm': 'sw-step-4-perm',
-				'saturation': 'sw-step-5-saturation',
+				'saturation': 'sw-step-4-saturation',
+				'perm': 'sw-step-5-perm',
 				'ressum': 'sw-step-6-ressum',
 				'report': 'sw-step-7-report',
 				'scal': 'sw-standalone-core-pc',
@@ -788,7 +790,7 @@
 					{lbl}
 				</button>
 			{/each}
-			{#if (workbench.scope === 'single-well' && workbench.singleWellStep === 'qaqc') || (workbench.scope === 'multi-well' && workbench.multiWellStep === 'qaqc')}
+			{#if workbench.scope === 'multi-well' && workbench.multiWellStep === 'qaqc'}
 				<button type="button" onclick={() => (workbench.rightPaneTab = 'missing')}
 					class="h-5 shrink-0 whitespace-nowrap rounded-xs px-1.5 font-medium {workbench.rightPaneTab === 'missing' ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-2xs' : 'text-[var(--text-muted)]'}">
 					Missing Matrix

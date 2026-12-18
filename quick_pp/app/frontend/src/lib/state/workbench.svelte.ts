@@ -129,17 +129,25 @@ export interface BadholeRhobReconstructParams {
 	dtsMethod: BadholeDtsReconstructMethod;
 	dtsDcaliThreshold: number;
 	featherPts: number;
+	spliceMode: 'anchored_taper' | 'hard_splice';
+	taperDepthFt: number;
+	infillMissingNd: boolean;
+	nphiCoupling: 'physics_prior' | 'independent';
 	excludeHcFromCalibration: boolean;
+	excludeRtInHc: boolean | 'auto';
+	fitByZone: boolean;
 }
 
 export interface BadholeFlaggingParams {
 	useCali: boolean;
 	caliThreshold: number;
+	undergaugeThold: number;
 	useHoleSections: boolean;
 	autoBitsize: boolean;
 	bitsizeDefault: number;
 	useDrho: boolean;
 	drhoThreshold: number;
+	drhoNegThreshold: number;
 	useRhobNphi: boolean;
 	rhobMin: number;
 	rhobMax: number;
@@ -150,8 +158,39 @@ export interface BadholeFlaggingParams {
 	rhobTrendFactor: number;
 	caliSpikeThreshold: number;
 	caliDerivThreshold: number;
+	useRhobDtc: boolean;
+	rhobDtcThreshold: number;
+	rhobDtcGasGuard: boolean;
+	rhobDtcSaltGuard: boolean;
+	rhobDtcMinRun: number;
+	useOvality: boolean;
+	ovalityThreshold: number;
+	useCorroborated: boolean;
 	bufferPts: number;
 	bridgeGap: number;
+}
+
+export type VshGrTransform =
+	| 'linear'
+	| 'larionov_tertiary'
+	| 'larionov_older'
+	| 'clavier'
+	| 'steiber'
+	| 'density_ratio';
+
+export type VshGrBaselineMode = 'constant' | 'top_bottom' | 'intervals';
+export type VshGrDepthBasis = 'md' | 'tvd';
+export type VshGrCompositeMode = 'none' | 'min_gr_dn';
+
+export interface VshBaselineInterval {
+	top_depth: number;
+	bottom_depth: number;
+	gr_clean_top: number;
+	gr_clean_bottom: number;
+	gr_shale_top: number;
+	gr_shale_bottom: number;
+	zone?: string | null;
+	transform?: VshGrTransform | null;
 }
 
 export interface LithoEndpointParams {
@@ -179,7 +218,17 @@ export interface LithoEndpointParams {
 	potassiumCurve: string;
 	gammaClean: number;
 	gammaShale: number;
+	gammaCleanBottom: number | null;
+	gammaShaleBottom: number | null;
 	gammaEndpoints: Record<string, { clean: number; shale: number }>;
+	vshGrTransform: VshGrTransform;
+	vshGrBaselineMode: VshGrBaselineMode;
+	grCleanBottom: number | null;
+	grClayBottom: number | null;
+	vshGrIntervals: VshBaselineInterval[];
+	vshGrDepthBasis: VshGrDepthBasis;
+	vshGrCompositeMode: VshGrCompositeMode;
+	vshGrRhoShale: number;
 	spCurve: string;
 	spClean: number | null;
 	spShale: number | null;
@@ -216,6 +265,8 @@ export interface LithoEndpointParams {
 	hcCorrectionMethod: 'crossplot' | 'invaded_zone_standard' | 'sxo_flushed_zone';
 	hcLithologyCoeff: number;
 	hcShaleCutoff: number;
+	hcMaxShc: number;
+	hcUseFiltrateInCrossplot: boolean;
 	hcUseApparentDensity: boolean;
 	hcAssumeVerticalMd: boolean;
 	/** Dynamic mode: when true, project Fluid Systems override matching pressure-system rows. */
@@ -272,6 +323,22 @@ export interface LithoEndpointParams {
 	coalRtMin: number;
 	coalRtContrastMin: number;
 	coalDtcMin: number;
+	enableTightFlagging: boolean;
+	tightMineral: TightCementMineral;
+	tightRhobMin: number;
+	tightNphiMax: number;
+	tightRhomaaMin: number;
+	tightExcludeBadhole: boolean;
+	tightUseGrGuard: boolean;
+	tightGrMax: number;
+	tightUsePefGuard: boolean;
+	tightPefMin: number;
+	tightUseRtGuard: boolean;
+	tightRtMin: number;
+	tightUseDtcGuard: boolean;
+	tightDtcMax: number;
+	tightBridgeGap: number;
+	tightForceZeroPhi: boolean;
 	badholeTreatment: BadholeTreatmentMode;
 	badholeRhobMethod: BadholeRhobReconstructMethod;
 	badholeRhobIncludeNphi: boolean;
@@ -281,6 +348,16 @@ export interface LithoEndpointParams {
 	badholeNphiDcaliThreshold: number;
 	badholeNphiMaxThreshold: number;
 	badholeUseEnvCorrInMild: boolean;
+	badholeSpliceMode: 'anchored_taper' | 'hard_splice';
+	badholeTaperDepthFt: number;
+	badholeInfillMissingNd: boolean;
+	badholeNphiCoupling: 'physics_prior' | 'independent';
+	badholeExcludeHcFromCalibration: boolean;
+	badholeExcludeRtInHc: boolean | 'auto';
+	badholeFitByZone: boolean;
+	useImputedLogs: boolean;
+	/** Account for solid kerogen (VKERO from TOC) in matrix density and porosity in organic shales. */
+	applyKerogenCorrection: boolean;
 	/** Continuous apparent fluid density (RHO_FL) engine mode. */
 	fluidDensityMode: 'static' | 'zonal_coupled' | 'iterative_sxo';
 	fluidDensityUseHoleSections: boolean;
@@ -299,16 +376,38 @@ export interface LithoEndpointParams {
 	manualOverrides?: LithoOverride[];
 }
 
+export type TightCementMineral =
+	| 'CALCITE'
+	| 'DOLOMITE'
+	| 'ANHYDRITE'
+	| 'ANKERITE'
+	| 'SIDERITE'
+	| 'KEEP'
+	| 'AUTO';
+
+export type ManualTightMineral = Exclude<TightCementMineral, 'AUTO'>;
+
 export interface LithoOverride {
 	id: string;
 	top: number;
 	bottom: number;
 	coalMode?: 'keep' | 'flag' | 'clear';
 	badholeMode?: 'keep' | 'flag' | 'clear';
-	target?: 'COAL' | 'BADHOLE' | 'BOTH';
+	tightMode?: 'keep' | 'flag' | 'clear';
+	tightMineral?: ManualTightMineral;
+	target?: 'COAL' | 'BADHOLE' | 'BOTH' | 'TIGHT' | 'CALCITE' | 'CEMENT';
 	action?: 'flag' | 'clear';
 	enabled?: boolean;
 	comment?: string;
+}
+
+export interface LithoQuickFlagRequest {
+	nonce: number;
+	coalMode?: 'keep' | 'flag' | 'clear';
+	badholeMode?: 'keep' | 'flag' | 'clear';
+	tightMode?: 'keep' | 'flag' | 'clear';
+	tightMineral?: ManualTightMineral;
+	clearSelectionAfter?: boolean;
 }
 
 export interface ThomasStieberParams {
@@ -321,6 +420,76 @@ export interface ThomasStieberParams {
 	rvShale: number;
 	rhShale: number;
 	theta: number;
+}
+
+export type ImputationMethod = 'extra_trees' | 'iterative' | 'knn' | 'pchip' | 'linear';
+export type ImputationGapScope = 'internal_only' | 'include_tails' | 'full_synthesis';
+export type ImputationFitScope = 'by_zone' | 'whole_well' | 'pooled' | 'per_well';
+export type ImputationQcViewMode = 'depth' | 'parity' | 'distributions' | 'matrix';
+
+export interface ImputationGapInterval {
+	top: number;
+	bottom: number;
+	length_m: number;
+	count: number;
+	kind: 'internal' | 'tail' | 'all_missing';
+	fillable: boolean;
+	skip_reason: string | null;
+}
+
+export interface ImputationCvMetrics {
+	n_eval: number;
+	rmse: number | null;
+	mae: number | null;
+	bias: number | null;
+	r2: number | null;
+	ccc: number | null;
+	source?: string;
+}
+
+export interface ImputationRunSummary {
+	well_name: string;
+	curve: string;
+	target_curve: string;
+	flag_curve?: string;
+	syn_curve?: string;
+	filled: number;
+	remaining: number;
+	skipped_tail?: number;
+	skipped_max_gap?: number;
+	gap_count?: number;
+	gap_intervals?: ImputationGapInterval[];
+	max_edge_step?: number | null;
+	edge_qc_status?: 'ok' | 'warn' | 'fail';
+	anchored_edges_count?: number;
+	predictors_used?: string[];
+	rt_auto_dropped?: boolean;
+	fit_scope_used?: string;
+	cv_metrics?: ImputationCvMetrics | null;
+	distribution?: {
+		raw_p10: number | null;
+		raw_p50: number | null;
+		raw_p90: number | null;
+		imp_p10: number | null;
+		imp_p50: number | null;
+		imp_p90: number | null;
+	};
+	warnings?: string[];
+}
+
+export interface ImputationParams {
+	method: ImputationMethod;
+	neighbors: number;
+	gapScope: ImputationGapScope;
+	maxGapM: number | null;
+	fitScope: ImputationFitScope;
+	excludeBadholeCoal: boolean;
+	excludeRtInHc: 'auto' | 'true' | 'false';
+	logTransformResistivity: boolean;
+	includeDepthTrend: boolean;
+	tieBoundaries: boolean;
+	taperDepthFt: number;
+	includeConditionalTargets: boolean;
 }
 
 export interface ResolutionEnhancementParams {
@@ -352,14 +521,26 @@ export interface SaturationModelParams {
 	rwMode: 'salinity_temp' | 'pickett';
 	measSystem: 'metric' | 'imperial';
 	waterSalinity: number;
+	/** Use project Fluids salinity / measured Rw_ref per pressure system (default true). */
+	useFluidSystems: boolean;
+	/** Fallback behavior for untagged intervals when useFluidSystems is enabled. */
+	fluidFallbackMode: 'default' | 'nearest_salinity';
+	/** Calibrate formation temperature to FPT/MDT static temperatures when present (default true). */
+	useFptTemp: boolean;
 	rwPickett: number;
 	a: number;
 	m: number;
 	n: number;
+	/** Use project-level Electrical Zone parameters (a, m_mode, m, n per stratigraphic zone). */
+	useZoneElectrical: boolean;
+	/** Fallback behavior for unset/untagged zones when useZoneElectrical is enabled. */
+	electricalFallbackMode: 'auto' | 'constant' | 'correlation';
+	/** Optional external continuous m(z) curve mnemonic when continuousMModel === 'curve'. */
+	mCurve: string;
 	tempGradient: number;
 	surfaceTemp: number;
 	bMethod: string;
-	qvMethod: 'cec' | 'qvn' | 'crossplot';
+	qvMethod: 'cec' | 'qvn' | 'crossplot' | 'dual_water';
 	cecClay: number;
 	rhoDryClay: number;
 	bqvFitMode: 'auto' | 'manual';
@@ -377,7 +558,7 @@ export interface SaturationModelParams {
 	rsh: number;
 	swbMode: 'phie_phit' | 'vsh_phish' | 'constant';
 	swb: number;
-	rwbMode: 'shale' | 'clavier_temp' | 'constant';
+	rwbMode: 'shale' | 'shale_trend' | 'clavier_temp' | 'constant';
 	rwb: number;
 	fluidTypingMethod: FluidTypingMethod;
 	gasCrossoverCutoff: number;
@@ -391,6 +572,10 @@ export interface SaturationModelParams {
 	vshCutoff: number;
 	enforceSegregation: boolean;
 	allowUnconfirmed: boolean;
+	/** Enforce physical Dual-Water clay-bound water floor SWT >= SWB (1 - PHIE/PHIT). */
+	enforceSwbFloor: boolean;
+	/** Exclude organic-rich source rock shales (SOURCE_ROCK_FLAG=1) from conventional pay fluid typing. */
+	excludeSourceRockPay: boolean;
 	flushExponent: number;
 	rxoCurve: string;
 	waterLegIntervalMode: 'zone' | 'depth';
@@ -422,6 +607,7 @@ export interface FluidSwtOverride {
 export interface ScalModelParams {
 	model: 'let' | 'corey' | 'brooks_corey';
 	swirr: number;
+	swcr: number | null;
 	sor: number;
 	krw_max: number;
 	kro_max: number;
@@ -434,11 +620,36 @@ export interface ScalModelParams {
 	lo: number;
 	eo: number;
 	to: number;
+	// Gas-Oil & Gas-Water parameters
+	sgc: number;
+	sorg: number;
+	sgr: number;
+	krg_max: number;
+	krog_max: number;
+	ng: number;
+	nog: number;
+	lg: number;
+	eg: number;
+	tg: number;
+	log: number;
+	eog: number;
+	tog: number;
 	mu_w: number;
 	mu_o: number;
+	mu_g: number;
 	pc_entry: number;
 	pc_exponent: number;
 	pc_max: number;
+	allow_negative_pc: boolean;
+	skj_cw: number;
+	skj_aw: number;
+	skj_co: number;
+	skj_ao: number;
+	pcog_entry: number;
+	pcog_exponent: number;
+	pcog_max: number;
+	ift_og: number;
+	theta_og: number;
 	n_points: number;
 	// Core Overburden & Klinkenberg Correction Parameters
 	core_lithology: 'sandstone' | 'friable_sandstone' | 'carbonate';
@@ -501,14 +712,94 @@ export interface ScalModelParams {
 	gd_calibrated: boolean;
 }
 
+export interface ScalWelgeDiagnostics {
+	sw_f: number | null;
+	fw_f: number | null;
+	sw_avg_bt: number | null;
+	ed_bt: number | null;
+	mobility_ratio: number | null;
+	sat_crossover: number | null;
+	tangent_x: number[];
+	tangent_y: number[];
+}
+
+export interface ScalCraigWettability {
+	craig_class: string;
+	lab_class: string | null;
+	wettability_mismatch: boolean;
+	sw_crossover: number | null;
+	krw_at_sor: number | null;
+}
+
+export interface ScalThreePhaseResult {
+	model: string;
+	swl: number;
+	sw: number[];
+	sg: number[];
+	so: number[];
+	kro: number[];
+	krow_at_swc: number;
+	krog_at_sg0: number;
+	endpoint_delta: number;
+	consistent: boolean;
+	negative_intermediate_count: number;
+}
+
+export interface ScalUncertaintyResult {
+	fluid_system: string;
+	provenance: string;
+	n_samples: number;
+	pessimistic: Record<string, any>;
+	base: Record<string, any>;
+	optimistic: Record<string, any>;
+	envelopes: Record<string, Record<string, number[]>>;
+}
+
+export interface ScalHysteresisResult {
+	land: {
+		land_c: number;
+		sgt_max: number;
+		r2: number;
+		rmse: number;
+		count: number;
+		source: string;
+	};
+	model: string;
+	s_rev: number;
+	s_trapped: number;
+	s_trapped_max: number;
+	s: number[];
+	kr_drainage: number[];
+	kr_imbibition: number[];
+	s_scan: number[];
+	kr_scan: number[];
+	land_curve_si: number[];
+	land_curve_st: number[];
+}
+
 export interface ScalComputedResult {
+	fluid_system?: 'water_oil' | 'gas_oil' | 'gas_water';
 	sw: number[];
 	se: number[];
 	krw: number[];
 	kro: number[];
 	fw: number[];
+	sg?: number[];
+	sl?: number[];
+	sgn?: number[];
+	krg?: number[];
+	krog?: number[];
+	fg?: number[];
+	welge?: ScalWelgeDiagnostics | null;
+	craig?: ScalCraigWettability | null;
 	swofTable: Array<{ SW: number; KRW: number; KROW: number; PCOW: number }>;
 	swofKeyword: string;
+	sgofTable?: Array<{ SG: number; KRG: number; KROG: number; PCOG: number }>;
+	sgofKeyword?: string;
+	swgfKeyword?: string;
+	threePhase?: ScalThreePhaseResult | null;
+	uncertainty?: ScalUncertaintyResult | null;
+	hysteresis?: ScalHysteresisResult | null;
 }
 
 export interface EnvCorrectionParams {
@@ -546,18 +837,51 @@ export interface EnvCorrectionParams {
 	nphiMatrixTo: 'none' | 'limestone' | 'sandstone' | 'dolomite';
 	skipCurves: string[];
 	formationSalinityPpm: number;
+	useFluidSystems: boolean;
 	rhoMudcake: number;
 	washoutThold: number;
 }
 
 export interface PermModelParams {
-	method: 'choo' | 'timur' | 'tixier' | 'coates' | 'kozeny_carman';
+	method:
+		| 'choo'
+		| 'timur'
+		| 'tixier'
+		| 'coates'
+		| 'morris_biggs'
+		| 'morris_biggs_modified'
+		| 'kozeny_carman';
 	m: number;
 	A: number;
 	B: number;
 	C: number;
+	autoB: boolean;
+	useContinuousM: boolean;
+	cClay: number;
+	cSilt: number;
 	s: number;
+	timurA: number;
+	timurB: number;
+	timurC: number;
+	coatesA: number;
+	coatesB: number;
+	coatesC: number;
+	tixierC: number;
+	mbFluid: 'oil' | 'gas' | 'auto' | 'custom';
+	mbC: number;
+	mbmC: number;
 	swirr: number;
+	swirrMode: 'constant' | 'curve' | 'buckles';
+	swirrCurve: string;
+	swirrFallback: 'constant' | 'null';
+	swirrBasis: 'auto' | 'total' | 'effective';
+	bvwIrr: number;
+	enforceSwbFloor: boolean;
+	saveSwirrCurve: boolean;
+	useMatrixPorosity: boolean;
+	clampPerm: boolean;
+	permMin: number;
+	permMax: number;
 }
 
 export interface TocModelParams {
@@ -591,11 +915,11 @@ export interface ResSumParams {
 	includeUncertainty: boolean;
 	nSamples: number;
 	uncMetric: 'hcpv' | 'net' | 'ntg' | 'phit' | 'swt' | 'bvhc';
-	/** Relative ±% uncertainty around Step 5 Rw (or salinity-derived Rw(z)). */
+	/** Relative ±% uncertainty around Step 4 Rw (or salinity-derived Rw(z)). */
 	uncRwRelPct: number;
-	/** ± half-range uncertainty around Step 5 cementation exponent m. */
+	/** ± half-range uncertainty around Step 4 cementation exponent m. */
 	uncMHalf: number;
-	/** ± half-range uncertainty around Step 5 saturation exponent n. */
+	/** ± half-range uncertainty around Step 4 saturation exponent n. */
 	uncNHalf: number;
 	/** ± half-range uncertainty [g/cc] around Step 3 matrix density rho_ma. */
 	uncRhoMaHalf: number;
@@ -951,6 +1275,7 @@ class WorkbenchState {
 		| 'hole_sections'
 		| 'tops'
 		| 'fluids'
+		| 'electrical'
 		| 'contacts'
 		| 'perfs'
 		| 'mud_gas'
@@ -1008,6 +1333,8 @@ class WorkbenchState {
 		pendingCoreRawDepth: number | null;
 		pendingCoreDisplayDepth: number | null;
 		pendingPlugLabel: string | null;
+		pendingPlugSource: 'shifted' | 'ghost' | null;
+		pendingDotXPct: number | null;
 		editingIdx: number | null;
 		editingField: 'coreDepth' | 'logDepth' | null;
 		hoveredIdx: number | null;
@@ -1019,11 +1346,13 @@ class WorkbenchState {
 		pendingCoreRawDepth: null,
 		pendingCoreDisplayDepth: null,
 		pendingPlugLabel: null,
+		pendingPlugSource: null,
+		pendingDotXPct: null,
 		editingIdx: null,
 		editingField: null,
 		hoveredIdx: null,
 		showUnshiftedGhost: false,
-		showTieOverlay: true
+		showTieOverlay: false
 	});
 
 	// Right pane view mode
@@ -1089,6 +1418,7 @@ class WorkbenchState {
 	/** Controls for the 'rhob-recon-qc' Badhole RHOB/NPHI/DTC/DTS Reconstruction QC view. */
 	rhobReconQcViewMode = $state<RhobReconQcViewMode>('depth');
 	rhobReconQcImpactTrack = $state<RhobReconQcImpactTrack>('phit');
+	rhobReconQcDepthTrackGroup = $state<'nuclear' | 'sonic'>('nuclear');
 	rhobReconQcCurve = $state<'rhob' | 'nphi' | 'dtc' | 'dts'>('rhob');
 	badholeRhobLastMeta = $state<{
 		wellId: string | null;
@@ -1106,6 +1436,14 @@ class WorkbenchState {
 		dtsScope?: BadholeSonicScope;
 		jointMultivariate?: boolean;
 	} | null>(null);
+
+	/** Controls for the 'imputation-qc' Missing Data Imputation QC view. */
+	imputationQcViewMode = $state<ImputationQcViewMode>('depth');
+	imputationQcTargetCurve = $state<string>('');
+	imputationQcShowSyn = $state<boolean>(true);
+	imputationQcActiveGapIdx = $state<number>(0);
+	imputationPreviewActive = $state<boolean>(false);
+	imputationSummaries = $state<ImputationRunSummary[]>([]);
 
 	/** Display units for the 'temp-pressure' Temperature & Pressure Profile plot. */
 	tempPlotUnit = $state<TempDisplayUnit>('degC');
@@ -1164,14 +1502,17 @@ class WorkbenchState {
 			use_env_corrected: this.envCorrParams.useEnvCorrected,
 			confidence_weighting: this.envCorrParams.confidenceWeighting,
 			use_raw_ori_logs: !this.lithoParams.useEditedLogs,
+			use_imputed_logs: this.lithoParams.useImputedLogs,
 			use_normalized_logs: this.lithoParams.useNormalizedLogs
 		};
 	}
 
 	// Active curve selected in QAQC for histogram / multi-well distribution inspection
 	selectedQaqcCurve = $state<string>('GR');
-	qaqcEditorMode = $state<'math' | 'splice' | 'manage'>('math');
+	qaqcEditorMode = $state<'math' | 'splice' | 'trim' | 'manage'>('math');
 	qaqcSpliceRuns = $state<string[]>([]);
+	/** Red-hatched deletion preview bands (canonical metres MD) displayed on LogTrackCanvas. */
+	qaqcTrimPreviewBands = $state<Array<{ top: number; bottom: number; label?: string }>>([]);
 	qaqcEditComparison = $state<{
 		projectId: string | null;
 		wellId: string | null;
@@ -1195,12 +1536,22 @@ class WorkbenchState {
 	poreThroatMesoMacroUm = $state<number>(2);
 	coreQcView = $state<'dual' | 'poro' | 'perm' | 'depth-error'>('dual');
 	corePoroCurve = $state<'PHIE' | 'PHIT'>('PHIT');
-	vshQcView = $state<'dual' | 'gr-fit' | 'depth-error'>('dual');
+	vshQcView = $state<'dual' | 'gr-fit' | 'depth-error' | 'histogram'>('dual');
 	vshCalibScope = $state<'shale_sand' | 'shale_only' | 'all' | 'brushed'>('shale_sand');
 	vshShaleCutoff = $state<number>(0.6);
 	vshSandCutoff = $state<number>(0.2);
 
 	// Multi-well QAQC distribution & visualization controls
+	mwQaqcMode = $state<'raw-logs' | 'core-parity'>('raw-logs');
+	mwCoreParityProperty = $state<'poro' | 'perm' | 'cgd'>('poro');
+	mwCoreParityCenterView = $state<'dashboard' | 'well-section'>('dashboard');
+	mwCoreParityChartTab = $state<'crossplot' | 'forest' | 'lag'>('crossplot');
+	mwCoreParityColorBy = $state<'diagnosis' | 'well' | 'zone'>('diagnosis');
+	mwCoreParityMatrixMetric = $state<'status' | 'bias' | 'rmse' | 'ccc' | 'lag'>('status');
+	mwCoreParityFilter = $state<
+		'all' | 'attention' | 'depth_shift' | 'bias' | 'badhole' | 'aligned'
+	>('all');
+	mwCoreParitySelectedCell = $state<{ well_name: string; zone: string } | null>(null);
 	mwQaqcGroupBy = $state<
 		'well' | 'zone' | 'well_zone' | 'fault_block' | 'pressure_system' | 'block_system'
 	>('well');
@@ -1238,6 +1589,7 @@ class WorkbenchState {
 	stickPlotShowTops = $state<boolean>(true);
 	stickPlotShowPerfs = $state<boolean>(true);
 	logShowContacts = $state<boolean>(true);
+	logShowUncertainty = $state<boolean>(true);
 
 	expandSectionWell(wellName: string) {
 		this.expandedSectionWell = wellName;
@@ -1343,7 +1695,17 @@ class WorkbenchState {
 		potassiumCurve: 'POTA',
 		gammaClean: 20,
 		gammaShale: 120,
+		gammaCleanBottom: null,
+		gammaShaleBottom: null,
 		gammaEndpoints: {},
+		vshGrTransform: 'linear',
+		vshGrBaselineMode: 'constant',
+		grCleanBottom: null,
+		grClayBottom: null,
+		vshGrIntervals: [],
+		vshGrDepthBasis: 'md',
+		vshGrCompositeMode: 'none',
+		vshGrRhoShale: 2.65,
 		spCurve: 'SP',
 		spClean: null,
 		spShale: null,
@@ -1374,6 +1736,8 @@ class WorkbenchState {
 		hcCorrectionMethod: 'crossplot',
 		hcLithologyCoeff: 1.0,
 		hcShaleCutoff: 0.5,
+		hcMaxShc: 0.85,
+		hcUseFiltrateInCrossplot: true,
 		hcUseApparentDensity: false,
 		hcAssumeVerticalMd: true,
 		hcUseFluidSystems: true,
@@ -1426,15 +1790,40 @@ class WorkbenchState {
 		coalRtMin: 5.0,
 		coalRtContrastMin: 1.5,
 		coalDtcMin: 105,
+		enableTightFlagging: false,
+		tightMineral: 'CALCITE',
+		tightRhobMin: 2.66,
+		tightNphiMax: 0.1,
+		tightRhomaaMin: 2.68,
+		tightExcludeBadhole: true,
+		tightUseGrGuard: true,
+		tightGrMax: 75,
+		tightUsePefGuard: false,
+		tightPefMin: 2.6,
+		tightUseRtGuard: false,
+		tightRtMin: 5.0,
+		tightUseDtcGuard: false,
+		tightDtcMax: 65,
+		tightBridgeGap: 1,
+		tightForceZeroPhi: false,
 		badholeTreatment: 'reconstruct',
 		badholeRhobMethod: 'auto',
 		badholeRhobIncludeNphi: false,
-		badholeRhobUseQaqc: false,
+		badholeRhobUseQaqc: true,
 		badholeNphiScope: 'severe_only',
 		badholeNphiMethod: null,
 		badholeNphiDcaliThreshold: 3.5,
 		badholeNphiMaxThreshold: 0.45,
 		badholeUseEnvCorrInMild: true,
+		badholeSpliceMode: 'anchored_taper',
+		badholeTaperDepthFt: 3.0,
+		badholeInfillMissingNd: true,
+		badholeNphiCoupling: 'physics_prior',
+		badholeExcludeHcFromCalibration: false,
+		badholeExcludeRtInHc: 'auto',
+		badholeFitByZone: false,
+		useImputedLogs: false,
+		applyKerogenCorrection: true,
 		fluidDensityMode: 'static',
 		fluidDensityUseHoleSections: true,
 		fluidDensityMudType: 'WBM',
@@ -1463,6 +1852,21 @@ class WorkbenchState {
 		theta: 0.0
 	});
 
+	imputationParams = $state<ImputationParams>({
+		method: 'extra_trees',
+		neighbors: 5,
+		gapScope: 'internal_only',
+		maxGapM: 25.0,
+		fitScope: 'by_zone',
+		excludeBadholeCoal: true,
+		excludeRtInHc: 'auto',
+		logTransformResistivity: true,
+		includeDepthTrend: false,
+		tieBoundaries: true,
+		taperDepthFt: 3.0,
+		includeConditionalTargets: false
+	});
+
 	enhanceParams = $state<ResolutionEnhancementParams>({
 		useEnhancedLogs: false,
 		mode: 'enhance_all',
@@ -1476,14 +1880,19 @@ class WorkbenchState {
 		noiseCapMult: 3.0
 	});
 
+	/** Optional hint to auto-expand a specific Step-2 QAQC panel when jumping from another step. */
+	qaqcFocusSection = $state<'badhole-recon' | 'badhole-flag' | null>(null);
+
 	badholeParams = $state<BadholeFlaggingParams>({
 		useCali: true,
 		caliThreshold: 2.0,
+		undergaugeThold: 0.0,
 		useHoleSections: true,
 		autoBitsize: true,
 		bitsizeDefault: 8.5,
 		useDrho: true,
 		drhoThreshold: 0.15,
+		drhoNegThreshold: 0.10,
 		useRhobNphi: false,
 		rhobMin: 1.95,
 		rhobMax: 2.95,
@@ -1494,6 +1903,14 @@ class WorkbenchState {
 		rhobTrendFactor: 0.05,
 		caliSpikeThreshold: 0.5,
 		caliDerivThreshold: 0.0,
+		useRhobDtc: false,
+		rhobDtcThreshold: 0.15,
+		rhobDtcGasGuard: true,
+		rhobDtcSaltGuard: true,
+		rhobDtcMinRun: 2,
+		useOvality: false,
+		ovalityThreshold: 1.5,
+		useCorroborated: false,
 		bufferPts: 0,
 		bridgeGap: 0
 	});
@@ -1520,7 +1937,13 @@ class WorkbenchState {
 		dtsMethod: 'auto',
 		dtsDcaliThreshold: 2.5,
 		featherPts: 0,
-		excludeHcFromCalibration: false
+		spliceMode: 'anchored_taper',
+		taperDepthFt: 3.0,
+		infillMissingNd: true,
+		nphiCoupling: 'physics_prior',
+		excludeHcFromCalibration: false,
+		excludeRtInHc: 'auto',
+		fitByZone: false
 	});
 
 	saturationParams = $state<SaturationModelParams>({
@@ -1528,10 +1951,16 @@ class WorkbenchState {
 		rwMode: 'salinity_temp',
 		measSystem: 'metric',
 		waterSalinity: 35000,
+		useFluidSystems: true,
+		fluidFallbackMode: 'default',
+		useFptTemp: true,
 		rwPickett: 0.08,
 		a: 1.0,
 		m: 2.0,
 		n: 2.0,
+		useZoneElectrical: true,
+		electricalFallbackMode: 'auto',
+		mCurve: '',
 		tempGradient: 30.0,
 		surfaceTemp: 25.0,
 		bMethod: 'waxman_smits',
@@ -1568,6 +1997,8 @@ class WorkbenchState {
 		vshCutoff: 0.50,
 		enforceSegregation: true,
 		allowUnconfirmed: true,
+		enforceSwbFloor: true,
+		excludeSourceRockPay: true,
 		flushExponent: 0.2,
 		rxoCurve: '',
 		waterLegIntervalMode: 'zone',
@@ -1588,6 +2019,7 @@ class WorkbenchState {
 	scalParams = $state<ScalModelParams>({
 		model: 'let',
 		swirr: 0.15,
+		swcr: null,
 		sor: 0.2,
 		krw_max: 0.45,
 		kro_max: 0.9,
@@ -1600,11 +2032,35 @@ class WorkbenchState {
 		lo: 2.0,
 		eo: 1.5,
 		to: 2.0,
+		sgc: 0.05,
+		sorg: 0.15,
+		sgr: 0.2,
+		krg_max: 0.85,
+		krog_max: 0.9,
+		ng: 2.5,
+		nog: 2.5,
+		lg: 2.0,
+		eg: 1.5,
+		tg: 2.0,
+		log: 2.0,
+		eog: 1.5,
+		tog: 2.0,
 		mu_w: 0.5,
 		mu_o: 1.5,
+		mu_g: 0.02,
 		pc_entry: 1.5,
 		pc_exponent: 2.0,
 		pc_max: 50.0,
+		allow_negative_pc: false,
+		skj_cw: 2.0,
+		skj_aw: 0.5,
+		skj_co: -1.5,
+		skj_ao: 0.5,
+		pcog_entry: 0.5,
+		pcog_exponent: 1.5,
+		pcog_max: 35.0,
+		ift_og: 20.0,
+		theta_og: 0.0,
 		n_points: 25,
 		core_lithology: 'sandstone',
 		net_confining_stress: 3500,
@@ -1668,8 +2124,8 @@ class WorkbenchState {
 		useHoleSections: true,
 		bitsizeDefault: 8.5,
 		mudWeight: 9.5,
-		surfaceTemp: 75.0,
-		tempGrad: 1.5,
+		surfaceTemp: 77.0,
+		tempGrad: 1.64592,
 		salinityPpm: 30000.0,
 		toolType: 'WL',
 		mudType: 'WBM',
@@ -1692,6 +2148,7 @@ class WorkbenchState {
 		nphiMatrixTo: 'none',
 		skipCurves: [],
 		formationSalinityPpm: 35000,
+		useFluidSystems: true,
 		rhoMudcake: 1.5,
 		washoutThold: 2.0
 	});
@@ -1701,9 +2158,34 @@ class WorkbenchState {
 		m: 2.0,
 		A: 1000000,
 		B: 3.0,
-		C: 2.0,
+		C: 1.78,
+		autoB: false,
+		useContinuousM: false,
+		cClay: 6.0,
+		cSilt: 3.0,
 		s: 0.01,
-		swirr: 0.2
+		timurA: 0.136,
+		timurB: 4.4,
+		timurC: 2.0,
+		coatesA: 1.0,
+		coatesB: 2.0,
+		coatesC: 2.0,
+		tixierC: 250.0,
+		mbFluid: 'oil',
+		mbC: 250.0,
+		mbmC: 100.0,
+		swirr: 0.2,
+		swirrMode: 'buckles',
+		swirrCurve: '',
+		swirrFallback: 'constant',
+		swirrBasis: 'auto',
+		bvwIrr: 0.04,
+		enforceSwbFloor: true,
+		saveSwirrCurve: true,
+		useMatrixPorosity: false,
+		clampPerm: true,
+		permMin: 0.0001,
+		permMax: 100000
 	});
 
 	tocParams = $state<TocModelParams>({
@@ -2115,6 +2597,8 @@ class WorkbenchState {
 			pendingCoreRawDepth: null,
 			pendingCoreDisplayDepth: null,
 			pendingPlugLabel: null,
+			pendingPlugSource: null,
+			pendingDotXPct: null,
 			editingIdx: null,
 			editingField: null,
 			showTieOverlay: true
@@ -2129,6 +2613,8 @@ class WorkbenchState {
 			pendingCoreRawDepth: null,
 			pendingCoreDisplayDepth: null,
 			pendingPlugLabel: null,
+			pendingPlugSource: null,
+			pendingDotXPct: null,
 			editingIdx: idx,
 			editingField: field,
 			showTieOverlay: true
@@ -2150,6 +2636,8 @@ class WorkbenchState {
 			pendingCoreRawDepth: null,
 			pendingCoreDisplayDepth: null,
 			pendingPlugLabel: null,
+			pendingPlugSource: null,
+			pendingDotXPct: null,
 			editingIdx: null,
 			editingField: null
 		};
@@ -2221,6 +2709,18 @@ class WorkbenchState {
 
 	/** Per-well cache of lithology & porosity manual overrides so they are strictly well-specific and isolated. */
 	wellLithoManualOverrides = $state<Record<string, LithoOverride[]>>({});
+	pendingLithoQuickFlag = $state<LithoQuickFlagRequest | null>(null);
+
+	requestLithoQuickFlag(req: Omit<LithoQuickFlagRequest, 'nonce'>) {
+		this.pendingLithoQuickFlag = {
+			...req,
+			nonce: Date.now() + Math.random()
+		};
+	}
+
+	clearPendingLithoQuickFlag() {
+		this.pendingLithoQuickFlag = null;
+	}
 
 	getWellLithoManualOverrides(wellName?: string | null): LithoOverride[] {
 		if (!wellName) return [];

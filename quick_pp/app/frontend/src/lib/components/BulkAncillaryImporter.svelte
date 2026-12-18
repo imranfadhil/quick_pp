@@ -101,8 +101,8 @@
       { key: 'MUD_TYPE', label: 'MUD_TYPE — Mud System (WBM / OBM / SBM)' },
       { key: 'MUD_WEIGHT', label: 'MUD_WEIGHT — Mud Weight (ppg; g/cc & SG auto-converted)' },
       { key: 'MUD_SALINITY', label: 'MUD_SALINITY — Mud Filtrate Salinity (ppm; kppm auto-converted)' },
-      { key: 'RMF', label: 'RMF — Mud Filtrate Resistivity (ohm.m)' },
-      { key: 'RMF_TEMP', label: 'RMF_TEMP — Rmf Measurement Temperature (degC; degF auto-converted)' }
+      { key: 'RMF', label: 'RMF — Mud Filtrate Resistivity (Ω·m)' },
+      { key: 'RMF_TEMP', label: 'RMF_TEMP — Rmf Measurement Temperature (°C; °F auto-converted)' }
     ],
     formation_tops: [
       { key: 'WELL_NAME', label: 'WELL_NAME — Well Name / UWI' },
@@ -152,7 +152,7 @@
       { key: 'PRESSURE_GRADIENT', label: 'PRESSURE_GRADIENT — Fluid Gradient' },
       { key: 'MOBILITY', label: 'MOBILITY — Drawdown Mobility (mD/cP)' },
       { key: 'PERMEABILITY', label: 'PERMEABILITY — Test Permeability (mD)' },
-      { key: 'TEMPERATURE', label: 'TEMPERATURE — Formation / Tool Temperature (degC; degF auto-converted)' },
+      { key: 'TEMPERATURE', label: 'TEMPERATURE — Formation / Tool Temperature (°C; °F auto-converted)' },
       { key: 'TEST_TYPE', label: 'TEST_TYPE — Tool / Test Type (MDT/RFT)' },
       { key: 'TVDSS', label: 'TVDSS — True Vertical Depth Subsea (optional; else from survey/TVD)' },
       { key: 'FLUID_TYPE', label: 'FLUID_TYPE — Fluid Phase (GAS/OIL/WATER)' },
@@ -561,6 +561,7 @@
           <option value="formation_tops">Formation Tops</option>
           <option value="fluid_contacts">Fluid Contacts</option>
           <option value="perforations">Perforations</option>
+          <option value="mud_gas_peaks">Mud Gas Peaks</option>
           <option value="pressure_tests">Pressure Tests (RFT/MDT)</option>
           <option value="core_samples">RCA Core Plugs (CPORE/CPERM)</option>
           <option value="scal_pc">SCAL Capillary Pressure (Pc/Sw)</option>
@@ -867,12 +868,6 @@
       {/each}
     </div>
 
-    {#if globalError}
-      <div class="rounded-xs border border-red-200 bg-red-50 px-3 py-1.5 text-xs text-red-700">
-        {globalError}
-      </div>
-    {/if}
-
     <div class="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--border-hairline)] pt-3">
       <div class="flex flex-wrap items-center gap-2.5">
         <label for="import-mode-select" class="text-xs font-semibold text-[var(--text-secondary)]">
@@ -933,5 +928,11 @@
         {/each}
       </div>
     {/if}
+  {/if}
+
+  {#if globalError}
+    <div class="rounded-xs border border-red-200 bg-red-50 px-3 py-1.5 text-xs text-red-700">
+      {globalError}
+    </div>
   {/if}
 </div>

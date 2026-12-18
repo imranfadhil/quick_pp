@@ -886,3 +886,140 @@ def apply_depth_alignment(
         }
 
     return out, applied
+
+
+# ---------------------------------------------------------------------------
+# Core Tie-Point Monotonicity & Stretch/Squeeze Strain Validation (Parity w/ TS)
+# ---------------------------------------------------------------------------
+
+
+class DepthInversionError(ValueError):
+    """Raised when core-to-log tie-points cross or produce non-monotonic shifted depths."""
+
+    def __init__(self, segments: List[Dict[str, Any]]) -> None:
+        self.segments = list(segments)
+        msgs = [s["warning"] for s in self.segments if s.get("warning")]
+        super().__init__(
+            "Core depth shift blocked due to non-monotonic tie-points / depth inversion: "
+            + ("; ".join(msgs) if msgs else "dz_log / dz_core <= 0")
+        )
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "error_code": "CORE_DEPTH_INVERSION",
+            "segments": self.segments,
+            "message": str(self),
+        }
+
+
+def analyze_tie_point_segments(
+    tie_points: Sequence[Tuple[float, float]],
+    *,
+    strain_warn_pct: float = 10.0,
+    strain_extreme_pct: float = 12.0,
+) -> List[Dict[str, Any]]:
+    """Analyze consecutive ``(core_depth, log_depth)`` tie-point segments for stretch and inversions.
+
+    Mirrors ``analyzeTiePointSegments`` in ``coreDepthShift.ts``:
+      - ``duplicate_core``: ``|dz_core| < 1e-4`` -> ``severity='bad'``
+      - ``inverted``: ``dz_core < -1e-4`` or ``dz_log <= 1e-4`` -> ``severity='bad'``
+      - ``|strain_pct| > strain_extreme_pct`` -> ``severity='bad'``
+      - ``|strain_pct| > strain_warn_pct`` -> ``severity='warn'``
+    """
+    pts = [(float(p[0]), float(p[1])) for p in (tie_points or [])]
+    if len(pts) < 2:
+        return []
+
+    out: List[Dict[str, Any]] = []
+    for i in range(len(pts) - 1):
+        c0, l0 = pts[i]
+        c1, l1 = pts[i + 1]
+        core_span = c1 - c0
+        log_span = l1 - l0
+        duplicate_core = abs(core_span) < 1e-4
+        inverted = core_span < -1e-4 or log_span <= 1e-4
+
+        stretch_factor: Optional[float] = None
+        stretch_pct: Optional[float] = None
+        if not duplicate_core and core_span > 1e-4:
+            stretch_factor = log_span / core_span
+            stretch_pct = (stretch_factor - 1.0) * 100.0
+
+        severity = "ok"
+        warning: Optional[str] = None
+        if duplicate_core:
+            severity = "bad"
+            warning = f"Tie #{i + 1} and #{i + 2} have identical core depth ({c0:.3f})."
+        elif core_span < -1e-4:
+            severity = "bad"
+            warning = f"Tie #{i + 2} core depth ({c1:.3f}) is shallower than #{i + 1} ({c0:.3f})."
+        elif inverted:
+            severity = "bad"
+            warning = (
+                f"Depth inversion between Tie #{i + 1} and #{i + 2} "
+                f"(log depth changes from {l0:.3f} to {l1:.3f})."
+            )
+        elif stretch_pct is not None and abs(stretch_pct) > strain_extreme_pct:
+            severity = "bad"
+            warning = (
+                f"Extreme stretch ({stretch_pct:+.1f}%) between Tie #{i + 1} and #{i + 2} "
+                "— check for missing core recovery or barrel break."
+            )
+        elif stretch_pct is not None and abs(stretch_pct) > strain_warn_pct:
+            severity = "warn"
+            warning = f"Elevated stretch ({stretch_pct:+.1f}%) between Tie #{i + 1} and #{i + 2}."
+
+        out.append(
+            {
+                "from_idx": i,
+                "to_idx": i + 1,
+                "core_span": core_span,
+                "log_span": log_span,
+                "stretch_factor": stretch_factor,
+                "stretch_pct": stretch_pct,
+                "inverted": inverted,
+                "duplicate_core": duplicate_core,
+                "severity": severity,
+                "warning": warning,
+            }
+        )
+    return out
+
+
+def validate_core_tie_points(
+    tie_points: Sequence[Tuple[float, float]],
+    *,
+    strain_warn_pct: float = 10.0,
+    strain_extreme_pct: float = 12.0,
+    allow_inversion: bool = False,
+) -> Dict[str, Any]:
+    """Sort tie-points by core depth, validate monotonicity, and return strain diagnostics.
+
+    Raises :class:`DepthInversionError` when any segment inverts core sample order
+    (``dz_log <= 0``) or has duplicate core depths, unless ``allow_inversion=True``.
+    """
+    sorted_pts = sorted(
+        [(float(p[0]), float(p[1])) for p in (tie_points or [])],
+        key=lambda pair: pair[0],
+    )
+    segments = analyze_tie_point_segments(
+        sorted_pts,
+        strain_warn_pct=strain_warn_pct,
+        strain_extreme_pct=strain_extreme_pct,
+    )
+    inverted_segs = [s for s in segments if s["inverted"] or s["duplicate_core"]]
+    if inverted_segs and not allow_inversion:
+        raise DepthInversionError(inverted_segs)
+
+    warnings = [
+        s["warning"]
+        for s in segments
+        if s.get("warning") and not s["inverted"] and not s["duplicate_core"]
+    ]
+    return {
+        "tie_points": sorted_pts,
+        "segments": segments,
+        "warnings": warnings,
+        "has_strain_warning": bool(warnings),
+        "has_inversion": bool(inverted_segs),
+    }

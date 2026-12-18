@@ -16,7 +16,7 @@ import mmap
 import os
 import re
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
 
 import lasio
 import numpy as np
@@ -346,7 +346,18 @@ def pre_process(welly_object):
     except Exception:
         nullValue = -999.25
 
-    data_df = data_df.where(data_df >= nullValue, np.nan)
+    # Stage 1 hygiene: replace declared LAS header NULL plus residual vendor sentinels
+    sentinel_values = list(SENTINEL_NULLS)
+    if np.isfinite(nullValue):
+        sentinel_values.append(float(nullValue))
+    data_df = _sweep_sentinel_nulls(data_df, sentinel_values, exclude_cols={"DEPTH"})
+    # Stage 2 & 3 hygiene: monotonic ascending DEPTH + casing-shoe duplicate collapse
+    data_df, _ = apply_las_ingestion_hygiene(
+        data_df,
+        header_null=nullValue,
+        depth_col="DEPTH",
+        add_dz_cell=True,
+    )
     # Insert well name
     well_name = get_wellname_from_header(header_df)
     if "WELL_NAME" not in data_df.columns:
@@ -987,7 +998,173 @@ def export_to_las(
 # Next-Gen Import & Ingestion Engine (Fast Hybrid LAS 2.0/3.0, DLIS, QA/QC)
 # ==============================================================================
 
-SENTINEL_NULLS = (-999.25, -9999.0, -999.2500, 999.25, -999.0, -9999.25)
+SENTINEL_NULLS = (-999.25, -9999.0, -999.2500, 999.25, -999.0, -9999.25, 9999.25)
+
+
+def _sweep_sentinel_nulls(
+    df: pd.DataFrame,
+    sentinel_values: Iterable[float] = SENTINEL_NULLS,
+    *,
+    exclude_cols: Optional[set] = None,
+    atol: float = 1e-4,
+) -> pd.DataFrame:
+    """Replace declared header NULL and residual multi-vendor sentinels with NaN."""
+    if df is None or df.empty:
+        return df
+    out = df.copy()
+    excl = {str(c).upper() for c in (exclude_cols or set())}
+    sentinels = [
+        float(v) for v in sentinel_values if v is not None and np.isfinite(float(v))
+    ]
+    if not sentinels:
+        return out
+    for col in out.columns:
+        if str(col).upper() in excl:
+            continue
+        if not pd.api.types.is_numeric_dtype(out[col]):
+            continue
+        arr = out[col].to_numpy(dtype=np.float64, copy=True)
+        mask = ~np.isfinite(arr)
+        for sv in sentinels:
+            mask |= np.isclose(arr, sv, rtol=0.0, atol=atol)
+        if mask.any():
+            arr[mask] = np.nan
+            out[col] = arr
+    return out
+
+
+def compute_gap_capped_dz(
+    depths: Any,
+    *,
+    max_gap_factor: float = 1.5,
+) -> Tuple[np.ndarray, np.ndarray, float]:
+    """Compute per-sample cell thickness ``DZ_CELL`` capped across unlogged run gaps.
+
+    For monotonic ascending depths, nominal step ``dz_median`` is the median of
+    strictly positive finite differences. Any step exceeding
+    ``max_gap_factor * dz_median`` is flagged in ``gap_mask`` and capped to
+    ``dz_median`` so unlogged casing/run gaps never inflate net pay or HCPV.
+
+    Returns ``(dz_cell, gap_mask, dz_median)``.
+    """
+    arr = np.asarray(depths, dtype=np.float64)
+    n = len(arr)
+    if n == 0:
+        return np.empty(0, dtype=np.float64), np.empty(0, dtype=bool), 0.0
+    if n == 1:
+        return np.ones(1, dtype=np.float64), np.zeros(1, dtype=bool), 1.0
+
+    diffs = np.diff(arr)
+    pos = diffs[np.isfinite(diffs) & (diffs > 0.0)]
+    dz_median = float(np.median(pos)) if len(pos) > 0 else 1.0
+    max_dz = float(max_gap_factor) * dz_median
+
+    dz = np.empty(n, dtype=np.float64)
+    gap_mask = np.zeros(n, dtype=bool)
+    dz[0] = dz_median
+    for i in range(1, n):
+        d = diffs[i - 1]
+        if not np.isfinite(d) or d <= 0.0:
+            dz[i] = 0.0
+        elif d > max_dz:
+            dz[i] = dz_median
+            gap_mask[i] = True
+        else:
+            dz[i] = d
+    return dz, gap_mask, dz_median
+
+
+def apply_las_ingestion_hygiene(
+    df: pd.DataFrame,
+    *,
+    header_null: Optional[float] = None,
+    depth_col: str = "DEPTH",
+    gap_cap_factor: float = 1.5,
+    add_dz_cell: bool = True,
+) -> Tuple[pd.DataFrame, Dict[str, Any]]:
+    """Apply deterministic 5-stage LAS/DLIS ingestion hygiene to a well-log DataFrame.
+
+    Stages executed:
+      1. Sweep declared ``header_null`` plus residual multi-vendor sentinels to ``NaN``.
+      2. Drop non-finite depth rows and sort monotonically ascending by ``depth_col``.
+      3. Collapse casing-shoe splice duplicate depths (last finite value wins per curve).
+      4. Compute gap-capped ``DZ_CELL`` (``<= gap_cap_factor * dz_median``) and flag unlogged gaps.
+    """
+    report: Dict[str, Any] = {
+        "rows_in": int(len(df)) if df is not None else 0,
+        "rows_out": 0,
+        "non_finite_depths_dropped": 0,
+        "duplicate_depths_collapsed": 0,
+        "was_unsorted": False,
+        "dz_median": None,
+        "gap_count": 0,
+        "gaps": [],
+    }
+    if df is None or df.empty:
+        return pd.DataFrame() if df is None else df.copy(), report
+
+    sentinels = list(SENTINEL_NULLS)
+    if header_null is not None and np.isfinite(float(header_null)):
+        sentinels.append(float(header_null))
+    out = _sweep_sentinel_nulls(df, sentinels, exclude_cols={depth_col})
+
+    if depth_col not in out.columns:
+        report["rows_out"] = int(len(out))
+        return out, report
+
+    out[depth_col] = pd.to_numeric(out[depth_col], errors="coerce")
+    valid_d = np.isfinite(out[depth_col].to_numpy(dtype=np.float64))
+    dropped = int((~valid_d).sum())
+    if dropped > 0:
+        out = out.loc[valid_d].copy()
+        report["non_finite_depths_dropped"] = dropped
+
+    if out.empty:
+        return out.reset_index(drop=True), report
+
+    d_vals = out[depth_col].to_numpy(dtype=np.float64)
+    if len(d_vals) > 1 and np.any(np.diff(d_vals) < 0):
+        report["was_unsorted"] = True
+        out = out.sort_values(depth_col, kind="mergesort").reset_index(drop=True)
+    else:
+        out = out.reset_index(drop=True)
+
+    # Stage 3: Collapse duplicate casing-shoe splice depths preferring finite values over NaN
+    dup_mask = out[depth_col].duplicated(keep=False)
+    if dup_mask.any():
+        before_n = len(out)
+        # Group only when duplicates exist to keep fast path O(N)
+        collapsed = (
+            out.groupby(depth_col, sort=True, as_index=False)
+            .last()
+            .reset_index(drop=True)
+        )
+        report["duplicate_depths_collapsed"] = int(before_n - len(collapsed))
+        out = collapsed
+
+    # Stage 4: Compute gap-capped DZ_CELL (<= gap_cap_factor * dz_median)
+    d_clean = out[depth_col].to_numpy(dtype=np.float64)
+    dz_cell, gap_mask, dz_median = compute_gap_capped_dz(
+        d_clean, max_gap_factor=gap_cap_factor
+    )
+    report["dz_median"] = float(dz_median)
+    report["gap_count"] = int(gap_mask.sum())
+    if gap_mask.any():
+        gap_indices = np.flatnonzero(gap_mask)
+        report["gaps"] = [
+            {
+                "top": float(d_clean[idx - 1]),
+                "bottom": float(d_clean[idx]),
+                "span": float(d_clean[idx] - d_clean[idx - 1]),
+            }
+            for idx in gap_indices
+            if idx > 0
+        ]
+    if add_dz_cell:
+        out["DZ_CELL"] = dz_cell.astype(np.float64)
+
+    report["rows_out"] = int(len(out))
+    return out, report
 
 
 class MetadataDict(dict):
@@ -2528,6 +2705,529 @@ def _curves_are_identical(
     return bool(np.allclose(num_a[valid_a], num_b[valid_b], rtol=rtol, atol=atol))
 
 
+_MERGE_META_COLS = frozenset({"DEPTH", "DEPT", "WELL_NAME", "UWI"})
+
+_DISCRETE_CORE_MNEMONICS = frozenset(
+    {
+        "CPOR",
+        "CPORE",
+        "CPORPU",
+        "CPOR_OB",
+        "CPOR_AMB",
+        "CPORE_AMB",
+        "CPORE_UNSHIFTED",
+        "CPORE_ORI",
+        "CPERM",
+        "CPERM_H",
+        "CPERM_V",
+        "CKAH",
+        "CKHL",
+        "CKHL_NC",
+        "CKV",
+        "CGD",
+        "GDEN",
+        "GRAIN_DEN",
+        "CSW",
+        "CSO",
+        "CSG",
+        "FZI",
+        "RQI",
+        "PHIZ",
+        "PHIC",
+        "K_AIR",
+        "K_HORIZ",
+        "K_VERT",
+        "KLINK",
+        "NOBP",
+    }
+)
+
+_DISCRETE_CORE_PREFIXES = (
+    "CPOR",
+    "CPERM",
+    "CORE_",
+    "PLUG_",
+    "KLINK",
+    "NOBP",
+)
+
+_STANDARD_CONTINUOUS_LOG_MNEMONICS = frozenset(
+    {
+        "GR",
+        "GRD",
+        "GRL",
+        "GRS",
+        "GRFDC",
+        "CGR",
+        "SGR",
+        "CALI",
+        "SP",
+        "SPL",
+        "RHOB",
+        "DRHO",
+        "NPHI",
+        "NPHIOH",
+        "PEF",
+        "DT",
+        "DTC",
+        "DTS",
+        "RT",
+        "RS",
+        "RSHA",
+        "RXO",
+        "ILD",
+        "ILM",
+        "LLD",
+        "LLS",
+        "MSFL",
+        "SFLU",
+        "SFL",
+        "VSHALE",
+        "VSH_GR",
+        "VSH_DN",
+        "PHIT",
+        "PHIE",
+        "PHID",
+        "SWT",
+        "SWE",
+        "PERM",
+    }
+)
+
+# Derived coordinate, bit-size, zone, and flag columns that can be interpolated or
+# filled onto every row in a well DataFrame. They must never be treated as primary
+# measured wireline logs when detecting off-grid sparse core or ghost rows.
+_DERIVED_COORD_OR_FLAG_COLS = frozenset(
+    {
+        "TVD",
+        "TVDSS",
+        "DEPT_TVD",
+        "DEPTH_TVD",
+        "DEPT_TVDSS",
+        "DEPTH_TVDSS",
+        "TVD_SS",
+        "TVDSCS",
+        "BS",
+        "BIT_SIZE",
+        "BADHOLE",
+        "BADHOLE_BASE",
+        "HC_FLAG",
+        "COAL_FLAG",
+        "COAL_FLAG_BASE",
+        "TIGHT_FLAG",
+        "TIGHT_FLAG_BASE",
+        "GAS_FLAG",
+        "OIL_FLAG",
+        "UNC_FLAG",
+        "ZONE_ID",
+        "ZONES",
+        "ZONE",
+        "TOP_FAULT_BLOCK",
+        "FAULT_BLOCK",
+        "PRESSURE_SYSTEM",
+        "CORE_SAMPLE_NAME",
+        "CORE_FACIES",
+        "TEMP_C",
+        "TEMP_FL",
+        "TEMP_GRAD",
+        "PRES_FL",
+    }
+)
+
+
+def _is_discrete_core_mnemonic(col_name: str) -> bool:
+    """Return True if a curve mnemonic represents discrete core plug data."""
+    up = re.sub(r":\d+$", "", str(col_name).strip()).upper()
+    if up in _DISCRETE_CORE_MNEMONICS:
+        return True
+    return any(up.startswith(pref) for pref in _DISCRETE_CORE_PREFIXES)
+
+
+def _median_positive_step_stats(depths: np.ndarray) -> Tuple[Optional[float], float]:
+    """Return `(median_positive_step, regular_fraction)` for sorted finite depths."""
+    if len(depths) < 2:
+        return None, 0.0
+    diffs = np.diff(depths)
+    pos = diffs[np.isfinite(diffs) & (diffs > 1e-6)]
+    if len(pos) == 0:
+        return None, 0.0
+    med = float(np.median(pos))
+    if med <= 0:
+        return None, 0.0
+    reg_frac = float(np.mean((pos >= 0.5 * med) & (pos <= 1.5 * med)))
+    return med, reg_frac
+
+
+def _is_sparse_relative_to_dense(
+    sparse_df: pd.DataFrame,
+    dense_df: pd.DataFrame,
+    dense_step: Optional[float],
+    dense_reg_frac: float,
+    depth_col: str = "DEPTH",
+) -> bool:
+    """Determine whether `sparse_df` is a sparse/discrete dataset (e.g. core plugs)
+    relative to a continuous dense wireline grid in `dense_df`."""
+    if (
+        dense_step is None
+        or dense_step <= 0
+        or dense_step > 1.0
+        or dense_reg_frac < 0.6
+        or len(dense_df) < 5
+        or len(sparse_df) == 0
+        or len(sparse_df) >= len(dense_df)
+    ):
+        return False
+
+    sparse_cols = [
+        str(c).strip()
+        for c in sparse_df.columns
+        if str(c).strip().upper() not in _MERGE_META_COLS
+    ]
+    dense_cols = [
+        str(c).strip()
+        for c in dense_df.columns
+        if str(c).strip().upper() not in _MERGE_META_COLS
+    ]
+    if not sparse_cols or not dense_cols:
+        return False
+
+    sparse_up = {re.sub(r":\d+$", "", c).upper() for c in sparse_cols}
+    dense_up = {re.sub(r":\d+$", "", c).upper() for c in dense_cols}
+
+    # Never treat a frame containing standard continuous wireline curves as discrete core-only
+    if sparse_up & _STANDARD_CONTINUOUS_LOG_MNEMONICS:
+        return False
+
+    sparse_depths = np.sort(
+        pd.to_numeric(sparse_df[depth_col], errors="coerce")
+        .dropna()
+        .to_numpy(dtype=np.float64)
+    )
+    sparse_step, _ = _median_positive_step_stats(sparse_depths)
+
+    # Case 1: All columns are discrete core (or DEPTH_ORIG companion), and depths are sparser
+    non_depth_orig_sparse = sparse_up - {
+        "DEPTH_ORIG",
+        "CORE_DEPTH",
+        "CORE_DEPTH_RAW",
+        "CORE_DEPTH_DRILLER",
+    }
+    if non_depth_orig_sparse and all(
+        _is_discrete_core_mnemonic(c) for c in non_depth_orig_sparse
+    ):
+        if len(sparse_depths) == 1 or (
+            sparse_step is not None and sparse_step > 1.25 * dense_step
+        ):
+            return True
+
+    # Case 2: Statistically sparse non-overlapping dataset (e.g. lab/core curves with custom names)
+    if not (sparse_up & dense_up):
+        if len(sparse_depths) == 1 or (
+            sparse_step is not None and sparse_step > 1.5 * dense_step
+        ):
+            return True
+
+    return False
+
+
+def _snap_sparse_frame_to_dense_grid(
+    sparse_df: pd.DataFrame,
+    dense_depths: np.ndarray,
+    dense_step: float,
+    depth_col: str = "DEPTH",
+) -> Tuple[pd.DataFrame, bool]:
+    """Collision-safe 1-to-1 snap of sparse off-grid rows onto a continuous dense grid.
+
+    Each sparse depth `d` snaps to the nearest dense depth only when:
+      1. `|d - d_nearest| <= 0.505 * dense_step` (within half a log sample),
+      2. If strictly interior to the dense grid, the bracketing dense samples are
+         contiguous (`d_right - d_left <= 1.5 * dense_step`) so rows inside real
+         unlogged gaps are never moved across gaps, and
+      3. No other sparse row already occupies that target dense depth (closest row wins).
+    """
+    if sparse_df.empty or len(dense_depths) < 2 or dense_step <= 0:
+        return sparse_df, False
+
+    src_depths = sparse_df[depth_col].to_numpy(dtype=np.float64)
+    snap_tol = 0.505 * dense_step
+    max_bracket = 1.5 * dense_step
+
+    idx_r = np.searchsorted(dense_depths, src_depths)
+    n_dense = len(dense_depths)
+
+    # Track target dense indices already occupied by exact (<= 1e-4 m) matches in sparse_df
+    occupied_targets: set[int] = set()
+    candidates: List[Tuple[float, int, int]] = []
+
+    for row_i, d_val in enumerate(src_depths):
+        pos = int(idx_r[row_i])
+        # Interior gap check: never snap a point sitting inside an unlogged wireline gap
+        if 0 < pos < n_dense:
+            if (dense_depths[pos] - dense_depths[pos - 1]) > max_bracket:
+                continue
+
+        cand_l = pos - 1 if pos > 0 else -1
+        cand_r = pos if pos < n_dense else -1
+        best_t = -1
+        best_dist = float("inf")
+        if cand_l >= 0:
+            dl = abs(float(dense_depths[cand_l]) - float(d_val))
+            if dl < best_dist:
+                best_dist = dl
+                best_t = cand_l
+        if cand_r >= 0:
+            dr = abs(float(dense_depths[cand_r]) - float(d_val))
+            if dr < best_dist:
+                best_dist = dr
+                best_t = cand_r
+
+        if best_t < 0:
+            continue
+        if best_dist <= 1e-4:
+            occupied_targets.add(best_t)
+        elif best_dist <= snap_tol:
+            candidates.append((best_dist, row_i, best_t))
+
+    if not candidates:
+        return sparse_df, False
+
+    candidates.sort(key=lambda item: item[0])
+    new_depths = src_depths.copy()
+    snapped_any = False
+    for _, row_i, target_t in candidates:
+        if target_t in occupied_targets:
+            continue
+        new_depths[row_i] = dense_depths[target_t]
+        occupied_targets.add(target_t)
+        snapped_any = True
+
+    if not snapped_any:
+        return sparse_df, False
+
+    out = sparse_df.copy()
+    out[depth_col] = new_depths
+    out = out.sort_values(depth_col, kind="stable").reset_index(drop=True)
+    return out, True
+
+
+def consolidate_offgrid_sparse_rows(
+    df: pd.DataFrame,
+    depth_col: Optional[str] = None,
+) -> pd.DataFrame:
+    """Consolidate interleaved sparse-only rows (e.g. off-grid depth-shifted core plugs)
+    onto their nearest contiguous wireline log depth row without data loss.
+
+    When a discrete core LAS file with shifted non-grid depths is union-merged with a
+    regular wireline log grid, each off-grid core plug creates a row where all wireline
+    curves (`GR`, `CALI`, `RHOB`, `NPHI`, `RT`, `DTC`, etc.) are `NaN`. Those interleaved
+    `NaN` rows slice continuous log traces/fills into dashed fragments and perturb
+    depth-step integrations.
+
+    This helper preserves 100% of core plug values while restoring the continuous wireline
+    grid whenever:
+      - A row has values ONLY in sparse/discrete columns (all dense wireline columns are NaN),
+      - The row sits within `<= 0.505 * log_step` of a contiguous wireline row (interior
+        bracket `<= 1.5 * log_step`, so real unlogged gaps are never bridged), and
+      - Transferring its non-null sparse values onto the target wireline row does not
+        overwrite any existing non-null value on that target row.
+    """
+    if df is None or df.empty or len(df) < 6:
+        return df
+
+    d_col = depth_col
+    if d_col is None or d_col not in df.columns:
+        d_col = next(
+            (c for c in df.columns if str(c).strip().upper() in ("DEPTH", "DEPT")),
+            None,
+        )
+    if d_col is None:
+        return df
+
+    depths = pd.to_numeric(df[d_col], errors="coerce").to_numpy(dtype=np.float64)
+    if not np.isfinite(depths).all():
+        return df
+
+    # Exclude index, metadata, ancillary overlay, and derived coordinate/flag columns
+    # so interpolated TVD/TVDSS/flags never mask off-grid core or ghost rows.
+    ancillary_skip_prefixes = ("TOP_", "CONTACT_", "PRESSURE_")
+    data_cols = [
+        c
+        for c in df.columns
+        if c != d_col
+        and str(c).strip().upper() not in _MERGE_META_COLS
+        and str(c).strip().upper() not in _DERIVED_COORD_OR_FLAG_COLS
+        and not any(
+            str(c).strip().upper().startswith(p) for p in ancillary_skip_prefixes
+        )
+    ]
+    if not data_cols:
+        return df
+
+    # Pass 1: Measure each column's own non-null sampling density (immune to interleaved rows)
+    col_counts: Dict[Any, int] = {}
+    col_steps: Dict[Any, Optional[float]] = {}
+    col_reg: Dict[Any, float] = {}
+    candidate_dense: List[Any] = []
+
+    for c in data_cols:
+        valid_mask = df[c].notna().to_numpy()
+        cnt = int(valid_mask.sum())
+        col_counts[c] = cnt
+        if cnt == 0:
+            col_steps[c] = None
+            col_reg[c] = 0.0
+            continue
+        c_depths = depths[valid_mask]
+        c_step, reg_frac = _median_positive_step_stats(c_depths)
+        col_steps[c] = c_step
+        col_reg[c] = reg_frac
+        if (
+            not _is_discrete_core_mnemonic(str(c))
+            and cnt >= 5
+            and c_step is not None
+            and 0 < c_step <= 1.0
+        ):
+            candidate_dense.append(c)
+
+    if not candidate_dense:
+        return df
+
+    max_cnt = max(col_counts[c] for c in candidate_dense)
+    ref_dense = [
+        c
+        for c in candidate_dense
+        if col_counts[c] >= max(5, int(0.05 * max_cnt)) and col_reg[c] >= 0.5
+    ]
+    if not ref_dense:
+        return df
+
+    base_step = float(
+        np.median([col_steps[c] for c in ref_dense if col_steps[c] is not None])
+    )
+    if base_step <= 0:
+        return df
+
+    dense_cols: List[Any] = []
+    sparse_cols: List[Any] = []
+    for c in data_cols:
+        if col_counts[c] == 0:
+            continue
+        up = re.sub(r":\d+$", "", str(c).strip()).upper()
+        c_step = col_steps[c]
+        if _is_discrete_core_mnemonic(str(c)):
+            sparse_cols.append(c)
+        elif up in _STANDARD_CONTINUOUS_LOG_MNEMONICS:
+            dense_cols.append(c)
+        elif col_counts[c] < 5 or (c_step is not None and c_step > 1.5 * base_step):
+            sparse_cols.append(c)
+        else:
+            dense_cols.append(c)
+
+    if not dense_cols:
+        return df
+
+    has_dense = df[dense_cols].notna().any(axis=1).to_numpy()
+    has_sparse = (
+        df[sparse_cols].notna().any(axis=1).to_numpy()
+        if sparse_cols
+        else np.zeros(len(df), dtype=bool)
+    )
+    sparse_only_indices = np.flatnonzero((~has_dense) & has_sparse)
+    ghost_only_indices = np.flatnonzero((~has_dense) & (~has_sparse))
+    if len(sparse_only_indices) == 0 and len(ghost_only_indices) == 0:
+        return df
+
+    dense_row_indices = np.flatnonzero(has_dense)
+    if len(dense_row_indices) < 5:
+        return df
+
+    # Ensure depths are monotonically non-decreasing before binary search
+    dense_depths = depths[dense_row_indices]
+    if np.any(np.diff(dense_depths) < 0):
+        return df
+
+    log_step, log_reg = _median_positive_step_stats(dense_depths)
+    if log_step is None or log_step <= 0 or log_reg < 0.6:
+        return df
+
+    snap_tol = 0.505 * log_step
+    max_bracket = 1.5 * log_step
+    n_dense = len(dense_depths)
+
+    # 1. Consolidate off-grid sparse-only rows (e.g. shifted core plugs) onto nearest contiguous dense row
+    candidates: List[Tuple[float, int, int]] = []
+    for r_idx in sparse_only_indices:
+        d_val = float(depths[r_idx])
+        pos = int(np.searchsorted(dense_depths, d_val))
+        if 0 < pos < n_dense:
+            if (dense_depths[pos] - dense_depths[pos - 1]) > max_bracket:
+                continue
+        best_pos = -1
+        best_dist = float("inf")
+        if pos > 0:
+            dl = abs(float(dense_depths[pos - 1]) - d_val)
+            if dl < best_dist:
+                best_dist = dl
+                best_pos = pos - 1
+        if pos < n_dense:
+            dr = abs(float(dense_depths[pos]) - d_val)
+            if dr < best_dist:
+                best_dist = dr
+                best_pos = pos
+        if best_pos >= 0 and best_dist <= snap_tol:
+            candidates.append((best_dist, int(r_idx), int(dense_row_indices[best_pos])))
+
+    # 2. Identify strictly-bracketed off-grid ghost rows where ALL measured logs & sparse curves
+    # are NaN (only derived coordinates/flags like TVD/TVDSS remain after deleting core curves
+    # or from off-grid survey station writes). Because interior bracketing requires adjacent
+    # dense samples <= 1.5 * log_step, real unlogged gaps (even 1-sample = 2.0 * log_step)
+    # are never dropped.
+    ghost_drop_rows: List[int] = []
+    for r_idx in ghost_only_indices:
+        d_val = float(depths[r_idx])
+        pos = int(np.searchsorted(dense_depths, d_val))
+        if 0 < pos < n_dense:
+            if (dense_depths[pos] - dense_depths[pos - 1]) <= max_bracket:
+                min_dist = min(
+                    abs(float(dense_depths[pos - 1]) - d_val),
+                    abs(float(dense_depths[pos]) - d_val),
+                )
+                if min_dist <= snap_tol:
+                    ghost_drop_rows.append(int(r_idx))
+
+    if not candidates and not ghost_drop_rows:
+        return df
+
+    candidates.sort(key=lambda item: item[0])
+    out = df.copy()
+    col_loc = {c: out.columns.get_loc(c) for c in sparse_cols}
+    drop_rows: List[int] = list(ghost_drop_rows)
+
+    for _, r_idx, t_idx in candidates:
+        populated: List[Tuple[int, Any]] = []
+        collision = False
+        for c in sparse_cols:
+            ci = col_loc[c]
+            val = out.iat[r_idx, ci]
+            if pd.notna(val):
+                if pd.notna(out.iat[t_idx, ci]):
+                    collision = True
+                    break
+                populated.append((ci, val))
+        if collision or not populated:
+            continue
+        for ci, val in populated:
+            out.iat[t_idx, ci] = val
+        drop_rows.append(r_idx)
+
+    if not drop_rows:
+        return df
+
+    keep_mask = np.ones(len(out), dtype=bool)
+    keep_mask[drop_rows] = False
+    return out.iloc[keep_mask].reset_index(drop=True)
+
+
 def merge_well_curves_with_dedup(
     existing_df: Optional[pd.DataFrame],
     incoming_df: pd.DataFrame,
@@ -2562,6 +3262,7 @@ def merge_well_curves_with_dedup(
         "renamed_curves": {},
         "resolved_curves": {},
         "replaced_curves": [],
+        "realigned_curves": [],
     }
     replace_on_conflict = str(on_conflict or "suffix").strip().lower() == "replace"
     if incoming_df is None or incoming_df.empty:
@@ -2605,6 +3306,7 @@ def merge_well_curves_with_dedup(
 
     has_existing = existing_df is not None and not existing_df.empty
     base_clean = _clean_depth_frame(existing_df) if has_existing else pd.DataFrame()
+    realigned_base_curves: List[str] = []
 
     if not base_clean.empty:
         exist_depths = base_clean["DEPTH"].to_numpy(dtype=np.float64)
@@ -2631,6 +3333,32 @@ def merge_well_curves_with_dedup(
                     .reset_index(drop=True)
                 )
                 inc_depths = inc_clean["DEPTH"].to_numpy(dtype=np.float64)
+
+            # Snap sparse/discrete off-grid core datasets onto the continuous wireline grid
+            # (within half a log step, 1-to-1 collision-safe) so union-merging never injects
+            # interleaved NaN-wireline rows that slice continuous logs and fills.
+            exist_step, exist_reg = _median_positive_step_stats(exist_depths)
+            inc_step, inc_reg = _median_positive_step_stats(inc_depths)
+            if _is_sparse_relative_to_dense(
+                inc_clean, base_clean, exist_step, exist_reg, depth_col="DEPTH"
+            ):
+                inc_clean, _ = _snap_sparse_frame_to_dense_grid(
+                    inc_clean, exist_depths, float(exist_step), depth_col="DEPTH"
+                )
+                inc_depths = inc_clean["DEPTH"].to_numpy(dtype=np.float64)
+            elif _is_sparse_relative_to_dense(
+                base_clean, inc_clean, inc_step, inc_reg, depth_col="DEPTH"
+            ):
+                base_clean, base_snapped = _snap_sparse_frame_to_dense_grid(
+                    base_clean, inc_depths, float(inc_step), depth_col="DEPTH"
+                )
+                if base_snapped:
+                    exist_depths = base_clean["DEPTH"].to_numpy(dtype=np.float64)
+                    realigned_base_curves = [
+                        str(c).strip()
+                        for c in base_clean.columns
+                        if str(c).strip().upper() not in _MERGE_META_COLS
+                    ]
 
         union_depths = np.union1d(exist_depths, inc_depths)
         base_indexed = base_clean.set_index("DEPTH").reindex(union_depths)
@@ -2721,6 +3449,12 @@ def merge_well_curves_with_dedup(
                     if u_val is not None:
                         incoming_units[suffixed_name] = u_val
 
+    if realigned_base_curves:
+        summary["realigned_curves"] = list(realigned_base_curves)
+        for rc in realigned_base_curves:
+            if rc not in summary["appended_curves"] and rc in base_indexed.columns:
+                summary["appended_curves"].append(rc)
+
     merged_out = base_indexed.reset_index()
     # Keep DEPTH, WELL_NAME, UWI at the front
     front_cols = [c for c in ("WELL_NAME", "UWI", "DEPTH") if c in merged_out.columns]
@@ -2729,12 +3463,274 @@ def merge_well_curves_with_dedup(
     return merged_out, summary
 
 
+_LAS_RCA_PORO_ALIASES = (
+    "CPORE",
+    "CPOR",
+    "CORE_POR",
+    "CORE_POROSITY",
+    "POR_CORE",
+    "PHIC",
+)
+_LAS_RCA_PERM_ALIASES = (
+    "CPERM",
+    "CKHL",
+    "CKHG",
+    "CKAH",
+    "CORE_PERM",
+    "CORE_PERMEABILITY",
+    "KLOGH",
+    "PERM_CORE",
+)
+_LAS_RCA_PERMV_ALIASES = ("CPERMV", "CKV", "KV", "PERM_V", "PERMEABILITY_VERTICAL")
+_LAS_RCA_CGD_ALIASES = ("CGD", "GDEN", "GRAIN_DEN", "RHOG", "CGRAIN_DENSITY")
+_LAS_RCA_CSW_ALIASES = ("CSW", "SW_CORE", "CSAT_WATER")
+_LAS_RCA_CSO_ALIASES = ("CSO", "SO_CORE", "CSAT_OIL")
+_LAS_RCA_QV_ALIASES = ("QV_CORE", "CORE_QV", "CEC_QV")
+_LAS_RCA_RAW_DEPTH_ALIASES = ("DEPTH_ORIG", "CORE_DEPTH_RAW", "CORE_DEPTH_DRILLER")
+
+
+def _collapse_consecutive_core_duplicates(
+    depths: np.ndarray,
+    arrays: Dict[str, np.ndarray],
+) -> Dict[str, np.ndarray]:
+    """Collapse legacy 2-to-4 row merge_asof duplicate runs jointly across core arrays."""
+    n = len(depths)
+    if n <= 1 or not arrays:
+        return arrays
+    keys = list(arrays.keys())
+    cleaned = {k: arr.copy() for k, arr in arrays.items()}
+
+    def _same_row(i: int, j: int) -> bool:
+        for k in keys:
+            a = cleaned[k][i]
+            b = cleaned[k][j]
+            af = bool(np.isfinite(a))
+            bf = bool(np.isfinite(b))
+            if af != bf:
+                return False
+            if af and abs(a - b) > 1e-6:
+                return False
+        return True
+
+    def _any_valid(i: int) -> bool:
+        return any(bool(np.isfinite(cleaned[k][i])) for k in keys)
+
+    i = 0
+    while i < n:
+        if not _any_valid(i):
+            i += 1
+            continue
+        j = i + 1
+        while (
+            j < n
+            and _any_valid(j)
+            and _same_row(i, j)
+            and abs(float(depths[j]) - float(depths[j - 1])) <= 0.35
+        ):
+            j += 1
+        run_len = j - i
+        if 2 <= run_len <= 4:
+            keep_idx = i + (run_len // 2)
+            for idx_k in range(i, j):
+                if idx_k != keep_idx:
+                    for k in keys:
+                        cleaned[k][idx_k] = np.nan
+        i = j
+    return cleaned
+
+
+def extract_discrete_rca_samples_from_df(
+    df: pd.DataFrame,
+    depth_col: Optional[str] = None,
+    max_plugs: int = 2000,
+) -> List[Dict[str, Any]]:
+    """Extract discrete RCA core plug records from LAS-imported core curves.
+
+    Applies strict discreteness guards so continuous/interpolated logs never bloat
+    `core_samples`, collapses legacy 2-4 row `merge_asof` duplicates, normalizes
+    porosity/saturation percentages to v/v, and converts feet-indexed `DEPTH_ORIG`
+    to meters when `DEPTH` is in meters.
+    """
+    if df is None or df.empty:
+        return []
+
+    d_col = depth_col
+    if d_col is None or d_col not in df.columns:
+        d_col = next(
+            (c for c in df.columns if str(c).strip().upper() in ("DEPTH", "DEPT")),
+            None,
+        )
+    if d_col is None:
+        return []
+
+    work = df.copy()
+    work[d_col] = pd.to_numeric(work[d_col], errors="coerce")
+    work = work.dropna(subset=[d_col]).sort_values(d_col).reset_index(drop=True)
+    if work.empty:
+        return []
+
+    depths = work[d_col].to_numpy(dtype=np.float64)
+    n_rows = len(depths)
+    col_by_upper = {str(c).strip().upper(): c for c in work.columns if c != d_col}
+
+    def _pick_col(aliases: Tuple[str, ...]) -> Optional[str]:
+        for alias in aliases:
+            if alias in col_by_upper:
+                col_name = col_by_upper[alias]
+                s = pd.to_numeric(work[col_name], errors="coerce")
+                if s.notna().any():
+                    return col_name
+        return None
+
+    matched_cols = {
+        "porosity": _pick_col(_LAS_RCA_PORO_ALIASES),
+        "permeability": _pick_col(_LAS_RCA_PERM_ALIASES),
+        "permeability_vertical": _pick_col(_LAS_RCA_PERMV_ALIASES),
+        "grain_density": _pick_col(_LAS_RCA_CGD_ALIASES),
+        "sw": _pick_col(_LAS_RCA_CSW_ALIASES),
+        "so": _pick_col(_LAS_RCA_CSO_ALIASES),
+        "qv": _pick_col(_LAS_RCA_QV_ALIASES),
+    }
+    primary_fields = {k: v for k, v in matched_cols.items() if v is not None}
+    if not primary_fields:
+        return []
+
+    raw_depth_col = _pick_col(_LAS_RCA_RAW_DEPTH_ALIASES)
+
+    # Determine whether the DataFrame contains continuous wireline logs for discreteness gating
+    has_wireline = any(u in _STANDARD_CONTINUOUS_LOG_MNEMONICS for u in col_by_upper)
+    log_step, _ = _median_positive_step_stats(depths)
+
+    raw_arrays: Dict[str, np.ndarray] = {}
+    for field_key, col_name in primary_fields.items():
+        arr = pd.to_numeric(work[col_name], errors="coerce").to_numpy(dtype=np.float64)
+        arr = np.where(np.isfinite(arr), arr, np.nan)
+        raw_arrays[field_key] = arr
+
+    dedup_arrays = _collapse_consecutive_core_duplicates(depths, raw_arrays)
+
+    # Discreteness guard per matched field: reject continuous/interpolated logs
+    valid_arrays: Dict[str, np.ndarray] = {}
+    for field_key, arr in dedup_arrays.items():
+        fin_mask = np.isfinite(arr)
+        if field_key in ("porosity", "permeability", "permeability_vertical"):
+            fin_mask = fin_mask & (arr > 0)
+        elif field_key == "grain_density":
+            fin_mask = fin_mask & (arr >= 1.5) & (arr <= 4.0)
+        elif field_key in ("sw", "so", "qv"):
+            fin_mask = fin_mask & (arr >= 0)
+        cnt = int(fin_mask.sum())
+        if cnt == 0 or cnt > max_plugs:
+            continue
+
+        if has_wireline and n_rows >= 20:
+            col_step, _ = _median_positive_step_stats(depths[fin_mask])
+            is_sparse_fraction = cnt < 0.5 * n_rows
+            is_coarser_than_log = (
+                col_step is not None
+                and log_step is not None
+                and log_step > 0
+                and col_step > 1.25 * log_step
+            )
+            if not is_sparse_fraction and not is_coarser_than_log:
+                continue
+
+        clean_arr = np.where(fin_mask, arr, np.nan)
+        valid_arrays[field_key] = clean_arr
+
+    if not valid_arrays:
+        return []
+
+    any_valid = np.zeros(n_rows, dtype=bool)
+    for arr in valid_arrays.values():
+        any_valid |= np.isfinite(arr)
+    plug_indices = np.flatnonzero(any_valid)
+    if len(plug_indices) == 0 or len(plug_indices) > max_plugs:
+        return []
+
+    raw_depth_arr: Optional[np.ndarray] = None
+    raw_depth_is_ft = False
+    if raw_depth_col is not None:
+        rd_vals = pd.to_numeric(work[raw_depth_col], errors="coerce").to_numpy(
+            dtype=np.float64
+        )
+        valid_rd = np.isfinite(rd_vals[plug_indices]) & (rd_vals[plug_indices] > 0)
+        if np.any(valid_rd):
+            raw_depth_arr = rd_vals
+            ratios = depths[plug_indices][valid_rd] / rd_vals[plug_indices][valid_rd]
+            med_ratio = float(np.median(ratios))
+            raw_depth_is_ft = 0.28 <= med_ratio <= 0.33
+
+    samples: List[Dict[str, Any]] = []
+    for seq, idx in enumerate(plug_indices, start=1):
+        d_m = round(float(depths[idx]), 4)
+        entry: Dict[str, Any] = {
+            "sample_name": f"LAS-{seq}",
+            "depth": d_m,
+            "remark": "Extracted from LAS core curves",
+        }
+        if "porosity" in valid_arrays and np.isfinite(valid_arrays["porosity"][idx]):
+            p_v = float(valid_arrays["porosity"][idx])
+            p_v = p_v / 100.0 if p_v > 1.0 else p_v
+            if 0 < p_v <= 0.65:
+                entry["porosity"] = round(p_v, 5)
+        if "permeability" in valid_arrays and np.isfinite(
+            valid_arrays["permeability"][idx]
+        ):
+            entry["permeability"] = round(float(valid_arrays["permeability"][idx]), 4)
+        if "permeability_vertical" in valid_arrays and np.isfinite(
+            valid_arrays["permeability_vertical"][idx]
+        ):
+            entry["permeability_vertical"] = round(
+                float(valid_arrays["permeability_vertical"][idx]), 4
+            )
+        if "grain_density" in valid_arrays and np.isfinite(
+            valid_arrays["grain_density"][idx]
+        ):
+            entry["grain_density"] = round(float(valid_arrays["grain_density"][idx]), 4)
+        if "sw" in valid_arrays and np.isfinite(valid_arrays["sw"][idx]):
+            sw_v = float(valid_arrays["sw"][idx])
+            sw_v = sw_v / 100.0 if sw_v > 1.0 else sw_v
+            if 0.0 <= sw_v <= 1.0:
+                entry["sw"] = round(sw_v, 5)
+        if "so" in valid_arrays and np.isfinite(valid_arrays["so"][idx]):
+            so_v = float(valid_arrays["so"][idx])
+            so_v = so_v / 100.0 if so_v > 1.0 else so_v
+            if 0.0 <= so_v <= 1.0:
+                entry["so"] = round(so_v, 5)
+        if "qv" in valid_arrays and np.isfinite(valid_arrays["qv"][idx]):
+            entry["qv"] = round(float(valid_arrays["qv"][idx]), 5)
+
+        if raw_depth_arr is not None and np.isfinite(raw_depth_arr[idx]):
+            rd_val = float(raw_depth_arr[idx])
+            rd_m = round(rd_val * 0.3048 if raw_depth_is_ft else rd_val, 4)
+            entry["raw_depth"] = rd_m
+            entry["shift_m"] = round(d_m - rd_m, 3)
+
+        if any(
+            k in entry
+            for k in (
+                "porosity",
+                "permeability",
+                "permeability_vertical",
+                "grain_density",
+                "sw",
+                "so",
+                "qv",
+            )
+        ):
+            samples.append(entry)
+
+    return samples
+
+
 def standardize_curve_units(
     df: pd.DataFrame,
     curve_units: Optional[Dict[str, str]] = None,
     target_depth_uom: str = "m",
     custom_mnemonic_map: Optional[Dict[str, str]] = None,
     curve_lineage: Optional[List[Dict[str, Any]]] = None,
+    strict_units: bool = False,
 ) -> Tuple[pd.DataFrame, Dict[str, str], Dict[str, Dict[str, Any]]]:
     """Apply mnemonic aliasing and automated petrophysical unit conversions.
 
@@ -2823,46 +3819,79 @@ def standardize_curve_units(
     target_uom_clean = (target_depth_uom or "m").strip().lower()
 
     # Normalize sentinel nulls across all numeric columns first
-    for col in out_df.columns:
-        if pd.api.types.is_numeric_dtype(out_df[col]):
-            out_df[col] = out_df[col].replace(list(SENTINEL_NULLS), np.nan)
+    out_df = _sweep_sentinel_nulls(
+        out_df, SENTINEL_NULLS, exclude_cols={"DEPTH", "DEPT"}
+    )
 
-    # 1. Depth conversion
+    # Stage 5 Gatekeeper: validate curve units against Energistics UoM registry when strict_units=True
+    from quick_pp.core.units import (
+        UnrecognizedUnitError,
+        convert_unit,
+        convert_values_to_canonical,
+        normalize_unit_symbol,
+        resolve_dimension_for_mnemonic,
+    )
+
+    if strict_units:
+        for col in out_df.columns:
+            col_up = str(col).strip().upper()
+            if col_up in ("WELL_NAME", "UWI", "DZ_CELL"):
+                continue
+            dim = resolve_dimension_for_mnemonic(col_up)
+            if dim is None:
+                continue
+            raw_u = std_units.get(col, "").strip()
+            if not raw_u:
+                raise UnrecognizedUnitError(
+                    raw_unit="",
+                    curve_name=col,
+                    expected_dimension=dim,
+                )
+            normalize_unit_symbol(raw_u, dim, curve_name=col)
+
+    # 1. Depth conversion via Energistics UoM registry
     for dcol in ("DEPTH", "TVD", "TVDSS"):
         if dcol not in out_df.columns:
             continue
-        raw_u = std_units.get(dcol, "").strip().upper()
+        raw_u = std_units.get(dcol, "").strip()
         s = pd.to_numeric(out_df[dcol], errors="coerce")
-        factor = 1.0
         target_u = "m" if target_uom_clean.startswith("m") else "ft"
-        if target_u == "m":
-            if raw_u in ("FT", "F", "FEET", "FOOT"):
-                factor = 0.3048
-            elif raw_u in ("0.1 IN", "0.1IN", "0.1 IN.", ".1IN", ".1 IN"):
-                factor = 0.00254
-            elif raw_u in ("IN", "IN.", "INCH", "INCHES"):
-                factor = 0.0254
-            elif raw_u in ("CM",):
-                factor = 0.01
-        elif target_u == "ft":
-            if raw_u in ("M", "METER", "METERS", "METRE"):
-                factor = 1.0 / 0.3048
-            elif raw_u in ("0.1 IN", "0.1IN", ".1IN", ".1 IN"):
-                factor = 1.0 / 120.0
-
-        if abs(factor - 1.0) > 1e-9:
-            out_df[dcol] = (s * factor).astype(np.float64)
-            conversions[dcol] = {
-                "curve": dcol,
-                "from_unit": raw_u or "unknown",
-                "to_unit": target_u,
-                "factor": factor,
-                "badge": f"{dcol}: {raw_u} -> {target_u}",
-            }
-            std_units[dcol] = target_u
-        else:
-            out_df[dcol] = s.astype(np.float64)
-            std_units[dcol] = std_units.get(dcol) or target_u
+        if raw_u:
+            try:
+                spec = normalize_unit_symbol(raw_u, "length", curve_name=dcol)
+                if spec.canonical_symbol != target_u:
+                    converted = convert_unit(
+                        s.to_numpy(dtype=np.float64),
+                        raw_u,
+                        target_u,
+                        "length",
+                        curve_name=dcol,
+                    )
+                    out_df[dcol] = converted.astype(np.float64)
+                    factor = (
+                        float(spec.linear_scale)
+                        if target_u == "m" and spec.linear_scale is not None
+                        else float(spec.linear_scale / 0.3048)
+                        if spec.linear_scale is not None
+                        else None
+                    )
+                    conversions[dcol] = {
+                        "curve": dcol,
+                        "from_unit": raw_u.upper(),
+                        "to_unit": target_u,
+                        "factor": factor,
+                        "badge": f"{dcol}: {raw_u.upper()} -> {target_u}",
+                    }
+                    std_units[dcol] = target_u
+                else:
+                    out_df[dcol] = s.astype(np.float64)
+                    std_units[dcol] = target_u
+                continue
+            except UnrecognizedUnitError:
+                if strict_units:
+                    raise
+        out_df[dcol] = s.astype(np.float64)
+        std_units[dcol] = std_units.get(dcol) or target_u
 
     # 2. Porosity conversion (% / PU -> v/v)
     por_bases = {"NPHI", "PHIT", "PHIE", "CPOR", "CPORE", "CORE_POR"}
@@ -2870,72 +3899,150 @@ def standardize_curve_units(
         base_pcol = re.sub(r"_\d+$", "", str(pcol).strip().upper())
         if base_pcol not in por_bases:
             continue
-        raw_u = std_units.get(pcol, "").strip().upper()
+        raw_u = std_units.get(pcol, "").strip()
         s = pd.to_numeric(out_df[pcol], errors="coerce")
         valid = s.dropna()
         if valid.empty:
             continue
+        if raw_u:
+            try:
+                converted, meta = convert_values_to_canonical(
+                    s.to_numpy(dtype=np.float64), raw_u, "porosity", curve_name=pcol
+                )
+                out_df[pcol] = converted.astype(np.float32)
+                if meta["converted"]:
+                    conversions[pcol] = {
+                        "curve": pcol,
+                        "from_unit": raw_u.upper(),
+                        "to_unit": "v/v",
+                        "factor": meta["factor"],
+                        "badge": f"{pcol}: {raw_u.upper()} -> v/v",
+                    }
+                std_units[pcol] = "v/v"
+                continue
+            except UnrecognizedUnitError:
+                if strict_units:
+                    raise
         p95 = float(np.nanpercentile(valid, 95))
-        is_pct_unit = raw_u in ("%", "PU", "P.U.", "PERCENT", "PCT")
-        if is_pct_unit or p95 > 1.5:
+        if not strict_units and p95 > 1.5:
             out_df[pcol] = (s / 100.0).astype(np.float32)
             conversions[pcol] = {
                 "curve": pcol,
-                "from_unit": raw_u or "%",
+                "from_unit": raw_u.upper() or "%",
                 "to_unit": "v/v",
                 "factor": 0.01,
-                "badge": f"{pcol}: {raw_u or '%'} -> v/v",
+                "badge": f"{pcol}: {raw_u.upper() or '%'} -> v/v",
             }
-            std_units[pcol] = "v/v"
         else:
             out_df[pcol] = s.astype(np.float32)
-            std_units[pcol] = "v/v"
+        std_units[pcol] = "v/v"
 
-    # 3. Bulk Density conversion (kg/m3 -> g/cc)
+    # 3. Bulk Density conversion (kg/m3, lb/gal -> g/cc)
     for rcol in list(out_df.columns):
         base_rcol = re.sub(r"_\d+$", "", str(rcol).strip().upper())
         if base_rcol != "RHOB":
             continue
-        raw_u = std_units.get(rcol, "").strip().upper()
+        raw_u = std_units.get(rcol, "").strip()
         s = pd.to_numeric(out_df[rcol], errors="coerce")
         valid = s.dropna()
-        if not valid.empty:
-            med = float(np.nanmedian(valid))
-            is_kgm3 = raw_u in ("KG/M3", "KGM3", "KG/M^3", "KG/CBM")
-            if is_kgm3 or med > 500.0:
-                out_df[rcol] = (s / 1000.0).astype(np.float32)
-                conversions[rcol] = {
-                    "curve": rcol,
-                    "from_unit": raw_u or "kg/m3",
-                    "to_unit": "g/cc",
-                    "factor": 0.001,
-                    "badge": f"{rcol}: {raw_u or 'kg/m3'} -> g/cc",
-                }
-            else:
-                out_df[rcol] = s.astype(np.float32)
-            std_units[rcol] = "g/cc"
+        if valid.empty:
+            continue
+        if raw_u:
+            try:
+                converted, meta = convert_values_to_canonical(
+                    s.to_numpy(dtype=np.float64), raw_u, "density", curve_name=rcol
+                )
+                out_df[rcol] = converted.astype(np.float32)
+                if meta["converted"]:
+                    conversions[rcol] = {
+                        "curve": rcol,
+                        "from_unit": raw_u.upper(),
+                        "to_unit": "g/cc",
+                        "factor": meta["factor"],
+                        "badge": f"{rcol}: {raw_u.upper()} -> g/cc",
+                    }
+                std_units[rcol] = "g/cc"
+                continue
+            except UnrecognizedUnitError:
+                if strict_units:
+                    raise
+        med = float(np.nanmedian(valid))
+        if not strict_units and med > 500.0:
+            out_df[rcol] = (s / 1000.0).astype(np.float32)
+            conversions[rcol] = {
+                "curve": rcol,
+                "from_unit": raw_u.upper() or "kg/m3",
+                "to_unit": "g/cc",
+                "factor": 0.001,
+                "badge": f"{rcol}: {raw_u.upper() or 'kg/m3'} -> g/cc",
+            }
+        else:
+            out_df[rcol] = s.astype(np.float32)
+        std_units[rcol] = "g/cc"
 
-    # 4. Sonic conversion (us/m -> us/ft)
+    # 4. Sonic conversion (us/m, s/m, ms/m -> us/ft)
     sonic_bases = {"DT", "DTC", "DTS"}
     for scol in list(out_df.columns):
         base_scol = re.sub(r"_\d+$", "", str(scol).strip().upper())
         if base_scol not in sonic_bases:
             continue
-        raw_u = std_units.get(scol, "").strip().upper()
+        raw_u = std_units.get(scol, "").strip()
         s = pd.to_numeric(out_df[scol], errors="coerce")
-        if raw_u in ("US/M", "USEC/M", "US/M.", "USEC/M."):
-            out_df[scol] = (s * 0.3048).astype(np.float32)
-            conversions[scol] = {
-                "curve": scol,
-                "from_unit": raw_u,
-                "to_unit": "us/ft",
-                "factor": 0.3048,
-                "badge": f"{scol}: {raw_u} -> us/ft",
-            }
-            std_units[scol] = "us/ft"
-        else:
-            out_df[scol] = s.astype(np.float32)
-            std_units[scol] = std_units.get(scol) or "us/ft"
+        if raw_u:
+            try:
+                converted, meta = convert_values_to_canonical(
+                    s.to_numpy(dtype=np.float64), raw_u, "slowness", curve_name=scol
+                )
+                out_df[scol] = converted.astype(np.float32)
+                if meta["converted"]:
+                    conversions[scol] = {
+                        "curve": scol,
+                        "from_unit": raw_u.upper(),
+                        "to_unit": "us/ft",
+                        "factor": meta["factor"],
+                        "badge": f"{scol}: {raw_u.upper()} -> us/ft",
+                    }
+                std_units[scol] = "us/ft"
+                continue
+            except UnrecognizedUnitError:
+                if strict_units:
+                    raise
+        out_df[scol] = s.astype(np.float32)
+        std_units[scol] = std_units.get(scol) or "us/ft"
+
+    # 4b. Resistivity / Conductivity & Permeability canonical conversions when explicitly declared
+    res_bases = {"RT", "RM", "RS", "RXO"}
+    perm_bases = {"PERM", "CPERM", "KLOG"}
+    for ccol in list(out_df.columns):
+        base_c = re.sub(r"_\d+$", "", str(ccol).strip().upper())
+        dim = (
+            "resistivity"
+            if base_c in res_bases
+            else ("permeability" if base_c in perm_bases else None)
+        )
+        if dim is None:
+            continue
+        raw_u = std_units.get(ccol, "").strip()
+        if not raw_u:
+            continue
+        s = pd.to_numeric(out_df[ccol], errors="coerce")
+        try:
+            converted, meta = convert_values_to_canonical(
+                s.to_numpy(dtype=np.float64), raw_u, dim, curve_name=ccol
+            )
+            if meta["converted"]:
+                out_df[ccol] = converted.astype(np.float32)
+                conversions[ccol] = {
+                    "curve": ccol,
+                    "from_unit": raw_u.upper(),
+                    "to_unit": meta["to_unit"],
+                    "factor": meta["factor"],
+                    "badge": meta["badge"],
+                }
+                std_units[ccol] = meta["to_unit"]
+        except UnrecognizedUnitError:
+            if strict_units:
+                raise
 
     # 5. Mud-gas concentration standardization (% / fraction -> ppm)
     mud_gas_bases = {"TGAS", "C1", "C2", "C3", "IC4", "NC4", "C4", "IC5", "NC5", "C5"}

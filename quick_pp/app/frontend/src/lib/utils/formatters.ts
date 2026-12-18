@@ -13,6 +13,19 @@ export function fmtNum(
 	return n.toFixed(decimals);
 }
 
+/**
+ * Round a numeric value for `<input type="number">` display so raw floating-point
+ * precision (e.g. scipy fit outputs or unit conversions) doesn't overflow inputs,
+ * while dropping unnecessary trailing zeros.
+ */
+export function roundInputNum(
+	val: number | null | undefined,
+	decimals: number = 3
+): number | '' {
+	if (val === null || val === undefined || !Number.isFinite(val)) return '';
+	return Number(val.toFixed(decimals)) + 0;
+}
+
 export function fmtDepth(val: number | null | undefined, uom: string = 'm'): string {
 	if (val === null || val === undefined || !Number.isFinite(val)) return '—';
 	return `${val.toFixed(1)}${uom}`;

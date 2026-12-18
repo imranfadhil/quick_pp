@@ -32,6 +32,9 @@ from quick_pp.database.models import (
     CurveData as ORMCurveData,
 )
 from quick_pp.database.models import (
+    ElectricalZone as ORMElectricalZone,
+)
+from quick_pp.database.models import (
     FluidContact as ORMFluidContact,
 )
 from quick_pp.database.models import (
@@ -843,10 +846,14 @@ class Project(object):
     # ------------------------------------------------------------------
     FLUID_SYSTEM_FIELDS = (
         "formation_water_salinity_ppm",
+        "rw_ref",
+        "rw_ref_temp_c",
+        "salinity_source",
         "oil_api",
         "gor_scf_stb",
         "gas_sg",
     )
+    FLUID_SYSTEM_STR_FIELDS = ("salinity_source",)
 
     def get_fluid_systems(self, include_tops_systems: bool = True) -> pd.DataFrame:
         """Returns fluid properties per pressure system.
@@ -905,6 +912,14 @@ class Project(object):
                 return None
             return f if np.isfinite(f) else None
 
+        def _opt_str(val: Any) -> Optional[str]:
+            if val is None:
+                return None
+            s = str(val).strip()
+            if not s or s.lower() in ("nan", "none", "null"):
+                return None
+            return s[:50]
+
         parsed: Dict[str, Dict[str, Any]] = {}
         for item in systems or []:
             if not isinstance(item, dict):
@@ -914,7 +929,14 @@ class Project(object):
                 continue
             parsed[name.lower()] = {
                 "name": name,
-                **{f: _opt_float(item.get(f)) for f in self.FLUID_SYSTEM_FIELDS},
+                **{
+                    f: (
+                        _opt_str(item.get(f))
+                        if f in self.FLUID_SYSTEM_STR_FIELDS
+                        else _opt_float(item.get(f))
+                    )
+                    for f in self.FLUID_SYSTEM_FIELDS
+                },
             }
 
         if replace:
@@ -952,6 +974,177 @@ class Project(object):
         row = self.db_session.scalar(
             select(ORMFluidSystem).filter_by(project_id=self.project_id, name=name)
         )
+        if row is None:
+            return False
+        self.db_session.delete(row)
+        self.db_session.flush()
+        return True
+
+    ELECTRICAL_ZONE_NUMERIC_FIELDS = (
+        "a",
+        "m",
+        "m_slope",
+        "m_intercept",
+        "n",
+        "net_stress_psi",
+    )
+    ELECTRICAL_ZONE_STR_FIELDS = (
+        "m_mode",
+        "m_source",
+        "n_source",
+        "exponent_basis",
+        "wettability",
+        "remarks",
+    )
+    ELECTRICAL_ZONE_FIELDS = (
+        "a",
+        "m_mode",
+        "m",
+        "m_slope",
+        "m_intercept",
+        "n",
+        "m_source",
+        "n_source",
+        "exponent_basis",
+        "wettability",
+        "net_stress_psi",
+        "remarks",
+    )
+
+    def get_electrical_zones(self, include_tops_zones: bool = True) -> pd.DataFrame:
+        """Returns project-level electrical rock properties per stratigraphic zone.
+
+        Args:
+            include_tops_zones: When True, zone names present on any well's formation
+                tops that lack a stored row are appended with empty properties (not
+                persisted), so existing projects show every zone automatically.
+        """
+        cols = ["zone_name", *self.ELECTRICAL_ZONE_FIELDS]
+        rows = self.db_session.scalars(
+            select(ORMElectricalZone).filter_by(project_id=self.project_id)
+        ).all()
+        data = [
+            {
+                "zone_name": r.zone_name,
+                **{f: getattr(r, f) for f in self.ELECTRICAL_ZONE_FIELDS},
+            }
+            for r in rows
+        ]
+        if include_tops_zones:
+            known = {str(d["zone_name"]).strip().lower() for d in data}
+            tops_zones = self.db_session.scalars(
+                select(ORMFormationTop.name)
+                .join(ORMWell, ORMWell.well_id == ORMFormationTop.well_id)
+                .where(
+                    ORMWell.project_id == self.project_id,
+                    ORMFormationTop.name.is_not(None),
+                )
+                .distinct()
+            ).all()
+            for z in sorted({str(x).strip() for x in tops_zones if str(x).strip()}):
+                if z.lower() not in known:
+                    known.add(z.lower())
+                    data.append(
+                        {"zone_name": z, **dict.fromkeys(self.ELECTRICAL_ZONE_FIELDS)}
+                    )
+        if not data:
+            return pd.DataFrame(columns=cols)
+        return (
+            pd.DataFrame(data, columns=cols)
+            .sort_values(by="zone_name", key=lambda s: s.str.lower())
+            .reset_index(drop=True)
+        )
+
+    def add_electrical_zones(self, zones: List[Dict[str, Any]], replace: bool = False):
+        """Adds or updates electrical zone parameters keyed by (case-insensitive) zone_name.
+
+        Empty/all-null rows are skipped (and deleted if they existed under replace=True)
+        so unset zones stay sparse and inherit well fallback parameters.
+        """
+
+        def _opt_float(val: Any) -> Optional[float]:
+            if val is None or (isinstance(val, str) and not val.strip()):
+                return None
+            try:
+                f = float(val)
+            except (TypeError, ValueError):
+                return None
+            return f if np.isfinite(f) else None
+
+        def _opt_str(val: Any, max_len: int = 50) -> Optional[str]:
+            if val is None:
+                return None
+            s = str(val).strip()
+            if not s or s.lower() in ("nan", "none", "null"):
+                return None
+            return s[:max_len] if max_len > 0 else s
+
+        parsed: Dict[str, Dict[str, Any]] = {}
+        for item in zones or []:
+            if not isinstance(item, dict):
+                continue
+            zname = str(
+                item.get("zone_name") or item.get("zone") or item.get("name") or ""
+            ).strip()
+            if not zname or zname.lower() in ("nan", "none", "null"):
+                continue
+            vals: Dict[str, Any] = {}
+            for f in self.ELECTRICAL_ZONE_FIELDS:
+                if f in self.ELECTRICAL_ZONE_STR_FIELDS:
+                    vals[f] = _opt_str(item.get(f), max_len=0 if f == "remarks" else 50)
+                else:
+                    vals[f] = _opt_float(item.get(f))
+            # Persist only rows that actually specify at least one property
+            if not any(v is not None for v in vals.values()):
+                continue
+            parsed[zname.lower()] = {"zone_name": zname, **vals}
+
+        if replace:
+            self.db_session.query(ORMElectricalZone).filter_by(
+                project_id=self.project_id
+            ).delete(synchronize_session="fetch")
+            self.db_session.flush()
+            existing: Dict[str, ORMElectricalZone] = {}
+        else:
+            existing = {
+                str(r.zone_name).strip().lower(): r
+                for r in self.db_session.scalars(
+                    select(ORMElectricalZone).filter_by(project_id=self.project_id)
+                ).all()
+            }
+
+        for key, vals in parsed.items():
+            row = existing.get(key)
+            if row is None:
+                self.db_session.add(
+                    ORMElectricalZone(
+                        project_id=self.project_id,
+                        zone_name=vals["zone_name"],
+                        **{f: vals[f] for f in self.ELECTRICAL_ZONE_FIELDS},
+                    )
+                )
+            else:
+                row.zone_name = vals["zone_name"]
+                for f in self.ELECTRICAL_ZONE_FIELDS:
+                    setattr(row, f, vals[f])
+        self.db_session.flush()
+
+    def delete_electrical_zone(self, zone_name: str) -> bool:
+        """Deletes a stored electrical zone row by name (case-insensitive fallback)."""
+        row = self.db_session.scalar(
+            select(ORMElectricalZone).filter_by(
+                project_id=self.project_id, zone_name=zone_name
+            )
+        )
+        if row is None:
+            target = str(zone_name or "").strip().lower()
+            all_rows = self.db_session.scalars(
+                select(ORMElectricalZone).filter_by(project_id=self.project_id)
+            ).all()
+            row = next(
+                (r for r in all_rows if str(r.zone_name).strip().lower() == target),
+                None,
+            )
         if row is None:
             return False
         self.db_session.delete(row)
@@ -1052,6 +1245,7 @@ class Project(object):
             include_excel=include_excel,
             project_config=proj_cfg,
             fluid_systems=self.get_fluid_systems(include_tops_systems=False),
+            electrical_zones=self.get_electrical_zones(include_tops_zones=False),
         )
         if not output_zip_path:
             os.makedirs(self.output_path, exist_ok=True)
@@ -1970,6 +2164,7 @@ class Well(object):
         mnemonic: str,
         depth_value_map: Dict[float, Any],
         unit: Optional[str] = None,
+        replace_all: bool = False,
     ):
         """Adds or updates curve data from a dictionary mapping depths to values.
 
@@ -1981,6 +2176,8 @@ class Well(object):
             mnemonic (str): The curve mnemonic (e.g., 'TVD', 'RES_DEPTH')
             depth_value_map (Dict[float, Any]): Dictionary mapping depths to values
             unit (Optional[str]): The unit for this curve (e.g., 'm', 'ft')
+            replace_all (bool): When True, delete all existing rows for this curve
+                before inserting so stale off-grid depths are fully purged.
         """
         if not depth_value_map:
             logger.warning(f"No data provided for curve '{mnemonic}'")
@@ -1996,6 +2193,28 @@ class Well(object):
             sample_value, bool
         )
         data_type = "numeric" if is_numeric else "text"
+
+        bind = self.db_session.get_bind()
+        is_postgres = bool(bind is not None and bind.dialect.name == "postgresql")
+
+        # Deduplicate depths at PostgreSQL REAL (float32) precision so two close float64
+        # depths cannot collide on uq_curve_id_depth during bulk insert.
+        dedup_map: Dict[float, Any] = {}
+        for raw_d, val in depth_value_map.items():
+            if raw_d is None:
+                continue
+            try:
+                d_f64 = float(raw_d)
+            except (TypeError, ValueError):
+                continue
+            if not math.isfinite(d_f64):
+                continue
+            d_key = float(np.float32(d_f64)) if is_postgres else d_f64
+            dedup_map[d_key] = val
+
+        if not dedup_map:
+            logger.warning(f"No valid finite depths provided for curve '{mnemonic}'")
+            return
 
         # Find or create the curve
         orm_curve = next(
@@ -2014,13 +2233,26 @@ class Well(object):
                 orm_curve.unit = unit
             orm_curve.data_type = data_type
             if orm_curve.curve_id is not None:
-                depths_to_update = [
-                    float(d) for d in depth_value_map.keys() if d is not None
-                ]
-                if len(depths_to_update) > 800:
-                    # Fast full-curve replacement or range delete to avoid SQLite 999 variable limit
-                    min_d = min(depths_to_update) - 1e-4
-                    max_d = max(depths_to_update) + 1e-4
+                depths_to_update = list(dedup_map.keys())
+                if replace_all:
+                    self.db_session.execute(
+                        text("DELETE FROM curve_data WHERE curve_id = :cid"),
+                        {"cid": orm_curve.curve_id},
+                    )
+                elif len(depths_to_update) > 800:
+                    # Use a float32-safe margin (> 4 ULPs at max depth) so REAL column
+                    # endpoints like 3316.224 (float32 -> 3316.224121) are never missed.
+                    min_raw = min(depths_to_update)
+                    max_raw = max(depths_to_update)
+                    ulp_pad = max(
+                        1e-3,
+                        float(
+                            np.spacing(np.float32(max(abs(min_raw), abs(max_raw), 1.0)))
+                        )
+                        * 4.0,
+                    )
+                    min_d = min_raw - ulp_pad
+                    max_d = max_raw + ulp_pad
                     self.db_session.execute(
                         text(
                             "DELETE FROM curve_data WHERE curve_id = :cid AND depth >= :min_d AND depth <= :max_d"
@@ -2043,22 +2275,22 @@ class Well(object):
                 mappings = [
                     {
                         "curve_id": orm_curve.curve_id,
-                        "depth": float(depth),
+                        "depth": depth,
                         "value_numeric": float(value),
                         "value_text": None,
                     }
-                    for depth, value in depth_value_map.items()
+                    for depth, value in dedup_map.items()
                     if value is not None and pd.notna(value)
                 ]
             else:
                 mappings = [
                     {
                         "curve_id": orm_curve.curve_id,
-                        "depth": float(depth),
+                        "depth": depth,
                         "value_numeric": None,
                         "value_text": str(value),
                     }
-                    for depth, value in depth_value_map.items()
+                    for depth, value in dedup_map.items()
                     if value is not None
                 ]
             if mappings:
@@ -2070,13 +2302,13 @@ class Well(object):
         if is_numeric:
             curve_data_points = [
                 ORMCurveData(depth=depth, value_numeric=value)
-                for depth, value in depth_value_map.items()
+                for depth, value in dedup_map.items()
                 if value is not None
             ]
         else:
             curve_data_points = [
                 ORMCurveData(depth=depth, value_text=str(value))
-                for depth, value in depth_value_map.items()
+                for depth, value in dedup_map.items()
                 if value is not None
             ]
         orm_curve.data.extend(curve_data_points)
@@ -2126,6 +2358,8 @@ class Well(object):
         df = pd.concat(all_curves_data, axis=1)
         df.insert(0, "DEPTH", df.index)
         df["WELL_NAME"] = self.name
+        df = df.sort_values("DEPTH").reset_index(drop=True)
+        df = las.consolidate_offgrid_sparse_rows(df, depth_col="DEPTH")
         logger.debug(f"Retrieved {len(df)} records for well '{self.name}'.")
         return df
 
@@ -2193,6 +2427,8 @@ class Well(object):
         pivoted.reset_index(inplace=True)
         pivoted.rename(columns={"depth": "DEPTH"}, inplace=True)
         pivoted["WELL_NAME"] = self.name
+        pivoted = pivoted.sort_values("DEPTH").reset_index(drop=True)
+        pivoted = las.consolidate_offgrid_sparse_rows(pivoted, depth_col="DEPTH")
 
         logger.debug(
             f"Retrieved {len(pivoted)} records for well '{self.name}' (optimized)."
@@ -2239,6 +2475,8 @@ class Well(object):
         df = pd.concat(all_curves_data, axis=1)
         df.insert(0, "DEPTH", df.index)
         df["WELL_NAME"] = self.name
+        df = df.sort_values("DEPTH").reset_index(drop=True)
+        df = las.consolidate_offgrid_sparse_rows(df, depth_col="DEPTH")
         logger.debug(
             f"Retrieved {len(df)} records for well '{self.name}' (eager loaded)."
         )
@@ -2422,6 +2660,23 @@ class Well(object):
             if self._orm_well and self._orm_well.project
             else {}
         )
+        fluid_systems_df = None
+        electrical_zones_df = None
+        if self._orm_well and self._orm_well.project_id:
+            try:
+                parent_proj = Project(
+                    self.db_session, project_id=self._orm_well.project_id
+                )
+                fluid_systems_df = parent_proj.get_fluid_systems(
+                    include_tops_systems=False
+                )
+                electrical_zones_df = parent_proj.get_electrical_zones(
+                    include_tops_zones=False
+                )
+            except Exception as e:
+                logger.debug(
+                    f"Could not load project fluid_systems/electrical_zones for well '{self.name}': {e}"
+                )
         zip_bytes = build_handover_archive_bytes(
             project_name=f"{proj_name}_{self.name}",
             project_description=f"Single-well handover package for {self.name}",
@@ -2429,6 +2684,8 @@ class Well(object):
             include_las=include_las,
             include_excel=include_excel,
             project_config=proj_cfg,
+            fluid_systems=fluid_systems_df,
+            electrical_zones=electrical_zones_df,
         )
         if not output_zip_path:
             os.makedirs(self.output_path, exist_ok=True)
@@ -3116,14 +3373,16 @@ class Well(object):
     def _ensure_perforation_schema(self):
         """Ensure the `perforations` table and optional DST / well-test columns exist."""
         try:
-            bind = self.db_session.get_bind()
-            ORMPerforation.__table__.create(bind=bind, checkfirst=True)
             from sqlalchemy import inspect as sa_inspect
             from sqlalchemy import text
 
-            existing_cols = {
-                c["name"] for c in sa_inspect(bind).get_columns("perforations")
-            }
+            conn = self.db_session.connection()
+            inspector = sa_inspect(conn)
+            if not inspector.has_table("perforations"):
+                ORMPerforation.__table__.create(bind=conn, checkfirst=True)
+                return
+
+            existing_cols = {c["name"] for c in inspector.get_columns("perforations")}
             missing = [
                 (cn, cd)
                 for cn, cd, _ in PERFORATION_TEST_COLUMNS
@@ -3289,8 +3548,11 @@ class Well(object):
     def _ensure_mud_gas_peak_schema(self):
         """Ensure the `mud_gas_peaks` table exists on existing databases."""
         try:
-            bind = self.db_session.get_bind()
-            ORMMudGasPeak.__table__.create(bind=bind, checkfirst=True)
+            from sqlalchemy import inspect as sa_inspect
+
+            conn = self.db_session.connection()
+            if not sa_inspect(conn).has_table("mud_gas_peaks"):
+                ORMMudGasPeak.__table__.create(bind=conn, checkfirst=True)
         except Exception as exc:
             logger.debug(f"Mud gas peak schema check note: {exc}")
 
@@ -3462,12 +3724,15 @@ class Well(object):
     def _ensure_hole_section_schema(self):
         """Ensure the `hole_sections` table and all extended columns exist."""
         try:
-            bind = self.db_session.get_bind()
-            ORMHoleSection.__table__.create(bind=bind, checkfirst=True)
             from sqlalchemy import inspect as sa_inspect
             from sqlalchemy import text
 
-            inspector = sa_inspect(bind)
+            conn = self.db_session.connection()
+            inspector = sa_inspect(conn)
+            if not inspector.has_table("hole_sections"):
+                ORMHoleSection.__table__.create(bind=conn, checkfirst=True)
+                return
+
             existing_cols = {c["name"] for c in inspector.get_columns("hole_sections")}
             migrations = [
                 ("bht", "REAL"),
@@ -3862,25 +4127,30 @@ class Well(object):
                 )
                 orm_sample.measurements.append(orm_measurement)
 
-        # Add relative permeability data (normalise phase/process; deduplicate by (phase, Sw, process))
+        # Add relative permeability data (normalise fluid_system/phase/process; deduplicate)
         if relperm_data:
             dedup_rp: Dict[tuple, Dict[str, Any]] = {}
             for rp_data in relperm_data:
                 if not isinstance(rp_data, dict):
                     continue
                 sat_val = self._relperm_float(
-                    rp_data.get("saturation", rp_data.get("sw"))
+                    rp_data.get("saturation", rp_data.get("sw", rp_data.get("sg")))
                 )
                 kr_val = self._relperm_float(rp_data.get("kr"))
                 phase_raw = str(rp_data.get("phase") or "").strip().lower()
                 phase_val = self._RELPERM_PHASE_ALIASES.get(phase_raw, phase_raw)
                 if sat_val is None or kr_val is None or not phase_val:
                     continue
+                fs_val = self._normalize_relperm_fluid_system(
+                    rp_data.get("fluid_system"),
+                    default="gas_oil" if phase_val == "gas" else "water_oil",
+                )
                 process_val = (
                     self._normalize_relperm_process(rp_data.get("process"))
                     or "drainage"
                 )
-                dedup_rp[(phase_val, round(sat_val, 6), process_val)] = {
+                dedup_rp[(fs_val, phase_val, round(sat_val, 6), process_val)] = {
+                    "fluid_system": fs_val,
                     "saturation": sat_val,
                     "kr": kr_val,
                     "phase": phase_val,
@@ -4139,20 +4409,106 @@ class Well(object):
                     select(ORMCoreSample).where(ORMCoreSample.well_id == self.well_id)
                 ).all()
             )
+            old_poro_depths: List[float] = []
+            old_perm_depths: List[float] = []
             for orm_sample in existing_orm_samples:
+                try:
+                    sd = float(orm_sample.depth)
+                except (TypeError, ValueError):
+                    sd = None
+                if sd is not None and math.isfinite(sd):
+                    for m in orm_sample.measurements or []:
+                        p_up = str(m.property_name or "").upper()
+                        if p_up in ("POR", "CPORE", "POROSITY"):
+                            old_poro_depths.append(sd)
+                        elif p_up in ("PERM", "CPERM", "PERMEABILITY"):
+                            old_perm_depths.append(sd)
                 orm_sample.measurements.clear()
                 orm_sample.facies = None
                 orm_sample.drying_method = None
                 if (
                     not orm_sample.capillary_pressure_data
                     and not orm_sample.relperm_data
-                    and orm_sample.relperm_conditions is None
+                    and not orm_sample.relperm_conditions
                 ):
                     if orm_sample in self._orm_well.core_samples:
                         self._orm_well.core_samples.remove(orm_sample)
                     else:
                         self.db_session.delete(orm_sample)
             self.db_session.flush()
+
+            # Anti-circularity guard: when a pure-RCA well had CPORE/CPERM curves mirrored to
+            # curve_data (e.g. via Core Depth Shift or Overburden) and the user explicitly deletes
+            # RCA rows, remove only those deleted depths from non-LAS curve_data so deleted plugs
+            # do not resurrect on reload, while never touching LAS-imported CPORE/CPERM curves.
+            new_poro_depths = [
+                float(item["depth"])
+                for item in parsed_samples
+                if any(
+                    str(m.get("property_name", "")).upper()
+                    in ("POR", "CPORE", "POROSITY")
+                    for m in (item.get("measurements") or [])
+                )
+            ]
+            new_perm_depths = [
+                float(item["depth"])
+                for item in parsed_samples
+                if any(
+                    str(m.get("property_name", "")).upper()
+                    in ("PERM", "CPERM", "PERMEABILITY")
+                    for m in (item.get("measurements") or [])
+                )
+            ]
+            hdr = self.header_data if isinstance(self.header_data, dict) else {}
+            las_lineage_curves = {
+                str(entry.get("stored_curve") or entry.get("raw_curve") or "")
+                .strip()
+                .upper()
+                for entry in (hdr.get("curve_lineage") or [])
+                if isinstance(entry, dict)
+            }
+            for mnem, old_ds, new_ds in (
+                ("CPORE", old_poro_depths, new_poro_depths),
+                ("CPERM", old_perm_depths, new_perm_depths),
+            ):
+                if not old_ds or mnem in las_lineage_curves:
+                    continue
+                removed_ds = [
+                    d for d in old_ds if all(abs(d - nd) > 0.01 for nd in new_ds)
+                ]
+                if not removed_ds:
+                    continue
+                orm_curve = next(
+                    (
+                        c
+                        for c in (self._orm_well.curves or [])
+                        if str(c.mnemonic).upper() == mnem
+                    ),
+                    None,
+                )
+                if orm_curve is None or orm_curve.curve_id is None:
+                    continue
+                cd_rows = self.db_session.execute(
+                    select(ORMCurveData.curve_data_id, ORMCurveData.depth).where(
+                        ORMCurveData.curve_id == orm_curve.curve_id,
+                        ORMCurveData.value_numeric.is_not(None),
+                    )
+                ).all()
+                # Only prune when curve_data is a mirror of RCA (not a larger LAS core dataset)
+                if not cd_rows or len(cd_rows) > len(old_ds) + 2:
+                    continue
+                delete_ids = [
+                    cid
+                    for cid, cd_depth in cd_rows
+                    if any(abs(float(cd_depth) - rd) <= 0.5 for rd in removed_ds)
+                    and all(abs(float(cd_depth) - nd) > 0.5 for nd in new_ds)
+                ]
+                if delete_ids:
+                    self.db_session.execute(
+                        delete(ORMCurveData).where(
+                            ORMCurveData.curve_data_id.in_(delete_ids)
+                        )
+                    )
 
         for item in parsed_samples:
             self.add_core_sample_with_measurements(
@@ -4167,6 +4523,158 @@ class Well(object):
                 pc_data=None,
             )
         self.db_session.flush()
+
+    def seed_rca_samples_from_las(
+        self,
+        samples: List[Dict[str, Any]],
+        depth_tol_m: float = 0.16,
+    ) -> Dict[str, int]:
+        """Idempotently seed discrete LAS-extracted core plugs into `core_samples`.
+
+        - Preserves all existing RCA/SCAL samples and their `sample_name`, `pc_data`,
+          and `relperm_data`.
+        - When an existing sample already sits within `depth_tol_m`, only fills missing
+          measurement properties (never overwriting existing RCA/SCAL values).
+        - Creates new `CoreSample` records for depths not yet covered.
+        """
+        if not samples:
+            return {"added": 0, "enriched": 0, "total_extracted": 0}
+
+        existing_samples = list(
+            self.db_session.scalars(
+                select(ORMCoreSample)
+                .options(selectinload(ORMCoreSample.measurements))
+                .where(ORMCoreSample.well_id == self.well_id)
+            ).all()
+        )
+        existing_names = {str(s.sample_name).strip() for s in existing_samples}
+        added = 0
+        enriched = 0
+        next_seq = 1
+
+        def _build_prop_map(item: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
+            props: Dict[str, Dict[str, Any]] = {}
+            specs = (
+                ("porosity", "CPORE", "v/v"),
+                ("permeability", "CPERM", "mD"),
+                ("permeability_vertical", "CPERMV", "mD"),
+                ("grain_density", "CGRAIN_DENSITY", "g/cc"),
+                ("sw", "CSAT_WATER", "v/v"),
+                ("so", "CSAT_OIL", "v/v"),
+                ("qv", "QV", "meq/mL"),
+                ("raw_depth", "RAW_DEPTH", "m"),
+                ("shift_m", "SHIFT_M", "m"),
+            )
+            for key, pname, unit in specs:
+                val = item.get(key)
+                if val is None or str(val).strip() == "":
+                    continue
+                try:
+                    fv = float(val)
+                except (TypeError, ValueError):
+                    continue
+                if math.isfinite(fv):
+                    props[pname] = {
+                        "property_name": pname,
+                        "value": fv,
+                        "unit": unit,
+                    }
+            return props
+
+        for item in samples:
+            if not isinstance(item, dict):
+                continue
+            try:
+                d_val = round(float(item["depth"]), 4)
+            except (KeyError, TypeError, ValueError):
+                continue
+            if not math.isfinite(d_val):
+                continue
+            new_props = _build_prop_map(item)
+            if not any(
+                k in new_props
+                for k in (
+                    "CPORE",
+                    "CPERM",
+                    "CPERMV",
+                    "CGRAIN_DENSITY",
+                    "CSAT_WATER",
+                    "CSAT_OIL",
+                    "QV",
+                )
+            ):
+                continue
+
+            # Find closest existing CoreSample within depth_tol_m
+            nearest_existing: Optional[ORMCoreSample] = None
+            nearest_dist = float("inf")
+            for es in existing_samples:
+                try:
+                    ed = float(es.depth)
+                except (TypeError, ValueError):
+                    continue
+                dist = abs(ed - d_val)
+                if dist <= depth_tol_m and dist < nearest_dist:
+                    nearest_dist = dist
+                    nearest_existing = es
+
+            if nearest_existing is not None:
+                present_props = {
+                    str(m.property_name).upper()
+                    for m in (nearest_existing.measurements or [])
+                }
+                # Treat POR/POROSITY as covering CPORE and PERM/PERMEABILITY as covering CPERM
+                if present_props & {"POR", "CPORE", "POROSITY"}:
+                    present_props.add("CPORE")
+                if present_props & {"PERM", "CPERM", "PERMEABILITY"}:
+                    present_props.add("CPERM")
+                missing_meas = [
+                    m for pname, m in new_props.items() if pname not in present_props
+                ]
+                if missing_meas:
+                    for m in missing_meas:
+                        nearest_existing.measurements.append(
+                            ORMCoreMeasurement(
+                                property_name=m["property_name"],
+                                value=float(m["value"]),
+                                unit=m.get("unit"),
+                            )
+                        )
+                    enriched += 1
+                continue
+
+            raw_name = str(item.get("sample_name") or "").strip()
+            sname = raw_name if raw_name and raw_name not in existing_names else ""
+            if not sname:
+                while f"LAS-{next_seq}" in existing_names:
+                    next_seq += 1
+                sname = f"LAS-{next_seq}"
+                next_seq += 1
+            existing_names.add(sname)
+
+            self.add_core_sample_with_measurements(
+                sample_name=sname,
+                depth=d_val,
+                measurements=list(new_props.values()),
+                remark=item.get("remark") or "Extracted from LAS core curves",
+                relperm_data=None,
+                pc_data=None,
+            )
+            created = self.db_session.scalar(
+                select(ORMCoreSample)
+                .options(selectinload(ORMCoreSample.measurements))
+                .filter_by(well_id=self.well_id, sample_name=sname)
+            )
+            if created is not None:
+                existing_samples.append(created)
+            added += 1
+
+        self.db_session.flush()
+        return {
+            "added": added,
+            "enriched": enriched,
+            "total_extracted": len(samples),
+        }
 
     def replace_scal_pc_data(self, pc_rows: List[Dict[str, Any]], append: bool = False):
         """Replaces (or appends) SCAL capillary pressure pairs across the well's core samples while preserving RCA measurements."""
@@ -4272,7 +4780,7 @@ class Well(object):
                 if (
                     not orm_sample.measurements
                     and not orm_sample.relperm_data
-                    and orm_sample.relperm_conditions is None
+                    and not orm_sample.relperm_conditions
                 ):
                     self.db_session.delete(orm_sample)
             self.db_session.flush()
@@ -4496,14 +5004,49 @@ class Well(object):
             return "unsteady_state"
         return raw[:50]
 
+    @staticmethod
+    def _normalize_relperm_fluid_system(value: Any, default: str = "water_oil") -> str:
+        raw = (
+            str(value or "")
+            .strip()
+            .lower()
+            .replace("-", "_")
+            .replace(" ", "_")
+            .replace("/", "_")
+        )
+        if not raw or raw in ("nan", "none"):
+            return default
+        if raw in ("gas_oil", "oil_gas", "go", "og", "sgof", "gasoil", "oilgas"):
+            return "gas_oil"
+        if raw in (
+            "gas_water",
+            "water_gas",
+            "gw",
+            "wg",
+            "swgf",
+            "gaswater",
+            "watergas",
+        ):
+            return "gas_water"
+        if raw in (
+            "water_oil",
+            "oil_water",
+            "wo",
+            "ow",
+            "swof",
+            "wateroil",
+            "oilwater",
+        ):
+            return "water_oil"
+        return default
+
     def replace_scal_relperm_data(
         self, relperm_rows: List[Dict[str, Any]], append: bool = False
     ):
-        """Replaces (or appends) measured water-oil relative permeability points across the well's core samples.
+        """Replaces (or appends) measured relative permeability points across the well's core samples.
 
-        Rows are flat: one row per saturation with optional `krw`, `kro` (and `krg`) values, plus
-        `sample_name`, `depth`, optional `porosity` / `permeability`, `process` and `method`.
-        RCA measurements and Pc data on the same plugs are preserved.
+        Supports `water_oil` (`sw`, `krw`, `kro`), `gas_oil` (`sg` or `sl`, `krg`, `krog`/`kro`),
+        and `gas_water` (`sw`, `krw`, `krg`), preserving RCA measurements and Pc data on the same plugs.
         """
         to_float = self._relperm_float
         grouped: Dict[Tuple[str, float], Dict[str, Any]] = {}
@@ -4543,7 +5086,6 @@ class Well(object):
                 entry["porosity"] = por_val
             if entry["permeability"] is None:
                 entry["permeability"] = perm_val
-            # Process is per row so one plug can hold drainage and imbibition tests
             row_process = (
                 self._normalize_relperm_process(row.get("process") or row.get("cycle"))
                 or "drainage"
@@ -4552,23 +5094,71 @@ class Well(object):
             if entry["method"] is None and row_method:
                 entry["method"] = row_method
 
-            sw_val = to_float(row.get("sw", row.get("saturation")))
-            if sw_val is None:
+            # Detect fluid system (explicit column overrides auto-inference)
+            krw_v = to_float(row.get("krw"))
+            kro_v = to_float(row.get("kro", row.get("krow")))
+            krog_v = to_float(row.get("krog"))
+            krg_v = to_float(row.get("krg"))
+            sg_v = to_float(row.get("sg"))
+            sl_v = to_float(row.get("sl"))
+            sw_v = to_float(row.get("sw", row.get("saturation")))
+
+            if row.get("fluid_system"):
+                row_fs = self._normalize_relperm_fluid_system(row.get("fluid_system"))
+            elif sg_v is not None or sl_v is not None or krog_v is not None:
+                row_fs = "gas_oil"
+            elif krg_v is not None and krw_v is not None and kro_v is None:
+                row_fs = "gas_water"
+            elif krg_v is not None and krw_v is None:
+                row_fs = "gas_oil"
+            else:
+                row_fs = "water_oil"
+
+            # Resolve canonical saturation (Sg for gas_oil, Sw for water_oil / gas_water)
+            if row_fs == "gas_oil":
+                if sg_v is not None:
+                    sat_val = sg_v / 100.0 if sg_v > 1.0 else sg_v
+                elif sl_v is not None:
+                    sl_norm = sl_v / 100.0 if sl_v > 1.0 else sl_v
+                    sat_val = 1.0 - sl_norm
+                elif sw_v is not None:
+                    sat_val = sw_v / 100.0 if sw_v > 1.0 else sw_v
+                else:
+                    sat_val = None
+            else:
+                sat_val = sw_v
+                if sat_val is not None and sat_val > 1.0:
+                    sat_val /= 100.0
+
+            if sat_val is None or not (0.0 <= sat_val <= 1.0):
                 continue
-            if sw_val > 1.0:
-                sw_val /= 100.0
-            if not (0.0 <= sw_val <= 1.0):
-                continue
-            for key, phase in (("krw", "water"), ("kro", "oil"), ("krg", "gas")):
-                kr_val = to_float(row.get(key))
+
+            phase_pairs = (
+                (
+                    ("krg", "gas", krg_v),
+                    ("krog", "oil", krog_v if krog_v is not None else kro_v),
+                )
+                if row_fs == "gas_oil"
+                else (
+                    (("krw", "water", krw_v), ("krg", "gas", krg_v))
+                    if row_fs == "gas_water"
+                    else (
+                        ("krw", "water", krw_v),
+                        ("kro", "oil", kro_v),
+                        ("krg", "gas", krg_v),
+                    )
+                )
+            )
+            for _k, phase, kr_val in phase_pairs:
                 if kr_val is None:
                     continue
                 if kr_val > 1.0:
                     kr_val /= 100.0
                 if kr_val < 0.0 or kr_val > 1.0:
                     continue
-                entry["points"][(phase, round(sw_val, 6), row_process)] = {
-                    "saturation": sw_val,
+                entry["points"][(row_fs, phase, round(sat_val, 6), row_process)] = {
+                    "fluid_system": row_fs,
+                    "saturation": sat_val,
                     "kr": kr_val,
                     "phase": phase,
                     "process": row_process,
@@ -4581,8 +5171,11 @@ class Well(object):
                 )
                 kr_val = to_float(row.get("kr"))
                 if phase_n and kr_val is not None and 0.0 <= kr_val <= 1.0:
-                    entry["points"][(phase_n, round(sw_val, 6), row_process)] = {
-                        "saturation": sw_val,
+                    entry["points"][
+                        (row_fs, phase_n, round(sat_val, 6), row_process)
+                    ] = {
+                        "fluid_system": row_fs,
+                        "saturation": sat_val,
                         "kr": kr_val,
                         "phase": phase_n,
                         "process": row_process,
@@ -4605,7 +5198,7 @@ class Well(object):
                     not incoming
                     and not orm_sample.measurements
                     and not orm_sample.capillary_pressure_data
-                    and orm_sample.relperm_conditions is None
+                    and not orm_sample.relperm_conditions
                 ):
                     self.db_session.delete(orm_sample)
             self.db_session.flush()
@@ -4623,12 +5216,16 @@ class Well(object):
                 ),
                 None,
             )
-            merged: Dict[Tuple[str, float, str], Dict[str, Any]] = {}
+            merged: Dict[Tuple[str, str, float, str], Dict[str, Any]] = {}
             prior_method = None
             if append and orm_existing:
                 for p in orm_existing.relperm_data:
+                    p_fs = getattr(p, "fluid_system", None) or "water_oil"
                     p_proc = getattr(p, "process", None) or "drainage"
-                    merged[(str(p.phase), round(float(p.saturation), 6), p_proc)] = {
+                    merged[
+                        (p_fs, str(p.phase), round(float(p.saturation), 6), p_proc)
+                    ] = {
+                        "fluid_system": p_fs,
                         "saturation": float(p.saturation),
                         "kr": float(p.kr),
                         "phase": str(p.phase),
@@ -4680,8 +5277,8 @@ class Well(object):
     def get_scal_relperm_data(self) -> List[Dict[str, Any]]:
         """Retrieves measured relative permeability for the well as flat rows (one per saturation).
 
-        Each row: `sample_name`, `depth`, `porosity`, `permeability`, `sw`, `krw`, `kro`
-        (and `krg` when gas data exist), `process`, `method`.
+        Each row carries `sample_name`, `depth`, `porosity`, `permeability`, `fluid_system`,
+        `sw` (and `sg`/`sl` for gas_oil), `krw`, `kro`, `krog`, `krg`, `process`, `method`.
         """
         stmt = (
             select(ORMCoreSample)
@@ -4728,12 +5325,12 @@ class Well(object):
             if perm is None:
                 perm = perm_by_name.get(key)
 
-            by_sat: Dict[Tuple[float, str], Dict[str, Any]] = {}
+            by_sat: Dict[Tuple[str, float, str], Dict[str, Any]] = {}
             for p in sample.relperm_data:
-                sat_key = (
-                    round(float(p.saturation), 6),
-                    getattr(p, "process", None) or "drainage",
-                )
+                p_fs = getattr(p, "fluid_system", None) or "water_oil"
+                p_proc = getattr(p, "process", None) or "drainage"
+                sat_f = float(p.saturation)
+                sat_key = (p_fs, round(sat_f, 6), p_proc)
                 row = by_sat.setdefault(
                     sat_key,
                     {
@@ -4741,10 +5338,21 @@ class Well(object):
                         "depth": float(sample.depth),
                         "porosity": poro,
                         "permeability": perm,
-                        "sw": float(p.saturation),
+                        "fluid_system": p_fs,
+                        "sw": sat_f,
+                        "sg": sat_f
+                        if p_fs == "gas_oil"
+                        else round(max(0.0, 1.0 - sat_f), 6)
+                        if p_fs == "gas_water"
+                        else None,
+                        "sl": round(max(0.0, 1.0 - sat_f), 6)
+                        if p_fs == "gas_oil"
+                        else None,
                         "krw": None,
                         "kro": None,
-                        "process": getattr(p, "process", None) or "drainage",
+                        "krog": None,
+                        "krg": None,
+                        "process": p_proc,
                         "method": getattr(p, "method", None),
                     },
                 )
@@ -4754,15 +5362,28 @@ class Well(object):
                 out_key = self._RELPERM_PHASE_TO_KEY.get(phase_n)
                 if out_key:
                     row[out_key] = float(p.kr)
+                    if p_fs == "gas_oil" and phase_n == "oil":
+                        row["krog"] = float(p.kr)
             rows.extend(by_sat.values())
-        rows.sort(key=lambda r: (r["depth"], r["sample_name"], r["process"], r["sw"]))
+        rows.sort(
+            key=lambda r: (
+                r["depth"],
+                r["sample_name"],
+                r["fluid_system"],
+                r["process"],
+                r["sw"],
+            )
+        )
         return rows
 
     _RELPERM_CONDITION_FIELDS = (
+        "fluid_system",
         "base_perm_md",
         "base_perm_type",
         "mu_w_cp",
         "mu_o_cp",
+        "mu_g_cp",
+        "swc_test",
         "temperature_c",
         "net_stress_psi",
         "amott_index",
@@ -4774,6 +5395,8 @@ class Well(object):
         "base_perm_md",
         "mu_w_cp",
         "mu_o_cp",
+        "mu_g_cp",
+        "swc_test",
         "temperature_c",
         "net_stress_psi",
         "amott_index",
@@ -4781,7 +5404,7 @@ class Well(object):
     }
 
     def get_relperm_conditions(self) -> List[Dict[str, Any]]:
-        """Return per-plug rel-perm test conditions and wettability as flat rows."""
+        """Return per-plug, per-fluid-system rel-perm test conditions and wettability as flat rows."""
         stmt = (
             select(ORMCoreSample)
             .where(ORMCoreSample.well_id == self.well_id)
@@ -4790,19 +5413,24 @@ class Well(object):
         )
         rows: List[Dict[str, Any]] = []
         for sample in self.db_session.scalars(stmt).all():
-            cond = sample.relperm_conditions
-            if cond is None:
-                continue
-            row = {"sample_name": sample.sample_name, "depth": float(sample.depth)}
-            for f in self._RELPERM_CONDITION_FIELDS:
-                row[f] = getattr(cond, f)
-            rows.append(row)
+            conds = sample.relperm_conditions or []
+            if not isinstance(conds, list):
+                conds = [conds]
+            for cond in conds:
+                if cond is None:
+                    continue
+                row = {"sample_name": sample.sample_name, "depth": float(sample.depth)}
+                for f in self._RELPERM_CONDITION_FIELDS:
+                    row[f] = getattr(cond, f, None)
+                if not row.get("fluid_system"):
+                    row["fluid_system"] = "water_oil"
+                rows.append(row)
         return rows
 
     def replace_relperm_conditions(self, rows: List[Dict[str, Any]]):
-        """Upsert per-plug test conditions keyed by (sample_name, depth).
+        """Upsert per-plug test conditions keyed by (sample_name, depth, fluid_system).
 
-        A row whose fields are all blank deletes that plug's conditions. Plugs not listed are left unchanged.
+        A row whose non-key fields are all blank deletes that plug's conditions for that fluid_system.
         """
         to_float = self._relperm_float
         for row in rows or []:
@@ -4813,21 +5441,36 @@ class Well(object):
             if not sname or depth_val is None:
                 continue
             depth_val = round(depth_val, 4)
+            fs_val = self._normalize_relperm_fluid_system(row.get("fluid_system"))
             values: Dict[str, Any] = {}
             for f in self._RELPERM_CONDITION_FIELDS:
+                if f == "fluid_system":
+                    continue
                 raw = row.get(f)
                 if f in self._RELPERM_CONDITION_NUMERIC:
                     values[f] = to_float(raw)
                 else:
                     s = str(raw).strip() if raw is not None else ""
                     values[f] = s[:50] if s and f != "remarks" else (s or None)
+            if values.get("swc_test") is not None and values["swc_test"] > 1.0:
+                values["swc_test"] /= 100.0
+            if values.get("swc_test") is not None and not (
+                0.0 <= values["swc_test"] < 1.0
+            ):
+                raise ValueError(f"swc_test for '{sname}' must be between 0 and 1.")
             if values.get("amott_index") is not None and not (
                 -1.0 <= values["amott_index"] <= 1.0
             ):
                 raise ValueError(
                     f"Amott-Harvey index for '{sname}' must be between -1 and 1."
                 )
-            for f in ("base_perm_md", "mu_w_cp", "mu_o_cp", "net_stress_psi"):
+            for f in (
+                "base_perm_md",
+                "mu_w_cp",
+                "mu_o_cp",
+                "mu_g_cp",
+                "net_stress_psi",
+            ):
                 if values.get(f) is not None and values[f] < 0:
                     raise ValueError(f"{f} for '{sname}' must not be negative.")
             orm_sample = next(
@@ -4851,16 +5494,25 @@ class Well(object):
                 )
                 self.db_session.add(orm_sample)
                 self.db_session.flush()
+            existing_cond = next(
+                (
+                    c
+                    for c in (orm_sample.relperm_conditions or [])
+                    if (getattr(c, "fluid_system", None) or "water_oil") == fs_val
+                ),
+                None,
+            )
             if all_blank:
-                if orm_sample.relperm_conditions is not None:
-                    orm_sample.relperm_conditions = None
+                if existing_cond is not None:
+                    orm_sample.relperm_conditions.remove(existing_cond)
                 continue
-            cond = orm_sample.relperm_conditions
-            if cond is None:
-                cond = ORMRelpermConditions(sample_id=orm_sample.sample_id)
-                orm_sample.relperm_conditions = cond
+            if existing_cond is None:
+                existing_cond = ORMRelpermConditions(
+                    sample_id=orm_sample.sample_id, fluid_system=fs_val
+                )
+                orm_sample.relperm_conditions.append(existing_cond)
             for f, v in values.items():
-                setattr(cond, f, v)
+                setattr(existing_cond, f, v)
         self.db_session.flush()
 
     @staticmethod
@@ -5044,18 +5696,21 @@ class Well(object):
                 relperm = pd.DataFrame(
                     [
                         {
+                            "fluid_system": getattr(rp, "fluid_system", None)
+                            or "water_oil",
                             "saturation": rp.saturation,
                             "process": getattr(rp, "process", None) or "drainage",
+                            "method": getattr(rp, "method", None),
                             f"kr_{rp.phase}": rp.kr,
                         }
                         for rp in sample.relperm_data
                     ]
                 )
                 relperm = (
-                    relperm.groupby(["process", "saturation"])
+                    relperm.groupby(["fluid_system", "process", "saturation"])
                     .first()
                     .reset_index()
-                    .sort_values(["process", "saturation"])
+                    .sort_values(["fluid_system", "process", "saturation"])
                 )
             else:
                 relperm = empty_df

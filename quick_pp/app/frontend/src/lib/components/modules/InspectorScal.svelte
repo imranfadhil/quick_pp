@@ -3,6 +3,13 @@
 	import CoreDepthShiftPanel from '$lib/components/workbench/CoreDepthShiftPanel.svelte';
 	import NumericScrubber from '$lib/components/workbench/NumericScrubber.svelte';
 	import ParameterSection from '$lib/components/workbench/ParameterSection.svelte';
+	import CalculationProvenanceDrawer, {
+		type CalculationProvenanceEnvelope
+	} from '$lib/components/workbench/CalculationProvenanceDrawer.svelte';
+	import {
+		computeClippingQc,
+		splitStalenessForOutputs
+	} from '$lib/utils/provenanceHelpers';
 	import SavedParamsIndicator from '$lib/components/workbench/SavedParamsIndicator.svelte';
 	import { depthDisplay } from '$lib/state/depthDisplay.svelte';
 	import { projectData } from '$lib/state/projectData.svelte';
@@ -11,6 +18,7 @@
 	import { wellData } from '$lib/state/wellData.svelte';
 	import { workbench } from '$lib/state/workbench.svelte';
 	import { summarizeCoreShift } from '$lib/utils/coreDepthShift';
+	import { findNearestLogIndex } from '$lib/utils/corePlugMerge';
 	import { METERS_PER_FOOT } from '$lib/utils/depthUnits';
 	import { fmtNum } from '$lib/utils/formatters';
 	import { satBasisCurves } from '$lib/utils/satBasis';
@@ -81,24 +89,9 @@
 			(scalPendingSave || wellData.hasPendingComputed('scal'))
 	);
 
-	const activeCorePlugCount = $derived.by(() => {
-		if (wellData.coreSamples.length > 0) {
-			if (!wellData.hasActiveFilter) return wellData.coreSamples.length;
-			return wellData.coreSamples.filter((s, idx) => {
-				const origS = wellData.originalCoreSamples[idx];
-				const dCur = Number(s.depth ?? s.DEPTH ?? origS?.depth);
-				const dRaw = Number(s.raw_depth ?? origS?.raw_depth ?? dCur);
-				return wellData.isCorePlugInActiveFilter(dRaw, dCur);
-			}).length;
-		}
-		return wellData.getActiveBaseCorePlugs().length;
-	});
+	const activeCorePlugCount = $derived(wellData.getActiveBaseCorePlugs().length);
 
-	const totalCorePlugCount = $derived(
-		wellData.coreSamples.length > 0
-			? wellData.coreSamples.length
-			: wellData.getBaseCorePlugs().length
-	);
+	const totalCorePlugCount = $derived(wellData.getBaseCorePlugs().length);
 
 	const coreShiftSectionBadge = $derived.by(() => {
 		if (wellData.coreShiftDirty || wellData.coreShiftApplied) {
@@ -307,8 +300,10 @@
 				CPERM: number | null;
 				NCS_EST?: number;
 			}> = [];
-			const validSampleIndices: number[] = [];
-			const validCurveIndices: number[] = [];
+			const validSampleEntries: Array<{ sampleIdx: number; recordIdx: number }> = [];
+			const validCurveEntries: Array<{ curveIdx: number; recordIdx: number }> = [];
+			const coveredPoroIdx = new Set<number>();
+			const coveredPermIdx = new Set<number>();
 
 			if (hasCoreSamples) {
 				wellData.coreSamples.forEach((s, idx) => {
@@ -346,37 +341,45 @@
 					const hasPoro = Number.isFinite(pRaw) && pRaw > 0;
 					const hasPerm = Number.isFinite(kRaw) && kRaw > 0;
 					if (hasPoro || hasPerm) {
+						const recordIdx = records.length;
 						records.push({
 							DEPTH: dCur,
 							CPORE: hasPoro ? (pRaw > 1 ? pRaw / 100 : pRaw) : null,
 							CPERM: hasPerm ? kRaw : null,
 							...stressForRecord(dCur)
 						});
-						validSampleIndices.push(idx);
+						validSampleEntries.push({ sampleIdx: idx, recordIdx });
+						if (dept.length > 0) {
+							const { idx: logIdx } = findNearestLogIndex(dept, dCur, 0.5);
+							if (logIdx >= 0) {
+								if (hasPoro) coveredPoroIdx.add(logIdx);
+								if (hasPerm) coveredPermIdx.add(logIdx);
+							}
+						}
 					}
 				});
-			} else if (
-				dept.length > 0 &&
-				(cporeBaseCurve.length > 0 || cpermBaseCurve.length > 0)
-			) {
+			}
+			if (dept.length > 0 && (cporeBaseCurve.length > 0 || cpermBaseCurve.length > 0)) {
 				for (const i of wellData.visibleIndices) {
 					if (selectionIndices && !selectionIndices.has(i)) continue;
 					const dRaw = dept[i];
-					const pRaw = cporeBaseCurve[i];
-					const kRaw = cpermBaseCurve[i];
+					const pRaw = coveredPoroIdx.has(i) ? Number.NaN : cporeBaseCurve[i];
+					const kRaw = coveredPermIdx.has(i) ? Number.NaN : cpermBaseCurve[i];
 					const hasPoro = Number.isFinite(pRaw) && pRaw > 0;
 					const hasPerm = Number.isFinite(kRaw) && kRaw > 0;
 					if (Number.isFinite(dRaw) && (hasPoro || hasPerm)) {
+						const recordIdx = records.length;
 						records.push({
 							DEPTH: dRaw,
 							CPORE: hasPoro ? (pRaw > 1 ? pRaw / 100 : pRaw) : null,
 							CPERM: hasPerm ? kRaw : null,
 							...stressForRecord(dRaw)
 						});
-						validCurveIndices.push(i);
+						validCurveEntries.push({ curveIdx: i, recordIdx });
 					}
 				}
-			} else if (!selectionIndices && !stressRows) {
+			}
+			if (records.length === 0 && !selectionIndices && !stressRows) {
 				// Fallback synthetic plugs when well has no core samples loaded
 				[
 					{ depth: 2010, porosity: 0.18, perm: 45 },
@@ -459,9 +462,9 @@
 			const lineageTag = `NOB=${stressLabel}, Pm=${Math.round(sp.mean_pore_pressure)}psi (${sp.core_lithology})${zoneSuffix}`;
 
 			// 1. Update discrete core samples in-memory (preserving porosity_amb & perm_air baseline)
-			if (hasCoreSamples && validSampleIndices.length > 0) {
+			if (hasCoreSamples && validSampleEntries.length > 0) {
 				const updated = [...wellData.coreSamples];
-				validSampleIndices.forEach((sampleIdx, i) => {
+				validSampleEntries.forEach(({ sampleIdx, recordIdx: i }) => {
 					const nextRow: Record<string, any> = {
 						...updated[sampleIdx],
 						remark: lineageTag
@@ -487,54 +490,36 @@
 			}
 
 			// 2. Update depth-indexed CPORE / CPERM curves while preserving CPORE_AMB / CPERM_AIR / _ORI
+			// and any uncovered LAS-imported core points outside coreSamples
 			if (dept.length > 0) {
-				const newCpore = hasCoreSamples
-					? new Array(dept.length).fill(Number.NaN)
-					: wellData.curves['CPORE']
-						? [...wellData.curves['CPORE']]
-						: new Array(dept.length).fill(Number.NaN);
-				const newCperm = hasCoreSamples
-					? new Array(dept.length).fill(Number.NaN)
-					: wellData.curves['CPERM']
-						? [...wellData.curves['CPERM']]
-						: new Array(dept.length).fill(Number.NaN);
-				const newCporeAmb = hasCoreSamples
-					? new Array(dept.length).fill(Number.NaN)
-					: wellData.curves['CPORE_AMB']
-						? [...wellData.curves['CPORE_AMB']]
-						: wellData.curves['CPORE_ORI']
-							? [...wellData.curves['CPORE_ORI']]
-							: wellData.curves['CPORE']
-								? [...wellData.curves['CPORE']]
-								: new Array(dept.length).fill(Number.NaN);
-				const newCpermAir = hasCoreSamples
-					? new Array(dept.length).fill(Number.NaN)
-					: wellData.curves['CPERM_AIR']
-						? [...wellData.curves['CPERM_AIR']]
-						: wellData.curves['CPERM_ORI']
-							? [...wellData.curves['CPERM_ORI']]
-							: wellData.curves['CPERM']
-								? [...wellData.curves['CPERM']]
-								: new Array(dept.length).fill(Number.NaN);
+				const newCpore = wellData.curves['CPORE']
+					? [...wellData.curves['CPORE']]
+					: new Array(dept.length).fill(Number.NaN);
+				const newCperm = wellData.curves['CPERM']
+					? [...wellData.curves['CPERM']]
+					: new Array(dept.length).fill(Number.NaN);
+				const newCporeAmb = wellData.curves['CPORE_AMB']
+					? [...wellData.curves['CPORE_AMB']]
+					: wellData.curves['CPORE_ORI']
+						? [...wellData.curves['CPORE_ORI']]
+						: wellData.curves['CPORE']
+							? [...wellData.curves['CPORE']]
+							: new Array(dept.length).fill(Number.NaN);
+				const newCpermAir = wellData.curves['CPERM_AIR']
+					? [...wellData.curves['CPERM_AIR']]
+					: wellData.curves['CPERM_ORI']
+						? [...wellData.curves['CPERM_ORI']]
+						: wellData.curves['CPERM']
+							? [...wellData.curves['CPERM']]
+							: new Array(dept.length).fill(Number.NaN);
 
 				if (hasCoreSamples) {
-					// Rebuild cleanly from all depth-matched coreSamples so stale unshifted rows never linger
 					const bestDist = new Array(dept.length).fill(Number.POSITIVE_INFINITY);
 					for (const s of wellData.coreSamples) {
 						const sd = Number(s.depth ?? s.DEPTH);
 						if (!Number.isFinite(sd)) continue;
-						let lo = 0;
-						let hi = dept.length - 1;
-						while (lo < hi) {
-							const mid = (lo + hi) >> 1;
-							if (dept[mid] < sd) lo = mid + 1;
-							else hi = mid;
-						}
-						if (lo > 0 && Math.abs(dept[lo - 1] - sd) < Math.abs(dept[lo] - sd)) {
-							lo = lo - 1;
-						}
-						const dist = Math.abs(dept[lo] - sd);
-						if (dist <= 0.5 && dist <= bestDist[lo]) {
+						const { idx: lo, dist } = findNearestLogIndex(dept, sd, 0.5);
+						if (lo >= 0 && dist <= bestDist[lo]) {
 							bestDist[lo] = dist;
 							const pCur = Number(s.porosity ?? s.CPORE ?? s.poro);
 							const pAmb = Number(s.porosity_amb ?? s.CPORE_AMB ?? pCur);
@@ -554,8 +539,9 @@
 							}
 						}
 					}
-				} else if (validCurveIndices.length > 0) {
-					validCurveIndices.forEach((curveIdx, i) => {
+				}
+				if (validCurveEntries.length > 0) {
+					validCurveEntries.forEach(({ curveIdx, recordIdx: i }) => {
 						if (poroAmb[i] !== null && poroRes[i] !== null) {
 							newCporeAmb[curveIdx] = Number(poroAmb[i]!.toFixed(4));
 							newCpore[curveIdx] = Number(poroRes[i]!.toFixed(4));
@@ -1285,6 +1271,68 @@
 			wellData.isCalculating = false;
 		}
 	}
+	let scalProvenanceEnvelope = $derived.by((): CalculationProvenanceEnvelope => {
+		const sp = workbench.scalParams;
+		const cporeArr = wellData.curves['CPORE'] ?? [];
+		const { staleUpstream, staleDownstream } = splitStalenessForOutputs(
+			['CPORE', 'CPERM', 'RHOM'],
+			wellData.staleCurvesMeta,
+			wellData.staleCurveNames
+		);
+		const shiftSummary = summarizeCoreShift({
+			mode: wellData.coreShiftMode,
+			deltaM: wellData.coreShiftDelta,
+			stretchFactor: wellData.coreStretchFactor,
+			tiePoints: wellData.coreTiePoints,
+			unit: depthDisplay.unit
+		});
+		const warnings: string[] = [];
+		if (wellData.coreSamples.length > 0 && !wellData.coreShiftApplied && Math.abs(wellData.coreShiftDelta) < 1e-4) {
+			warnings.push('Core plugs have no recorded depth shift; verify core-to-log depth alignment before calibration.');
+		}
+		if (wellData.coreSamples.length > 0 && !sp.core_corrected) {
+			warnings.push('Overburden stress & Klinkenberg corrections have not been applied (ambient core basis).');
+		}
+		const anchors = [
+			'sw-standalone-core-pc',
+			'method-core-depth-shift',
+			'method-core-overburden-klinkenberg',
+			'method-grain-density-correlation'
+		];
+		return {
+			module: 'scal',
+			method: sp.core_corrected ? 'nobp_klinkenberg_corrected' : 'ambient_core_prep',
+			basis: projectData.poroSatBasis ?? 'total',
+			ssot_anchor: anchors[0],
+			ssot_anchors: anchors,
+			triggered_by: 'ui',
+			saved: wellData.hasPendingComputed('scal') ? false : sp.core_corrected || sp.pc_scaling_applied ? true : null,
+			params_used: {
+				core_shift: {
+					value: shiftSummary,
+					origin: wellData.coreShiftApplied ? 'calibrated' : 'default'
+				},
+				stress_klinkenberg: {
+					value: sp.core_corrected ? 'NOBP + Klinkenberg' : 'Ambient (uncorrected)',
+					origin: sp.core_corrected ? 'calibrated' : 'default'
+				},
+				pc_scaling: {
+					value: sp.pc_scaling_applied ? 'Lab → Reservoir IFT scaled' : 'Unscaled lab Pc',
+					origin: sp.pc_scaling_applied ? 'calibrated' : 'default'
+				},
+				grain_density_corr: {
+					value: sp.gd_enabled
+						? `enabled (R²=${sp.gd_r2 != null ? Number(sp.gd_r2).toFixed(2) : '—'})`
+						: 'disabled',
+					origin: sp.gd_enabled ? 'calibrated' : 'default'
+				}
+			},
+			qc: computeClippingQc(cporeArr, 0.0, 0.5),
+			warnings,
+			stale_upstream: staleUpstream,
+			stale_downstream: staleDownstream
+		};
+	});
 </script>
 
 <div class="flex h-full flex-col overflow-hidden bg-[var(--bg-surface)]">
@@ -1937,6 +1985,14 @@
 				</div>
 			{/if}
 		</ParameterSection>
+
+		<div class="m-2">
+			<CalculationProvenanceDrawer
+				envelope={scalProvenanceEnvelope}
+				title="Core & Pc Prep Equation & Provenance"
+				runHistory={wellData.getModuleRunHistory(['scal', 'core_prep'])}
+			/>
+		</div>
 
 		{#if wellData.lastError}
 			<div

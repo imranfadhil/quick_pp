@@ -1,6 +1,8 @@
 # Lithology Inversion (`quick_pp.lithology`)
 
-Deterministic and optimization-based mineral volume models for clastics (SSC, Sand-Shale, Thomas-Stieber thin beds), single/double-mineral carbonates (Neutron-Density & linearized PEF $U = \text{PEF}\cdot\rho_b$ + separate-vug porosity), SP shale volume (`shale_volume_sp`), synthetic `spectral_cgr`, and multi-mineral SLSQP formations.
+Deterministic and optimization-based mineral volume models for clastics (SSC, Sand-Shale, Thomas-Stieber thin beds), single/double-mineral carbonates (Neutron-Density & linearized PEF $U = \text{PEF}\cdot\rho_b$ + separate-vug porosity), SP shale volume (`shale_volume_sp`), synthetic `spectral_cgr`, and multi-mineral formations.
+
+> For solver comparisons (two-stage Active-Set BLS vs. SLSQP, bad-hole channel weights, carbonate separate-vug models, Thomas-Stieber & Hagiwara thin beds), see the Technical Method Spec: **[Lithology Inversion, Thin Beds, Shale Porosity & Kerogen](../workflows/methods/lithology_and_thin_beds.md)**.
 
 ## General Lithology Functions
 

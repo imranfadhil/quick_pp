@@ -11,6 +11,7 @@ export type CrossplotId =
 	| 'sw-comparison'
 	| 'porosity-comparison'
 	| 'permeability-comparison'
+	| 'perm-buckles'
 	| 'bqv'
 	| 'water-leg-m'
 	| 'fluid-typing'
@@ -21,6 +22,7 @@ export type CrossplotId =
 	| 'depth-alignment-qc'
 	| 'env-corr-qc'
 	| 'rhob-recon-qc'
+	| 'imputation-qc'
 	| 'hc-corr-qc'
 	| 'temp-pressure'
 	| 'enhanced-vs-raw'
@@ -86,6 +88,11 @@ export const CROSSPLOTS: readonly CrossplotDefinition[] = [
 	{
 		id: 'rhob-recon-qc',
 		label: 'Badhole RHOB / NPHI Reconstruction QC',
+		single: { group: 'Step 2 · Data & QAQC', steps: ['qaqc', 'litho-poro'] }
+	},
+	{
+		id: 'imputation-qc',
+		label: 'Missing Data Imputation QC',
 		single: { group: 'Step 2 · Data & QAQC', steps: ['qaqc', 'litho-poro'] }
 	},
 	{
@@ -161,7 +168,7 @@ export const CROSSPLOTS: readonly CrossplotDefinition[] = [
 	{
 		id: 'phi-k',
 		label: 'Porosity vs. Perm',
-		single: { group: 'Step 4 · Permeability', steps: ['perm'], autoFor: ['perm'] },
+		single: { group: 'Step 5 · Permeability', steps: ['perm'], autoFor: ['perm'] },
 		multi: {
 			group: 'Steps 3–4 · Rock Typing & Perm Transform',
 			steps: ['rock-typing', 'perm-transform', 'rt-classifier'],
@@ -180,42 +187,47 @@ export const CROSSPLOTS: readonly CrossplotDefinition[] = [
 	{
 		id: 'sw-comparison',
 		label: 'Saturation Composite vs Depth (+ Rw, m, Φ, Qv)',
-		single: { group: 'Step 5 · Saturation', steps: ['saturation'], autoFor: ['saturation'] }
+		single: { group: 'Step 4 · Saturation', steps: ['saturation'], autoFor: ['saturation'] }
 	},
 	{
 		id: 'permeability-comparison',
-		label: 'Permeability Methods vs Depth + Core',
-		single: { group: 'Step 4 · Permeability', steps: ['perm'] }
+		label: 'Permeability Composite vs Depth (+ Vsh, Φ, Swirr, Core)',
+		single: { group: 'Step 5 · Permeability', steps: ['perm'] }
+	},
+	{
+		id: 'perm-buckles',
+		label: 'Buckles & Swirr Analysis (Φ vs Sw / Swirr)',
+		single: { group: 'Step 5 · Permeability', steps: ['perm'] }
 	},
 	{
 		id: 'pickett',
 		label: 'Pickett / Hingle Plot (Rt vs Φ)',
-		single: { group: 'Step 5 · Saturation', steps: ['saturation'] }
+		single: { group: 'Step 4 · Saturation', steps: ['saturation'] }
 	},
 	{
 		id: 'bqv',
 		label: 'Waxman–Smits BQv',
-		single: { group: 'Step 5 · Saturation', steps: ['saturation'] }
+		single: { group: 'Step 4 · Saturation', steps: ['saturation'] }
 	},
 	{
 		id: 'water-leg-m',
 		label: 'Water-Leg m vs Porosity',
-		single: { group: 'Step 5 · Saturation', steps: ['saturation'] }
+		single: { group: 'Step 4 · Saturation', steps: ['saturation'] }
 	},
 	{
 		id: 'fluid-typing',
 		label: 'Fluid Typing (NPHI vs RHOB / ρ_hc)',
-		single: { group: 'Step 5 · Saturation', steps: ['saturation'] }
+		single: { group: 'Step 4 · Saturation', steps: ['saturation'] }
 	},
 	{
 		id: 'bulk-vol-qc',
 		label: 'Bulk Volumes QC (Buckles & Sxo Mobility)',
-		single: { group: 'Step 5 · Saturation', steps: ['saturation', 'ressum'] }
+		single: { group: 'Step 4 · Saturation', steps: ['saturation', 'ressum'] }
 	},
 	{
 		id: 'mud-gas',
 		label: 'Mud Gas Analysis (Haworth Wh/Bh/Ch)',
-		single: { group: 'Step 5 · Saturation', steps: ['saturation'] }
+		single: { group: 'Step 4 · Saturation', steps: ['saturation'] }
 	},
 	{
 		id: 'core-qc',
@@ -242,7 +254,7 @@ export const CROSSPLOTS: readonly CrossplotDefinition[] = [
 	{
 		id: 'shf',
 		label: 'Sw vs. Height (SHF)',
-		single: { group: 'Step 5 · Saturation', steps: ['saturation'] },
+		single: { group: 'Step 4 · Saturation', steps: ['saturation'] },
 		multi: { group: 'Step 5 · Saturation Height', steps: ['shf'], autoFor: ['shf'] }
 	},
 	{

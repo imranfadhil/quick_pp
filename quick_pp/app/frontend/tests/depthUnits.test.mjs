@@ -1,19 +1,23 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+	convertDepthInputDraft,
 	convertDepthOrNull,
 	convertDepthValue,
 	depthAxisTicks,
 	depthFromMeters,
 	depthToMeters,
 	displayUnitLabel,
+	formatDepthInput,
 	isDepthScaledUnit,
 	isMeterZonalSummaryColumn,
 	khFromMdMeters,
 	khToMdMeters,
 	khUnitLabel,
-	normalizeDepthUnit
+	normalizeDepthUnit,
+	roundDepthForInput
 } from '../src/lib/utils/depthUnits.ts';
+import { roundInputNum } from '../src/lib/utils/formatters.ts';
 
 test('converts depths between feet and meters without rounding', () => {
 	assert.equal(depthToMeters(8440, 'ft'), 2572.512);
@@ -107,4 +111,30 @@ test('converts kh between mD·m and mD·ft in lockstep with active depth unit', 
 	assert.ok(Math.abs(khFromMdMeters(304.8, 'ft') - 1000) < 1e-10);
 	assert.equal(khToMdMeters(304.8, 'm'), 304.8);
 	assert.equal(khFromMdMeters(304.8, 'm'), 304.8);
+});
+
+test('formats depth inputs and drafts cleanly without floating-point noise', () => {
+	// 3468.62 m / 0.3048 = 11379.98687664042 ft -> should display cleanly as 11379.99
+	assert.equal(roundDepthForInput(3468.62, 'ft'), 11379.99);
+	assert.equal(formatDepthInput(3468.62, 'ft'), '11379.99');
+	// Exact foot depth drops trailing zeros
+	assert.equal(formatDepthInput(3337.56, 'ft'), '10950');
+	// Meters preserve clean decimals without noise
+	assert.equal(formatDepthInput(3468.62, 'm'), '3468.62');
+	assert.equal(formatDepthInput(-0.0001, 'm'), '0');
+	assert.equal(formatDepthInput(null, 'ft'), '');
+	assert.equal(formatDepthInput(undefined, 'm'), '');
+	assert.equal(formatDepthInput(Number.NaN, 'ft'), '');
+
+	// Draft conversion across unit toggle
+	assert.equal(convertDepthInputDraft('3468.62', 'm', 'ft'), '11379.99');
+	assert.equal(convertDepthInputDraft('10950', 'ft', 'm'), '3337.56');
+	assert.equal(convertDepthInputDraft('', 'm', 'ft'), '');
+	assert.equal(convertDepthInputDraft('abc', 'm', 'ft'), 'abc');
+
+	// Generic input number rounding
+	assert.equal(roundInputNum(0.15000000000000002, 3), 0.15);
+	assert.equal(roundInputNum(1.23456789, 4), 1.2346);
+	assert.equal(roundInputNum(-0.00001, 3), 0);
+	assert.equal(roundInputNum(null, 3), '');
 });

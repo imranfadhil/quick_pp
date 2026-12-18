@@ -38,17 +38,134 @@ class ThinBeds:
             fluid_point (tuple, optional): (NPHI, RHOB) for the formation fluid. Defaults to config values.
         """
         # Initialize the endpoints
-        self.dry_sand_poro = dry_sand_poro or Config.TS_ENDPOINTS["DRY_SAND_PORO"]
-        self.dry_shale_poro = dry_shale_poro or Config.TS_ENDPOINTS["DRY_SHALE_PORO"]
+        self.dry_sand_poro = (
+            float(dry_sand_poro)
+            if dry_sand_poro is not None
+            else float(Config.TS_ENDPOINTS["DRY_SAND_PORO"])
+        )
+        self.dry_shale_poro = (
+            float(dry_shale_poro)
+            if dry_shale_poro is not None
+            else float(Config.TS_ENDPOINTS["DRY_SHALE_POINT_PORO"])
+            if "DRY_SHALE_POINT_PORO" in Config.TS_ENDPOINTS
+            else float(Config.TS_ENDPOINTS["DRY_SHALE_PORO"])
+        )
         self.dry_sand_point = dry_sand_point or Config.TS_ENDPOINTS["DRY_SAND_POINT"]
         self.dry_clay_point = dry_clay_point or Config.TS_ENDPOINTS["DRY_SHALE_POINT"]
         self.fluid_point = fluid_point or Config.TS_ENDPOINTS["FLUID_POINT"]
+        self.validate_vertices()
+        self.last_lrlc_oob_flag: Optional[np.ndarray] = None
+        self.last_laminar_singularity_flag: Optional[np.ndarray] = None
 
         logger.debug(
             f"ThinBeds model initialized with endpoints: sand_poro={self.dry_sand_poro}, "
             f"shale_poro={self.dry_shale_poro}, sand_point={self.dry_sand_point}, "
             f"clay_point={self.dry_clay_point}, fluid_point={self.fluid_point}"
         )
+
+    def validate_vertices(self, eps: float = 1e-4) -> float:
+        """Validate Thomas-Stieber triangle vertex non-degeneracy.
+
+        Checks the signed area / determinant of the dispersed Thomas-Stieber triangle
+        with vertices ``A=(0, phi_sd)``, ``B=(1, phi_sh)``, ``C=(phi_sd, phi_sd*phi_sh)``:
+        ``det = (B_x - A_x)*(C_y - A_y) - (B_y - A_y)*(C_x - A_x) = -phi_sd*(1 - phi_sd)``.
+        Raises ``ValueError`` if ``phi_sd`` / ``phi_sh`` produce a degenerate simplex.
+        """
+        phi_sd = float(self.dry_sand_poro)
+        phi_sh = float(self.dry_shale_poro)
+        if not (np.isfinite(phi_sd) and np.isfinite(phi_sh)):
+            raise ValueError(
+                "Thomas-Stieber endpoints dry_sand_poro and dry_shale_poro must be finite."
+            )
+        if not (0.0 < phi_sd < 1.0):
+            raise ValueError(
+                f"Degenerate Thomas-Stieber vertex: dry_sand_poro={phi_sd} must lie strictly in (0, 1)."
+            )
+        if not (0.0 <= phi_sh < 1.0):
+            raise ValueError(
+                f"Degenerate Thomas-Stieber vertex: dry_shale_poro={phi_sh} must lie in [0, 1)."
+            )
+        v_ab = np.array([1.0, phi_sh - phi_sd], dtype=float)
+        v_ac = np.array([phi_sd, phi_sd * phi_sh - phi_sd], dtype=float)
+        det_abs = abs(float(v_ab[0] * v_ac[1] - v_ab[1] * v_ac[0]))
+        if det_abs <= eps:
+            raise ValueError(
+                f"Degenerate Thomas-Stieber simplex (|det|={det_abs:.2e} <= {eps:.1e}) "
+                f"for dry_sand_poro={phi_sd}, dry_shale_poro={phi_sh}."
+            )
+        return det_abs
+
+    @staticmethod
+    def _project_point_to_segment(
+        px: np.ndarray, py: np.ndarray, ax: float, ay: float, bx: float, by: float
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        dx, dy = bx - ax, by - ay
+        denom = max(dx * dx + dy * dy, 1e-12)
+        t = np.clip(((px - ax) * dx + (py - ay) * dy) / denom, 0.0, 1.0)
+        qx = ax + t * dx
+        qy = ay + t * dy
+        dist2 = (px - qx) ** 2 + (py - qy) ** 2
+        return qx, qy, dist2
+
+    def project_to_valid_simplex(
+        self, phit: np.ndarray, vshale: np.ndarray, tol: float = 1e-6
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Classify out-of-simplex points and orthogonally project them onto the
+        valid Thomas-Stieber quadrilateral ``A-C-B-D``.
+
+        Returns ``(phit_proj, vsh_proj, lrlc_oob_flag)``.
+        """
+        phi_sd = float(self.dry_sand_poro)
+        phi_sh = float(self.dry_shale_poro)
+        vsh = np.asarray(vshale, dtype=float)
+        phi = np.asarray(phit, dtype=float)
+
+        # Valid quadrilateral boundaries:
+        # Lower envelope: A(0, phi_sd) -> C(phi_sd, phi_sd*phi_sh) -> B(1, phi_sh)
+        # Upper envelope: A(0, phi_sd) -> D(1-phi_sd, phi_sd + (1-phi_sd)*phi_sh) -> B(1, phi_sh)
+        vsh_c = np.clip(vsh, 0.0, 1.0)
+        phi_low = np.where(
+            vsh_c <= phi_sd,
+            phi_sd - vsh_c * (1.0 - phi_sh),
+            vsh_c * phi_sh,
+        )
+        phi_high = np.where(
+            vsh_c <= (1.0 - phi_sd),
+            phi_sd + vsh_c * phi_sh,
+            phi_sh + (1.0 - vsh_c) * (1.0 - phi_sh),
+        )
+        finite = np.isfinite(phi) & np.isfinite(vsh)
+        oob = finite & (
+            (vsh < -tol)
+            | (vsh > 1.0 + tol)
+            | (phi < phi_low - tol)
+            | (phi > phi_high + tol)
+        )
+        if not np.any(oob):
+            return phi.copy(), vsh.copy(), oob.astype(np.int8)
+
+        A = (0.0, phi_sd)
+        B = (1.0, phi_sh)
+        C = (phi_sd, phi_sd * phi_sh)
+        D = (1.0 - phi_sd, phi_sd + (1.0 - phi_sd) * phi_sh)
+        edges = [(A, C), (C, B), (A, D), (D, B)]
+
+        vsh_out = vsh.copy()
+        phi_out = phi.copy()
+        idx = np.where(oob)[0]
+        px, py = vsh[idx], phi[idx]
+        best_d2 = np.full(len(idx), np.inf, dtype=float)
+        best_x = px.copy()
+        best_y = py.copy()
+        for (ax, ay), (bx, by) in edges:
+            qx, qy, d2 = self._project_point_to_segment(px, py, ax, ay, bx, by)
+            better = d2 < best_d2
+            best_d2 = np.where(better, d2, best_d2)
+            best_x = np.where(better, qx, best_x)
+            best_y = np.where(better, qy, best_y)
+        vsh_out[idx] = np.clip(best_x, 0.0, 1.0)
+        phi_out[idx] = np.clip(best_y, 0.0, 1.0)
+        return phi_out, vsh_out, oob.astype(np.int8)
 
     def estimate_litho_poro(self, nphi, rhob):
         """Estimate laminated, dispersed, and structural shale from neutron-density crossplot.
@@ -165,25 +282,29 @@ class ThinBeds:
         phi_sd = float(self.dry_sand_poro)
         phi_sh = float(self.dry_shale_poro)
 
-        vsh_clipped = np.clip(vsh_arr, 0.0, 1.0)
+        # Project out-of-simplex samples onto the valid Thomas-Stieber quadrilateral
+        phit_proj, vsh_proj, oob_flag = self.project_to_valid_simplex(phit_arr, vsh_arr)
+        self.last_lrlc_oob_flag = oob_flag
+
+        vsh_clipped = np.clip(vsh_proj, 0.0, 1.0)
 
         # Dispersed shale baseline: all sand pores filled by dispersed shale particles
-        phi_dis = phi_sd - vsh_arr * (1.0 - phi_sh)
+        phi_dis = phi_sd - vsh_proj * (1.0 - phi_sh)
         # Laminated line A->B: separates dispersed (below) from structural (above)
-        phi_lam = phi_sd + (phi_sh - phi_sd) * vsh_arr
+        phi_lam = phi_sd + (phi_sh - phi_sd) * vsh_proj
 
         # Region-based classification: below the laminated line is the dispersed
         # triangle A-B-C; above it is the structural triangle A-B-D.
-        dispersed_region = phit_arr <= phi_lam
+        dispersed_region = phit_proj <= phi_lam
 
         # Dispersed branch: laminated fraction from Phi = (1 - Vlam)*Phi_sand + Vlam*Phi_sh
-        vsh_lam_dis = (phit_arr - phi_dis) / max(1.0 - phi_sd, 1e-4)
+        vsh_lam_dis = (phit_proj - phi_dis) / max(1.0 - phi_sd, 1e-4)
         vsh_lam_dis = np.clip(vsh_lam_dis, 0.0, vsh_clipped)
 
         # Structural branch: shale grains replace clean sand grains
         # Phi = (1 - Vsh)*Phi_sd + Vsh*Phi_sh with Vlam laminae:
         # Phi = (1 - Vlam)*(Phi_sd + Vstr*Phi_sh) + Vlam*Phi_sh
-        vsh_lam_str = (phi_sd + vsh_arr * phi_sh - phit_arr) / max(phi_sd, 1e-4)
+        vsh_lam_str = (phi_sd + vsh_proj * phi_sh - phit_proj) / max(phi_sd, 1e-4)
         vsh_lam_str = np.clip(vsh_lam_str, 0.0, vsh_clipped)
 
         vsh_lam = np.where(dispersed_region, vsh_lam_dis, vsh_lam_str)
@@ -193,8 +314,10 @@ class ThinBeds:
         vsh_dis = np.clip(vsh_dis, 0.0, 1.0)
         vsh_str = np.clip(vsh_str, 0.0, 1.0)
 
-        # Sand lamina fraction: (1 - Vlam)
-        sand_lam_frac = np.maximum(1.0 - vsh_lam, 1e-4)
+        # Guard laminar sand fraction (1 - Vlam < 0.02 singularity)
+        laminar_singularity = (1.0 - vsh_lam) < 0.02
+        self.last_laminar_singularity_flag = laminar_singularity.astype(np.int8)
+        sand_lam_frac = np.maximum(1.0 - vsh_lam, 0.02)
 
         # Dispersed shale within sand lamina & dispersed sand fraction
         v_dis_sand = np.clip(vsh_dis / sand_lam_frac, 0.0, 1.0)
@@ -203,20 +326,20 @@ class ThinBeds:
         # Intrinsic sand lamina porosity Phi_sand:
         # In laminated shaly sand: Phi = (1 - Vlam)*Phi_sand + Vlam*Phi_sh
         # Hence: Phi_sand = (Phi - Vlam * Phi_sh) / (1 - Vlam)
-        phit_sand = (phit_arr - vsh_lam * phi_sh) / sand_lam_frac
+        phit_sand = (phit_proj - vsh_lam * phi_sh) / sand_lam_frac
 
-        # In pure shale limit (Vlam -> 1.0 or Vsh -> 1.0), phit_sand smoothly limits to phi_sd
-        phit_sand = np.where(vsh_lam >= 0.95, phi_sd, phit_sand)
+        # In pure shale limit (1 - Vlam < 0.02), phit_sand smoothly limits to phi_sd
+        phit_sand = np.where(laminar_singularity | (vsh_lam >= 0.95), phi_sd, phit_sand)
         # Ensure physical bounds: Phi_sand >= bulk Phi in sands, capped at reasonable max
         phit_sand = np.clip(
-            np.maximum(phit_sand, phit_arr),
+            np.maximum(phit_sand, phit_proj),
             0.0,
             max(phi_sd * 1.15, 0.45),
         )
 
         # Effective porosity: total porosity minus clay-bound water held by
         # structural and dispersed clay (laminated shale already excluded).
-        phie_ts = np.clip(phit_arr - (vsh_dis + vsh_str) * phi_sh, 0.0, 1.0)
+        phie_ts = np.clip(phit_proj - (vsh_dis + vsh_str) * phi_sh, 0.0, 1.0)
 
         logger.debug(
             f"Lithology-porosity fraction calculation completed for {len(vsh_lam)} points"
@@ -369,6 +492,73 @@ class ThinBeds:
         if is_scalar:
             return float(r_micro[0])
         return r_micro
+
+    def intrinsic_sand_resistivity_and_sw(
+        self,
+        rt: np.ndarray,
+        vsh_lam: np.ndarray,
+        rshale: float,
+        phit_sand: np.ndarray,
+        rw: float,
+        *,
+        a: float = 1.0,
+        m: float = 2.0,
+        n: float = 2.0,
+        min_sand_frac: float = 0.02,
+    ) -> dict[str, np.ndarray]:
+        """Compute intrinsic sand-lamina resistivity ``Rt_sand`` and water saturation ``Sw_sand``
+        with an explicit ``(1 - Vlam) < min_sand_frac`` singularity guard.
+
+        From parallel horizontal conductivity:
+            ``1 / Rt = Vlam / Rsh + (1 - Vlam) / Rt_sand``
+            ``=> Rt_sand = (1 - Vlam) / (1 / Rt - Vlam / Rsh)``
+
+        Samples with ``1 - Vlam < 0.02`` (pure shale limit) or non-positive sand conductivity
+        are masked to ``NaN`` and flagged in ``laminar_singularity_flag`` instead of dividing
+        by near-zero.
+        """
+        rt_arr = np.atleast_1d(np.asarray(rt, dtype=float))
+        vlam = np.atleast_1d(np.asarray(vsh_lam, dtype=float))
+        phi_sd = np.atleast_1d(np.asarray(phit_sand, dtype=float))
+
+        sand_frac = 1.0 - vlam
+        singularity = (~np.isfinite(sand_frac)) | (sand_frac < float(min_sand_frac))
+        valid_rt = np.isfinite(rt_arr) & (rt_arr > 0.0) & (float(rshale) > 0.0)
+        c_sand = np.where(
+            (~singularity) & valid_rt,
+            (1.0 / np.where(valid_rt, rt_arr, 1.0) - vlam / max(float(rshale), 1e-6))
+            / np.where(~singularity, sand_frac, 1.0),
+            np.nan,
+        )
+        valid_cs = np.isfinite(c_sand) & (c_sand > 1e-6)
+        rt_sand = np.where(valid_cs, 1.0 / np.where(valid_cs, c_sand, 1.0), np.nan)
+
+        valid_sw = (
+            np.isfinite(rt_sand)
+            & (rt_sand > 0.0)
+            & np.isfinite(phi_sd)
+            & (phi_sd > 1e-4)
+            & (float(rw) > 0.0)
+        )
+        with np.errstate(divide="ignore", invalid="ignore"):
+            sw_raw = np.where(
+                valid_sw,
+                (
+                    (float(a) * float(rw))
+                    / (
+                        np.power(np.where(valid_sw, phi_sd, 1.0), float(m))
+                        * np.where(valid_sw, rt_sand, 1.0)
+                    )
+                )
+                ** (1.0 / float(n)),
+                np.nan,
+            )
+        sw_sand = np.where(np.isfinite(sw_raw), np.clip(sw_raw, 0.0, 1.0), np.nan)
+        return {
+            "RT_SAND": rt_sand,
+            "SW_SAND": sw_sand,
+            "LAMINAR_SINGULARITY_FLAG": singularity.astype(np.int8),
+        }
 
 
 def vsh_phit_xplot(vsh, phit, dry_sand_poro: float, dry_shale_poro: float, **kwargs):

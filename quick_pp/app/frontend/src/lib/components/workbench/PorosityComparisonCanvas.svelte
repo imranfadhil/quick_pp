@@ -246,6 +246,7 @@
 
 		const fallbackGrCurve =
 			(workbench.enhanceParams.useEnhancedLogs && wellData.curves['GR_ENH']) ||
+			(workbench.lithoParams.useImputedLogs && wellData.curves['GR_IMP']) ||
 			wellData.curves['GR'] ||
 			wellData.curves['SGR'] ||
 			wellData.curves['CGR'];
@@ -253,13 +254,15 @@
 			result.gr_source ??
 			(workbench.enhanceParams.useEnhancedLogs && wellData.curves['GR_ENH']
 				? 'GR_ENH'
-				: wellData.curves['GR']
-					? 'GR'
-					: wellData.curves['SGR']
-						? 'SGR'
-						: wellData.curves['CGR']
-							? 'CGR'
-							: 'GR');
+				: workbench.lithoParams.useImputedLogs && wellData.curves['GR_IMP']
+					? 'GR_IMP'
+					: wellData.curves['GR']
+						? 'GR'
+						: wellData.curves['SGR']
+							? 'SGR'
+							: wellData.curves['CGR']
+								? 'CGR'
+								: 'GR');
 		const grSource: (number | null)[] =
 			result.gr ?? depthM.map((_, i) => fallbackCurveAt(fallbackGrCurve, i));
 		// Keep GR continuous across coal intervals so low-GR coal signatures remain distinguishable from shale
@@ -454,8 +457,11 @@
 		const fallbackRawCurve = wellData.curves['RHOB_ORI'] ?? wellData.curves['RHOB'];
 		const fallbackUsedCurve =
 			(workbench.lithoParams.badholeTreatment === 'reconstruct' && wellData.curves['RHOB_DEN_CORR']) ||
-			(workbench.enhanceParams.useEnhancedLogs && wellData.curves['RHOB_ENH']) ||
 			(workbench.lithoParams.logCorrectionMode === 'hc' && wellData.curves['RHOB_HC']) ||
+			(workbench.enhanceParams.useEnhancedLogs && wellData.curves['RHOB_ENH']) ||
+			(workbench.lithoParams.useNormalizedLogs && wellData.curves['RHOB_NORM']) ||
+			(workbench.envCorrParams.useEnvCorrected && wellData.curves['RHOB_ENV_CORR']) ||
+			(workbench.lithoParams.useImputedLogs && wellData.curves['RHOB_IMP']) ||
 			wellData.curves['RHOB'];
 
 		const rhobRawSource: (number | null)[] =

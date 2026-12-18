@@ -1,6 +1,15 @@
-import { API_BASE, api, authHeaders, deleteFluidContacts, deleteJson, deleteProjectModuleParams, getJson, patchJson, postJson, updateProjectBasis } from '$lib/api/client';
+import { API_BASE, api, authHeaders, deleteFluidContacts, deleteJson, deleteProjectModuleParams, fetchProjectCalcRunsSilent, getElectricalZones, getFluidSystems, getJson, patchJson, postJson, recordProjectCalcRun, updateProjectBasis, type ElectricalZone, type FluidSystem } from '$lib/api/client';
+import {
+	normalizeProvenanceModuleKey,
+	type CalculationProvenanceEnvelope
+} from '$lib/utils/provenanceHelpers';
 import { normalizeSatBasis, satBasisCurves, type SatBasis } from '$lib/utils/satBasis';
-import type { ProjectSummaryResponse, WellSummaryItem } from '$lib/api/schema';
+import type {
+	FieldZoneInventorySummary,
+	ProjectSummaryResponse,
+	WellSummaryItem,
+	ZoneAncillarySummary
+} from '$lib/api/schema';
 import { appStatus } from './status.svelte';
 import { wellData } from './wellData.svelte';
 import { workbench, type MultiWellVolumetricResult } from './workbench.svelte';
@@ -194,6 +203,212 @@ const RT_CLASSIFIER_PARAM_KEYS = [
 	'saveCoreFaciesCode'
 ] as const;
 
+export interface CoreParityLagPoint {
+	lag_m: number;
+	rmse: number | null;
+	unbiased_rmse: number | null;
+	pearson_r: number | null;
+	ccc: number | null;
+	count: number;
+}
+
+export interface CoreParityLagInfo {
+	evaluated: boolean;
+	best_lag_m: number;
+	zero_lag_rmse: number | null;
+	best_rmse: number | null;
+	zero_lag_unbiased_rmse: number | null;
+	best_unbiased_rmse: number | null;
+	rmse_reduction_pct: number;
+	zero_lag_r: number | null;
+	best_r: number | null;
+	r_gain: number;
+	zero_lag_ccc: number | null;
+	best_ccc: number | null;
+	overlap_count: number;
+	contrast_pct?: number;
+	confidence: 'high' | 'medium' | 'low';
+	profile: CoreParityLagPoint[];
+}
+
+export interface CoreParityRunLag {
+	run_index: number;
+	label: string;
+	top_depth: number;
+	bottom_depth: number;
+	plug_count: number;
+	evaluated: boolean;
+	best_lag_m: number;
+	rmse_reduction_pct: number;
+	r_gain: number;
+	confidence: 'high' | 'medium' | 'low';
+}
+
+export interface CoreParityDiagnosis {
+	status: 'ALIGNED' | 'REVIEW' | 'MISALIGNED' | 'LOW_N' | 'NO_DATA';
+	primary_diagnosis: string;
+	diagnosis_label: string;
+	recommended_action: string;
+	sub_hints: string[];
+}
+
+export interface CoreParityCell {
+	well_name: string;
+	zone: string;
+	top_depth: number | null;
+	bottom_depth: number | null;
+	poro: {
+		curve: string;
+		count: number;
+		total_count: number;
+		excluded_count: number;
+		rmse: number | null;
+		unbiased_rmse: number | null;
+		mae: number | null;
+		bias: number | null;
+		bias_mse_pct: number | null;
+		r2: number | null;
+		ccc: number | null;
+		pearson_r: number | null;
+		std_core: number | null;
+		narrow_range: boolean;
+		within_2pu_pct: number | null;
+		slope: number;
+		intercept: number;
+		rma_slope: number;
+		median_err: number | null;
+		p25_err: number | null;
+		p75_err: number | null;
+		iqr_err: number | null;
+		mean_core: number | null;
+		mean_log: number | null;
+	};
+	alt_poro: {
+		curve: string;
+		count: number;
+		rmse: number | null;
+		bias: number | null;
+		ccc: number | null;
+		within_2pu_pct: number | null;
+	};
+	perm: {
+		curve: string;
+		count: number;
+		total_count: number;
+		excluded_count: number;
+		log10_rmse: number | null;
+		unbiased_log10_rmse: number | null;
+		log10_mae: number | null;
+		log10_bias: number | null;
+		factor_error: number | null;
+		bias_factor: number | null;
+		r2: number | null;
+		ccc: number | null;
+		within_half_dec_pct: number | null;
+		within_one_dec_pct: number | null;
+		p25_err: number | null;
+		median_err: number | null;
+		p75_err: number | null;
+	};
+	cgd: {
+		count: number;
+		mean_cgd: number | null;
+		mean_rho_ma: number | null;
+		bias_gcc: number | null;
+		rmse_gcc: number | null;
+		implied_phi_bias_pu: number | null;
+	};
+	diagnosis: CoreParityDiagnosis;
+	perm_diagnosis: CoreParityDiagnosis;
+	lag: CoreParityLagInfo | null;
+	core_runs: CoreParityRunLag[];
+	provenance: {
+		shift_applied: boolean;
+		applied_shift_m: number;
+		overburden_applied: boolean;
+		drying_method: string | null;
+		shoulder_plug_pct: number;
+	};
+}
+
+export interface MultiWellCoreParityResult {
+	project_id: number;
+	poro_curve: 'PHIT' | 'PHIE';
+	alt_poro_curve: 'PHIT' | 'PHIE';
+	perm_curve: string;
+	wells: string[];
+	zones: string[];
+	field_summary: {
+		cored_wells: number;
+		evaluated_cells: number;
+		status_counts: Record<string, number>;
+		diagnosis_counts: Record<string, number>;
+		poro: CoreParityCell['poro'];
+		perm: CoreParityCell['perm'];
+		cgd: CoreParityCell['cgd'];
+	};
+	well_summaries: Array<{
+		well_name: string;
+		poro: CoreParityCell['poro'];
+		alt_poro: CoreParityCell['alt_poro'];
+		perm: CoreParityCell['perm'];
+		cgd: CoreParityCell['cgd'];
+		diagnosis: CoreParityDiagnosis;
+		perm_diagnosis: CoreParityDiagnosis;
+		lag: CoreParityLagInfo | null;
+		core_runs: CoreParityRunLag[];
+		provenance: {
+			shift_applied: boolean;
+			applied_shift_m: number;
+			overburden_applied: boolean;
+			drying_method: string | null;
+			badhole_plug_pct: number;
+			shoulder_plug_pct: number;
+			n_runs: number;
+		};
+	}>;
+	cells: CoreParityCell[];
+	scatter_points: Array<{
+		well_name: string;
+		zone: string;
+		depth: number;
+		core: number;
+		log: number;
+		err: number;
+		excluded: boolean;
+		badhole: boolean;
+		shoulder: boolean;
+		diagnosis: string;
+		status: string;
+	}>;
+	perm_scatter_points: Array<{
+		well_name: string;
+		zone: string;
+		depth: number;
+		core: number;
+		log: number;
+		excluded: boolean;
+		diagnosis: string;
+		status: string;
+	}>;
+}
+
+export interface MultiWellCoreParityParams {
+	poroCurve: 'AUTO' | 'PHIT' | 'PHIE';
+	permCurve: 'AUTO' | 'PERM_TRANS' | 'PERM' | 'PERM_CLOUD_P50';
+	excludeBadhole: boolean;
+	excludeCoal: boolean;
+	excludeShoulderBeds: boolean;
+	smoothCoreWindowM: number;
+	runLagScan: boolean;
+	maxShiftM: number;
+	biasWarn: number;
+	rmseWarn: number;
+	rmseBad: number;
+	cccWarn: number;
+	minSamples: number;
+}
+
 export interface ProjectListItem {
 	project_id: number;
 	name: string;
@@ -205,15 +420,29 @@ export interface ProjectListItem {
 
 export type MultiWellSaveModule = 'rock-typing' | 'perm-transform' | 'swirr-corr' | 'shf';
 
+export type RelpermFluidSystem = 'water_oil' | 'gas_oil' | 'gas_water';
+export type RelpermViewSystem = RelpermFluidSystem | 'three_phase';
+export type RelpermFitObjective = 'linear' | 'log' | 'hybrid';
+
 /** One saved rel-perm parameter set (per rock type or field-wide). */
 export interface RelpermRtSet {
+	fluid_system?: RelpermFluidSystem;
 	model: 'corey' | 'let' | 'brooks_corey';
+	objective?: RelpermFitObjective;
 	swirr: number;
+	swcr?: number | null;
 	sor: number;
+	sgc?: number;
+	sorg?: number;
+	sgr?: number;
 	krw_max: number;
 	kro_max: number;
+	krg_max?: number;
+	krog_max?: number;
 	nw?: number;
 	no?: number;
+	ng?: number;
+	nog?: number;
 	lam?: number;
 	lw?: number;
 	ew?: number;
@@ -221,11 +450,26 @@ export interface RelpermRtSet {
 	lo?: number;
 	eo?: number;
 	to?: number;
+	lg?: number;
+	eg?: number;
+	tg?: number;
+	log?: number;
+	eog?: number;
+	tog?: number;
 	n_samples?: number;
 	n_points_krw?: number;
 	n_points_kro?: number;
+	n_points_krg?: number;
+	n_points_krog?: number;
 	rmse_krw_norm?: number;
 	rmse_kro_norm?: number;
+	rmse_krg_norm?: number;
+	rmse_krog_norm?: number;
+	log_rmse_krw_norm?: number | null;
+	log_rmse_kro_norm?: number | null;
+	log_rmse_krg_norm?: number | null;
+	log_rmse_krog_norm?: number | null;
+	warnings?: string[];
 	samples?: string[];
 	process?: string;
 	source: 'lab_fit' | 'edited';
@@ -717,6 +961,24 @@ class ProjectDataState {
 		}
 	}
 
+	multiWellCoreParityResult = $state.raw<MultiWellCoreParityResult | null>(null);
+	isComputingCoreParity = $state<boolean>(false);
+	mwCoreParityParams = $state<MultiWellCoreParityParams>({
+		poroCurve: 'AUTO',
+		permCurve: 'AUTO',
+		excludeBadhole: true,
+		excludeCoal: true,
+		excludeShoulderBeds: false,
+		smoothCoreWindowM: 0.0,
+		runLagScan: true,
+		maxShiftM: 5.0,
+		biasWarn: 0.02,
+		rmseWarn: 0.025,
+		rmseBad: 0.04,
+		cccWarn: 0.65,
+		minSamples: 5
+	});
+
 	multiWellQaqcResult = $state.raw<{
 		active_curve: string;
 		norm_curve: string | null;
@@ -1065,10 +1327,31 @@ class ProjectDataState {
 	/**
 	 * Rel-perm parameter sets per rock type (key = rock type number as string, or `all` for the
 	 * field-wide set), fitted on the multi-well SCAL & Rel Perm page and saved under module `relperm`.
-	 * Deliverables uses them for the per-SATNUM SWOF tables.
+	 * Deliverables uses them for per-SATNUM SWOF and SGOF tables.
 	 */
 	relpermRtSets = $state<Record<string, RelpermRtSet>>({});
-	/** Measured Kr tests (`well|sample|depth|process`) left out of the rock-type fit and the plot. */
+	relpermGasOilRtSets = $state<Record<string, RelpermRtSet>>({});
+	relpermGasWaterRtSets = $state<Record<string, RelpermRtSet>>({});
+	/** Active SCAL rel-perm fluid system / view tab. */
+	relpermFluidSystem = $state<RelpermViewSystem>('water_oil');
+	/** Residual objective for rel-perm fitting (Hybrid default per approved plan). */
+	relpermFitObjective = $state<RelpermFitObjective>('hybrid');
+	/** Rebase lab kr curves to k_abs using per-plug base_perm_md / k_abs_md. */
+	relpermRebaseKabs = $state<boolean>(false);
+	/** Lock KROG(Sg=0) == KROW(Swc) for 3-phase simulator consistency (PHY-02). */
+	relpermSyncKroEndpoint = $state<boolean>(true);
+	/** Plot display toggles (toolbar above CrossplotCanvas). */
+	relpermPlotScale = $state<'linear' | 'semilog'>('linear');
+	relpermPlotSpace = $state<'actual' | 'normalized'>('actual');
+	relpermGasXAxis = $state<'sg' | 'sl'>('sg');
+	relpermShowWelge = $state<boolean>(false);
+	relpermShowUncertainty = $state<boolean>(false);
+	relpermThreePhaseModel = $state<'stone1' | 'stone2' | 'baker'>('stone1');
+	/** Hysteresis Land trapping constant C (saved for calibrated EHYSTR export). */
+	relpermHysteresisLandC = $state<number>(1.5);
+	relpermHysteresisModel = $state<'killough' | 'carlson'>('killough');
+	relpermShowHysteresis = $state<boolean>(false);
+	/** Measured Kr tests (`well|sample|depth|process[|fs]`) left out of the rock-type fit and plot. */
 	relpermExcludedTests = $state<string[]>([]);
 	/** Displacement process used for the rock-type fit. */
 	relpermProcess = $state<'imbibition' | 'drainage'>('imbibition');
@@ -1443,6 +1726,133 @@ class ProjectDataState {
 	);
 	allBlocks = $derived<string[]>(this.topMetadata.blocks);
 	allPressureSystems = $derived<string[]>(this.topMetadata.pressureSystems);
+	/** Project-level Fluids (salinity, Rw_ref, oil API, GOR, gas SG) keyed by pressure system. */
+	fluidSystems = $state<FluidSystem[]>([]);
+	fluidSystemsProjectId = $state<string | null>(null);
+	/** Project-level (multi-well) CalcRun provenance envelopes & immutable history. */
+	latestProvenanceByModule = $state.raw<Record<string, CalculationProvenanceEnvelope>>({});
+	projectCalcRunHistory = $state.raw<CalculationProvenanceEnvelope[]>([]);
+
+	setModuleProvenance(
+		moduleKey: string,
+		envelope: CalculationProvenanceEnvelope | null | undefined
+	): void {
+		if (!envelope || typeof envelope !== 'object') return;
+		const norm = normalizeProvenanceModuleKey(moduleKey);
+		this.latestProvenanceByModule = {
+			...this.latestProvenanceByModule,
+			[norm]: { ...envelope, module: norm }
+		};
+	}
+
+	getModuleProvenance(moduleKey: string): CalculationProvenanceEnvelope | null {
+		const norm = normalizeProvenanceModuleKey(moduleKey);
+		return this.latestProvenanceByModule[norm] ?? null;
+	}
+
+	getModuleRunHistory(moduleKeys: string | string[]): CalculationProvenanceEnvelope[] {
+		const keys = new Set(
+			(Array.isArray(moduleKeys) ? moduleKeys : [moduleKeys]).map(normalizeProvenanceModuleKey)
+		);
+		return this.projectCalcRunHistory.filter((r) =>
+			keys.has(normalizeProvenanceModuleKey(String(r.module ?? '')))
+		);
+	}
+
+	async refreshCalcRunHistory(
+		projectId?: string | number | null
+	): Promise<CalculationProvenanceEnvelope[]> {
+		const pid = projectId ?? workbench.projectId;
+		if (!pid) {
+			this.projectCalcRunHistory = [];
+			this.latestProvenanceByModule = {};
+			return [];
+		}
+		try {
+			const res = await fetchProjectCalcRunsSilent(pid);
+			const runs = Array.isArray(res?.runs) ? (res.runs as CalculationProvenanceEnvelope[]) : [];
+			this.projectCalcRunHistory = runs;
+			const nextMap = { ...this.latestProvenanceByModule };
+			for (const run of runs) {
+				const norm = normalizeProvenanceModuleKey(String(run.module ?? ''));
+				if (!norm) continue;
+				const existing = nextMap[norm];
+				if (existing && existing.saved === false) continue;
+				if (!existing) {
+					nextMap[norm] = { ...run, module: norm, saved: true };
+				}
+			}
+			this.latestProvenanceByModule = nextMap;
+			return runs;
+		} catch {
+			return this.projectCalcRunHistory;
+		}
+	}
+
+	async loadFluidSystems(projectId?: string | number | null, force = false): Promise<FluidSystem[]> {
+		const pid = projectId ?? workbench.projectId;
+		if (!pid) {
+			this.fluidSystems = [];
+			this.fluidSystemsProjectId = null;
+			return [];
+		}
+		const pidStr = String(pid);
+		if (!force && this.fluidSystemsProjectId === pidStr) {
+			return this.fluidSystems;
+		}
+		try {
+			const rows = await getFluidSystems(pidStr);
+			if (String(workbench.projectId ?? pidStr) === pidStr) {
+				this.fluidSystems = rows;
+				this.fluidSystemsProjectId = pidStr;
+			}
+			return rows;
+		} catch {
+			return this.fluidSystems;
+		}
+	}
+
+	setFluidSystems(rows: FluidSystem[], projectId?: string | number | null) {
+		const pid = projectId ?? workbench.projectId;
+		this.fluidSystems = rows.map((r) => ({ ...r }));
+		this.fluidSystemsProjectId = pid ? String(pid) : null;
+	}
+
+	/** Project-level Electrical rock parameters (a, m_mode, m, n, provenance) keyed by stratigraphic zone. */
+	electricalZones = $state<ElectricalZone[]>([]);
+	electricalZonesProjectId = $state<string | null>(null);
+
+	async loadElectricalZones(
+		projectId?: string | number | null,
+		force = false
+	): Promise<ElectricalZone[]> {
+		const pid = projectId ?? workbench.projectId;
+		if (!pid) {
+			this.electricalZones = [];
+			this.electricalZonesProjectId = null;
+			return [];
+		}
+		const pidStr = String(pid);
+		if (!force && this.electricalZonesProjectId === pidStr) {
+			return this.electricalZones;
+		}
+		try {
+			const rows = await getElectricalZones(pidStr);
+			if (String(workbench.projectId ?? pidStr) === pidStr) {
+				this.electricalZones = rows;
+				this.electricalZonesProjectId = pidStr;
+			}
+			return rows;
+		} catch {
+			return this.electricalZones;
+		}
+	}
+
+	setElectricalZones(rows: ElectricalZone[], projectId?: string | number | null) {
+		const pid = projectId ?? workbench.projectId;
+		this.electricalZones = rows.map((r) => ({ ...r }));
+		this.electricalZonesProjectId = pid ? String(pid) : null;
+	}
 	topsCompartmentGroups = $derived<TopsDerivedCompartmentGroup[]>(
 		deriveCompartmentGroupsFromTops(this.wells, {
 			mode: 'block_system',
@@ -1477,6 +1887,38 @@ class ProjectDataState {
 		);
 		if (foundTop && Array.isArray(foundTop.curves)) {
 			return foundTop.curves;
+		}
+		return null;
+	}
+
+	getWellZoneAncillary(
+		w: WellSummaryItem | undefined | null,
+		zoneName: string
+	): ZoneAncillarySummary | null {
+		if (!w || !zoneName) return null;
+		const zaMap = w.zone_ancillary ?? {};
+		if (zoneName in zaMap) {
+			return zaMap[zoneName] ?? null;
+		}
+		const zNorm = zoneName.trim().toLowerCase();
+		for (const [k, val] of Object.entries(zaMap)) {
+			if (k.trim().toLowerCase() === zNorm) {
+				return val ?? null;
+			}
+		}
+		return null;
+	}
+
+	getFieldZoneInventory(zoneName: string): FieldZoneInventorySummary | null {
+		const map = this.summary?.zone_inventory_summary ?? {};
+		if (zoneName in map) {
+			return map[zoneName] ?? null;
+		}
+		const zNorm = zoneName.trim().toLowerCase();
+		for (const [k, val] of Object.entries(map)) {
+			if (k.trim().toLowerCase() === zNorm) {
+				return val ?? null;
+			}
 		}
 		return null;
 	}
@@ -1770,6 +2212,15 @@ class ProjectDataState {
 			case 'relperm':
 				return {
 					relperm_rt_sets: clone(this.relpermRtSets),
+					relperm_gas_oil_rt_sets: clone(this.relpermGasOilRtSets),
+					relperm_gas_water_rt_sets: clone(this.relpermGasWaterRtSets),
+					relperm_fit_objective: this.relpermFitObjective,
+					relperm_rebase_kabs: this.relpermRebaseKabs,
+					relperm_sync_kro_endpoint: this.relpermSyncKroEndpoint,
+					hysteresis_land_c: this.relpermHysteresisLandC,
+					hysteresis_model: this.relpermHysteresisModel,
+					ift_og: workbench.scalParams.ift_og,
+					theta_og: workbench.scalParams.theta_og,
 					excluded_tests: [...this.relpermExcludedTests],
 					process: this.relpermProcess,
 					endpoint_stat: this.relpermEndpointStat,
@@ -1940,6 +2391,39 @@ class ProjectDataState {
 					p.relperm_rt_sets && typeof p.relperm_rt_sets === 'object'
 						? clone(p.relperm_rt_sets)
 						: {};
+				this.relpermGasOilRtSets =
+					p.relperm_gas_oil_rt_sets && typeof p.relperm_gas_oil_rt_sets === 'object'
+						? clone(p.relperm_gas_oil_rt_sets)
+						: {};
+				this.relpermGasWaterRtSets =
+					p.relperm_gas_water_rt_sets && typeof p.relperm_gas_water_rt_sets === 'object'
+						? clone(p.relperm_gas_water_rt_sets)
+						: {};
+				if (
+					p.relperm_fit_objective === 'linear' ||
+					p.relperm_fit_objective === 'log' ||
+					p.relperm_fit_objective === 'hybrid'
+				) {
+					this.relpermFitObjective = p.relperm_fit_objective;
+				}
+				if (typeof p.relperm_rebase_kabs === 'boolean') {
+					this.relpermRebaseKabs = p.relperm_rebase_kabs;
+				}
+				if (typeof p.relperm_sync_kro_endpoint === 'boolean') {
+					this.relpermSyncKroEndpoint = p.relperm_sync_kro_endpoint;
+				}
+				if (typeof p.hysteresis_land_c === 'number' && Number.isFinite(p.hysteresis_land_c)) {
+					this.relpermHysteresisLandC = p.hysteresis_land_c;
+				}
+				if (p.hysteresis_model === 'killough' || p.hysteresis_model === 'carlson') {
+					this.relpermHysteresisModel = p.hysteresis_model;
+				}
+				if (typeof p.ift_og === 'number' && Number.isFinite(p.ift_og)) {
+					workbench.scalParams.ift_og = p.ift_og;
+				}
+				if (typeof p.theta_og === 'number' && Number.isFinite(p.theta_og)) {
+					workbench.scalParams.theta_og = p.theta_og;
+				}
 				this.relpermExcludedTests = Array.isArray(p.excluded_tests)
 					? p.excluded_tests.map((t: any) => String(t))
 					: [];
@@ -2446,10 +2930,42 @@ class ProjectDataState {
 
 		// Persist parameters for all saved pipeline modules
 		await this.persistProjectParams(modulesToSave);
+		for (const mk of modulesToSave) {
+			const norm = normalizeProvenanceModuleKey(mk);
+			const prevEnv = this.latestProvenanceByModule[norm];
+			if (prevEnv && prevEnv.saved === false) {
+				try {
+					const persisted = await recordProjectCalcRun(pid, {
+						module: norm,
+						method: prevEnv.method || norm,
+						ssot_anchor: prevEnv.ssot_anchor ?? null,
+						ssot_anchors: prevEnv.ssot_anchors ?? [],
+						params_used: prevEnv.params_used ?? {},
+						output_curves: prevEnv.output_curves ?? [],
+						input_curve_hashes: prevEnv.inputs ?? {},
+						inputs_used: prevEnv.inputs_used ?? [],
+						units: prevEnv.units ?? {},
+						qc: prevEnv.qc ?? {},
+						warnings: prevEnv.warnings ?? [],
+						basis: prevEnv.basis ?? null,
+						scope: prevEnv.scope ?? null,
+						closure_checks: prevEnv.closure_checks ?? [],
+						core_parity: prevEnv.core_parity ?? null,
+						datum: prevEnv.datum ?? null,
+						triggered_by: 'ui',
+						param_origin: 'project'
+					});
+					this.setModuleProvenance(norm, persisted as CalculationProvenanceEnvelope);
+				} catch {
+					// Non-fatal provenance persistence error
+				}
+			}
+		}
 		const msg = `Saved ${savedLabels.join(', ')} (${lastWellsCount} wells) ✓`;
 		wellData.lastSavedMessage = msg;
 		appStatus.success(msg);
 		void this.refreshSummary(pid);
+		void this.refreshCalcRunHistory(pid);
 		return true;
 	}
 
@@ -5837,7 +6353,11 @@ class ProjectDataState {
 				if (error) {
 					this.error = String((error as any)?.detail ?? 'Failed to load projects');
 				}
-				if (this.summary?.project_id != null) {
+				if (
+					this.summary?.project_id != null &&
+					workbench.projectId != null &&
+					String(this.summary.project_id) === String(workbench.projectId)
+				) {
 					this.upsertProject({
 						project_id: Number(this.summary.project_id),
 						name: this.summary.name,
@@ -5867,7 +6387,11 @@ class ProjectDataState {
 			return this.projects;
 		} catch (e: any) {
 			this.error = e?.message || 'Failed to load projects';
-			if (this.summary?.project_id != null) {
+			if (
+				this.summary?.project_id != null &&
+				workbench.projectId != null &&
+				String(this.summary.project_id) === String(workbench.projectId)
+			) {
 				this.upsertProject({
 					project_id: Number(this.summary.project_id),
 					name: this.summary.name,
@@ -5881,11 +6405,23 @@ class ProjectDataState {
 	clearProject() {
 		workbench.projectId = null;
 		workbench.wellId = null;
+		workbench.clearFilters();
+		workbench.singleWellReport = null;
+		workbench.multiWellReport = null;
+		workbench.stickPlotCustomOrder = [];
 		this.summary = null;
+		this.error = null;
+		this.fluidSystems = [];
+		this.fluidSystemsProjectId = null;
+		this.electricalZones = [];
+		this.electricalZonesProjectId = null;
+		this.inventorySelectedZone = '';
 		this.selectedWellNames = [];
 		this.pendingMultiWellModules = {};
 		this.resetProjectParamState();
 		this.multiWellQaqcResult = null;
+		this.multiWellCoreParityResult = null;
+		workbench.mwCoreParitySelectedCell = null;
 		this.stratNormReport = [];
 		this.mwBadholeSummaries = [];
 		this.mwConditioningChanges = [];
@@ -5905,10 +6441,7 @@ class ProjectDataState {
 		this.sectionHasUserSelection = false;
 		this.invalidateWellSectionCache();
 		workbench.expandedSectionWell = null;
-		wellData.curves = {};
-		wellData.tops = [];
-		wellData.contacts = [];
-		wellData.coreSamples = [];
+		wellData.clearWell();
 	}
 
 	async refreshSummary(projectId?: string | number | null) {
@@ -5929,6 +6462,7 @@ class ProjectDataState {
 					description: data.description ?? undefined
 				});
 			}
+			void this.loadFluidSystems(pid, true);
 		} catch {
 			// Ignore background summary refresh error
 		}
@@ -5940,10 +6474,18 @@ class ProjectDataState {
 		const projectChanged = workbench.projectId !== pidStr;
 		workbench.projectId = pidStr;
 		if (projectChanged) {
+			this.fluidSystems = [];
+			this.fluidSystemsProjectId = null;
+			this.electricalZones = [];
+			this.electricalZonesProjectId = null;
+			this.latestProvenanceByModule = {};
+			this.projectCalcRunHistory = [];
 			this.inventorySelectedZone = '';
 			this.pendingMultiWellModules = {};
 			this.resetProjectParamState();
 			this.multiWellQaqcResult = null;
+		this.multiWellCoreParityResult = null;
+		workbench.mwCoreParitySelectedCell = null;
 			this.stratNormReport = [];
 			this.mwBadholeSummaries = [];
 			this.mwConditioningChanges = [];
@@ -5973,6 +6515,8 @@ class ProjectDataState {
 			if (error || !data) {
 				throw new Error(String((error as any)?.detail ?? 'Failed to load project summary'));
 			}
+			void this.loadFluidSystems(pidStr, true);
+			void this.refreshCalcRunHistory(pidStr);
 			const sortedAvailableWells = [...(data.wells || [])].sort((a, b) =>
 				(a.name || '').localeCompare(b.name || '', undefined, { numeric: true, sensitivity: 'base' })
 			);
@@ -6033,6 +6577,9 @@ class ProjectDataState {
 			}
 		} catch (e: any) {
 			const errMsg = e?.message || 'Failed to load project summary';
+			if (!this.summary || String(this.summary.project_id) !== pidStr) {
+				this.clearProject();
+			}
 			this.error = errMsg;
 			appStatus.error(errMsg);
 		} finally {
@@ -6141,22 +6688,15 @@ class ProjectDataState {
 		const res = await deleteJson<{ project_id: number; name: string; deleted: boolean }>(
 			`/quick_pp/database/projects/${encodeURIComponent(pidStr)}`
 		);
-		const remaining = await this.loadProjects();
-		appStatus.success(`Deleted project "${res.name || pidStr}"`);
-		if (String(workbench.projectId) === pidStr) {
-			if (remaining.length > 0) {
-				await this.selectProject(remaining[0].project_id);
-			} else {
-				workbench.projectId = null;
-				workbench.wellId = null;
-				this.summary = null;
-				this.selectedWellNames = [];
-				wellData.curves = {};
-				wellData.tops = [];
-				wellData.contacts = [];
-				wellData.coreSamples = [];
-			}
+		this.projects = this.projects.filter((p) => String(p.project_id) !== pidStr);
+		if (
+			String(workbench.projectId) === pidStr ||
+			String(this.summary?.project_id) === pidStr
+		) {
+			this.clearProject();
 		}
+		await this.loadProjects();
+		appStatus.success(`Deleted project "${res.name || pidStr}"`);
 		return res;
 	}
 

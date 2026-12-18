@@ -4,7 +4,7 @@ import { createServer } from 'vite';
 
 test('computeZoneColumnLayout separates clustered tops and preserves exact spaced tops', async () => {
 	const server = await createServer({
-		server: { middlewareMode: true },
+		server: { middlewareMode: true, hmr: false },
 		appType: 'custom'
 	});
 	try {
@@ -52,7 +52,7 @@ test('computeZoneColumnLayout separates clustered tops and preserves exact space
 
 test('computeZoneColumnLayout pins enclosing zone when zoomed inside a single interval', async () => {
 	const server = await createServer({
-		server: { middlewareMode: true },
+		server: { middlewareMode: true, hmr: false },
 		appType: 'custom'
 	});
 	try {
@@ -79,7 +79,7 @@ test('computeZoneColumnLayout pins enclosing zone when zoomed inside a single in
 
 test('simplifyDepthPairs collapses vertical wells and preserves deviated wells within tolerance', async () => {
 	const server = await createServer({
-		server: { middlewareMode: true },
+		server: { middlewareMode: true, hmr: false },
 		appType: 'custom'
 	});
 	try {
@@ -124,7 +124,7 @@ test('simplifyDepthPairs collapses vertical wells and preserves deviated wells w
 
 test('buildGutterDecor keeps dual depth and zone labels strictly in left gutter (x <= 0)', async () => {
 	const server = await createServer({
-		server: { middlewareMode: true },
+		server: { middlewareMode: true, hmr: false },
 		appType: 'custom'
 	});
 	try {
@@ -178,7 +178,7 @@ test('buildGutterDecor keeps dual depth and zone labels strictly in left gutter 
 
 test('buildInteractiveHtml embeds dual depth and zone gutter with valid inline JS', async () => {
 	const server = await createServer({
-		server: { middlewareMode: true },
+		server: { middlewareMode: true, hmr: false },
 		appType: 'custom'
 	});
 	try {
@@ -238,7 +238,7 @@ test('LogTrackCanvas SSR renders dedicated ZONES column when tops exist and omit
 	const previousCancelAnimationFrame = globalThis.cancelAnimationFrame;
 	globalThis.cancelAnimationFrame = () => {};
 	const server = await createServer({
-		server: { middlewareMode: true },
+		server: { middlewareMode: true, hmr: false },
 		appType: 'custom'
 	});
 
@@ -279,7 +279,7 @@ test('LogTrackCanvas SSR renders dedicated ZONES column when tops exist and omit
 
 test('caliInToTrack1X and buildCaliBsFillSeries map 6-16 in to right half with crossing interpolation', async () => {
 	const server = await createServer({
-		server: { middlewareMode: true },
+		server: { middlewareMode: true, hmr: false },
 		appType: 'custom'
 	});
 	try {
@@ -328,7 +328,7 @@ test('caliInToTrack1X and buildCaliBsFillSeries map 6-16 in to right half with c
 
 test('computePerfColumnLayout de-collides close DST/perf intervals and renders strictly in left gutter', async () => {
 	const server = await createServer({
-		server: { middlewareMode: true },
+		server: { middlewareMode: true, hmr: false },
 		appType: 'custom'
 	});
 	try {
@@ -422,7 +422,7 @@ test('LogTrackCanvas SSR renders PERF/DST rail when perforations exist and colla
 	const previousCancelAnimationFrame = globalThis.cancelAnimationFrame;
 	globalThis.cancelAnimationFrame = () => {};
 	const server = await createServer({
-		server: { middlewareMode: true },
+		server: { middlewareMode: true, hmr: false },
 		appType: 'custom'
 	});
 	try {
@@ -456,7 +456,7 @@ test('LogTrackCanvas SSR renders PERF/DST rail when perforations exist and colla
 
 test('rhobToTrack3X maps Standard (1.95-2.95) and Unconsolidated Sandstone (1.85-2.85) scales onto Track 3', async () => {
 	const server = await createServer({
-		server: { middlewareMode: true },
+		server: { middlewareMode: true, hmr: false },
 		appType: 'custom'
 	});
 	try {
@@ -483,7 +483,7 @@ test('LogTrackCanvas hides absent curves from track headers and annotates active
 	const previousCancelAnimationFrame = globalThis.cancelAnimationFrame;
 	globalThis.cancelAnimationFrame = () => {};
 	const server = await createServer({
-		server: { middlewareMode: true },
+		server: { middlewareMode: true, hmr: false },
 		appType: 'custom'
 	});
 	try {
@@ -548,7 +548,7 @@ test('LogTrackCanvas hides FPT, Mud Gas, PERF, and curve headers when data exist
 	const previousCancelAnimationFrame = globalThis.cancelAnimationFrame;
 	globalThis.cancelAnimationFrame = () => {};
 	const server = await createServer({
-		server: { middlewareMode: true },
+		server: { middlewareMode: true, hmr: false },
 		appType: 'custom'
 	});
 	try {

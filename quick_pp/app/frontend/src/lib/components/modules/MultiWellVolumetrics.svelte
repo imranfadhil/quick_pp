@@ -3,6 +3,9 @@
 	import { postJson } from '$lib/api/client';
 	import NumericScrubber from '$lib/components/workbench/NumericScrubber.svelte';
 	import ParameterSection from '$lib/components/workbench/ParameterSection.svelte';
+	import CalculationProvenanceDrawer, {
+		type CalculationProvenanceEnvelope
+	} from '$lib/components/workbench/CalculationProvenanceDrawer.svelte';
 	import SavedParamsIndicator from '$lib/components/workbench/SavedParamsIndicator.svelte';
 	import { depthDisplay } from '$lib/state/depthDisplay.svelte';
 	import { projectData } from '$lib/state/projectData.svelte';
@@ -405,6 +408,12 @@
 			);
 
 			projectData.volumetricResult = res;
+			if (res?.provenance) {
+				projectData.setModuleProvenance('volumetrics', res.provenance);
+				if (persist) {
+					void projectData.refreshCalcRunHistory(workbench.projectId);
+				}
+			}
 
 			if (persist) {
 				isSaved = true;
@@ -421,6 +430,47 @@
 			isCalculating = false;
 		}
 	}
+
+	let volDraftParams = $derived.by(() => ({
+		mode: mv.mode,
+		n_samples: mv.nSamples,
+		vsh_cutoff: mv.vshMax,
+		phi_cutoff: mv.phitMin,
+		sw_cutoff: mv.swtMax
+	}));
+
+	let volProvenanceEnvelope = $derived.by((): CalculationProvenanceEnvelope => {
+		const backendEnv = projectData.getModuleProvenance('volumetrics');
+		if (backendEnv) return backendEnv;
+		const basis = normalizeSatBasis(projectData.poroSatBasis);
+		const basisInfo = satBasisCurves(basis);
+		return {
+			module: 'volumetrics',
+			method: `lhs_volumetrics_${mv.mode}`,
+			basis,
+			ssot_anchor: 'mw-step-6-volumetrics',
+			ssot_anchors: ['mw-step-6-volumetrics', 'method-volumetrics-and-lhs'],
+			triggered_by: 'ui',
+			saved: null,
+			params_used: {
+				mode: { value: mv.mode, origin: 'user' },
+				n_samples: { value: mv.nSamples, origin: 'user' },
+				seed: { value: mv.seed, origin: 'user' },
+				vsh_cutoff: { value: mv.vshMax, origin: 'user' },
+				phi_cutoff: { value: mv.phitMin, origin: 'user' },
+				sw_cutoff: { value: mv.swtMax, origin: 'user' },
+				porosity_curve: { value: basisInfo.phi, origin: 'project' },
+				saturation_curve: { value: basisInfo.sw, origin: 'project' }
+			},
+			units: {
+				vsh_cutoff: 'v/v',
+				phi_cutoff: 'v/v',
+				sw_cutoff: 'v/v',
+				STOIIP: 'MMbbl',
+				GIIP: 'Bscf'
+			}
+		};
+	});
 
 	function exportZonalCsv() {
 		const res = projectData.volumetricResult;
@@ -1376,6 +1426,16 @@
 				</button>
 			</div>
 		</ParameterSection>
+		<div class="m-2">
+			<CalculationProvenanceDrawer
+				envelope={volProvenanceEnvelope}
+				title="Volumetric Assessment & LHS Provenance"
+				scopeLevel="project"
+				draftParams={volDraftParams}
+				runHistory={projectData.getModuleRunHistory('volumetrics')}
+				onRerun={() => void runVolumetrics(false)}
+			/>
+		</div>
 	</div>
 
 	<!-- Action Footer -->

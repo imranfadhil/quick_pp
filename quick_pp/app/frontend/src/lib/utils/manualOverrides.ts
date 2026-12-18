@@ -15,6 +15,105 @@ export interface OverrideDiagnostics {
 	outOfRangeCount: number;
 }
 
+export type ManualOverrideOperation =
+	| 'constant'
+	| 'multiplier'
+	| 'offset'
+	| 'splice'
+	| 'flag_override';
+
+export interface ManualOverrideAuditPayload {
+	curve_name: string;
+	md_top: number;
+	md_bottom: number;
+	operation: ManualOverrideOperation;
+	value: number | null;
+	reason_comment: string;
+	prior_curve_hash: string;
+	post_curve_hash?: string | null;
+	user_id?: number | null;
+}
+
+/**
+ * Deterministic SHA-256 hex digest over a nullable numeric curve array matching
+ * backend `provenance.hash_curve_array` canonical encoding (`toFixed(8)` or `"null"`).
+ */
+export async function computeCurveHashHex(
+	values: ReadonlyArray<number | null | undefined>
+): Promise<string> {
+	const parts: string[] = new Array(values.length);
+	for (let i = 0; i < values.length; i++) {
+		const v = values[i];
+		if (typeof v === 'number' && Number.isFinite(v)) {
+			parts[i] = `${v.toFixed(8)},`;
+		} else {
+			parts[i] = 'null,';
+		}
+	}
+	const encoded = new TextEncoder().encode(parts.join(''));
+	if (typeof globalThis.crypto !== 'undefined' && globalThis.crypto.subtle) {
+		const digest = await globalThis.crypto.subtle.digest('SHA-256', encoded);
+		return Array.from(new Uint8Array(digest))
+			.map((b) => b.toString(16).padStart(2, '0'))
+			.join('');
+	}
+	// Deterministic fallback FNV-1a 64-bit hex for restricted non-WebCrypto environments
+	let h1 = 0x811c9dc5;
+	let h2 = 0x811c9dc5;
+	for (let i = 0; i < encoded.length; i++) {
+		h1 = Math.imul(h1 ^ encoded[i], 0x01000193) >>> 0;
+		h2 = Math.imul(h2 ^ encoded[encoded.length - 1 - i], 0x01000193) >>> 0;
+	}
+	return `${h1.toString(16).padStart(8, '0')}${h2.toString(16).padStart(8, '0')}`;
+}
+
+/**
+ * Construct and validate an auditable manual depth-interval override record
+ * before persisting via `POST /quick_pp/provenance/.../manual_override`.
+ */
+export async function buildManualOverrideAuditPayload(opts: {
+	curveName: string;
+	mdTop: number;
+	mdBottom: number;
+	operation: ManualOverrideOperation;
+	value?: number | null;
+	reasonComment: string;
+	priorCurve: ReadonlyArray<number | null | undefined>;
+	postCurve?: ReadonlyArray<number | null | undefined> | null;
+	userId?: number | null;
+}): Promise<ManualOverrideAuditPayload> {
+	const curveName = String(opts.curveName || '').trim().toUpperCase();
+	if (!curveName) {
+		throw new Error('Manual override audit requires a valid curveName.');
+	}
+	if (!Number.isFinite(opts.mdTop) || !Number.isFinite(opts.mdBottom)) {
+		throw new Error('Manual override audit requires finite mdTop and mdBottom depths.');
+	}
+	const reason = String(opts.reasonComment || '').trim();
+	if (reason.length < 3) {
+		throw new Error(
+			'Manual interval overrides require an analyst rationale comment (at least 3 characters).'
+		);
+	}
+	const { top, bottom } = normalizeOverrideInterval(opts.mdTop, opts.mdBottom);
+	const priorHash = await computeCurveHashHex(opts.priorCurve);
+	const postHash = opts.postCurve ? await computeCurveHashHex(opts.postCurve) : null;
+	return {
+		curve_name: curveName,
+		md_top: top,
+		md_bottom: bottom,
+		operation: opts.operation,
+		value:
+			opts.value !== undefined && opts.value !== null && Number.isFinite(opts.value)
+				? opts.value
+				: null,
+		reason_comment: reason,
+		prior_curve_hash: priorHash,
+		post_curve_hash: postHash,
+		user_id: opts.userId ?? null
+	};
+}
+
 export function normalizeOverrideInterval(
 	top: number,
 	bottom: number
@@ -180,4 +279,77 @@ export function formatIntervalThickness(
 	const deltaDisp = depthFromMeters(Math.abs(bottomMeters - topMeters), unit);
 	const formatted = deltaDisp >= 100 ? deltaDisp.toFixed(0) : deltaDisp.toFixed(1);
 	return `Δ ${formatted} ${unit}`;
+}
+
+export interface BrushedDepthInterval {
+	top: number;
+	bottom: number;
+	count: number;
+}
+
+/**
+ * Splits a (potentially discontinuous) set of brushed sample indices into separate
+ * contiguous depth intervals so crossplot lassos spanning multiple thin beds (e.g.,
+ * several calcite doggers) create surgical per-bed overrides instead of one giant
+ * `[min, max]` interval that would overwrite good reservoir in between.
+ *
+ * Samples separated by at most `maxGapSamples` unbrushed indices are bridged into
+ * the same interval.
+ */
+export function splitBrushedIndicesToIntervals(
+	brushedIndices: readonly number[],
+	depths: readonly (number | null | undefined)[],
+	maxGapSamples = 2
+): BrushedDepthInterval[] {
+	if (!brushedIndices.length || !depths.length) return [];
+
+	const validUnique = Array.from(
+		new Set(
+			brushedIndices.filter(
+				(idx) =>
+					Number.isInteger(idx) &&
+					idx >= 0 &&
+					idx < depths.length &&
+					typeof depths[idx] === 'number' &&
+					Number.isFinite(depths[idx] as number)
+			)
+		)
+	).sort((a, b) => a - b);
+
+	if (validUnique.length === 0) return [];
+
+	const gapLimit = Math.max(0, Math.floor(maxGapSamples));
+	const runs: number[][] = [];
+	let currentRun: number[] = [validUnique[0]];
+
+	for (let i = 1; i < validUnique.length; i++) {
+		const idx = validUnique[i];
+		const prev = validUnique[i - 1];
+		if (idx - prev <= gapLimit + 1) {
+			currentRun.push(idx);
+		} else {
+			runs.push(currentRun);
+			currentRun = [idx];
+		}
+	}
+	runs.push(currentRun);
+
+	const intervals: BrushedDepthInterval[] = [];
+	for (const run of runs) {
+		let minD = Infinity;
+		let maxD = -Infinity;
+		for (const idx of run) {
+			const d = depths[idx] as number;
+			if (d < minD) minD = d;
+			if (d > maxD) maxD = d;
+		}
+		if (Number.isFinite(minD) && Number.isFinite(maxD)) {
+			intervals.push({
+				top: Number(minD.toFixed(3)),
+				bottom: Number(maxD.toFixed(3)),
+				count: run.length
+			});
+		}
+	}
+	return intervals.sort((a, b) => a.top - b.top || b.bottom - a.bottom);
 }

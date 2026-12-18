@@ -42,6 +42,7 @@ from quick_pp.scal import (
     extract_endscale_endpoints,
     fit_relperm_by_rock_type,
     generate_jfunc_table,
+    generate_scal_uncertainty_cases,
     generate_sgof_table,
     generate_swfn_sgfn_tables,
     generate_swof_table,
@@ -71,6 +72,10 @@ class DynamicDeliverablesBundle:
     # Formatted simulator decks
     eclipse_swof_inc: str = ""
     eclipse_sgof_inc: str = ""
+    eclipse_swof_low_inc: str = ""
+    eclipse_swof_high_inc: str = ""
+    eclipse_sgof_low_inc: str = ""
+    eclipse_sgof_high_inc: str = ""
     eclipse_three_phase_inc: str = ""
     eclipse_jfunc_inc: str = ""
     eclipse_endscale_inc: str = ""
@@ -367,6 +372,7 @@ def _collect_lab_scal_by_satnum(
 
 _RELPERM_SET_NUM_KEYS = (
     "swirr",
+    "swcr",
     "sor",
     "krw_max",
     "kro_max",
@@ -380,11 +386,30 @@ _RELPERM_SET_NUM_KEYS = (
     "eo",
     "to",
 )
+_RELPERM_OG_NUM_KEYS = (
+    "swirr",
+    "sgc",
+    "sorg",
+    "krg_max",
+    "krog_max",
+    "ng",
+    "nog",
+    "lam",
+    "lg",
+    "eg",
+    "tg",
+    "log",
+    "eog",
+    "tog",
+)
 _RELPERM_SHAPE_KEYS = ("lam", "lw", "ew", "tw", "lo", "eo", "to")
+_RELPERM_OG_SHAPE_KEYS = ("lam", "lg", "eg", "tg", "log", "eog", "tog")
 
 
 def _pick_saved_relperm_set(
-    saved_rt_sets: Dict[str, Any], static_rts: List[int]
+    saved_rt_sets: Dict[str, Any],
+    static_rts: List[int],
+    num_keys: Tuple[str, ...] = _RELPERM_SET_NUM_KEYS,
 ) -> Dict[str, Any]:
     """Pick the saved per-rock-type rel-perm set for a SATNUM.
 
@@ -402,45 +427,76 @@ def _pick_saved_relperm_set(
         return {}
     best = max(cands, key=lambda c: _safe_float(c.get("n_samples")) or 0.0)
     out: Dict[str, Any] = {"model": str(best.get("model") or "corey").strip().lower()}
-    for k in _RELPERM_SET_NUM_KEYS:
+    for k in num_keys:
         v = _safe_float(best.get(k))
         if v is not None:
             out[k] = v
     return out
 
 
-def _relperm_shape_kwargs(rp_params: Dict[str, Any]) -> Dict[str, float]:
-    """Brooks-Corey / LET shape parameters for `generate_swof_table` when present."""
+def _relperm_shape_kwargs(
+    rp_params: Dict[str, Any],
+    shape_keys: Tuple[str, ...] = _RELPERM_SHAPE_KEYS,
+) -> Dict[str, float]:
+    """Brooks-Corey / LET shape parameters for `generate_swof_table` / `generate_sgof_table`."""
     out: Dict[str, float] = {}
-    for k in _RELPERM_SHAPE_KEYS:
+    for k in shape_keys:
         v = _safe_float(rp_params.get(k))
         if v is not None and v > 0:
             out[k] = v
     return out
 
 
-def _relperm_tests_from_frames(frames: List[pd.DataFrame]) -> List[Dict[str, Any]]:
+def _relperm_tests_from_frames(
+    frames: List[pd.DataFrame],
+    fluid_system: str = "water_oil",
+) -> List[Dict[str, Any]]:
     """Turn per-plug rel-perm frames into tests for `fit_relperm_by_rock_type`.
 
-    Imbibition tests are preferred for the water-oil SWOF when any exist; otherwise all tests are used.
+    Filters by `fluid_system` (`water_oil` or `gas_oil`). Imbibition tests are preferred for
+    water-oil SWOF; drainage tests are preferred for gas-oil SGOF.
     """
+    fs = (fluid_system or "water_oil").strip().lower()
     tests: List[Dict[str, Any]] = []
     for i, df in enumerate(frames):
         cols_u = {str(c).upper(): c for c in df.columns}
-        sw_c = cols_u.get("SATURATION") or cols_u.get("SW")
+        fs_c = cols_u.get("FLUID_SYSTEM")
+        sub_df = df
+        if fs_c:
+            sub_df = df[df[fs_c].fillna("water_oil").astype(str).str.lower() == fs]
+            if sub_df.empty:
+                continue
+        elif fs == "gas_oil":
+            # Legacy frame without fluid_system column: require gas column
+            if not (cols_u.get("KR_GAS") or cols_u.get("KRG") or cols_u.get("GAS")):
+                continue
+
+        sat_c = (
+            (cols_u.get("SG") or cols_u.get("SATURATION"))
+            if fs == "gas_oil"
+            else (cols_u.get("SATURATION") or cols_u.get("SW"))
+        )
         krw_c = cols_u.get("KR_WATER") or cols_u.get("KRW") or cols_u.get("WATER")
         kro_c = cols_u.get("KR_OIL") or cols_u.get("KRO") or cols_u.get("OIL")
+        krg_c = cols_u.get("KR_GAS") or cols_u.get("KRG") or cols_u.get("GAS")
+        krog_c = cols_u.get("KROG") or kro_c
         proc_c = cols_u.get("PROCESS")
-        if not sw_c or not (krw_c or kro_c):
-            continue
+
+        if fs == "gas_oil":
+            if not sat_c or not (krg_c or krog_c):
+                continue
+        else:
+            if not sat_c or not (krw_c or kro_c):
+                continue
+
         groups = (
-            df.groupby(df[proc_c].fillna("drainage").astype(str).str.lower())
+            sub_df.groupby(sub_df[proc_c].fillna("drainage").astype(str).str.lower())
             if proc_c
-            else [("drainage", df)]
+            else [("drainage", sub_df)]
         )
         for proc, g in groups:
-            g = g.sort_values(sw_c)
-            sw = pd.to_numeric(g[sw_c], errors="coerce")
+            g = g.sort_values(sat_c)
+            sat = pd.to_numeric(g[sat_c], errors="coerce")
 
             def _col(c, g=g):
                 if not c:
@@ -448,16 +504,31 @@ def _relperm_tests_from_frames(frames: List[pd.DataFrame]) -> List[Dict[str, Any
                 s = pd.to_numeric(g[c], errors="coerce")
                 return [None if pd.isna(v) else float(v) for v in s]
 
-            tests.append(
-                {
-                    "rt": "sn",
-                    "label": f"test-{i + 1}-{proc}",
-                    "process": str(proc),
-                    "sw": [float(v) for v in sw.fillna(np.nan)],
-                    "krw": _col(krw_c),
-                    "kro": _col(kro_c),
-                }
-            )
+            if fs == "gas_oil":
+                tests.append(
+                    {
+                        "rt": "sn",
+                        "label": f"test-{i + 1}-{proc}",
+                        "process": str(proc),
+                        "sg": [float(v) for v in sat.fillna(np.nan)],
+                        "krg": _col(krg_c),
+                        "krog": _col(krog_c),
+                    }
+                )
+            else:
+                tests.append(
+                    {
+                        "rt": "sn",
+                        "label": f"test-{i + 1}-{proc}",
+                        "process": str(proc),
+                        "sw": [float(v) for v in sat.fillna(np.nan)],
+                        "krw": _col(krw_c),
+                        "kro": _col(kro_c),
+                    }
+                )
+    if fs == "gas_oil":
+        drn = [t for t in tests if t["process"].startswith("dr")]
+        return drn or tests
     imb = [t for t in tests if t["process"].startswith("imb")]
     return imb or tests
 
@@ -474,9 +545,21 @@ def build_rock_fluid_tables(
     )
 
     relperm_overrides = ctx.deliverables_config.get("relperm_by_satnum") or {}
+    relperm_og_overrides = (
+        ctx.deliverables_config.get("relperm_gas_oil_by_satnum") or {}
+    )
     saved_rt_sets = (ctx.relperm_params or {}).get("relperm_rt_sets") or {}
+    saved_og_rt_sets = (ctx.relperm_params or {}).get("relperm_gas_oil_rt_sets") or {}
     if not isinstance(saved_rt_sets, dict):
         saved_rt_sets = {}
+    if not isinstance(saved_og_rt_sets, dict):
+        saved_og_rt_sets = {}
+    sync_kro_ep = bool(
+        (ctx.relperm_params or {}).get("relperm_sync_kro_endpoint", True)
+    )
+    hysteresis_land_c = (
+        _safe_float((ctx.relperm_params or {}).get("hysteresis_land_c"), 1.5) or 1.5
+    )
     shf_raw = ctx.shf_params or {}
     shf_inner = (
         dict(shf_raw.get("shfParams"))
@@ -500,17 +583,43 @@ def build_rock_fluid_tables(
         or 30.0
     )
     ift_cos_ow = max(ift_res * abs(math.cos(math.radians(theta_res))), 1.0)
-    ift_cos_og = 20.0
+    ift_og = (
+        _safe_float(
+            (ctx.relperm_params or {}).get("ift_og")
+            or ctx.deliverables_config.get("ift_og"),
+            20.0,
+        )
+        or 20.0
+    )
+    theta_og = (
+        _safe_float(
+            (ctx.relperm_params or {}).get("theta_og")
+            or ctx.deliverables_config.get("theta_og"),
+            0.0,
+        )
+        or 0.0
+    )
+    ift_cos_og = max(ift_og * abs(math.cos(math.radians(theta_og))), 1.0)
 
     poro_col_rt = f"MEAN_{ctx.primary_poro_name}"
     satnums = sorted(set(satnum_map.values()))
 
     swof_by_sn: Dict[int, pd.DataFrame] = {}
     sgof_by_sn: Dict[int, pd.DataFrame] = {}
+    swof_low_by_sn: Dict[int, pd.DataFrame] = {}
+    swof_high_by_sn: Dict[int, pd.DataFrame] = {}
+    sgof_low_by_sn: Dict[int, pd.DataFrame] = {}
+    sgof_high_by_sn: Dict[int, pd.DataFrame] = {}
     three_phase_by_sn: Dict[int, Dict[str, pd.DataFrame]] = {}
     jfunc_by_sn: Dict[int, pd.DataFrame] = {}
     meta_by_sn: Dict[int, Dict[str, Any]] = {}
     endpoint_rows: List[Dict[str, Any]] = []
+    include_uncertainty = bool(
+        ctx.deliverables_config.get(
+            "include_scal_uncertainty",
+            getattr(ctx.options, "include_uncertainty_scenarios", False),
+        )
+    )
 
     for sn in satnums:
         sn_rows = rt_satnum_df[rt_satnum_df["SATNUM"] == sn]
@@ -562,8 +671,7 @@ def build_rock_fluid_tables(
             else None
         )
 
-        # 2. Resolve RelPerm model parameters
-        #    (override > saved per-rock-type set > normalised lab SCAL fit > quality-tiered default)
+        # 2. Resolve Water-Oil RelPerm parameters
         rp_ovr = relperm_overrides.get(str(sn)) or relperm_overrides.get(sn) or {}
         rp_source = "DEFAULT_FALLBACK"
         rp_params: Dict[str, Any] = {
@@ -580,38 +688,46 @@ def build_rock_fluid_tables(
             rp_params.update({k: v for k, v in rp_ovr.items() if v is not None})
             rp_source = "USER_CONFIGURED"
         elif _pick_saved_relperm_set(saved_rt_sets, static_rts):
-            # Per-rock-type set fitted and saved on the multi-well SCAL & Rel Perm page
             rp_params.update(_pick_saved_relperm_set(saved_rt_sets, static_rts))
             rp_source = "SCAL_RELPERM_MODULE"
         elif sn in rp_lab_by_sn and rp_lab_by_sn[sn]:
             try:
-                lab_tests = _relperm_tests_from_frames(rp_lab_by_sn[sn])
-                fit_by_rt = fit_relperm_by_rock_type(lab_tests, model="corey")
-                fit_rp = fit_by_rt["fits"].get("sn")
-                if fit_rp:
-                    rp_params.update(
-                        {
-                            k: v
-                            for k, v in fit_rp.items()
-                            if k
-                            in (
-                                "model",
-                                "swirr",
-                                "sor",
-                                "krw_max",
-                                "kro_max",
-                                "nw",
-                                "no",
-                            )
-                            and v is not None
-                        }
-                    )
-                    rp_source = "SCAL_LAB_FIT"
+                lab_tests = _relperm_tests_from_frames(
+                    rp_lab_by_sn[sn], fluid_system="water_oil"
+                )
+                if lab_tests:
+                    fit_by_rt = fit_relperm_by_rock_type(lab_tests, model="corey")
+                    fit_rp = fit_by_rt["fits"].get("sn")
+                    if fit_rp:
+                        rp_params.update(
+                            {
+                                k: v
+                                for k, v in fit_rp.items()
+                                if k
+                                in (
+                                    "model",
+                                    "swirr",
+                                    "swcr",
+                                    "sor",
+                                    "krw_max",
+                                    "kro_max",
+                                    "nw",
+                                    "no",
+                                )
+                                and v is not None
+                            }
+                        )
+                        rp_source = "SCAL_LAB_FIT"
             except Exception as exc:
-                logger.debug(f"Could not fit lab relperm for SATNUM {sn}: {exc}")
+                logger.debug(
+                    f"Could not fit lab water-oil relperm for SATNUM {sn}: {exc}"
+                )
 
         swl_val = float(np.clip(rp_params["swirr"], 0.03, 0.55))
         sor_val = float(np.clip(rp_params["sor"], 0.05, max(0.90 - swl_val, 0.05)))
+        swcr_val = _safe_float(rp_params.get("swcr"))
+        if swcr_val is not None and swcr_val <= swl_val + 1e-4:
+            swcr_val = None
         rp_params["swirr"] = swl_val
         rp_params["sor"] = sor_val
 
@@ -620,6 +736,7 @@ def build_rock_fluid_tables(
             n_points=21,
             model=str(rp_params.get("model", "corey")),
             swirr=swl_val,
+            swcr=swcr_val,
             sor=sor_val,
             krw_max=float(rp_params.get("krw_max", 0.30)),
             kro_max=float(rp_params.get("kro_max", 0.90)),
@@ -643,7 +760,6 @@ def build_rock_fluid_tables(
                 sw_min=shf_sw_min if shf_sw_min is not None else swl_val,
                 j_max=50.0,
             )
-            # Pc_res (target unit) = J * (sigma * cos(theta)) / jfunc_const * sqrt(phi / k)
             pc_vals = (
                 j_df["J"].to_numpy(dtype=float)
                 * (ift_cos_ow / ctx.units.jfunc_const)
@@ -700,7 +816,6 @@ def build_rock_fluid_tables(
             j_df = pd.DataFrame({"SW": np.round(sw_grid, 4), "J": np.round(j_vals, 5)})
             pc_source = f"SCAL_LAB_{exp_t.upper()}"
         else:
-            # Quality-scaled fallback (tighter rock -> higher entry pressure & Pc_max)
             pd_psi = float(np.clip(2.5 * math.sqrt(phi_rep / k_rep) * 10.0, 0.5, 25.0))
             pc_max_psi = float(np.clip(pd_psi * 25.0, 25.0, 250.0))
             pd_u = float(ctx.units.pressure_from_psi(pd_psi) or pd_psi)
@@ -723,6 +838,7 @@ def build_rock_fluid_tables(
             n_points=21,
             model=str(rp_params.get("model", "corey")),
             swirr=swl_val,
+            swcr=swcr_val,
             sor=sor_val,
             krw_max=float(rp_params.get("krw_max", 0.30)),
             kro_max=float(rp_params.get("kro_max", 0.90)),
@@ -734,26 +850,186 @@ def build_rock_fluid_tables(
             drainage_to_sw1=True,
         )["table"]
 
+        # 4. Resolve Gas-Oil RelPerm parameters (override > saved OG set > lab OG fit > quality-tiered default)
+        og_ovr = relperm_og_overrides.get(str(sn)) or relperm_og_overrides.get(sn) or {}
+        sgof_source = "DEFAULT_FALLBACK"
+        krow_at_swc = float(swof_df["KROW"].iloc[0])
+        og_params: Dict[str, Any] = {
+            "model": "corey",
+            "swirr": swl_val,
+            "sgc": 0.04 if k_rep >= 50.0 else 0.06,
+            "sorg": min(0.15 if k_rep >= 50.0 else 0.22, max(0.05, 0.85 - swl_val)),
+            "krg_max": 0.85 if k_rep >= 50.0 else 0.75,
+            "krog_max": krow_at_swc,
+            "ng": 2.2 if k_rep >= 50.0 else 2.8,
+            "nog": 2.4 if k_rep >= 50.0 else 3.0,
+        }
+        if isinstance(og_ovr, dict) and og_ovr:
+            og_params.update({k: v for k, v in og_ovr.items() if v is not None})
+            sgof_source = "USER_CONFIGURED"
+        elif _pick_saved_relperm_set(
+            saved_og_rt_sets, static_rts, _RELPERM_OG_NUM_KEYS
+        ):
+            og_params.update(
+                _pick_saved_relperm_set(
+                    saved_og_rt_sets, static_rts, _RELPERM_OG_NUM_KEYS
+                )
+            )
+            sgof_source = "SCAL_RELPERM_MODULE"
+        elif sn in rp_lab_by_sn and rp_lab_by_sn[sn]:
+            try:
+                og_tests = _relperm_tests_from_frames(
+                    rp_lab_by_sn[sn], fluid_system="gas_oil"
+                )
+                if og_tests:
+                    for t in og_tests:
+                        t.setdefault("swc_test", swl_val)
+                    fit_og = fit_relperm_by_rock_type(
+                        og_tests, model="corey", fluid_system="gas_oil"
+                    )["fits"].get("sn")
+                    if fit_og:
+                        og_params.update(
+                            {
+                                k: v
+                                for k, v in fit_og.items()
+                                if k
+                                in (
+                                    "model",
+                                    "sgc",
+                                    "sorg",
+                                    "krg_max",
+                                    "krog_max",
+                                    "ng",
+                                    "nog",
+                                )
+                                and v is not None
+                            }
+                        )
+                        sgof_source = "SCAL_LAB_FIT"
+            except Exception as exc:
+                logger.debug(
+                    f"Could not fit lab gas-oil relperm for SATNUM {sn}: {exc}"
+                )
+
+        # PHY-02: enforce KROG(Sg=0) == KROW(Swc) for 3-phase simulator consistency
+        if sync_kro_ep:
+            og_params["krog_max"] = krow_at_swc
+
+        sgc_val = float(
+            np.clip(og_params.get("sgc", 0.05), 0.0, max(0.85 - swl_val, 0.02))
+        )
+        sorg_val = float(
+            np.clip(
+                og_params.get("sorg", 0.15), 0.03, max(0.90 - swl_val - sgc_val, 0.03)
+            )
+        )
+
+        # Build base SGOF grid and couple PCOG to Leverett-J when SHF is available (IND-05)
         pcog_entry_u = float(ctx.units.pressure_from_psi(0.5) or 0.5)
         pcog_max_u = float(ctx.units.pressure_from_psi(35.0) or 35.0)
-        sgof_df = generate_sgof_table(
+        base_sgof = generate_sgof_table(
             n_points=21,
+            model=str(og_params.get("model", "corey")),
             swirr=swl_val,
-            sgc=0.05,
-            sorg=min(0.15, max(0.05, 0.85 - swl_val)),
-            krg_max=0.85,
-            krog_max=float(rp_params.get("kro_max", 0.90)),
+            sgc=sgc_val,
+            sorg=sorg_val,
+            krg_max=float(og_params.get("krg_max", 0.85)),
+            krog_max=float(og_params.get("krog_max", krow_at_swc)),
+            ng=float(og_params.get("ng", 2.5)),
+            nog=float(og_params.get("nog", 2.5)),
+            **_relperm_shape_kwargs(og_params, _RELPERM_OG_SHAPE_KEYS),
             pcog_entry=pcog_entry_u,
             pcog_max=pcog_max_u,
         )["table"]
 
+        pcog_source = "DEFAULT_FALLBACK"
+        pcog_vals = None
+        if shf_a is not None and shf_b is not None and shf_a > 0 and abs(shf_b) > 1e-4:
+            sg_grid = base_sgof["SG"].to_numpy(dtype=float)
+            sl_grid = np.clip(1.0 - sg_grid, swl_val, 1.0)
+            j_og = generate_jfunc_table(
+                sw_grid=sl_grid,
+                a=shf_a,
+                b=shf_b,
+                sw_min=shf_sw_min if shf_sw_min is not None else swl_val,
+                j_max=50.0,
+            )["J"].to_numpy(dtype=float)
+            pcog_vals = (
+                j_og * (ift_cos_og / ctx.units.jfunc_const) * math.sqrt(phi_rep / k_rep)
+            )
+            pcog_vals = np.where(
+                sg_grid <= 1e-9, 0.0, np.clip(pcog_vals, 0.0, pcog_max_u * 5.0)
+            )
+            pcog_vals = np.maximum.accumulate(pcog_vals)
+            pcog_source = "SHF_COUPLED_LEVERETT_J"
+
+        sgof_df = generate_sgof_table(
+            n_points=21,
+            model=str(og_params.get("model", "corey")),
+            swirr=swl_val,
+            sgc=sgc_val,
+            sorg=sorg_val,
+            krg_max=float(og_params.get("krg_max", 0.85)),
+            krog_max=float(og_params.get("krog_max", krow_at_swc)),
+            ng=float(og_params.get("ng", 2.5)),
+            nog=float(og_params.get("nog", 2.5)),
+            **_relperm_shape_kwargs(og_params, _RELPERM_OG_SHAPE_KEYS),
+            pcog_entry=pcog_entry_u,
+            pcog_max=pcog_max_u,
+            pcog_values=pcog_vals,
+        )["table"]
+
+        if include_uncertainty:
+            ow_u = generate_scal_uncertainty_cases(rp_params, fluid_system="water_oil")
+            og_u = generate_scal_uncertainty_cases(og_params, fluid_system="gas_oil")
+            for tag, target_ow, target_og in (
+                ("pessimistic", swof_low_by_sn, sgof_low_by_sn),
+                ("optimistic", swof_high_by_sn, sgof_high_by_sn),
+            ):
+                pu = ow_u[tag]
+                target_ow[sn] = generate_swof_table(
+                    n_points=21,
+                    model=str(pu.get("model", "corey")),
+                    swirr=float(pu.get("swirr", swl_val)),
+                    swcr=swcr_val,
+                    sor=float(pu.get("sor", sor_val)),
+                    krw_max=float(pu.get("krw_max", 0.30)),
+                    kro_max=float(pu.get("kro_max", 0.90)),
+                    nw=float(pu.get("nw", 3.0)),
+                    no=float(pu.get("no", 2.5)),
+                    **_relperm_shape_kwargs(pu),
+                    pc_max=max(float(np.nanmax(pc_vals)), 1.0),
+                    drainage_to_sw1=True,
+                )["table"]
+                gu = og_u[tag]
+                target_og[sn] = generate_sgof_table(
+                    n_points=21,
+                    model=str(gu.get("model", "corey")),
+                    swirr=float(gu.get("swirr", swl_val)),
+                    sgc=float(gu.get("sgc", sgc_val)),
+                    sorg=float(gu.get("sorg", sorg_val)),
+                    krg_max=float(gu.get("krg_max", 0.85)),
+                    krog_max=float(target_ow[sn]["KROW"].iloc[0])
+                    if sync_kro_ep
+                    else float(gu.get("krog_max", krow_at_swc)),
+                    ng=float(gu.get("ng", 2.5)),
+                    nog=float(gu.get("nog", 2.5)),
+                    **_relperm_shape_kwargs(gu, _RELPERM_OG_SHAPE_KEYS),
+                    pcog_entry=pcog_entry_u,
+                    pcog_max=pcog_max_u,
+                )["table"]
+
         three_p = generate_swfn_sgfn_tables(swof_df, sgof_df)
-        ep = extract_endscale_endpoints(swof_df, sgof_df=sgof_df, satnum=sn)
+        ep = extract_endscale_endpoints(
+            swof_df, sgof_df=sgof_df, satnum=sn, swcr=swcr_val
+        )
         ep["STATIC_RTS"] = ",".join(str(r) for r in static_rts)
         ep["PHI_REP"] = round(phi_rep, 4)
         ep["K_REP_MD"] = round(k_rep, 4)
         ep["PC_SOURCE"] = pc_source
         ep["RELPERM_SOURCE"] = rp_source
+        ep["SGOF_SOURCE"] = sgof_source
+        ep["PCOG_SOURCE"] = pcog_source
         ep["PRESSURE_UOM"] = ctx.units.pressure_unit
         endpoint_rows.append(ep)
 
@@ -767,6 +1043,8 @@ def build_rock_fluid_tables(
             "k_rep": k_rep,
             "pc_source": pc_source,
             "relperm_source": rp_source,
+            "sgof_source": sgof_source,
+            "pcog_source": pcog_source,
             "shf_a": shf_a,
             "shf_b": shf_b,
             "shf_sw_min": shf_sw_min if shf_sw_min is not None else swl_val,
@@ -775,6 +1053,10 @@ def build_rock_fluid_tables(
     return {
         "swof_by_satnum": swof_by_sn,
         "sgof_by_satnum": sgof_by_sn,
+        "swof_low_by_satnum": swof_low_by_sn,
+        "swof_high_by_satnum": swof_high_by_sn,
+        "sgof_low_by_satnum": sgof_low_by_sn,
+        "sgof_high_by_satnum": sgof_high_by_sn,
         "three_phase_by_satnum": three_phase_by_sn,
         "jfunc_by_satnum": jfunc_by_sn,
         "satnum_metadata": meta_by_sn,
@@ -782,6 +1064,7 @@ def build_rock_fluid_tables(
         "ift_cos_ow": ift_cos_ow,
         "ift_cos_og": ift_cos_og,
         "has_imbibition": has_imbibition,
+        "hysteresis_land_c": hysteresis_land_c,
         "scal_basis_status": scal_status,
         "scal_basis_notes": scal_notes,
     }
@@ -1828,7 +2111,41 @@ def build_dynamic_model_deliverables(
     endscale_inc = format_endscale_inc(rf["endpoints_df"], ctx.units, banner)
     equil_inc = format_equil_inc(equil_df, ctx.units, banner)
     rock_inc = format_rock_inc(rock_comp_df, ctx.units, banner)
-    ehystr_inc = format_ehystr_inc(ctx.units, banner) if rf["has_imbibition"] else ""
+    swof_low_inc = (
+        format_swof_inc(
+            rf["swof_low_by_satnum"], ctx.units, banner, rf["satnum_metadata"]
+        )
+        if rf.get("swof_low_by_satnum")
+        else ""
+    )
+    swof_high_inc = (
+        format_swof_inc(
+            rf["swof_high_by_satnum"], ctx.units, banner, rf["satnum_metadata"]
+        )
+        if rf.get("swof_high_by_satnum")
+        else ""
+    )
+    sgof_low_inc = (
+        format_sgof_inc(
+            rf["sgof_low_by_satnum"], ctx.units, banner, rf["satnum_metadata"]
+        )
+        if rf.get("sgof_low_by_satnum")
+        else ""
+    )
+    sgof_high_inc = (
+        format_sgof_inc(
+            rf["sgof_high_by_satnum"], ctx.units, banner, rf["satnum_metadata"]
+        )
+        if rf.get("sgof_high_by_satnum")
+        else ""
+    )
+    ehystr_inc = (
+        format_ehystr_inc(
+            ctx.units, banner, land_c=float(rf.get("hysteresis_land_c", 1.5))
+        )
+        if rf["has_imbibition"]
+        else ""
+    )
 
     cmg_rf_inc = format_cmg_swt_slt(
         rf["swof_by_satnum"], rf["sgof_by_satnum"], ctx.units, banner
@@ -1853,6 +2170,10 @@ def build_dynamic_model_deliverables(
         has_imbibition=rf["has_imbibition"],
         eclipse_swof_inc=swof_inc,
         eclipse_sgof_inc=sgof_inc,
+        eclipse_swof_low_inc=swof_low_inc,
+        eclipse_swof_high_inc=swof_high_inc,
+        eclipse_sgof_low_inc=sgof_low_inc,
+        eclipse_sgof_high_inc=sgof_high_inc,
         eclipse_three_phase_inc=three_p_inc,
         eclipse_jfunc_inc=jfunc_inc,
         eclipse_endscale_inc=endscale_inc,

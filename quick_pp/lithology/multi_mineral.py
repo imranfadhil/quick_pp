@@ -1943,6 +1943,11 @@ class MultiMineral:
             output_data["AVG_ERROR"] = average_errors
             output_data["CHI2_ERROR"] = chi2_errors
             output_data["MISFIT_RMS"] = misfit_rms
+            output_data["SOLVER_INCOHERENCE"] = misfit_rms
+            output_data["SOLVER_DOF"] = np.where(valid_rows, dof_rows, np.nan)
+            output_data["SOLVER_UNDERDETERMINED"] = np.where(
+                valid_rows, (dof_rows < 0.0).astype(float), np.nan
+            )
             for l_name, r_norm in resid_by_log.items():
                 output_data[f"RESID_{l_name}"] = r_norm
             output_data["OPTIMIZER_SUCCESS"] = success_flags
@@ -1955,11 +1960,38 @@ class MultiMineral:
                 valid_rows, is_bad.astype(float), np.nan
             )
 
+            # Rank & condition-number diagnostics on the linear response + closure system
+            try:
+                closure_row = np.ones((1, C_full_all.shape[1]), dtype=float)
+                aug_mat = np.vstack([C_full_all, closure_row])
+                mat_rank = int(np.linalg.matrix_rank(aug_mat))
+                cond_num = float(np.linalg.cond(aug_mat))
+                if not np.isfinite(cond_num):
+                    cond_num = float("inf")
+            except Exception:
+                mat_rank = 0
+                cond_num = float("inf")
+
+            rank_deficient = bool(mat_rank < n_vars)
+            under_det = bool(n_equations < n_vars)
+            if under_det or rank_deficient:
+                logger.warning(
+                    f"MultiMineral solver is under-determined / rank-deficient "
+                    f"(equations={n_equations}, unknowns={n_vars}, rank={mat_rank}, cond={cond_num:.2g}); "
+                    "mineral fractions rely on simplex bounds / prior regularization."
+                )
+
             self.last_diagnostics = {
                 "linear_logs": list(linear_log_names),
                 "n_equations": int(n_equations),
                 "n_unknowns": int(n_vars),
-                "under_determined": bool(n_equations < n_vars),
+                "matrix_rank": mat_rank,
+                "condition_number": round(cond_num, 4)
+                if np.isfinite(cond_num)
+                else None,
+                "rank_deficient": rank_deficient,
+                "under_determined": under_det,
+                "under_determined_rows": int(np.sum(valid_rows & (dof_rows < 0.0))),
                 "bad_hole_rows": int(np.sum(is_bad & valid_rows)),
                 "tool_sigma": {
                     k: round(1.0 / v, 6)
@@ -1973,12 +2005,17 @@ class MultiMineral:
                 },
             }
 
-            # Standard reconstructed curves
+            # Standard forward-modeled reconstructed curves & canonical *_SYNTH aliases
             output_data["GR_RECONSTRUCTED"] = gr_reconstructed
             output_data["NPHI_RECONSTRUCTED"] = nphi_reconstructed
             output_data["RHOB_RECONSTRUCTED"] = rhob_reconstructed
             output_data["PEF_RECONSTRUCTED"] = pef_reconstructed
             output_data["DTC_RECONSTRUCTED"] = dtc_reconstructed
+            output_data["GR_SYNTH"] = gr_reconstructed
+            output_data["NPHI_SYNTH"] = nphi_reconstructed
+            output_data["RHOB_SYNTH"] = rhob_reconstructed
+            output_data["PEF_SYNTH"] = pef_reconstructed
+            output_data["DTC_SYNTH"] = dtc_reconstructed
 
             # Extra reconstructed curves (e.g. POTA, THOR, URAN)
             for l_name in linear_log_names:

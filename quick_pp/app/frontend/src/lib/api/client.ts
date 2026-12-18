@@ -1,6 +1,9 @@
 import createClient from 'openapi-fetch';
 import { appStatus } from '$lib/state/status.svelte';
+import type { paths as GeneratedPaths } from './openapi.generated';
 import type { paths } from './schema';
+
+export type { GeneratedPaths };
 
 function resolveApiBase(): string {
 	const envUrl = import.meta.env.VITE_BACKEND_URL;
@@ -114,6 +117,37 @@ export function describeApiEndpoint(method: string, rawUrl: string): EndpointSta
 	const wellName = wellMatch ? wellMatch[1] : undefined;
 	const action = wellMatch ? wellMatch[2] : undefined;
 
+	if (path.endsWith('/depth-interval/preview')) {
+		return {
+			active: 'Previewing depth-interval deletion impact…',
+			done: 'Depth-interval impact preview ready',
+			detail: wellName,
+			silent: true
+		};
+	}
+	if (path.endsWith('/depth-interval/apply')) {
+		return {
+			active: 'Deleting / trimming well depth interval…',
+			done: 'Depth interval trimmed & snapshot saved',
+			detail: wellName
+		};
+	}
+	if (path.endsWith('/depth-interval/restore')) {
+		return {
+			active: 'Restoring pre-trim Parquet snapshot…',
+			done: 'Restored well curves from Parquet snapshot',
+			detail: wellName
+		};
+	}
+	if (path.endsWith('/depth-interval/snapshots')) {
+		return {
+			active: 'Loading pre-trim snapshots…',
+			done: 'Snapshots loaded',
+			detail: wellName,
+			silent: true
+		};
+	}
+
 	if (path.endsWith('/auth/me')) {
 		return { active: 'Verifying session identity...', done: 'Session verified', silent: true };
 	}
@@ -128,6 +162,23 @@ export function describeApiEndpoint(method: string, rawUrl: string): EndpointSta
 	}
 	if (path.endsWith('/assistant/providers')) {
 		return { active: 'Checking AI providers...', done: 'Providers loaded', silent: true };
+	}
+	if (path.includes('/provenance/') && path.endsWith('/stale')) {
+		return {
+			active: 'Checking curve lineage status...',
+			done: 'Lineage status checked',
+			silent: true
+		};
+	}
+	if (path.includes('/meta/')) {
+		return { active: 'Loading metadata registry...', done: 'Metadata loaded', silent: true };
+	}
+	if (path.includes('/reference/') || path.endsWith('/reference')) {
+		return {
+			active: 'Loading SSOT equation reference...',
+			done: 'SSOT equation reference loaded',
+			silent: true
+		};
 	}
 	if (path.endsWith('/assistant/chat')) {
 		return {
@@ -738,13 +789,49 @@ export async function saveAncillaryItems(
 	return res.json();
 }
 
+export type SalinitySourceType =
+	| 'water_sample'
+	| 'water_chemistry'
+	| 'pickett'
+	| 'sp'
+	| 'regional_analog';
+
 /** Project-level fluid properties for one pressure system (all values optional). */
 export interface FluidSystem {
 	name: string;
 	formation_water_salinity_ppm: number | null;
+	rw_ref?: number | null;
+	rw_ref_temp_c?: number | null;
+	salinity_source?: SalinitySourceType | string | null;
 	oil_api: number | null;
 	gor_scf_stb: number | null;
 	gas_sg: number | null;
+}
+
+export interface WaterChemistryResponse {
+	nacl_eq_ppm_wt: number;
+	tds_ppm_wt: number;
+	tds_mg_l: number;
+	brine_density_gcc: number;
+	temp_c: number;
+	rw_at_temp: number;
+	rw_25c: number;
+	rw_75f: number;
+	charge_balance_error_pct: number | null;
+	multipliers_used: Record<string, number>;
+	warnings: string[];
+}
+
+export async function convertWaterChemistry(
+	ions: Record<string, number>,
+	unit: 'mg_l' | 'ppm_wt' = 'mg_l',
+	tempC: number = 25
+): Promise<WaterChemistryResponse> {
+	return postJson<WaterChemistryResponse>('/quick_pp/saturation/water_chemistry', {
+		ions,
+		unit,
+		temp_c: tempC
+	});
 }
 
 /**
@@ -779,6 +866,81 @@ export async function saveFluidSystems(
 		'Failed to save fluid systems'
 	);
 	return res.json();
+}
+
+export interface ElectricalZone {
+	zone_name: string;
+	a?: number | null;
+	m_mode?: string | null;
+	m?: number | null;
+	m_slope?: number | null;
+	m_intercept?: number | null;
+	n?: number | null;
+	m_source?: string | null;
+	n_source?: string | null;
+	exponent_basis?: string | null;
+	wettability?: string | null;
+	net_stress_psi?: number | null;
+	remarks?: string | null;
+}
+
+export interface CoreElectricalZoneSummary {
+	zone_name: string;
+	m_count: number;
+	m_median: number | null;
+	m_mean: number | null;
+	m_p10: number | null;
+	m_p90: number | null;
+	n_count: number;
+	n_median: number | null;
+	n_mean: number | null;
+	n_p10: number | null;
+	n_p90: number | null;
+	wells: string[];
+	warnings: string[];
+}
+
+export async function getElectricalZones(projectId: string | number): Promise<ElectricalZone[]> {
+	const url = `${API_BASE}/quick_pp/database/projects/${encodeURIComponent(String(projectId))}/electrical_zones`;
+	const res = await trackedFetch(
+		url,
+		{ method: 'GET', credentials: 'include', headers: authHeaders() },
+		'Failed to load electrical zones'
+	);
+	const data = await res.json();
+	return Array.isArray(data?.electrical_zones) ? data.electrical_zones : [];
+}
+
+export async function saveElectricalZones(
+	projectId: string | number,
+	zones: ElectricalZone[],
+	replace: boolean = true
+) {
+	const url = `${API_BASE}/quick_pp/database/projects/${encodeURIComponent(String(projectId))}/electrical_zones`;
+	const res = await trackedFetch(
+		url,
+		{
+			method: 'POST',
+			credentials: 'include',
+			headers: authHeaders({ 'Content-Type': 'application/json' }),
+			body: JSON.stringify({ zones, replace })
+		},
+		'Failed to save electrical zones'
+	);
+	return res.json();
+}
+
+export async function getCoreElectricalSummary(
+	projectId: string | number
+): Promise<CoreElectricalZoneSummary[]> {
+	const url = `${API_BASE}/quick_pp/database/projects/${encodeURIComponent(String(projectId))}/electrical_zones/core_summary`;
+	const res = await trackedFetch(
+		url,
+		{ method: 'GET', credentials: 'include', headers: authHeaders() },
+		'Failed to summarize core electrical properties'
+	);
+	const data = await res.json();
+	return Array.isArray(data?.zones) ? data.zones : [];
 }
 
 export async function calculateSurveyTvd(
@@ -1259,14 +1421,18 @@ export interface HandoverInventoryCounts {
 	wells?: number;
 	formation_tops?: number;
 	fluid_contacts?: number;
+	fluid_systems?: number;
+	electrical_zones?: number;
 	perforations?: number;
 	hole_sections?: number;
+	mud_gas_peaks?: number;
 	well_surveys?: number;
 	core_rca_samples?: number;
 	core_measurements_long?: number;
 	pressure_tests?: number;
 	scal_pc_points?: number;
 	scal_relperm_points?: number;
+	scal_relperm_conditions?: number;
 	reservoir_summary_rows?: number;
 	[key: string]: number | undefined;
 }
@@ -1282,8 +1448,11 @@ export interface HandoverInspectionResult {
 	has_las_logs: boolean;
 	has_tops: boolean;
 	has_contacts: boolean;
+	has_fluid_systems?: boolean;
+	has_electrical_zones?: boolean;
 	has_perforations: boolean;
 	has_hole_sections?: boolean;
+	has_mud_gas_peaks?: boolean;
 	has_surveys: boolean;
 	has_core: boolean;
 	has_pressure: boolean;
@@ -1366,4 +1535,230 @@ export async function commitHandoverPackage(
 		'Failed to import handover package'
 	);
 	return res.json();
+}
+
+export interface MetaConstantsResponse {
+	schema_version: string;
+	code_version: string;
+	units: Record<string, number>;
+	electrical: Record<string, number>;
+	geothermal: {
+		default_surface_temp_c: number;
+		default_surface_temp_f: number;
+		default_seabed_temp_c: number;
+		default_gradient_c_per_km: number;
+		default_gradient_f_per_100ft: number;
+		temp_clamp_min_c: number;
+		temp_clamp_max_c: number;
+	};
+	hydrostatic: Record<string, any>;
+	petrophysics_defaults: Record<string, any>;
+	hc_hydrogen_index: Record<string, number>;
+	mineral_matrix_densities_gcc: Record<string, number>;
+	endpoints: Record<string, Record<string, any>>;
+	physical_bounds: Record<string, { min: number; max: number }>;
+	citations: Record<string, string>;
+}
+
+/**
+ * Fetch the canonical physical constants, unified geothermal defaults, cutoffs,
+ * and literature citations from the backend registry (`GET /quick_pp/meta/constants`).
+ */
+export async function fetchMetaConstants(): Promise<MetaConstantsResponse> {
+	const res = await trackedFetch(
+		`${API_BASE}/quick_pp/meta/constants`,
+		{
+			method: 'GET',
+			credentials: 'include',
+			headers: authHeaders()
+		},
+		'Failed to load canonical physical constants'
+	);
+	return res.json();
+}
+
+export interface MetaUnitsRegistryResponse {
+	standard: string;
+	code_version: string;
+	canonical_units: Record<string, string>;
+	dimensions: Record<
+		string,
+		{
+			canonical_unit: string;
+			supported_units: Array<{
+				symbol: string;
+				aliases: string[];
+				linear_scale_to_canonical: number | null;
+			}>;
+		}
+	>;
+	mnemonic_dimensions: Record<string, string>;
+}
+
+/**
+ * Fetch the Energistics UoM registry and canonical internal units from the backend
+ * (`GET /quick_pp/meta/units`) for interactive unit-mapping prompts.
+ */
+export async function fetchMetaUnits(): Promise<MetaUnitsRegistryResponse> {
+	const res = await trackedFetch(
+		`${API_BASE}/quick_pp/meta/units`,
+		{
+			method: 'GET',
+			credentials: 'include',
+			headers: authHeaders()
+		},
+		'Failed to load Energistics UoM registry'
+	);
+	return res.json();
+}
+
+export interface WellStaleCurvesResponse {
+	project_id: number;
+	well_name: string;
+	stale_count: number;
+	stale_curve_names: string[];
+	stale_curves: Record<string, any>;
+	dag_stages: string[];
+}
+
+export async function fetchWellStaleCurves(
+	projectId: string | number,
+	wellName: string
+): Promise<WellStaleCurvesResponse> {
+	// Background telemetry probe: use silent fetch so transient/legacy 404s never
+	// overwrite the main StatusBar with a blocking error banner.
+	const res = await fetch(
+		`${API_BASE}/quick_pp/provenance/projects/${encodeURIComponent(String(projectId))}/wells/${encodeURIComponent(wellName)}/stale`,
+		{
+			method: 'GET',
+			credentials: 'include',
+			headers: authHeaders()
+		}
+	);
+	if (!res.ok) {
+		throw new Error(`HTTP ${res.status}`);
+	}
+	return res.json();
+}
+
+export async function fetchWellCalcRuns(
+	projectId: string | number,
+	wellName: string,
+	module?: string
+): Promise<{ runs: Array<Record<string, any>> }> {
+	const q = module ? `?module=${encodeURIComponent(module)}` : '';
+	const res = await trackedFetch(
+		`${API_BASE}/quick_pp/provenance/projects/${encodeURIComponent(String(projectId))}/wells/${encodeURIComponent(wellName)}/runs${q}`,
+		{
+			method: 'GET',
+			credentials: 'include',
+			headers: authHeaders()
+		},
+		'Failed to load CalcRun provenance history'
+	);
+	return res.json();
+}
+
+export async function fetchWellCalcRunsSilent(
+	projectId: string | number,
+	wellName: string,
+	module?: string
+): Promise<{ runs: Array<Record<string, any>> }> {
+	const q = module ? `?module=${encodeURIComponent(module)}` : '';
+	const res = await fetch(
+		`${API_BASE}/quick_pp/provenance/projects/${encodeURIComponent(String(projectId))}/wells/${encodeURIComponent(wellName)}/runs${q}`,
+		{
+			method: 'GET',
+			credentials: 'include',
+			headers: authHeaders()
+		}
+	);
+	if (!res.ok) {
+		throw new Error(`HTTP ${res.status}`);
+	}
+	return res.json();
+}
+
+export async function recordWellCalcRun(
+	projectId: string | number,
+	wellName: string,
+	payload: Record<string, any>
+): Promise<Record<string, any>> {
+	const res = await fetch(
+		`${API_BASE}/quick_pp/provenance/projects/${encodeURIComponent(String(projectId))}/wells/${encodeURIComponent(wellName)}/runs`,
+		{
+			method: 'POST',
+			credentials: 'include',
+			headers: {
+				'Content-Type': 'application/json',
+				...authHeaders()
+			},
+			body: JSON.stringify(payload)
+		}
+	);
+	if (!res.ok) {
+		throw new Error(`HTTP ${res.status}`);
+	}
+	return res.json();
+}
+
+export async function fetchProjectCalcRunsSilent(
+	projectId: string | number,
+	module?: string
+): Promise<{ runs: Array<Record<string, any>> }> {
+	const q = module ? `?module=${encodeURIComponent(module)}` : '';
+	const res = await fetch(
+		`${API_BASE}/quick_pp/provenance/projects/${encodeURIComponent(String(projectId))}/runs${q}`,
+		{
+			method: 'GET',
+			credentials: 'include',
+			headers: authHeaders()
+		}
+	);
+	if (!res.ok) {
+		throw new Error(`HTTP ${res.status}`);
+	}
+	return res.json();
+}
+
+export async function recordProjectCalcRun(
+	projectId: string | number,
+	payload: Record<string, any>
+): Promise<Record<string, any>> {
+	const res = await fetch(
+		`${API_BASE}/quick_pp/provenance/projects/${encodeURIComponent(String(projectId))}/runs`,
+		{
+			method: 'POST',
+			credentials: 'include',
+			headers: {
+				'Content-Type': 'application/json',
+				...authHeaders()
+			},
+			body: JSON.stringify(payload)
+		}
+	);
+	if (!res.ok) {
+		throw new Error(`HTTP ${res.status}`);
+	}
+	return res.json();
+}
+
+export async function recordManualIntervalOverride(
+	projectId: string | number,
+	wellName: string,
+	payload: Record<string, any>
+): Promise<Record<string, any>> {
+	return postJson<Record<string, any>>(
+		`/quick_pp/provenance/projects/${encodeURIComponent(String(projectId))}/wells/${encodeURIComponent(wellName)}/manual_override`,
+		payload
+	);
+}
+
+export async function applyAssistantPreview(payload: {
+	tool_name: string;
+	arguments: Record<string, any>;
+	agent_tool_call_id?: string | null;
+	user_id?: number | null;
+}): Promise<Record<string, any>> {
+	return postJson<Record<string, any>>('/quick_pp/assistant/apply-preview', payload);
 }

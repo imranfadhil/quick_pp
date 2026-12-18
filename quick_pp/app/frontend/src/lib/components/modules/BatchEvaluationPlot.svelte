@@ -8,12 +8,13 @@
 	type Point = { DEPTH: number; before: number | null; after: number | null };
 	type Props = {
 		profiles: Partial<Record<Curve, Point[]>>;
+		cporePoints?: Array<{ DEPTH: number; value: number }>;
 		metrics: Partial<Record<Curve, { paired: number; valid: number }>>;
 		rows: number;
 		well: string;
 		zone: string;
 	};
-	let { profiles, metrics, rows, well, zone }: Props = $props();
+	let { profiles, cporePoints = [], metrics, rows, well, zone }: Props = $props();
 	let basisContract = $derived(satBasisCurves(projectData.poroSatBasis));
 	let phiCurve = $derived<Curve>(
 		basisContract.phi === 'PHIE' && (profiles.PHIE?.length ?? 0) > 0 ? 'PHIE' : 'PHIT'
@@ -122,7 +123,11 @@
 		</div>
 		<p class="mt-1 text-[var(--text-secondary)]">
 			<span class="text-slate-500">━ Existing</span> &nbsp;
-			<span class="text-blue-600">━ Preview</span> &nbsp;·&nbsp; MD ({depthDisplay.unit}), increasing downward. PERM
+			<span class="text-blue-600">━ Preview</span>
+			{#if cporePoints.length > 0}
+				&nbsp; <span class="text-red-600">● CPORE ({cporePoints.length})</span>
+			{/if}
+			&nbsp;·&nbsp; MD ({depthDisplay.unit}), increasing downward. PERM
 			is logarithmic; non-positive values are omitted.
 		</p>
 		<p class="mt-1 text-[var(--text-secondary)]">
@@ -218,6 +223,20 @@
 						stroke-linecap="round"
 						vector-effect="non-scaling-stroke"
 					/>
+					{#if (curve === 'PHIT' || curve === 'PHIE') && cporePoints.length > 0}
+						{#each cporePoints as cp}
+							{#if Number.isFinite(cp.DEPTH) && Number.isFinite(cp.value)}
+								<circle
+									cx={x(curve, index, cp.value)}
+									cy={y(cp.DEPTH)}
+									r="2.8"
+									fill="#dc2626"
+									stroke="#ffffff"
+									stroke-width="0.6"
+								/>
+							{/if}
+						{/each}
+					{/if}
 				{/each}
 			</svg>
 		{:else}

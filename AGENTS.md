@@ -1,0 +1,78 @@
+# Repository Engineering & Petrophysics Guardrails (`AGENTS.md`)
+
+This file is the authoritative instruction contract for AI coding agents, vibe coders, and human contributors working in `quick_pp`. Every rule below corresponds to a production invariant and/or an automated CI gate.
+
+---
+
+## 1. Python Single Source of Truth (SSOT) & Cross-Language Parity
+- **Physical constants live ONLY in `quick_pp/constants.py`** (exposed via `GET /quick_pp/meta/constants` and `/api/v1/meta/constants`). Do not hardcode competing physical constants (e.g., matrix densities, geothermal defaults, unit conversion factors) in services or TypeScript.
+- **Units of Measure live ONLY in `quick_pp/core/units.py`** (Energistics-aligned UoM registry). Reject unrecognized/incompatible units with `UnrecognizedUnitError` / `UnitConversionError` rather than silently assuming `ft`, `m`, `v/v`, or `%`.
+- **Do not duplicate new petrophysics math in TypeScript.** Authoritative subsurface calculations belong in Python. Any lightweight frontend helper that mirrors Python math (e.g., `rw_arps`, `trajectory`, `hc_corr`, `geothermal`, `continuous_m`, `perm_transform`, `bulk_volumes`) MUST be locked to a shared JSON vector in `tests/golden/*.json` verified by BOTH `tests/test_golden_vectors.py` and `quick_pp/app/frontend/tests/goldenVectors.test.mjs`.
+- **Never coerce missing/null/NaN petrophysical values to `0`.** In TypeScript, use `quick_pp/app/frontend/src/lib/utils/numericGuards.ts` (`toFiniteNumber` / `toFiniteOrNull`) instead of `Number(x || 0)` or `x || 0`. In Python, preserve `np.nan` and serialize via `quick_pp/app/backend/utils/json_sanitize.py` (`sanitize_json_value`).
+
+---
+
+## 2. Subsurface Physics & Data Integrity Non-Negotiables
+- **Nulls & Depth Gaps:** Never interpolate straight lines across unlogged depth gaps or `-999.25` sentinels. Thickness integration (`ressum.py`, `upscaling.py`) must cap step thickness (`<= 1.5 * median_step`) and preserve `VALID_H` so HCPV is conserved. Frontend plotting (`curveDecimation.ts`) must split segments on nulls/gaps (`connectgaps: false`).
+- **Elevation Datum (`TVDSS`):** Fluid pressure / gradient / FWL calculations (`fpt.py`) and overburden integration (`geomechanics.py`) require an explicit KB/DFE elevation datum (plus `water_depth_m` / `air_gap_m` offshore). Never substitute MD for TVDSS silently.
+- **Core Analysis & Depth Alignment:** Guard core tie-points against depth inversions (`DepthInversionError`) and excessive stretch/squeeze (`depth_alignment.py`). Enforce API RP 40 stress/permeability basis homogeneity (`InvalidCoreBasisError` / `MixedCoreBasisError`) — never silently mix ambient air permeability with NOBP Klinkenberg permeability.
+- **Uncertainty & Volumetrics:** Preserve parameter correlation (e.g., negative $\phi$–$S_w$ rank correlation via Iman-Conover in `uncertainty.py`) and distinguish oil STOIIP (`MMbbl`) vs gas GIIP (`Bscf`).
+- **Simulator Deliverables (`GATE-11`):** Every Eclipse/CMG ASCII table (`SWOF`, `SGOF`, `JFUNC`) must pass `validate_simulator_deck_ascii(...)` post-formatting for strict monotonicity, endpoint bounds, and no duplicate knots.
+- **Multi-Well ML:** Multi-well training and conformal calibration (`train_pipeline.py`, `rock_type.py`) must use blind-well `GroupKFold` (`build_blind_well_groups`), never random row splits across wells.
+
+---
+
+## 3. Architecture, Security & API Contracts
+- **Modular v1 Routers (Legacy Ratchet Enforced):** Add new backend endpoints under `quick_pp/app/backend/api/v1/routers/` (registered in `api/v1/routers/__init__.py`) rather than growing monolithic `services/*.py` files. CI ratchets both route count and silent exception swallows in `services/`.
+- **Router-Level Tenant RBAC & IDOR Protection:** Every project- or well-scoped route under `api/v1/routers/` MUST use FastAPI dependencies from `quick_pp/app/backend/api/v1/deps.py` (`require_project_role`, `require_well_read_access`, `require_well_write_access`). Never trust raw `well_id`/`well_name` without verifying project ownership.
+- **Structured RFC 7807 Errors:** Do not swallow failures with bare `except:` or broad `except Exception: pass`. Raise typed subclasses of `PetrophysicsDomainError` (`quick_pp/core/errors.py`) so FastAPI returns machine-readable `application/problem+json`.
+- **Keep `quick_pp/core/` & `quick_pp/__init__.py` Featherlight:**
+  - `quick_pp/core/` must NEVER import `matplotlib`, `mlflow`, `fastapi`, `welly`, `lasio`, `dlisio`, or `scikit-learn`.
+  - Keep `quick_pp/__init__.py` lazy (PEP 562 `__getattr__`); do not re-introduce eager heavy imports at package top level (enforced both statically and at runtime).
+- **Safe ML Model Loading:** Never call `pickle.load`, `pickle.loads`, `joblib.load`, or `cloudpickle.load` in `quick_pp/app/backend/fastapi_mlflow/`. All MLflow URIs and artifacts must pass `safe_loader.py` allowlist and extension checks.
+- **Heavy Report / Matplotlib Rendering:** Offload CPU-bound Matplotlib/PDF generation out of the FastAPI event loop via `quick_pp/app/backend/services/report_worker.py` (`async_run_in_report_pool`).
+- **Bulk Curve Storage:** Use `quick_pp/database/parquet_store.py` (`ParquetCurveStore`) for versioned columnar snapshots and selective column pushdown.
+- **Provenance, Lineage & Mutation Auditability:**
+  - Keep `ParameterSet` append-only, stamp `CalcRun` IDs on derived curves, and mark downstream curves stale via `quick_pp/core/lineage_dag.py`. AI/MCP mutations must remain preview-first and require explicit confirmation.
+  - All HTTP API mutations (`POST`/`PUT`/`PATCH`/`DELETE` under `/api/v1/` and `/quick_pp/`) are automatically correlated with `X-Request-Id` and recorded to `audit_log` by `quick_pp/app/backend/api/v1/audit.py` (`mutation_audit_middleware`). Never disable or bypass this middleware.
+- **Docker / Nginx Proxy Paths:** `quick_pp/app/docker/nginx.conf` proxies both `/quick_pp` and `/api/v1`. Ensure any new route prefix is consistent with `nginx.conf` and `client.ts`.
+
+---
+
+## 4. OpenAPI Contract Lock
+`quick_pp/app/frontend/src/lib/api/openapi.generated.d.ts` is live-wired into `src/lib/api/schema.d.ts` (including a compile-time `VerifiedLegacyPaths` subset assertion) and `src/lib/api/client.ts`. Whenever you add, rename, or modify any FastAPI route or Pydantic request/response schema, regenerate the frontend TypeScript contract and commit the update with one command:
+
+```bash
+make sync-api   # cross-platform: python scripts/qpp_dev.py sync-api
+```
+
+CI (`openapi-contract` and `frontend` jobs, path-filtered to backend/API PRs) fails if `openapi.generated.d.ts` drifts or breaks frontend type-checking.
+
+---
+
+## 5. UI/UX, Accessibility & Visualization Standards
+- **Zero-Warning Svelte & A11y Gate:** `npm run check` runs `svelte-check --fail-on-warnings`, turning all TypeScript diagnostics and Svelte accessibility warnings (`a11y_*`) into hard CI failures.
+- **Keyboard & Semantic Accessibility (WCAG 2.1 AA):** Use native `<button>`/`<a>` elements (not clickable `<div>`s without keyboard handlers and roles), associate `<label for=...>` with form inputs, add `aria-label` on icon-only controls, and preserve visible focus states.
+- **Scientific Clarity & Units:** Display explicit Units of Measure (aligned with `quick_pp/core/units.py`) on every numeric input, KPI card, table column, and plot axis. Render missing/null values clearly (`—` / `N/A`) rather than `0`, and never set `connectgaps: true` on log plots (statically enforced).
+- **Transparent State & Provenance:** Clearly surface loading, empty, stale-lineage, QC gate status, and RFC 7807 remediation messages. Require explicit confirmation before destructive deletes, manual overrides, or AI/MCP writes.
+- **Design System Consistency:** Reuse `shadcn-svelte` / `bits-ui` primitives under `quick_pp/app/frontend/src/lib/components/ui/` and Tailwind tokens in `layout.css`. Pair color encodings on plots with secondary visual cues (line style, markers, hover readouts) for colorblind legibility.
+
+---
+
+## 6. Testing & Code Hygiene Rules
+- **Domain-named tests ONLY:** Never name test files, functions, or docstrings with `sprint*`, `phase*`, or `step*` milestone prefixes (e.g., use `test_units_and_las_hygiene.py`, never `test_sprint2.py`). Both filenames and function names are statically enforced by `tests/test_repository_guardrails.py`.
+- **Ruff & Security Lint Clean:** Zero unused imports (`F401`), unused locals (`F841`), redundant `sorted(list(...))` (`C414`), or Bandit/security findings (`--select S`) in `quick_pp/core/`, `quick_pp/constants.py`, `quick_pp/app/backend/api/v1/`, `quick_pp/app/backend/fastapi_mlflow/`, `json_sanitize.py`, and `parquet_store.py`.
+- **Required verification before finishing any task:**
+  ```bash
+  # Fast one-command guardrail check (Ruff + security + guardrails + Svelte zero-warning/a11y)
+  make check          # Windows / no-make: python scripts/qpp_dev.py check
+
+  # Auto-fix Ruff lint issues (add --sync-api when backend routes/schemas changed)
+  make fix            # Windows / no-make: python scripts/qpp_dev.py fix
+
+  # Fast parity suite (guardrails + golden vectors + frontend unit tests)
+  make test-fast      # Windows / no-make: python scripts/qpp_dev.py test-fast
+
+  # Full CI parity suite (all backend pytest + OpenAPI sync + frontend test/check/build)
+  make test           # Windows / no-make: python scripts/qpp_dev.py test
+  ```

@@ -79,7 +79,12 @@ def format_sgof_inc(
     for sn in satnums:
         df = tables_by_satnum[sn]
         meta = (metadata_by_satnum or {}).get(sn, {})
-        lines.append(f"-- SATNUM {sn} | Static RTs: {meta.get('static_rts', '')}")
+        sgof_src = meta.get("sgof_source", "SCAL")
+        pcog_src = meta.get("pcog_source", "SHF/SCAL")
+        lines.append(
+            f"-- SATNUM {sn} | Static RTs: {meta.get('static_rts', '')} "
+            f"| SGOF Source: {sgof_src} | PCOG Source: {pcog_src}"
+        )
         lines.append(
             f"--     SG        KRG       KROG       PCOG ({units.pressure_unit})"
         )
@@ -211,14 +216,18 @@ def format_endscale_inc(
             f"   NODIR    REVERS   {max(len(endpoints_df), 1)}       20 /",
             "",
             "-- Per-SATNUM Endpoint Reference Table (assign to 3D grid cells via EQUALS / Property Calculator):",
-            "-- SATNUM   SWL     SWCR    SWU     SOWCR   KRWR     KROCW    PC_MAX    PD_ENTRY",
+            "-- SATNUM   SWL     SWCR    SWU     SOWCR   KRWR     KROCW    SGCR    SOGCR   KRGR     PC_MAX    PD_ENTRY",
         ]
     )
     for _, r in endpoints_df.iterrows():
+        sgcr = float(r["SGCR"]) if "SGCR" in r and pd.notna(r["SGCR"]) else 0.0
+        sogcr = float(r["SOGCR"]) if "SOGCR" in r and pd.notna(r["SOGCR"]) else 0.0
+        krgr = float(r["KRGR"]) if "KRGR" in r and pd.notna(r["KRGR"]) else 0.0
         lines.append(
             f"-- {int(r['SATNUM']):6d}  {float(r['SWL']):6.4f}  {float(r['SWCR']):6.4f}  "
             f"{float(r['SWU']):6.4f}  {float(r['SOWCR']):6.4f}  {float(r['KRWR']):7.5f}  "
-            f"{float(r['KROCW']):7.5f}  {float(r['PC_MAX']):8.3f}  {float(r['PD_ENTRY']):8.3f}"
+            f"{float(r['KROCW']):7.5f}  {sgcr:6.4f}  {sogcr:6.4f}  {krgr:7.5f}  "
+            f"{float(r['PC_MAX']):8.3f}  {float(r['PD_ENTRY']):8.3f}"
         )
     return "\n".join(lines) + "\n"
 

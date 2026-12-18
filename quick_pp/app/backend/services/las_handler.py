@@ -13,6 +13,7 @@ import numpy as np
 import pandas as pd
 from fastapi import APIRouter, File, HTTPException, Request, UploadFile
 
+from quick_pp import logger
 from quick_pp.app.backend.schemas.well_metadata import (
     CurveInspectionItem,
     LogCommitRequest,
@@ -37,6 +38,7 @@ from quick_pp.las_handler import (
     _las_header_to_dataframe,
     build_default_hole_sections_from_runs,
     compute_curve_qaqc,
+    extract_discrete_rca_samples_from_df,
     extract_las_metadata,
     fast_read_las,
     inspect_dlis,
@@ -1195,8 +1197,16 @@ async def commit_log_files(request: Request) -> Dict[str, Any]:
                     for mk, mv in primary_meta.items():
                         if mv is not None or mk not in merged_demo_hdr:
                             merged_demo_hdr[mk] = mv
+                    from quick_pp.core.curve_provenance import (
+                        seed_provenance_from_lineage,
+                    )
+
                     merged_demo_hdr["curve_lineage"] = (
                         list(merged_demo_hdr.get("curve_lineage") or []) + lineage
+                    )
+                    merged_demo_hdr["curve_provenance"] = seed_provenance_from_lineage(
+                        merged_demo_hdr["curve_lineage"],
+                        merged_demo_hdr.get("curve_provenance"),
                     )
                     _ephemeral_well_headers[(project_id, well_name)] = merged_demo_hdr
                     from quick_pp.app.backend.services.workspace import (
@@ -1264,9 +1274,17 @@ async def commit_log_files(request: Request) -> Dict[str, Any]:
                                 if curve.mnemonic == entry["stored_curve"]:
                                     curve.unit = entry["stored_unit"]
                                     break
+                        from quick_pp.core.curve_provenance import (
+                            seed_provenance_from_lineage,
+                        )
+
                         header = dict(well_obj.header_data or {})
                         header["curve_lineage"] = (
                             list(header.get("curve_lineage") or []) + lineage
+                        )
+                        header["curve_provenance"] = seed_provenance_from_lineage(
+                            header["curve_lineage"],
+                            header.get("curve_provenance"),
                         )
                         well_obj.header_data = header
                         if is_existing_well and isinstance(db_merge_summary, dict):
@@ -1284,11 +1302,33 @@ async def commit_log_files(request: Request) -> Dict[str, Any]:
                             ]
 
                         # Persist any embedded LAS 3.0 core/tops data
+                        has_embedded_core = False
                         for r in well_runs:
                             if r.get("embedded_tops"):
                                 well_obj.add_formation_tops(r["embedded_tops"])
                             if r.get("embedded_core"):
                                 well_obj.replace_rca_samples(r["embedded_core"])
+                                has_embedded_core = True
+
+                        # Auto-seed discrete LAS 2.0 core curves (CPORE, CPERM/CKHL, CGD, etc.)
+                        # into core_samples when no LAS 3.0 ~Core_Data was present, matching
+                        # existing SCAL/RCA depths idempotently without overwriting them.
+                        if not has_embedded_core:
+                            try:
+                                source_core_df = (
+                                    well_obj.get_data_optimized()
+                                    if is_existing_well
+                                    else spliced_df
+                                )
+                                las_rca_samples = extract_discrete_rca_samples_from_df(
+                                    source_core_df
+                                )
+                                if las_rca_samples:
+                                    well_obj.seed_rca_samples_from_las(las_rca_samples)
+                            except Exception as e:
+                                logger.debug(
+                                    f"Could not auto-seed RCA samples from LAS curves for '{well_name}': {e}"
+                                )
 
                         # Auto-seed default hole section(s) from LAS/DLIS metadata if none exist yet
                         try:

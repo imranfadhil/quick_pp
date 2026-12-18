@@ -206,22 +206,13 @@ def interval_kh_log(
     bottom: float,
     net_mask: Optional[np.ndarray] = None,
     tvd: Optional[np.ndarray] = None,
+    kr_curve: Optional[np.ndarray] = None,
 ) -> Dict[str, Any]:
     """Sum k*dz (mD.m) over [top, bottom] using TVD step when ``tvd`` is provided (else MD).
 
-    Arithmetic sum is the correct average for flow parallel to bedding.
-
-    Args:
-        depth (np.ndarray): Measured depth array [m].
-        perm (np.ndarray): Permeability log array [mD].
-        top (float): Interval top depth [m].
-        bottom (float): Interval bottom depth [m].
-        net_mask (np.ndarray, optional): Boolean net-reservoir/pay mask.
-        tvd (np.ndarray, optional): True vertical depth array [m] for TVD thickness integration.
-
-    Returns:
-        dict: Integrated ``kh_log_gross``, ``kh_log_net``, thicknesses, sample counts, and
-        ``thickness_basis`` (``'TVD'`` or ``'MD'``).
+    When ``kr_curve`` (relative permeability ``k_ro(Sw)`` or ``k_rg(Sw)`` in ``[0, 1]``) is
+    supplied, computes effective in-situ flow capacity ``sum(k_abs * kr(Sw) * dz)`` to match
+    physical DST effective permeability ``(kh)_DST``.
     """
     depth = np.asarray(depth, dtype=float)
     perm = np.asarray(perm, dtype=float)
@@ -230,6 +221,14 @@ def interval_kh_log(
     step = _median_depth_step(depth)
     valid = in_zone & np.isfinite(perm) & (perm >= 0)
     gross_samples = int(valid.sum())
+
+    kr_arr: Optional[np.ndarray] = None
+    if kr_curve is not None:
+        kr_cand = np.asarray(kr_curve, dtype=float)
+        if kr_cand.shape == perm.shape:
+            kr_arr = np.where(np.isfinite(kr_cand), np.clip(kr_cand, 0.0, 1.0), 1.0)
+
+    eff_perm = perm * kr_arr if kr_arr is not None else perm
 
     tvd_profile = _build_tvd_profile(depth, tvd)
     use_tvd = False
@@ -248,14 +247,22 @@ def interval_kh_log(
     result: Dict[str, Any] = {
         "step": step,
         "thickness_basis": "TVD" if use_tvd else "MD",
+        "kh_basis": "effective_kr" if kr_arr is not None else "absolute",
+        "mean_kr_applied": float(np.mean(kr_arr[valid]))
+        if (kr_arr is not None and gross_samples)
+        else None,
         "gross_samples": gross_samples,
         "gross_thickness": float(dz[valid].sum()) if gross_samples else 0.0,
-        "kh_log_gross": float(np.sum(perm[valid] * dz[valid]))
+        "kh_log_gross": float(np.sum(eff_perm[valid] * dz[valid]))
+        if gross_samples
+        else None,
+        "kh_log_abs_gross": float(np.sum(perm[valid] * dz[valid]))
         if gross_samples
         else None,
         "net_samples": 0,
         "net_thickness": 0.0,
         "kh_log_net": None,
+        "kh_log_abs_net": None,
     }
     if net_mask is not None:
         net_valid = valid & np.asarray(net_mask, dtype=bool)
@@ -263,6 +270,9 @@ def interval_kh_log(
         result["net_samples"] = n
         result["net_thickness"] = float(dz[net_valid].sum()) if n else 0.0
         result["kh_log_net"] = (
+            float(np.sum(eff_perm[net_valid] * dz[net_valid])) if n else None
+        )
+        result["kh_log_abs_net"] = (
             float(np.sum(perm[net_valid] * dz[net_valid])) if n else None
         )
     return result
@@ -493,6 +503,7 @@ def compare_test_group(
     use_net: bool = True,
     min_samples: int = 3,
     tvd: Optional[np.ndarray] = None,
+    kr_curve: Optional[np.ndarray] = None,
 ) -> Dict[str, Any]:
     """Compare one logical DST (single interval or commingled selective perfs) to log kh.
 
@@ -527,7 +538,14 @@ def compare_test_group(
     test_name = _clean_text(sorted_rows[0].get("name")) or sorted_rows[0].get("name")
 
     dst = resolve_dst_kh(merged_fields)
-    log = intervals_kh_log(depth, perm, iv_pairs, net_mask, tvd=tvd)
+    eff_perm = perm
+    if kr_curve is not None:
+        kr_cand = np.asarray(kr_curve, dtype=float)
+        if kr_cand.shape == np.asarray(perm).shape:
+            eff_perm = np.asarray(perm, dtype=float) * np.where(
+                np.isfinite(kr_cand), np.clip(kr_cand, 0.0, 1.0), 1.0
+            )
+    log = intervals_kh_log(depth, eff_perm, iv_pairs, net_mask, tvd=tvd)
 
     warnings: List[str] = []
     if conflicts:
@@ -575,6 +593,11 @@ def compare_test_group(
         if abs(resid) > 0.5:
             warnings.append(
                 "kh differs from the log estimate by more than half a log cycle"
+            )
+        if kr_curve is None and ratio < 0.7:
+            warnings.append(
+                f"DST/log kh ratio is {ratio:.2f} without relative permeability kr(Sw) coupling; "
+                "DST measures effective flow capacity (k_abs * kr(Sw) * h) rather than absolute k_abs."
             )
 
     gross_t = float(log["perforated_thickness"])

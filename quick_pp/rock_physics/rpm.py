@@ -1,7 +1,11 @@
 import matplotlib.pyplot as plt
 import numpy as np
-from rockphypy import EM, GM, QI, Fluid
-from rockphypy.Emp import Empirical as emp
+
+try:
+    from rockphypy import EM, GM, QI, Fluid
+    from rockphypy.Emp import Empirical as emp
+except ImportError:  # pragma: no cover - optional dependency for RPT plotting
+    EM = GM = QI = Fluid = emp = None  # type: ignore[assignment]
 
 from quick_pp.config import Config
 from quick_pp.rock_physics.geomechanics import (
@@ -406,3 +410,164 @@ def elastic_bounds_plot(rhob, vp=None, vs=None, phi_calc=None):
     ax2.grid(ls="--")
 
     return fig
+
+
+def slowness_to_velocity_m_s(
+    dt: np.ndarray,
+    *,
+    unit: str = "us/ft",
+) -> np.ndarray:
+    """Convert sonic slowness to SI velocity ``[m/s]`` via the canonical UoM gatekeeper.
+
+    Prevents the 3.28x velocity / 10.76x modulus error caused by passing ``us/m`` logs
+    into an imperial ``us/ft`` conversion formula.
+    """
+    from quick_pp.core.units import convert_unit
+
+    dt_arr = np.asarray(dt, dtype=float)
+    dt_us_ft = convert_unit(dt_arr, unit, "us/ft", dimension="slowness")
+    with np.errstate(divide="ignore", invalid="ignore"):
+        vel = np.where(
+            np.isfinite(dt_us_ft) & (dt_us_ft > 0.0),
+            304800.0 / dt_us_ft,
+            np.nan,
+        )
+    return vel
+
+
+def gassmann_fluid_substitution(
+    vp: np.ndarray,
+    vs: np.ndarray,
+    rhob: np.ndarray,
+    phi: np.ndarray,
+    k_mineral_gpa: float,
+    k_fluid_in_gpa: float,
+    rho_fluid_in_gcc: float,
+    k_fluid_out_gpa: float,
+    rho_fluid_out_gcc: float,
+    *,
+    vrh_tol_gpa: float = 1e-3,
+) -> dict[str, np.ndarray]:
+    """Perform Gassmann (1951) fluid substitution with strict Voigt-Reuss-Hill (VRH) bounds.
+
+    Inputs:
+        vp, vs: In-situ P- and S-wave velocities [m/s].
+        rhob: In-situ bulk density [g/cm3].
+        phi: Total porosity [v/v].
+        k_mineral_gpa: Mineral matrix bulk modulus ``K0`` [GPa].
+        k_fluid_in_gpa, rho_fluid_in_gcc: In-situ pore fluid bulk modulus [GPa] and density [g/cm3].
+        k_fluid_out_gpa, rho_fluid_out_gcc: Target pore fluid bulk modulus [GPa] and density [g/cm3].
+
+    Enforces:
+        - Voigt-Reuss-Hill bounds: ``K_Reuss <= K_sat_in <= K_Voigt``
+        - Dry-frame physicality: ``0 <= K_dry <= K0``
+        - Dynamic Poisson's ratio bounds: ``0 <= nu < 0.5``
+
+    Samples violating physical bounds (e.g., sonic cycle-skips or severe washouts) are flagged
+    in ``VRH_VIOLATION_FLAG = 1`` and return ``NaN`` instead of negative moduli or complex velocities.
+    """
+    vp_a = np.atleast_1d(np.asarray(vp, dtype=float))
+    vs_a = np.atleast_1d(np.asarray(vs, dtype=float))
+    rho_a = np.atleast_1d(np.asarray(rhob, dtype=float))
+    phi_a = np.atleast_1d(np.asarray(phi, dtype=float))
+
+    k0 = float(k_mineral_gpa)
+    kf1 = float(k_fluid_in_gpa)
+    kf2 = float(k_fluid_out_gpa)
+    if k0 <= 0 or kf1 <= 0 or kf2 <= 0:
+        raise ValueError(
+            "Mineral and fluid bulk moduli must be strictly positive (GPa)."
+        )
+
+    # SI dynamic moduli: rho [kg/m3] * v^2 [m2/s2] * 1e-9 = rho [g/cc] * v^2 * 1e-6 [GPa]
+    mu = rho_a * (vs_a**2) * 1e-6
+    k_sat1 = rho_a * (vp_a**2 - (4.0 / 3.0) * (vs_a**2)) * 1e-6
+
+    # Voigt upper and Reuss lower bounds for mineral + in-situ fluid mixture
+    phi_c = np.clip(phi_a, 0.0, 1.0)
+    k_voigt = (1.0 - phi_c) * k0 + phi_c * kf1
+    with np.errstate(divide="ignore", invalid="ignore"):
+        k_reuss = 1.0 / ((1.0 - phi_c) / k0 + phi_c / kf1)
+
+    valid_in = (
+        np.isfinite(vp_a)
+        & np.isfinite(vs_a)
+        & np.isfinite(rho_a)
+        & np.isfinite(phi_a)
+        & (vp_a > 0)
+        & (vs_a > 0)
+        & (rho_a > 0)
+        & (phi_a > 1e-5)
+        & (phi_a < 1.0)
+        & (k_sat1 > 0)
+        & (mu > 0)
+    )
+    vrh_ok = (
+        valid_in
+        & (k_sat1 >= k_reuss - vrh_tol_gpa)
+        & (k_sat1 <= k_voigt + vrh_tol_gpa)
+        & (k_sat1 < k0)
+    )
+
+    # Solve Gassmann inverse for dry-rock bulk modulus K_dry:
+    # K_dry = (K_sat1 * (phi * K0 / Kf1 + 1 - phi) - K0) / (phi * K0 / Kf1 + K_sat1 / K0 - 1 - phi)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        num = k_sat1 * (phi_a * k0 / kf1 + 1.0 - phi_a) - k0
+        den = phi_a * k0 / kf1 + k_sat1 / k0 - 1.0 - phi_a
+        k_dry = np.where(vrh_ok & (np.abs(den) > 1e-12), num / den, np.nan)
+
+    dry_ok = vrh_ok & np.isfinite(k_dry) & (k_dry >= 0.0) & (k_dry <= k0)
+
+    # Gassmann forward fluid substitution to target fluid (kf2, rho_fluid_out_gcc)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        term = ((1.0 - k_dry / k0) ** 2) / (
+            phi_a / kf2 + (1.0 - phi_a) / k0 - k_dry / (k0**2)
+        )
+        k_sat2 = np.where(dry_ok, k_dry + term, np.nan)
+        rho_out = np.where(
+            dry_ok,
+            rho_a + phi_a * (float(rho_fluid_out_gcc) - float(rho_fluid_in_gcc)),
+            np.nan,
+        )
+        m_mod = k_sat2 + (4.0 / 3.0) * mu
+        vp_out = np.where(
+            dry_ok & (rho_out > 0) & (m_mod > 0),
+            np.sqrt((m_mod * 1e6) / rho_out),
+            np.nan,
+        )
+        vs_out = np.where(
+            dry_ok & (rho_out > 0) & (mu > 0),
+            np.sqrt((mu * 1e6) / rho_out),
+            np.nan,
+        )
+        nu_out = np.where(
+            dry_ok & (3.0 * k_sat2 + mu > 0),
+            (3.0 * k_sat2 - 2.0 * mu) / (2.0 * (3.0 * k_sat2 + mu)),
+            np.nan,
+        )
+
+    final_ok = (
+        dry_ok
+        & np.isfinite(vp_out)
+        & np.isfinite(vs_out)
+        & np.isfinite(nu_out)
+        & (nu_out >= 0.0)
+        & (nu_out < 0.5)
+    )
+    violation_flag = (np.isfinite(vp_a) & np.isfinite(vs_a) & (~final_ok)).astype(
+        np.int8
+    )
+
+    return {
+        "K_SAT_IN": np.where(valid_in, k_sat1, np.nan),
+        "K_VOIGT": k_voigt,
+        "K_REUSS": k_reuss,
+        "K_DRY": np.where(final_ok, k_dry, np.nan),
+        "K_SAT_OUT": np.where(final_ok, k_sat2, np.nan),
+        "MU_OUT": np.where(final_ok, mu, np.nan),
+        "RHOB_OUT": np.where(final_ok, rho_out, np.nan),
+        "VP_OUT": np.where(final_ok, vp_out, np.nan),
+        "VS_OUT": np.where(final_ok, vs_out, np.nan),
+        "POISSON_OUT": np.where(final_ok, nu_out, np.nan),
+        "VRH_VIOLATION_FLAG": violation_flag,
+    }

@@ -14,16 +14,31 @@ from pydantic import BaseModel, Field
 
 from quick_pp.rock_physics.geomechanics import estimate_log_stress_profile
 from quick_pp.scal import (
+    brooks_corey_gas_oil_relperm,
     brooks_corey_relperm,
+    carlson_scanning_curve,
+    compute_welge_diagnostics,
+    corey_gas_oil_relperm,
     corey_relperm,
     correct_core_data,
+    craig_wettability_summary,
+    evaluate_three_phase_grid,
+    fit_endpoint_rock_quality_correlation,
     fit_grain_density_correlation,
     fit_grain_density_correlation_multivariate,
+    fit_land_trapping,
     fit_relperm,
     fit_relperm_by_rock_type,
+    gas_water_relperm,
+    generate_scal_uncertainty_cases,
+    generate_sgof_table,
+    generate_swgf_tables,
     generate_swof_table,
     grain_density_from_correlation,
     grain_density_from_correlation_multivariate,
+    killough_scanning_curve,
+    land_trapped_saturation,
+    let_gas_oil_relperm,
     let_relperm,
     pc_lab_to_reservoir,
 )
@@ -32,16 +47,30 @@ router = APIRouter(prefix="/scal", tags=["SCAL"])
 
 
 class RelPermEvalInput(BaseModel):
+    fluid_system: str = Field(
+        "water_oil",
+        description="Fluid system: 'water_oil', 'gas_oil', or 'gas_water'",
+    )
     model: str = Field(
         "let",
         description="Relative permeability formulation ('corey', 'brooks_corey', or 'let')",
     )
     sw: Optional[List[float]] = Field(
         default=None,
-        description="Water saturation array (v/v). If omitted, generates 25 points from swirr to 1 - sor.",
+        description="Water saturation array (v/v) for water_oil or gas_water.",
+    )
+    sg: Optional[List[float]] = Field(
+        default=None,
+        description="Gas saturation array (v/v) for gas_oil.",
     )
     swirr: float = Field(
-        0.15, ge=0.0, lt=1.0, description="Irreducible water saturation"
+        0.15, ge=0.0, lt=1.0, description="Irreducible / connate water saturation"
+    )
+    swcr: Optional[float] = Field(
+        default=None,
+        ge=0.0,
+        lt=1.0,
+        description="Optional critical water saturation (>= swirr)",
     )
     sor: float = Field(
         0.20, ge=0.0, lt=1.0, description="Residual hydrocarbon saturation"
@@ -49,35 +78,76 @@ class RelPermEvalInput(BaseModel):
     sorw: Optional[float] = Field(
         default=None, description="Optional alias for residual oil saturation (sor)"
     )
+    sgc: float = Field(0.05, ge=0.0, lt=1.0, description="Critical gas saturation")
+    sorg: float = Field(
+        0.15, ge=0.0, lt=1.0, description="Residual oil saturation to gas"
+    )
+    sgr: float = Field(
+        0.20, ge=0.0, lt=1.0, description="Trapped/residual gas saturation to water"
+    )
     krw_max: float = Field(
-        0.30, gt=0.0, le=1.0, description="Endpoint water rel-perm at 1 - sor"
+        0.30,
+        gt=0.0,
+        le=1.0,
+        description="Endpoint water rel-perm at 1 - sor (or 1 - sgr)",
     )
     kro_max: float = Field(
-        0.90, gt=0.0, le=1.0, description="Endpoint hydrocarbon rel-perm at swirr"
+        0.90, gt=0.0, le=1.0, description="Endpoint oil rel-perm at swirr"
+    )
+    krg_max: float = Field(
+        0.85,
+        gt=0.0,
+        le=1.0,
+        description="Endpoint gas rel-perm at 1 - swirr - sorg (or swirr)",
+    )
+    krog_max: float = Field(
+        0.90, gt=0.0, le=1.0, description="Endpoint oil-in-gas rel-perm at Sg = 0"
     )
     nw: float = Field(3.0, gt=0.0, description="Corey water exponent")
-    no: float = Field(2.5, gt=0.0, description="Corey hydrocarbon exponent")
+    no: float = Field(2.5, gt=0.0, description="Corey oil-water exponent")
+    ng: float = Field(2.5, gt=0.0, description="Corey gas exponent")
+    nog: float = Field(2.5, gt=0.0, description="Corey oil-gas exponent")
     lam: float = Field(
         2.0, gt=0.0, description="Brooks-Corey pore size distribution index"
     )
     lw: float = Field(2.0, gt=0.0, description="LET water lower parameter L_w")
     ew: float = Field(1.5, gt=0.0, description="LET water elevation parameter E_w")
     tw: float = Field(2.0, gt=0.0, description="LET water top parameter T_w")
-    lo: float = Field(2.0, gt=0.0, description="LET hydrocarbon lower parameter L_o")
-    eo: float = Field(
-        1.5, gt=0.0, description="LET hydrocarbon elevation parameter E_o"
+    lo: float = Field(2.0, gt=0.0, description="LET oil-water lower parameter L_o")
+    eo: float = Field(1.5, gt=0.0, description="LET oil-water elevation parameter E_o")
+    to: float = Field(2.0, gt=0.0, description="LET oil-water top parameter T_o")
+    lg: float = Field(2.0, gt=0.0, description="LET gas lower parameter L_g")
+    eg: float = Field(1.5, gt=0.0, description="LET gas elevation parameter E_g")
+    tg: float = Field(2.0, gt=0.0, description="LET gas top parameter T_g")
+    log: float = Field(2.0, gt=0.0, description="LET oil-gas lower parameter L_og")
+    eog: float = Field(1.5, gt=0.0, description="LET oil-gas elevation parameter E_og")
+    tog: float = Field(2.0, gt=0.0, description="LET oil-gas top parameter T_og")
+    mu_w: float = Field(0.5, gt=0.0, description="Water viscosity (cP)")
+    mu_o: float = Field(1.5, gt=0.0, description="Oil viscosity (cP)")
+    mu_g: float = Field(0.02, gt=0.0, description="Gas viscosity (cP)")
+    amott_index: Optional[float] = Field(
+        default=None, description="Optional lab Amott-Harvey index"
     )
-    to: float = Field(2.0, gt=0.0, description="LET hydrocarbon top parameter T_o")
+    usbm_index: Optional[float] = Field(
+        default=None, description="Optional lab USBM index"
+    )
 
 
 class RelPermFitInput(BaseModel):
+    fluid_system: str = Field(
+        "water_oil", description="'water_oil', 'gas_oil', or 'gas_water'"
+    )
     model: str = Field(
         "corey",
         description="Model to fit ('corey', 'let' or 'brooks_corey')",
     )
+    objective: str = Field(
+        "linear",
+        description="Residual weighting ('linear', 'log', or 'hybrid')",
+    )
     anchor_endpoints: bool = Field(
         False,
-        description="Hold krw_max at measured krw at the highest Sw and kro_max at measured kro at the lowest Sw",
+        description="Hold kr endpoints at measured extremes and fit only shape parameters",
     )
     fixed_krw_max: Optional[float] = Field(
         default=None, gt=0.0, le=1.0, description="Explicit fixed krw end point"
@@ -85,18 +155,44 @@ class RelPermFitInput(BaseModel):
     fixed_kro_max: Optional[float] = Field(
         default=None, gt=0.0, le=1.0, description="Explicit fixed kro end point"
     )
-    sw: List[float] = Field(..., description="Measured water saturation values (v/v)")
-    krw: Optional[List[float]] = Field(
+    fixed_krg_max: Optional[float] = Field(
+        default=None, gt=0.0, le=1.0, description="Explicit fixed krg end point"
+    )
+    fixed_krog_max: Optional[float] = Field(
+        default=None, gt=0.0, le=1.0, description="Explicit fixed krog end point"
+    )
+    sw: Optional[List[float]] = Field(
+        default=None, description="Measured water saturation values (v/v)"
+    )
+    sg: Optional[List[float]] = Field(
+        default=None, description="Measured gas saturation values (v/v) for gas_oil"
+    )
+    krw: Optional[List[Optional[float]]] = Field(
         default=None, description="Measured water relative permeability values"
     )
-    kro: Optional[List[float]] = Field(
-        default=None, description="Measured hydrocarbon relative permeability values"
+    kro: Optional[List[Optional[float]]] = Field(
+        default=None, description="Measured oil relative permeability values"
+    )
+    krg: Optional[List[Optional[float]]] = Field(
+        default=None, description="Measured gas relative permeability values"
+    )
+    krog: Optional[List[Optional[float]]] = Field(
+        default=None, description="Measured oil-in-gas relative permeability values"
     )
     swirr: Optional[float] = Field(
-        default=None, description="Optional fixed irreducible water saturation"
+        default=None, description="Optional fixed irreducible/connate water saturation"
     )
     sor: Optional[float] = Field(
-        default=None, description="Optional fixed residual hydrocarbon saturation"
+        default=None, description="Optional fixed residual oil saturation"
+    )
+    sgc: Optional[float] = Field(
+        default=None, description="Optional fixed critical gas saturation"
+    )
+    sorg: Optional[float] = Field(
+        default=None, description="Optional fixed residual oil to gas saturation"
+    )
+    sgr: Optional[float] = Field(
+        default=None, description="Optional fixed trapped gas saturation"
     )
 
 
@@ -110,6 +206,12 @@ class SWOFTableInput(BaseModel):
     )
     swirr: float = Field(
         0.15, ge=0.0, lt=1.0, description="Irreducible water saturation"
+    )
+    swcr: Optional[float] = Field(
+        default=None,
+        ge=0.0,
+        lt=1.0,
+        description="Optional critical water saturation (>= swirr)",
     )
     sor: float = Field(0.20, ge=0.0, lt=1.0, description="Residual oil saturation")
     krw_max: float = Field(0.30, gt=0.0, le=1.0, description="Endpoint krw at 1 - sor")
@@ -130,6 +232,125 @@ class SWOFTableInput(BaseModel):
     pc_max: float = Field(
         50.0, gt=0.0, description="Maximum capillary pressure at swirr (psi)"
     )
+    allow_negative_pc: bool = Field(
+        False, description="Allow negative forced-imbibition Pc (Skjaeveland)"
+    )
+    skjaeveland_params: Optional[Dict[str, float]] = Field(
+        default=None,
+        description="Optional Skjaeveland imbibition Pc parameters {cw, aw, co, ao}",
+    )
+
+
+class SGOFTableInput(BaseModel):
+    n_points: int = Field(21, ge=5, le=200, description="Number of saturation rows")
+    model: str = Field("corey", description="'corey', 'brooks_corey', or 'let'")
+    swirr: float = Field(
+        0.15, ge=0.0, lt=0.9, description="Connate water saturation Swc"
+    )
+    sgc: float = Field(0.05, ge=0.0, lt=0.9, description="Critical gas saturation")
+    sorg: float = Field(
+        0.15, ge=0.0, lt=0.9, description="Residual oil saturation to gas"
+    )
+    krg_max: float = Field(
+        0.85, gt=0.0, le=1.0, description="Endpoint krg at 1 - Swc - Sorg"
+    )
+    krog_max: float = Field(0.90, gt=0.0, le=1.0, description="Endpoint krog at Sg = 0")
+    krg_at_swc: Optional[float] = Field(
+        default=None,
+        gt=0.0,
+        le=1.0,
+        description="Optional krg endpoint at Sg = 1 - Swc",
+    )
+    ng: float = Field(2.5, gt=0.0)
+    nog: float = Field(2.5, gt=0.0)
+    lam: float = Field(2.0, gt=0.0)
+    lg: float = Field(2.0, gt=0.0)
+    eg: float = Field(1.5, gt=0.0)
+    tg: float = Field(2.0, gt=0.0)
+    log: float = Field(2.0, gt=0.0)
+    eog: float = Field(1.5, gt=0.0)
+    tog: float = Field(2.0, gt=0.0)
+    pcog_entry: float = Field(
+        0.5, ge=0.0, description="Gas-oil capillary entry pressure (psi)"
+    )
+    pcog_exponent: float = Field(1.5, gt=0.0)
+    pcog_max: float = Field(35.0, gt=0.0)
+
+
+class SWGFTableInput(BaseModel):
+    n_points: int = Field(21, ge=5, le=200)
+    model: str = Field("corey", description="'corey', 'brooks_corey', or 'let'")
+    swirr: float = Field(0.15, ge=0.0, lt=0.9)
+    swcr: Optional[float] = Field(default=None, ge=0.0, lt=0.9)
+    sgr: float = Field(0.20, ge=0.0, lt=0.9, description="Trapped gas saturation")
+    krw_max: float = Field(0.35, gt=0.0, le=1.0)
+    krg_max: float = Field(0.85, gt=0.0, le=1.0)
+    nw: float = Field(3.0, gt=0.0)
+    ng: float = Field(2.5, gt=0.0)
+    lam: float = Field(2.0, gt=0.0)
+    lw: float = Field(2.0, gt=0.0)
+    ew: float = Field(1.5, gt=0.0)
+    tw: float = Field(2.0, gt=0.0)
+    lg: float = Field(2.0, gt=0.0)
+    eg: float = Field(1.5, gt=0.0)
+    tg: float = Field(2.0, gt=0.0)
+    pc_entry: float = Field(1.5, ge=0.0)
+    pc_exponent: float = Field(1.5, gt=0.0)
+    pc_max: float = Field(50.0, gt=0.0)
+
+
+class ThreePhaseEvalInput(BaseModel):
+    model: str = Field("stone1", description="'stone1', 'stone2', or 'baker'")
+    n_grid: int = Field(21, ge=6, le=51)
+    som: Optional[float] = Field(default=None, ge=0.0, lt=0.9)
+    swof: SWOFTableInput = Field(default_factory=SWOFTableInput)
+    sgof: SGOFTableInput = Field(default_factory=SGOFTableInput)
+
+
+class ScalUncertaintyInput(BaseModel):
+    fluid_system: str = Field("water_oil")
+    rt_fit: Dict[str, Any] = Field(...)
+    sample_endpoints: Optional[List[Dict[str, Any]]] = Field(default=None)
+    delta_sat: float = Field(0.03, gt=0.0, le=0.2)
+    delta_kr_frac: float = Field(0.15, gt=0.0, le=0.6)
+    delta_exp: float = Field(0.4, ge=0.0, le=3.0)
+    n_points: int = Field(31, ge=11, le=101)
+
+
+class HysteresisEvalInput(BaseModel):
+    s_init: Optional[List[float]] = Field(
+        default=None, description="Measured initial non-wetting saturations"
+    )
+    s_trapped: Optional[List[float]] = Field(
+        default=None, description="Measured trapped non-wetting saturations"
+    )
+    land_c: Optional[float] = Field(
+        default=None, gt=0.0, description="Explicit Land C (calibrated if omitted)"
+    )
+    model: str = Field("killough", description="'killough' or 'carlson'")
+    s_rev: float = Field(
+        0.60,
+        gt=0.0,
+        le=1.0,
+        description="Reversal saturation for scanning curve preview",
+    )
+    s_min: float = Field(0.05, ge=0.0, lt=1.0)
+    s_max: float = Field(0.85, gt=0.0, le=1.0)
+    kr_drain_max: float = Field(0.85, gt=0.0, le=1.0)
+    kr_imb_max: float = Field(0.75, gt=0.0, le=1.0)
+    n_drain: float = Field(2.5, gt=0.1)
+    n_imb: float = Field(3.0, gt=0.1)
+
+
+class EndpointCorrelationInput(BaseModel):
+    poro: List[float] = Field(...)
+    perm: List[float] = Field(...)
+    endpoint_vals: List[float] = Field(...)
+    equation: str = Field(
+        "rqi_power", description="'rqi_power', 'semilog_k', or 'timur'"
+    )
+    clamp_min: float = Field(0.01, ge=0.0, lt=1.0)
+    clamp_max: float = Field(0.95, gt=0.0, le=1.0)
 
 
 class CoreCorrectionsInput(BaseModel):
@@ -234,19 +455,170 @@ class PcLabToReservoirInput(BaseModel):
 
 @router.post(
     "/relperm",
-    summary="Evaluate Two-Phase Relative Permeability Curves (Corey, Brooks-Corey, LET)",
+    summary="Evaluate Two-Phase Relative Permeability Curves (Water-Oil, Gas-Oil, Gas-Water)",
     operation_id="evaluate_scal_relperm",
 )
 async def evaluate_relperm_endpoint(inputs: RelPermEvalInput):
-    """Compute water and hydrocarbon relative permeability curves using Corey, Brooks-Corey, or LET."""
+    """Compute relative permeability, fractional flow, Welge tangent, and Craig wettability diagnostics."""
     try:
+        fs = (inputs.fluid_system or "water_oil").strip().lower()
+        m = inputs.model.strip().lower().replace("-", "_")
+        if m in ("bc", "brookscorey"):
+            m = "brooks_corey"
+
+        if fs == "gas_oil":
+            sg_max_mob = max(1.0 - inputs.swirr - inputs.sorg, inputs.sgc + 0.05)
+            sg_arr = (
+                np.asarray(inputs.sg, dtype=float)
+                if inputs.sg is not None
+                else np.unique(
+                    np.concatenate(
+                        [
+                            [0.0],
+                            np.linspace(inputs.sgc, sg_max_mob, 25),
+                            [max(1.0 - inputs.swirr, sg_max_mob)],
+                        ]
+                    )
+                )
+            )
+            if m == "corey":
+                res = corey_gas_oil_relperm(
+                    sg_arr,
+                    swirr=inputs.swirr,
+                    sgc=inputs.sgc,
+                    sorg=inputs.sorg,
+                    krg_max=inputs.krg_max,
+                    krog_max=inputs.krog_max,
+                    ng=inputs.ng,
+                    nog=inputs.nog,
+                    mu_g=inputs.mu_g,
+                    mu_o=inputs.mu_o,
+                )
+            elif m == "brooks_corey":
+                res = brooks_corey_gas_oil_relperm(
+                    sg_arr,
+                    swirr=inputs.swirr,
+                    sgc=inputs.sgc,
+                    sorg=inputs.sorg,
+                    krg_max=inputs.krg_max,
+                    krog_max=inputs.krog_max,
+                    lam=inputs.lam,
+                    mu_g=inputs.mu_g,
+                    mu_o=inputs.mu_o,
+                )
+            elif m == "let":
+                res = let_gas_oil_relperm(
+                    sg_arr,
+                    swirr=inputs.swirr,
+                    sgc=inputs.sgc,
+                    sorg=inputs.sorg,
+                    krg_max=inputs.krg_max,
+                    krog_max=inputs.krog_max,
+                    lg=inputs.lg,
+                    eg=inputs.eg,
+                    tg=inputs.tg,
+                    log=inputs.log,
+                    eog=inputs.eog,
+                    tog=inputs.tog,
+                    mu_g=inputs.mu_g,
+                    mu_o=inputs.mu_o,
+                )
+            else:
+                raise ValueError(
+                    f"Unsupported model '{inputs.model}'. Choose 'corey', 'brooks_corey', or 'let'."
+                )
+            welge = compute_welge_diagnostics(
+                res["sg"],
+                res["krg"],
+                res["krog"],
+                mu_disp=inputs.mu_g,
+                mu_displaced=inputs.mu_o,
+                sat_init=0.0,
+            )
+            df_out = pd.DataFrame(
+                {
+                    "sg": np.asarray(res["sg"], dtype=float),
+                    "sl": np.asarray(res["sl"], dtype=float),
+                    "sgn": np.asarray(res["sgn"], dtype=float),
+                    "krg": np.asarray(res["krg"], dtype=float),
+                    "krog": np.asarray(res["krog"], dtype=float),
+                    "fg": np.asarray(res["fg"], dtype=float),
+                }
+            )
+            return {
+                "fluid_system": "gas_oil",
+                "model": m,
+                "data": df_out.replace({np.nan: None}).to_dict(orient="records"),
+                "welge": welge,
+                "craig": None,
+            }
+
+        if fs == "gas_water":
+            sw_arr = (
+                np.asarray(inputs.sw, dtype=float)
+                if inputs.sw is not None
+                else np.linspace(
+                    inputs.swirr, max(1.0 - inputs.sgr, inputs.swirr + 0.05), 25
+                )
+            )
+            res = gas_water_relperm(
+                sw_arr,
+                model=m,
+                swirr=inputs.swirr,
+                sgr=inputs.sgr,
+                swcr=inputs.swcr,
+                krw_max=inputs.krw_max,
+                krg_max=inputs.krg_max,
+                nw=inputs.nw,
+                ng=inputs.ng,
+                lam=inputs.lam,
+                lw=inputs.lw,
+                ew=inputs.ew,
+                tw=inputs.tw,
+                lg=inputs.lg,
+                eg=inputs.eg,
+                tg=inputs.tg,
+                mu_w=inputs.mu_w,
+                mu_g=inputs.mu_g,
+            )
+            welge = compute_welge_diagnostics(
+                res["sw"],
+                res["krw"],
+                res["krg"],
+                mu_disp=inputs.mu_w,
+                mu_displaced=inputs.mu_g,
+                sat_init=inputs.swirr,
+            )
+            df_out = pd.DataFrame(
+                {
+                    "sw": np.asarray(res["sw"], dtype=float),
+                    "sg": np.asarray(res["sg"], dtype=float),
+                    "swn": np.asarray(res["swn"], dtype=float),
+                    "krw": np.asarray(res["krw"], dtype=float),
+                    "krg": np.asarray(res["krg"], dtype=float),
+                    "fw": np.asarray(res["fw"], dtype=float),
+                    "fg": np.asarray(res["fg"], dtype=float),
+                }
+            )
+            return {
+                "fluid_system": "gas_water",
+                "model": m,
+                "data": df_out.replace({np.nan: None}).to_dict(orient="records"),
+                "welge": welge,
+                "craig": None,
+            }
+
+        # Default: water_oil
         sor_val = inputs.sorw if inputs.sorw is not None else inputs.sor
         if inputs.sw is not None:
             sw_arr = np.asarray(inputs.sw, dtype=float)
         else:
-            sw_arr = np.linspace(inputs.swirr, 1.0 - sor_val, 25)
+            sw_arr = np.linspace(
+                inputs.swirr, max(1.0 - sor_val, inputs.swirr + 0.05), 25
+            )
+            if inputs.swcr is not None and inputs.swcr > inputs.swirr:
+                sw_arr = np.unique(np.append(sw_arr, inputs.swcr))
 
-        m = inputs.model.strip().lower()
         if m == "corey":
             res = corey_relperm(
                 sw_arr,
@@ -256,8 +628,11 @@ async def evaluate_relperm_endpoint(inputs: RelPermEvalInput):
                 kro_max=inputs.kro_max,
                 nw=inputs.nw,
                 no=inputs.no,
+                mu_w=inputs.mu_w,
+                mu_o=inputs.mu_o,
+                swcr=inputs.swcr,
             )
-        elif m in ("brooks_corey", "brooks-corey", "bc"):
+        elif m == "brooks_corey":
             res = brooks_corey_relperm(
                 sw_arr,
                 swirr=inputs.swirr,
@@ -265,6 +640,9 @@ async def evaluate_relperm_endpoint(inputs: RelPermEvalInput):
                 krw_max=inputs.krw_max,
                 kro_max=inputs.kro_max,
                 lam=inputs.lam,
+                mu_w=inputs.mu_w,
+                mu_o=inputs.mu_o,
+                swcr=inputs.swcr,
             )
         elif m == "let":
             res = let_relperm(
@@ -279,12 +657,30 @@ async def evaluate_relperm_endpoint(inputs: RelPermEvalInput):
                 lo=inputs.lo,
                 eo=inputs.eo,
                 to=inputs.to,
+                mu_w=inputs.mu_w,
+                mu_o=inputs.mu_o,
+                swcr=inputs.swcr,
             )
         else:
             raise ValueError(
                 f"Unsupported model '{inputs.model}'. Choose 'corey', 'brooks_corey', or 'let'."
             )
 
+        welge = compute_welge_diagnostics(
+            res["sw"],
+            res["krw"],
+            res["kro"],
+            mu_disp=inputs.mu_w,
+            mu_displaced=inputs.mu_o,
+            sat_init=inputs.swirr,
+        )
+        craig = craig_wettability_summary(
+            sw_cross=welge.get("sat_crossover"),
+            krw_at_sor=inputs.krw_max,
+            swirr=inputs.swirr,
+            amott_index=inputs.amott_index,
+            usbm_index=inputs.usbm_index,
+        )
         df_out = pd.DataFrame(
             {
                 "sw": np.asarray(res["sw"], dtype=float),
@@ -295,8 +691,11 @@ async def evaluate_relperm_endpoint(inputs: RelPermEvalInput):
             }
         )
         return {
+            "fluid_system": "water_oil",
             "model": m,
             "data": df_out.replace({np.nan: None}).to_dict(orient="records"),
+            "welge": welge,
+            "craig": craig,
         }
     except Exception as e:
         raise HTTPException(
@@ -306,14 +705,14 @@ async def evaluate_relperm_endpoint(inputs: RelPermEvalInput):
 
 @router.post(
     "/fit_relperm",
-    summary="Fit Corey or LET Relative Permeability Model to SCAL Data",
+    summary="Fit Corey, Brooks-Corey, or LET Relative Permeability Model to SCAL Data",
     operation_id="fit_scal_relperm",
 )
 async def fit_relperm_endpoint(inputs: RelPermFitInput):
     """Calibrate two-phase relative permeability parameters to experimental SCAL plug data."""
     try:
         res = fit_relperm(
-            sw=inputs.sw,
+            sw=inputs.sw if inputs.sw is not None else (inputs.sg or []),
             krw=inputs.krw,
             kro=inputs.kro,
             model=inputs.model,
@@ -322,6 +721,16 @@ async def fit_relperm_endpoint(inputs: RelPermFitInput):
             anchor_endpoints=inputs.anchor_endpoints,
             fixed_krw_max=inputs.fixed_krw_max,
             fixed_kro_max=inputs.fixed_kro_max,
+            fluid_system=inputs.fluid_system,
+            objective=inputs.objective,
+            sg=inputs.sg,
+            krg=inputs.krg,
+            krog=inputs.krog,
+            sgc=inputs.sgc,
+            sorg=inputs.sorg,
+            sgr=inputs.sgr,
+            fixed_krg_max=inputs.fixed_krg_max,
+            fixed_krog_max=inputs.fixed_krog_max,
         )
         return res
     except Exception as e:
@@ -335,23 +744,53 @@ class RelPermSampleInput(BaseModel):
     label: Optional[str] = Field(
         None, description="Test label, e.g. 'WELL · PLUG · imbibition'"
     )
-    sw: List[float] = Field(..., description="Water saturation (v/v)")
+    sw: Optional[List[float]] = Field(
+        default=None, description="Water saturation (v/v)"
+    )
+    sg: Optional[List[float]] = Field(
+        default=None, description="Gas saturation (v/v) for gas_oil"
+    )
     krw: Optional[List[Optional[float]]] = Field(
         default=None, description="krw aligned with sw (null where not measured)"
     )
     kro: Optional[List[Optional[float]]] = Field(
         default=None, description="kro aligned with sw (null where not measured)"
     )
+    krg: Optional[List[Optional[float]]] = Field(
+        default=None, description="krg aligned with sg/sw (null where not measured)"
+    )
+    krog: Optional[List[Optional[float]]] = Field(
+        default=None, description="krog aligned with sg (null where not measured)"
+    )
+    swc_test: Optional[float] = Field(
+        default=None, description="Connate Sw during gas-oil test"
+    )
+    base_perm_md: Optional[float] = Field(default=None)
+    k_abs_md: Optional[float] = Field(default=None)
+    base_perm_type: Optional[str] = Field(default=None)
+    method: Optional[str] = Field(default=None)
+    mu_w_cp: Optional[float] = Field(default=None)
+    mu_o_cp: Optional[float] = Field(default=None)
+    net_stress_psi: Optional[float] = Field(default=None)
 
 
 class RelPermByRockTypeInput(BaseModel):
+    fluid_system: str = Field(
+        "water_oil", description="'water_oil', 'gas_oil', or 'gas_water'"
+    )
     model: str = Field("corey", description="'corey', 'let' or 'brooks_corey'")
+    objective: str = Field("linear", description="'linear', 'log', or 'hybrid'")
     min_points: int = Field(
         3, ge=2, le=50, description="Minimum points for a test to be used"
     )
     endpoint_stat: str = Field(
         "mean", description="'mean' or 'median' of the tests' end points"
     )
+    rebase_to_kabs: bool = Field(
+        False,
+        description="Rebase lab kr to k_abs using base_perm_md / k_abs_md when available",
+    )
+    reservoir_ncs_psi: Optional[float] = Field(default=None)
     samples: List[RelPermSampleInput] = Field(..., min_length=1)
 
 
@@ -364,16 +803,30 @@ async def fit_relperm_by_rt_endpoint(inputs: RelPermByRockTypeInput):
     """Normalise each test by its own end points, pool per rock type, fit the shape, and average the end points."""
     try:
         for s in inputs.samples:
-            for name, arr in (("krw", s.krw), ("kro", s.kro)):
-                if arr is not None and len(arr) != len(s.sw):
+            sat_arr = (
+                s.sg
+                if (inputs.fluid_system == "gas_oil" and s.sg is not None)
+                else (s.sw or [])
+            )
+            for name, arr in (
+                ("krw", s.krw),
+                ("kro", s.kro),
+                ("krg", s.krg),
+                ("krog", s.krog),
+            ):
+                if arr is not None and len(arr) != len(sat_arr):
                     raise ValueError(
-                        f"{name} length ({len(arr)}) does not match sw length ({len(s.sw)}) for '{s.label}'."
+                        f"{name} length ({len(arr)}) does not match saturation length ({len(sat_arr)}) for '{s.label}'."
                     )
         return fit_relperm_by_rock_type(
             samples=[s.model_dump() for s in inputs.samples],
             model=inputs.model,
             min_points=inputs.min_points,
             endpoint_stat=inputs.endpoint_stat,
+            fluid_system=inputs.fluid_system,
+            objective=inputs.objective,
+            rebase_to_kabs=inputs.rebase_to_kabs,
+            reservoir_ncs_psi=inputs.reservoir_ncs_psi,
         )
     except Exception as e:
         raise HTTPException(
@@ -394,6 +847,7 @@ async def generate_swof_endpoint(inputs: SWOFTableInput):
             n_points=inputs.n_points,
             model=inputs.model,
             swirr=inputs.swirr,
+            swcr=inputs.swcr,
             sor=inputs.sor,
             krw_max=inputs.krw_max,
             kro_max=inputs.kro_max,
@@ -409,6 +863,8 @@ async def generate_swof_endpoint(inputs: SWOFTableInput):
             pc_entry=inputs.pc_entry,
             pc_exponent=inputs.pc_exponent,
             pc_max=inputs.pc_max,
+            allow_negative_pc=inputs.allow_negative_pc,
+            skjaeveland_params=inputs.skjaeveland_params,
         )
         return {
             "table": res["table"].replace({np.nan: None}).to_dict(orient="records"),
@@ -417,6 +873,384 @@ async def generate_swof_endpoint(inputs: SWOFTableInput):
     except Exception as e:
         raise HTTPException(
             status_code=400, detail=f"Error generating SWOF table: {e}"
+        ) from e
+
+
+@router.post(
+    "/sgof",
+    summary="Generate Eclipse / Intersect SGOF Saturation Table",
+    operation_id="generate_scal_sgof_table",
+)
+async def generate_sgof_endpoint(inputs: SGOFTableInput):
+    """Generate a two-phase gas-oil relative permeability & capillary pressure SGOF table."""
+    try:
+        res = generate_sgof_table(
+            n_points=inputs.n_points,
+            model=inputs.model,
+            swirr=inputs.swirr,
+            sgc=inputs.sgc,
+            sorg=inputs.sorg,
+            krg_max=inputs.krg_max,
+            krog_max=inputs.krog_max,
+            krg_at_swc=inputs.krg_at_swc,
+            ng=inputs.ng,
+            nog=inputs.nog,
+            lam=inputs.lam,
+            lg=inputs.lg,
+            eg=inputs.eg,
+            tg=inputs.tg,
+            log=inputs.log,
+            eog=inputs.eog,
+            tog=inputs.tog,
+            pcog_entry=inputs.pcog_entry,
+            pcog_exponent=inputs.pcog_exponent,
+            pcog_max=inputs.pcog_max,
+        )
+        return {
+            "table": res["table"].replace({np.nan: None}).to_dict(orient="records"),
+            "sgof_keyword": res["sgof_keyword"],
+        }
+    except Exception as e:
+        raise HTTPException(
+            status_code=400, detail=f"Error generating SGOF table: {e}"
+        ) from e
+
+
+@router.post(
+    "/swgf",
+    summary="Generate Two-Phase Gas-Water SWFN / SGFN Simulator Tables",
+    operation_id="generate_scal_swgf_tables",
+)
+async def generate_swgf_endpoint(inputs: SWGFTableInput):
+    """Generate coupled SWFN + SGFN tables for dry-gas / gas-water reservoirs."""
+    try:
+        res = generate_swgf_tables(
+            n_points=inputs.n_points,
+            model=inputs.model,
+            swirr=inputs.swirr,
+            swcr=inputs.swcr,
+            sgr=inputs.sgr,
+            krw_max=inputs.krw_max,
+            krg_max=inputs.krg_max,
+            nw=inputs.nw,
+            ng=inputs.ng,
+            lam=inputs.lam,
+            lw=inputs.lw,
+            ew=inputs.ew,
+            tw=inputs.tw,
+            lg=inputs.lg,
+            eg=inputs.eg,
+            tg=inputs.tg,
+            pc_entry=inputs.pc_entry,
+            pc_exponent=inputs.pc_exponent,
+            pc_max=inputs.pc_max,
+        )
+        return {
+            "swfn": res["swfn"].replace({np.nan: None}).to_dict(orient="records"),
+            "sgfn": res["sgfn"].replace({np.nan: None}).to_dict(orient="records"),
+            "swgf_keyword": res["swgf_keyword"],
+        }
+    except Exception as e:
+        raise HTTPException(
+            status_code=400, detail=f"Error generating gas-water tables: {e}"
+        ) from e
+
+
+@router.post(
+    "/three_phase",
+    summary="Evaluate 3-Phase Oil Relative Permeability Grid (Stone I, Stone II, Baker)",
+    operation_id="evaluate_scal_three_phase",
+)
+async def evaluate_three_phase_endpoint(inputs: ThreePhaseEvalInput):
+    """Evaluate 3-phase kro(Sw, Sg) over the ternary simplex and verify KROW(Swc) == KROG(0)."""
+    try:
+        swof_df = generate_swof_table(
+            n_points=inputs.swof.n_points,
+            model=inputs.swof.model,
+            swirr=inputs.swof.swirr,
+            swcr=inputs.swof.swcr,
+            sor=inputs.swof.sor,
+            krw_max=inputs.swof.krw_max,
+            kro_max=inputs.swof.kro_max,
+            nw=inputs.swof.nw,
+            no=inputs.swof.no,
+            lam=inputs.swof.lam,
+            lw=inputs.swof.lw,
+            ew=inputs.swof.ew,
+            tw=inputs.swof.tw,
+            lo=inputs.swof.lo,
+            eo=inputs.swof.eo,
+            to=inputs.swof.to,
+            drainage_to_sw1=True,
+        )["table"]
+        sgof_df = generate_sgof_table(
+            n_points=inputs.sgof.n_points,
+            model=inputs.sgof.model,
+            swirr=inputs.sgof.swirr,
+            sgc=inputs.sgof.sgc,
+            sorg=inputs.sgof.sorg,
+            krg_max=inputs.sgof.krg_max,
+            krog_max=inputs.sgof.krog_max,
+            ng=inputs.sgof.ng,
+            nog=inputs.sgof.nog,
+            lam=inputs.sgof.lam,
+            lg=inputs.sgof.lg,
+            eg=inputs.sgof.eg,
+            tg=inputs.sgof.tg,
+            log=inputs.sgof.log,
+            eog=inputs.sgof.eog,
+            tog=inputs.sgof.tog,
+        )["table"]
+        return evaluate_three_phase_grid(
+            swof_df=swof_df,
+            sgof_df=sgof_df,
+            model=inputs.model,
+            n_grid=inputs.n_grid,
+            som=inputs.som,
+        )
+    except Exception as e:
+        raise HTTPException(
+            status_code=400, detail=f"Error evaluating 3-phase rel-perm: {e}"
+        ) from e
+
+
+@router.post(
+    "/uncertainty",
+    summary="Generate Low (P10) / Base (P50) / High (P90) SCAL Uncertainty Envelopes",
+    operation_id="evaluate_scal_uncertainty",
+)
+async def evaluate_scal_uncertainty_endpoint(inputs: ScalUncertaintyInput):
+    """Compute Low/Base/High SCAL parameter cases and curve envelopes."""
+    try:
+        cases = generate_scal_uncertainty_cases(
+            rt_fit=inputs.rt_fit,
+            sample_endpoints=inputs.sample_endpoints,
+            fluid_system=inputs.fluid_system,
+            delta_sat=inputs.delta_sat,
+            delta_kr_frac=inputs.delta_kr_frac,
+            delta_exp=inputs.delta_exp,
+        )
+        fs = cases["fluid_system"]
+        envelopes: Dict[str, Any] = {}
+        for case_name in ("pessimistic", "base", "optimistic"):
+            p = cases[case_name]
+            m = str(p.get("model", "corey")).strip().lower()
+            if fs == "gas_oil":
+                sg_grid = np.linspace(
+                    0.0, max(1.0 - float(p.get("swirr", 0.15)), 0.1), inputs.n_points
+                )
+                if m == "let":
+                    ev = let_gas_oil_relperm(
+                        sg_grid,
+                        swirr=float(p.get("swirr", 0.15)),
+                        sgc=float(p.get("sgc", 0.05)),
+                        sorg=float(p.get("sorg", 0.15)),
+                        krg_max=float(p.get("krg_max", 0.85)),
+                        krog_max=float(p.get("krog_max", 0.90)),
+                        lg=float(p.get("lg", 2.0)),
+                        eg=float(p.get("eg", 1.5)),
+                        tg=float(p.get("tg", 2.0)),
+                        log=float(p.get("log", 2.0)),
+                        eog=float(p.get("eog", 1.5)),
+                        tog=float(p.get("tog", 2.0)),
+                    )
+                elif m == "brooks_corey":
+                    ev = brooks_corey_gas_oil_relperm(
+                        sg_grid,
+                        swirr=float(p.get("swirr", 0.15)),
+                        sgc=float(p.get("sgc", 0.05)),
+                        sorg=float(p.get("sorg", 0.15)),
+                        krg_max=float(p.get("krg_max", 0.85)),
+                        krog_max=float(p.get("krog_max", 0.90)),
+                        lam=float(p.get("lam", 2.0)),
+                    )
+                else:
+                    ev = corey_gas_oil_relperm(
+                        sg_grid,
+                        swirr=float(p.get("swirr", 0.15)),
+                        sgc=float(p.get("sgc", 0.05)),
+                        sorg=float(p.get("sorg", 0.15)),
+                        krg_max=float(p.get("krg_max", 0.85)),
+                        krog_max=float(p.get("krog_max", 0.90)),
+                        ng=float(p.get("ng", 2.5)),
+                        nog=float(p.get("nog", 2.5)),
+                    )
+                envelopes[case_name] = {
+                    "sg": [round(float(v), 4) for v in ev["sg"]],
+                    "krg": [round(float(v), 5) for v in ev["krg"]],
+                    "krog": [round(float(v), 5) for v in ev["krog"]],
+                }
+            elif fs == "gas_water":
+                sw_grid = np.linspace(float(p.get("swirr", 0.15)), 1.0, inputs.n_points)
+                ev = gas_water_relperm(
+                    sw_grid,
+                    model=m,
+                    swirr=float(p.get("swirr", 0.15)),
+                    sgr=float(p.get("sgr", 0.20)),
+                    krw_max=float(p.get("krw_max", 0.35)),
+                    krg_max=float(p.get("krg_max", 0.85)),
+                    nw=float(p.get("nw", 3.0)),
+                    ng=float(p.get("ng", 2.5)),
+                    lam=float(p.get("lam", 2.0)),
+                    lw=float(p.get("lw", 2.0)),
+                    ew=float(p.get("ew", 1.5)),
+                    tw=float(p.get("tw", 2.0)),
+                    lg=float(p.get("lg", 2.0)),
+                    eg=float(p.get("eg", 1.5)),
+                    tg=float(p.get("tg", 2.0)),
+                )
+                envelopes[case_name] = {
+                    "sw": [round(float(v), 4) for v in ev["sw"]],
+                    "krw": [round(float(v), 5) for v in ev["krw"]],
+                    "krg": [round(float(v), 5) for v in ev["krg"]],
+                }
+            else:
+                sw_grid = np.linspace(float(p.get("swirr", 0.15)), 1.0, inputs.n_points)
+                if m == "let":
+                    ev = let_relperm(
+                        sw_grid,
+                        swirr=float(p.get("swirr", 0.15)),
+                        sor=float(p.get("sor", 0.20)),
+                        krw_max=float(p.get("krw_max", 0.30)),
+                        kro_max=float(p.get("kro_max", 0.90)),
+                        lw=float(p.get("lw", 2.0)),
+                        ew=float(p.get("ew", 1.5)),
+                        tw=float(p.get("tw", 2.0)),
+                        lo=float(p.get("lo", 2.0)),
+                        eo=float(p.get("eo", 1.5)),
+                        to=float(p.get("to", 2.0)),
+                    )
+                elif m == "brooks_corey":
+                    ev = brooks_corey_relperm(
+                        sw_grid,
+                        swirr=float(p.get("swirr", 0.15)),
+                        sor=float(p.get("sor", 0.20)),
+                        krw_max=float(p.get("krw_max", 0.30)),
+                        kro_max=float(p.get("kro_max", 0.90)),
+                        lam=float(p.get("lam", 2.0)),
+                    )
+                else:
+                    ev = corey_relperm(
+                        sw_grid,
+                        swirr=float(p.get("swirr", 0.15)),
+                        sor=float(p.get("sor", 0.20)),
+                        krw_max=float(p.get("krw_max", 0.30)),
+                        kro_max=float(p.get("kro_max", 0.90)),
+                        nw=float(p.get("nw", 3.0)),
+                        no=float(p.get("no", 2.5)),
+                    )
+                envelopes[case_name] = {
+                    "sw": [round(float(v), 4) for v in ev["sw"]],
+                    "krw": [round(float(v), 5) for v in ev["krw"]],
+                    "kro": [round(float(v), 5) for v in ev["kro"]],
+                }
+        return {**cases, "envelopes": envelopes}
+    except Exception as e:
+        raise HTTPException(
+            status_code=400, detail=f"Error generating SCAL uncertainty cases: {e}"
+        ) from e
+
+
+@router.post(
+    "/hysteresis",
+    summary="Calibrate Land Trapping & Evaluate Killough / Carlson Scanning Curves",
+    operation_id="evaluate_scal_hysteresis",
+)
+async def evaluate_scal_hysteresis_endpoint(inputs: HysteresisEvalInput):
+    """Calibrate Land's C and evaluate drainage, imbibition, and scanning curves."""
+    try:
+        if inputs.s_init and inputs.s_trapped:
+            land = fit_land_trapping(inputs.s_init, inputs.s_trapped)
+            c_val = (
+                float(inputs.land_c)
+                if inputs.land_c is not None
+                else float(land["land_c"])
+            )
+        else:
+            c_val = float(inputs.land_c) if inputs.land_c is not None else 1.5
+            land = {
+                "land_c": round(c_val, 4),
+                "sgt_max": round(1.0 / (1.0 + c_val), 4),
+                "r2": 0.0,
+                "rmse": 0.0,
+                "count": 0,
+                "source": "USER_CONFIGURED"
+                if inputs.land_c is not None
+                else "DEFAULT_FALLBACK",
+            }
+        s_rev = float(np.clip(inputs.s_rev, inputs.s_min + 0.05, inputs.s_max))
+        s_trapped = float(land_trapped_saturation(s_rev, c_val))
+        s_trapped_max = float(land_trapped_saturation(inputs.s_max, c_val))
+        s_grid = np.linspace(0.0, inputs.s_max, 41)
+
+        def _drain(s):
+            sn = np.clip(
+                (s - inputs.s_min) / max(inputs.s_max - inputs.s_min, 1e-6), 0.0, 1.0
+            )
+            return inputs.kr_drain_max * np.power(sn, inputs.n_drain)
+
+        def _imb(s):
+            sn = np.clip(
+                (s - s_trapped_max) / max(inputs.s_max - s_trapped_max, 1e-6), 0.0, 1.0
+            )
+            return inputs.kr_imb_max * np.power(sn, inputs.n_imb)
+
+        kr_d = _drain(s_grid)
+        kr_i = _imb(s_grid)
+        s_scan = np.linspace(s_trapped, s_rev, 25)
+        if inputs.model.strip().lower() == "carlson":
+            kr_scan = carlson_scanning_curve(s_scan, s_rev, s_trapped, _drain)
+        else:
+            kr_scan = killough_scanning_curve(
+                s_scan,
+                s_rev,
+                s_trapped,
+                _drain,
+                _imb,
+                s_max=inputs.s_max,
+                s_trapped_max=s_trapped_max,
+            )
+
+        si_curve = np.linspace(0.0, inputs.s_max, 25)
+        st_curve = np.asarray(land_trapped_saturation(si_curve, c_val), dtype=float)
+        return {
+            "land": land,
+            "model": inputs.model.strip().lower(),
+            "s_rev": round(s_rev, 4),
+            "s_trapped": round(s_trapped, 4),
+            "s_trapped_max": round(s_trapped_max, 4),
+            "s": [round(float(v), 4) for v in s_grid],
+            "kr_drainage": [round(float(v), 5) for v in kr_d],
+            "kr_imbibition": [round(float(v), 5) for v in kr_i],
+            "s_scan": [round(float(v), 4) for v in s_scan],
+            "kr_scan": [round(float(v), 5) for v in kr_scan],
+            "land_curve_si": [round(float(v), 4) for v in si_curve],
+            "land_curve_st": [round(float(v), 4) for v in st_curve],
+        }
+    except Exception as e:
+        raise HTTPException(
+            status_code=400, detail=f"Error evaluating SCAL hysteresis: {e}"
+        ) from e
+
+
+@router.post(
+    "/endpoint_correlation",
+    summary="Fit Rock-Quality Correlation for ENDSCALE Endpoints (Sor, Sorg, krw_max, krg_max)",
+    operation_id="fit_scal_endpoint_correlation",
+)
+async def fit_endpoint_correlation_endpoint(inputs: EndpointCorrelationInput):
+    """Fit an empirical porosity/permeability correlation for dynamic ENDSCALE endpoints."""
+    try:
+        return fit_endpoint_rock_quality_correlation(
+            poro=inputs.poro,
+            perm=inputs.perm,
+            endpoint_vals=inputs.endpoint_vals,
+            equation=inputs.equation,
+            clamp=(inputs.clamp_min, inputs.clamp_max),
+        )
+    except Exception as e:
+        raise HTTPException(
+            status_code=400, detail=f"Error fitting endpoint correlation: {e}"
         ) from e
 
 

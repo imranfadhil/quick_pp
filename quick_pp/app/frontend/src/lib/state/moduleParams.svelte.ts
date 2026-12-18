@@ -14,13 +14,71 @@ export const SINGLE_WELL_REGIONAL_DEFAULTS: Record<ParamModuleKey, Record<string
 	'qaqc-badhole': {
 		useCali: true,
 		caliThreshold: 2.0,
+		undergaugeThold: 0.0,
 		useHoleSections: true,
 		autoBitsize: true,
-		useDrift: true,
-		driftWindowM: 50.0,
-		driftThresholdSigma: 2.5,
-		useDensityWashout: false,
-		caliSpikeThreshold: 0.5
+		bitsizeDefault: 8.5,
+		useDrho: true,
+		drhoThreshold: 0.15,
+		drhoNegThreshold: 0.10,
+		useRhobNphi: false,
+		rhobMin: 1.95,
+		rhobMax: 2.95,
+		nphiMax: 0.45,
+		excludeCoal: true,
+		useRugosity: false,
+		rugosityWindow: 21,
+		rhobTrendFactor: 0.05,
+		caliSpikeThreshold: 0.5,
+		caliDerivThreshold: 0.0,
+		useRhobDtc: false,
+		rhobDtcThreshold: 0.15,
+		rhobDtcGasGuard: true,
+		rhobDtcSaltGuard: true,
+		rhobDtcMinRun: 2,
+		useOvality: false,
+		ovalityThreshold: 1.5,
+		useCorroborated: false,
+		bufferPts: 0,
+		bridgeGap: 0
+	},
+	'qaqc-rhob-recon': {
+		method: 'auto',
+		includeNphi: false,
+		ridgeAlpha: 1.0,
+		syncEndpoints: true,
+		excludeCoal: true,
+		nphiScope: 'severe_only',
+		nphiDcaliThreshold: 3.5,
+		nphiMaxThreshold: 0.45,
+		useEnvCorrInMild: true,
+		dtcScope: 'off',
+		dtcMethod: 'auto',
+		dtcDcaliThreshold: 4.5,
+		dtsScope: 'off',
+		dtsMethod: 'auto',
+		dtsDcaliThreshold: 2.5,
+		spliceMode: 'anchored_taper',
+		taperDepthFt: 3.0,
+		infillMissingNd: true,
+		nphiCoupling: 'physics_prior',
+		excludeHcFromCalibration: false,
+		excludeRtInHc: 'auto',
+		fitByZone: false
+	},
+	'qaqc-imputation': {
+		method: 'extra_trees',
+		neighbors: 5,
+		gapScope: 'internal_only',
+		maxGapM: 25.0,
+		fitScope: 'by_zone',
+		excludeBadholeCoal: true,
+		excludeRtInHc: 'auto',
+		logTransformResistivity: true,
+		includeDepthTrend: false,
+		tieBoundaries: true,
+		taperDepthFt: 3.0,
+		includeConditionalTargets: false
 	},
 	'qaqc-env': {
 		useEnvCorrected: true,
@@ -28,8 +86,8 @@ export const SINGLE_WELL_REGIONAL_DEFAULTS: Record<ParamModuleKey, Record<string
 		useHoleSections: true,
 		bitsizeDefault: 8.5,
 		mudWeight: 9.5,
-		surfaceTemp: 75.0,
-		tempGradient: 1.5,
+		surfaceTemp: 77.0,
+		tempGradient: 1.64592,
 		salinityPpm: 30000.0
 	},
 	'qaqc-enhance': {
@@ -70,7 +128,17 @@ export const SINGLE_WELL_REGIONAL_DEFAULTS: Record<ParamModuleKey, Record<string
 			potassiumCurve: 'POTA',
 			gammaClean: 20,
 			gammaShale: 120,
+			gammaCleanBottom: null,
+			gammaShaleBottom: null,
 			gammaEndpoints: {},
+			vshGrTransform: 'linear',
+			vshGrBaselineMode: 'constant',
+			grCleanBottom: null,
+			grClayBottom: null,
+			vshGrIntervals: [],
+			vshGrDepthBasis: 'md',
+			vshGrCompositeMode: 'none',
+			vshGrRhoShale: 2.65,
 			bulkGrClean: 20,
 			bulkGrShale: 120,
 			cgrThCoefficient: 4,
@@ -83,6 +151,7 @@ export const SINGLE_WELL_REGIONAL_DEFAULTS: Record<ParamModuleKey, Record<string
 			sonicFluidDt: 190,
 			logCorrectionMode: 'none',
 			useEditedLogs: true,
+			useImputedLogs: false,
 			useNormalizedLogs: false,
 			bypassManualOverrides: false,
 			grClean: 20.0,
@@ -108,9 +177,35 @@ export const SINGLE_WELL_REGIONAL_DEFAULTS: Record<ParamModuleKey, Record<string
 		method: 'choo',
 		m: 2.0,
 		A: 1000000,
-		coatesA: 10000.0,
+		B: 3.0,
+		C: 1.78,
+		autoB: false,
+		useContinuousM: false,
+		cClay: 6.0,
+		cSilt: 3.0,
+		s: 0.01,
+		timurA: 0.136,
+		timurB: 4.4,
+		timurC: 2.0,
+		coatesA: 1.0,
 		coatesB: 2.0,
 		coatesC: 2.0,
+		tixierC: 250.0,
+		mbFluid: 'oil',
+		mbC: 250.0,
+		mbmC: 100.0,
+		swirr: 0.2,
+		swirrMode: 'buckles',
+		swirrCurve: '',
+		swirrFallback: 'constant',
+		swirrBasis: 'auto',
+		bvwIrr: 0.04,
+		enforceSwbFloor: true,
+		saveSwirrCurve: true,
+		useMatrixPorosity: false,
+		clampPerm: true,
+		permMin: 0.0001,
+		permMax: 100000,
 		useTsInPerm: false
 	},
 	saturation: {
@@ -122,6 +217,9 @@ export const SINGLE_WELL_REGIONAL_DEFAULTS: Record<ParamModuleKey, Record<string
 		n: 2.0,
 		rwVal: 0.05,
 		waterSalinity: 30000,
+		useFluidSystems: true,
+		fluidFallbackMode: 'default',
+		useFptTemp: true,
 		rsh: 2.0,
 		swbMode: 'phie_phit',
 		swb: 0.2,
@@ -167,6 +265,8 @@ export const SINGLE_WELL_REGIONAL_DEFAULTS: Record<ParamModuleKey, Record<string
 
 export type ParamModuleKey =
 	| 'qaqc-badhole'
+	| 'qaqc-rhob-recon'
+	| 'qaqc-imputation'
 	| 'qaqc-env'
 	| 'qaqc-enhance'
 	| 'source_rock'
@@ -178,6 +278,8 @@ export type ParamModuleKey =
 
 export const PARAM_MODULE_KEYS: ParamModuleKey[] = [
 	'qaqc-badhole',
+	'qaqc-rhob-recon',
+	'qaqc-imputation',
 	'qaqc-env',
 	'qaqc-enhance',
 	'source_rock',
@@ -189,7 +291,9 @@ export const PARAM_MODULE_KEYS: ParamModuleKey[] = [
 ];
 
 export const PARAM_MODULE_LABELS: Record<ParamModuleKey, string> = {
-	'qaqc-badhole': 'Badhole',
+	'qaqc-badhole': 'Badhole Flagging',
+	'qaqc-rhob-recon': 'Badhole Log Recon',
+	'qaqc-imputation': 'Imputation',
 	'qaqc-env': 'Env. Corrections',
 	'qaqc-enhance': 'Resolution Enhancement',
 	source_rock: 'Source Rock (TOC)',
@@ -420,6 +524,14 @@ const REGISTRY: Record<ParamModuleKey, ParamAccessor> = {
 		get: () => clone(workbench.badholeParams),
 		set: (p) => assignKnown(workbench.badholeParams, p)
 	},
+	'qaqc-rhob-recon': {
+		get: () => clone(workbench.badholeRhobParams),
+		set: (p) => assignKnown(workbench.badholeRhobParams, p)
+	},
+	'qaqc-imputation': {
+		get: () => clone(workbench.imputationParams),
+		set: (p) => assignKnown(workbench.imputationParams, p)
+	},
 	'qaqc-env': {
 		get: () => clone(workbench.envCorrParams),
 		set: (p) => assignKnown(workbench.envCorrParams, p)
@@ -442,6 +554,7 @@ const REGISTRY: Record<ParamModuleKey, ParamAccessor> = {
 				workbench.lithoParams.bypassManualOverrides = prevBypass;
 			}
 			if (p?.litho && !p.litho.gammaEndpoints) workbench.lithoParams.gammaEndpoints = {};
+			if (p?.litho && !Array.isArray(p.litho.vshGrIntervals)) workbench.lithoParams.vshGrIntervals = [];
 			if (workbench.lithoParams.model === 'vsh_bulk') {
 				workbench.lithoParams.model = 'vsh_gr';
 				if (workbench.lithoParams.gammaSource === 'gr') {
@@ -573,6 +686,18 @@ function legacyWellEntry(
 			potassiumCurve: (cfg.gamma ?? cfg.bulk_shale)?.potassium_curve,
 			gammaClean: num((cfg.gamma ?? cfg.bulk_shale)?.gamma_clean),
 			gammaShale: num((cfg.gamma ?? cfg.bulk_shale)?.gamma_shale),
+			gammaCleanBottom: num(cfg.gamma?.gamma_clean_bottom),
+			gammaShaleBottom: num(cfg.gamma?.gamma_shale_bottom),
+			vshGrTransform: cfg.gamma?.vsh_gr_transform,
+			vshGrBaselineMode: cfg.gamma?.vsh_gr_baseline_mode,
+			grCleanBottom: num(cfg.gamma?.gr_clean_bottom),
+			grClayBottom: num(cfg.gamma?.gr_shale_bottom),
+			vshGrIntervals: Array.isArray(cfg.gamma?.vsh_gr_intervals)
+				? cfg.gamma.vsh_gr_intervals
+				: undefined,
+			vshGrDepthBasis: cfg.gamma?.vsh_gr_depth_basis,
+			vshGrCompositeMode: cfg.gamma?.vsh_gr_composite_mode,
+			vshGrRhoShale: num(cfg.gamma?.vsh_gr_rho_shale),
 			cgrThCoefficient: num((cfg.gamma ?? cfg.bulk_shale)?.cgr_th_coefficient),
 			cgrKCoefficient: num((cfg.gamma ?? cfg.bulk_shale)?.cgr_k_coefficient),
 			drySandNphi: sN,
@@ -601,13 +726,21 @@ function legacyWellEntry(
 			m: num(cfg.sw_m),
 			n: num(cfg.sw_n),
 			waterSalinity: num(cfg.water_salinity),
+			useFluidSystems:
+				typeof cfg.use_fluid_systems === 'boolean' ? cfg.use_fluid_systems : undefined,
+			fluidFallbackMode: ['default', 'nearest_salinity'].includes(cfg.fluid_fallback_mode)
+				? cfg.fluid_fallback_mode
+				: undefined,
 			rwPickett: num(cfg.rw_val),
+			qvMethod: ['cec', 'qvn', 'crossplot', 'dual_water'].includes(cfg.qv_method)
+				? cfg.qv_method
+				: undefined,
 			rsh: num(cfg.sw_rsh),
 			swbMode: ['phie_phit', 'vsh_phish', 'constant'].includes(cfg.sw_swb_mode)
 				? cfg.sw_swb_mode
 				: undefined,
 			swb: num(cfg.sw_swb),
-			rwbMode: ['shale', 'clavier_temp', 'constant'].includes(cfg.sw_rwb_mode)
+			rwbMode: ['shale', 'shale_trend', 'clavier_temp', 'constant'].includes(cfg.sw_rwb_mode)
 				? cfg.sw_rwb_mode
 				: undefined,
 			rwb: num(cfg.sw_rwb)

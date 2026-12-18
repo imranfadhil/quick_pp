@@ -124,10 +124,37 @@ CREATE TABLE IF NOT EXISTS "fluid_systems" (
     "project_id" INTEGER NOT NULL REFERENCES "projects"("project_id") ON DELETE CASCADE,
     "name" TEXT NOT NULL,
     "formation_water_salinity_ppm" REAL,
+    "rw_ref" REAL,
+    "rw_ref_temp_c" REAL,
+    "salinity_source" TEXT,
     "oil_api" REAL,
     "gor_scf_stb" REAL,
     "gas_sg" REAL,
     UNIQUE("project_id", "name")
+);
+
+-- -----------------------------------------------------------------------------
+-- TABLE: electrical_zones
+-- Project-level electrical rock parameters (a, m_mode, m, n, provenance) per
+-- stratigraphic zone (joined to formation_tops.name / ZONES). All fields optional.
+-- -----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS "electrical_zones" (
+    "electrical_zone_id" INTEGER PRIMARY KEY AUTOINCREMENT,
+    "project_id" INTEGER NOT NULL REFERENCES "projects"("project_id") ON DELETE CASCADE,
+    "zone_name" TEXT NOT NULL,
+    "a" REAL,
+    "m_mode" TEXT,
+    "m" REAL,
+    "m_slope" REAL,
+    "m_intercept" REAL,
+    "n" REAL,
+    "m_source" TEXT,
+    "n_source" TEXT,
+    "exponent_basis" TEXT,
+    "wettability" TEXT,
+    "net_stress_psi" REAL,
+    "remarks" TEXT,
+    UNIQUE("project_id", "zone_name")
 );
 
 -- -----------------------------------------------------------------------------
@@ -261,12 +288,13 @@ CREATE TABLE IF NOT EXISTS "core_measurements" (
 CREATE TABLE IF NOT EXISTS "relative_permeability" (
     "relperm_id" INTEGER PRIMARY KEY AUTOINCREMENT,
     "sample_id" INTEGER NOT NULL REFERENCES "core_samples"("sample_id") ON DELETE CASCADE,
+    "fluid_system" TEXT NOT NULL DEFAULT 'water_oil',
     "saturation" REAL NOT NULL,
     "kr" REAL NOT NULL,
     "phase" TEXT NOT NULL,
     "process" TEXT NOT NULL DEFAULT 'drainage',
     "method" TEXT,
-    UNIQUE("sample_id", "phase", "saturation", "process")
+    UNIQUE("sample_id", "fluid_system", "phase", "saturation", "process")
 );
 
 -- -----------------------------------------------------------------------------
@@ -275,17 +303,21 @@ CREATE TABLE IF NOT EXISTS "relative_permeability" (
 -- -----------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS "relperm_conditions" (
     "condition_id" INTEGER PRIMARY KEY AUTOINCREMENT,
-    "sample_id" INTEGER NOT NULL UNIQUE REFERENCES "core_samples"("sample_id") ON DELETE CASCADE,
+    "sample_id" INTEGER NOT NULL REFERENCES "core_samples"("sample_id") ON DELETE CASCADE,
+    "fluid_system" TEXT NOT NULL DEFAULT 'water_oil',
     "base_perm_md" REAL,
     "base_perm_type" TEXT,
     "mu_w_cp" REAL,
     "mu_o_cp" REAL,
+    "mu_g_cp" REAL,
+    "swc_test" REAL,
     "temperature_c" REAL,
     "net_stress_psi" REAL,
     "amott_index" REAL,
     "usbm_index" REAL,
     "wettability" TEXT,
-    "remarks" TEXT
+    "remarks" TEXT,
+    UNIQUE("sample_id", "fluid_system")
 );
 
 -- -----------------------------------------------------------------------------
@@ -328,6 +360,7 @@ CREATE INDEX IF NOT EXISTS "idx_project_members_user_id" ON "project_members" ("
 CREATE INDEX IF NOT EXISTS "idx_formation_tops_well_id" ON "formation_tops" ("well_id");
 CREATE INDEX IF NOT EXISTS "idx_fluid_contacts_well_id" ON "fluid_contacts" ("well_id");
 CREATE INDEX IF NOT EXISTS "idx_fluid_systems_project_id" ON "fluid_systems" ("project_id");
+CREATE INDEX IF NOT EXISTS "idx_electrical_zones_project_id" ON "electrical_zones" ("project_id");
 CREATE INDEX IF NOT EXISTS "idx_pressure_tests_well_id" ON "pressure_tests" ("well_id");
 CREATE INDEX IF NOT EXISTS "idx_well_surveys_well_id" ON "well_surveys" ("well_id");
 CREATE INDEX IF NOT EXISTS "idx_perforations_well_id" ON "perforations" ("well_id");

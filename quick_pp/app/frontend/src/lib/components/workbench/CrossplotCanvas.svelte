@@ -20,6 +20,7 @@
 		PETRO_COLORS
 	} from '$lib/utils/petrophysicsColors';
 	import { POROSITY_TRACK_RANGE } from '$lib/utils/trackLayout';
+	import { findNearestLogIndex } from '$lib/utils/corePlugMerge';
 	import { fmtDepth, fmtNum } from '$lib/utils/formatters';
 	import {
 		evalPermTransformEquation,
@@ -56,8 +57,10 @@
 	import {
 		BADHOLE_MARKER,
 		COAL_MARKER,
+		TIGHT_MARKER,
 		buildBadholeFlagTrace,
 		buildCoalFlagTrace,
+		buildTightFlagTrace,
 		classifySampleFlag,
 		isFlaggedTraceName,
 		resolveSampleFlags
@@ -90,6 +93,12 @@
 		type RhobReconQcParamsInput
 	} from '$lib/utils/rhobReconQc';
 	import {
+		buildImputationQcPlot,
+		summarizeImputationQc,
+		type ImputationGapWindow
+	} from '$lib/utils/imputationQc';
+	import MissingDataMatrix from './MissingDataMatrix.svelte';
+	import {
 		buildBulkVolumesQcPlot,
 		type BulkVolQcColorBy,
 		type BulkVolQcSummary,
@@ -115,7 +124,12 @@
 		computeDepthAlignmentQcSummary
 	} from '$lib/utils/depthAlignmentQc';
 	import { buildTempPressurePlot } from '$lib/utils/tempPressureProfile';
-	import { gammaEndpoints, gammaLabel } from '$lib/utils/lithology';
+	import {
+		applyVshGrTransform,
+		gammaEndpoints,
+		gammaLabel,
+		VSH_GR_TRANSFORM_OPTIONS
+	} from '$lib/utils/lithology';
 	import {
 		buildPermStatsTooltip,
 		buildPoroStatsTooltip,
@@ -148,12 +162,16 @@
 	} from '$lib/utils/poreThroat';
 	import {
 		estimateBqvReferenceRw,
+		estimateQvFromSwb,
+		estimateTempAndRw,
 		fillMissingCurve,
 		fitBqvCrossplot,
 		fitBqvCrossplotLine,
 		fitBqvCrossplotWithFixedIntercept,
-		resolveBqvCalibrationIndices
+		resolveBqvCalibrationIndices,
+		resolveFluidSystemWaterAtDepth
 	} from '$lib/utils/saturation';
+	import { exponentAxisRange } from '$lib/utils/electricalZones';
 	import { depthDisplay } from '$lib/state/depthDisplay.svelte';
 	import { depthFromMeters } from '$lib/utils/depthUnits';
 	import {
@@ -164,6 +182,7 @@
 	import VshCalibrationPanel from '$lib/components/workbench/VshCalibrationPanel.svelte';
 	import PorosityComparisonCanvas from '$lib/components/workbench/PorosityComparisonCanvas.svelte';
 	import PermeabilityComparisonCanvas from '$lib/components/workbench/PermeabilityComparisonCanvas.svelte';
+	import PermBucklesCanvas from '$lib/components/workbench/PermBucklesCanvas.svelte';
 	import RtExplainabilityCanvas from '$lib/components/workbench/RtExplainabilityCanvas.svelte';
 	import { getJson } from '$lib/api/client';
 	import { satCurvesForMethod } from '$lib/utils/satBasis';
@@ -226,6 +245,7 @@
 	let swCompHeaderTracks = $state<SwCompHeaderTrack[]>([]);
 	let swCompHiddenTraces = $state<Record<string, boolean>>({});
 	let swCompBasisMode = $state<'native' | 'total' | 'effective'>('native');
+	let imputationQcZoomResetRev = $state(0);
 
 	function toggleSwCompTrace(traceName: string) {
 		const nextHidden = !swCompHiddenTraces[traceName];
@@ -360,6 +380,8 @@
 				return traces.length > 0
 					? null
 					: 'No RHOB log curve available in the current depth and zone selection.';
+			case 'imputation-qc':
+				return null;
 			case 'hc-corr-qc':
 				return traces.length > 0
 					? null
@@ -660,13 +682,23 @@
 		const referenceDepth = params.bqvReferenceDepth ?? defaultReferenceDepth;
 		const tvd = wellData.curves['TVDSS'] ?? wellData.curves['TVD'] ?? dept;
 		const fallbackTvd = wellData.curves['DEPTH'] ?? dept;
+		const tempCurveForBqv =
+			(workbench.envCorrParams.useEnvCorrected ? wellData.curves['ENV_TEMP_C'] : undefined) ??
+			wellData.curves['TEMP_C'] ??
+			wellData.curves['TEMP'];
 		const referenceRw = estimateBqvReferenceRw(
 			params,
 			dept,
 			tvd,
 			fallbackTvd,
 			visibleIndices,
-			referenceDepth
+			referenceDepth,
+			{
+				tops: wellData.tops,
+				fluidSystems: projectData.fluidSystems,
+				useFluidSystems: params.useFluidSystems ?? true,
+				tempCurve: tempCurveForBqv
+			}
 		);
 		const anchoredAutoFit = fitBqvCrossplotWithFixedIntercept(
 			selectedFit.points,
@@ -1074,6 +1106,7 @@
 				return Number.NaN;
 			};
 
+			const coveredCgdIdx = new Set<number>();
 			if (wellData.coreSamples.length > 0) {
 				wellData.coreSamples.forEach((s, idx) => {
 					const origS = wellData.originalCoreSamples[idx];
@@ -1086,17 +1119,16 @@
 					const sampleVal = Number(s[driverCol ?? '']);
 					const driver = Number.isFinite(sampleVal) ? sampleVal : nearestDriver(dCur);
 					if (!Number.isFinite(driver)) return;
+					const { idx: nearIdx } = findNearestLogIndex(deptAll, dCur, 0.5);
+					if (nearIdx >= 0) coveredCgdIdx.add(nearIdx);
 					xPts.push(driver);
 					yPts.push(cgd);
 					depthPts.push(Number.isFinite(dCur) ? dCur : null);
 				});
 			}
-			if (
-				xPts.length === 0 &&
-				cgdCurve.length === deptAll.length &&
-				driverCurve.length === deptAll.length
-			) {
+			if (cgdCurve.length === deptAll.length && driverCurve.length === deptAll.length) {
 				for (const i of indices) {
+					if (coveredCgdIdx.has(i)) continue;
 					const cgd = Number(cgdCurve[i]);
 					const driver = Number(driverCurve[i]);
 					if (Number.isFinite(cgd) && cgd > 0 && Number.isFinite(driver)) {
@@ -1266,6 +1298,7 @@
 				depthUnit: depthDisplay.unit,
 				viewMode: workbench.rhobReconQcViewMode,
 				impactTrack: workbench.rhobReconQcImpactTrack,
+				depthTrackGroup: workbench.rhobReconQcDepthTrackGroup,
 				curveMode: workbench.rhobReconQcCurve,
 				params: buildRhobReconQcParams(),
 				coreSamples: wellData.coreSamples
@@ -1275,11 +1308,54 @@
 					t.visible = 'legendonly';
 				}
 			}
-			reconPlot.layout.uirevision = `rhob-recon-qc-${workbench.projectId}-${workbench.wellId}-${depthDisplay.unit}-${workbench.rhobReconQcViewMode}-${workbench.rhobReconQcImpactTrack}-${workbench.rhobReconQcCurve}-${workbench.badholeRhobParams.method}-${workbench.badholeRhobParams.nphiScope}-${workbench.lithoParams.badholeRhobMethod}-${workbench.lithoParams.badholeNphiScope}-${workbench.selectedZones.join(',')}-${workbench.depthFilter?.min ?? ''}_${workbench.depthFilter?.max ?? ''}`;
+			reconPlot.layout.uirevision = `rhob-recon-qc-${workbench.projectId}-${workbench.wellId}-${depthDisplay.unit}-${workbench.rhobReconQcViewMode}-${workbench.rhobReconQcDepthTrackGroup}-${workbench.rhobReconQcImpactTrack}-${workbench.rhobReconQcCurve}-${workbench.badholeRhobParams.method}-${workbench.badholeRhobParams.nphiScope}-${workbench.badholeRhobParams.dtcScope}-${workbench.badholeRhobParams.dtsScope}-${workbench.lithoParams.badholeRhobMethod}-${workbench.lithoParams.badholeNphiScope}-${workbench.selectedZones.join(',')}-${workbench.depthFilter?.min ?? ''}_${workbench.depthFilter?.max ?? ''}`;
 			return {
 				traces: reconPlot.traces,
 				layout: reconPlot.layout,
 				swCompHeaderTracks: reconPlot.headerTracks
+			};
+		}
+
+		if (effectiveMode === 'imputation-qc') {
+			const impSummary = summarizeImputationQc(
+				wellData.curves,
+				deptAll,
+				indices,
+				workbench.imputationSummaries,
+				workbench.wellId
+			);
+			const activeGap: ImputationGapWindow | null =
+				workbench.imputationQcActiveGapIdx > 0 &&
+				workbench.imputationQcActiveGapIdx <= impSummary.allGaps.length
+					? impSummary.allGaps[workbench.imputationQcActiveGapIdx - 1]
+					: null;
+			const impPlot = buildImputationQcPlot({
+				curves: wellData.curves,
+				depthsMeters: deptAll,
+				indices,
+				depthUnit: depthDisplay.unit,
+				viewMode:
+					workbench.imputationQcViewMode === 'matrix'
+						? 'depth'
+						: workbench.imputationQcViewMode,
+				selectedTarget: workbench.imputationQcTargetCurve,
+				showSyn: workbench.imputationQcShowSyn,
+				focusGap: activeGap,
+				summaries: workbench.imputationSummaries,
+				activeWellId: workbench.wellId
+			});
+			for (const t of impPlot.traces) {
+				if (t?.name && swCompHiddenTraces[t.name]) {
+					t.visible = 'legendonly';
+				}
+			}
+			const uirevTarget =
+				workbench.imputationQcViewMode === 'depth' ? 'all' : workbench.imputationQcTargetCurve;
+			impPlot.layout.uirevision = `imputation-qc-${workbench.projectId}-${workbench.wellId}-${depthDisplay.unit}-${workbench.imputationQcViewMode}-${uirevTarget}-${workbench.imputationQcShowSyn}-${workbench.imputationQcActiveGapIdx}-${imputationQcZoomResetRev}-${workbench.selectedZones.join(',')}-${workbench.depthFilter?.min ?? ''}_${workbench.depthFilter?.max ?? ''}`;
+			return {
+				traces: impPlot.traces,
+				layout: impPlot.layout,
+				swCompHeaderTracks: impPlot.headerTracks
 			};
 		}
 
@@ -2003,6 +2079,7 @@
 				(workbench.lithoParams.enableHcCorrection || workbench.lithoParams.useHcCorrected);
 			const baselineParams = {
 				useRawOriLogs: !workbench.lithoParams.useEditedLogs,
+				useImputedLogs: workbench.lithoParams.useImputedLogs,
 				useNormalizedLogs: workbench.lithoParams.useNormalizedLogs,
 				useEnvCorrected: workbench.envCorrParams.useEnvCorrected,
 				confidenceWeighting: workbench.envCorrParams.confidenceWeighting,
@@ -2019,17 +2096,33 @@
 				[];
 			const hasFiniteCurve = (arr?: Array<number | null>) =>
 				Boolean(arr && arr.some((v) => v !== null && Number.isFinite(v)));
+			const fillImputedGaps = (
+				primary: Array<number | null>,
+				fallback: Array<number | null>
+			): Array<number | null> => {
+				if (!workbench.lithoParams.useImputedLogs) return primary;
+				const len = Math.max(primary.length, fallback.length);
+				const out: Array<number | null> = new Array(len);
+				for (let i = 0; i < len; i++) {
+					const v = primary[i];
+					out[i] =
+						typeof v === 'number' && Number.isFinite(v)
+							? v
+							: (fallback[i] ?? null);
+				}
+				return out;
+			};
 			const baseNphiPlot =
-				useEnh && hasFiniteCurve(wellData.curves['NPHI_ENH'])
-					? wellData.curves['NPHI_ENH']!
-					: useHc && hasFiniteCurve(wellData.curves['NPHI_HC'])
-						? wellData.curves['NPHI_HC']!
+				useHc && hasFiniteCurve(wellData.curves['NPHI_HC'])
+					? fillImputedGaps(wellData.curves['NPHI_HC']!, baseNphi)
+					: useEnh && hasFiniteCurve(wellData.curves['NPHI_ENH'])
+						? fillImputedGaps(wellData.curves['NPHI_ENH']!, baseNphi)
 						: baseNphi;
 			const baseRhobPlot =
-				useEnh && hasFiniteCurve(wellData.curves['RHOB_ENH'])
-					? wellData.curves['RHOB_ENH']!
-					: useHc && hasFiniteCurve(wellData.curves['RHOB_HC'])
-						? wellData.curves['RHOB_HC']!
+				useHc && hasFiniteCurve(wellData.curves['RHOB_HC'])
+					? fillImputedGaps(wellData.curves['RHOB_HC']!, baseRhob)
+					: useEnh && hasFiniteCurve(wellData.curves['RHOB_ENH'])
+						? fillImputedGaps(wellData.curves['RHOB_ENH']!, baseRhob)
 						: baseRhob;
 			const useBhReconRhob =
 				workbench.lithoParams.badholeTreatment === 'reconstruct' &&
@@ -2086,7 +2179,9 @@
 			const grArr =
 				workbench.envCorrParams.useEnvCorrected && hasFiniteCurve(wellData.curves['GR_ENV_CORR'])
 					? wellData.curves['GR_ENV_CORR']!
-					: (wellData.curves['GR'] ?? []);
+					: workbench.lithoParams.useImputedLogs && hasFiniteCurve(wellData.curves['GR_IMP'])
+						? wellData.curves['GR_IMP']!
+						: (wellData.curves['GR'] ?? []);
 			const sampleFlags = resolveSampleFlags(wellData.curves, workbench.lithoParams);
 
 			const xs: number[] = [];
@@ -2096,6 +2191,9 @@
 			const coalXs: number[] = [];
 			const coalYs: number[] = [];
 			const coalIdx: number[] = [];
+			const tightXs: number[] = [];
+			const tightYs: number[] = [];
+			const tightIdx: number[] = [];
 			const badholeXs: number[] = [];
 			const badholeYs: number[] = [];
 			const badholeIdx: number[] = [];
@@ -2111,6 +2209,10 @@
 						coalXs.push(x);
 						coalYs.push(y);
 						coalIdx.push(idx);
+					} else if (flag === 'tight') {
+						tightXs.push(x);
+						tightYs.push(y);
+						tightIdx.push(idx);
 					} else if (flag === 'badhole') {
 						badholeXs.push(x);
 						badholeYs.push(y);
@@ -2154,6 +2256,17 @@
 						y: coalYs,
 						customdata: coalIdx,
 						hovertemplate: 'COAL<br>NPHI: %{x:.3f}<br>RHOB: %{y:.3f}<extra></extra>'
+					})
+				);
+			}
+
+			if (tightXs.length > 0) {
+				traces.push(
+					buildTightFlagTrace({
+						x: tightXs,
+						y: tightYs,
+						customdata: tightIdx,
+						hovertemplate: 'TIGHT / CEMENT<br>NPHI: %{x:.3f}<br>RHOB: %{y:.3f}<extra></extra>'
 					})
 				);
 			}
@@ -2470,6 +2583,9 @@
 			const coalXs: number[] = [];
 			const coalYs: number[] = [];
 			const coalIdx: number[] = [];
+			const tightXs: number[] = [];
+			const tightYs: number[] = [];
+			const tightIdx: number[] = [];
 			const badholeXs: number[] = [];
 			const badholeYs: number[] = [];
 			const badholeIdx: number[] = [];
@@ -2492,6 +2608,10 @@
 					bariteXs.push(x);
 					bariteYs.push(rhob);
 					bariteIdx.push(idx);
+				} else if (flag === 'tight') {
+					tightXs.push(x);
+					tightYs.push(rhob);
+					tightIdx.push(idx);
 				} else if (flag === 'badhole') {
 					badholeXs.push(x);
 					badholeYs.push(rhob);
@@ -2531,6 +2651,18 @@
 						y: coalYs,
 						customdata: coalIdx,
 						hovertemplate: `COAL<br>${useU ? 'U' : 'PEF'}=%{x:.2f}, RHOB=%{y:.3f} g/cc<extra></extra>`
+					})
+				);
+			}
+
+			if (tightXs.length > 0) {
+				traces.push(
+					buildTightFlagTrace({
+						type: 'scattergl',
+						x: tightXs,
+						y: tightYs,
+						customdata: tightIdx,
+						hovertemplate: `TIGHT / CEMENT<br>${useU ? 'U' : 'PEF'}=%{x:.2f}, RHOB=%{y:.3f} g/cc<extra></extra>`
 					})
 				);
 			}
@@ -5717,26 +5849,31 @@
 			};
 
 			const sp = workbench.saturationParams;
-			const getRwAtDepth = (depthM: number) => {
+			const tempCurveForSat =
+				(workbench.envCorrParams.useEnvCorrected ? wellData.curves['ENV_TEMP_C'] : undefined) ??
+				wellData.curves['TEMP_C'] ??
+				wellData.curves['TEMP'];
+			const getRwAtDepth = (depthM: number, sampleIdx?: number) => {
 				if (sp.rwMode === 'pickett' && Number.isFinite(sp.rwPickett) && sp.rwPickett > 0) {
 					return sp.rwPickett;
 				}
-				const sTemp = Number.isFinite(sp.surfaceTemp) ? sp.surfaceTemp : 25.0;
-				const tGrad = Number.isFinite(sp.tempGradient) ? sp.tempGradient : 30.0;
-				let tempC: number;
-				if (sp.measSystem === 'imperial') {
-					const tvdKft = (depthM * 3.28084) / 1000.0;
-					const tempF = sTemp + tGrad * tvdKft;
-					tempC = Math.max(5, Math.min(250, ((tempF - 32.0) * 5.0) / 9.0));
-				} else {
-					tempC = Math.max(5, Math.min(250, sTemp + tGrad * (depthM / 1000.0)));
-				}
-				const tempF = (tempC * 9.0) / 5.0 + 32.0;
-				const sal = Math.max(
-					100,
-					Number.isFinite(sp.waterSalinity) ? sp.waterSalinity : 35000
+				const water = resolveFluidSystemWaterAtDepth(
+					depthM,
+					wellData.tops,
+					projectData.fluidSystems,
+					sp.waterSalinity,
+					sp.useFluidSystems ?? true
 				);
-				return Math.pow(400000.0 / (sal * tempF), 0.88);
+				const tOv =
+					sampleIdx != null && tempCurveForSat && Number.isFinite(tempCurveForSat[sampleIdx])
+						? tempCurveForSat[sampleIdx]
+						: null;
+				return estimateTempAndRw(depthM, sp, {
+					overrideTempC: tOv,
+					overrideSalinityPpm: water.salinityPpm,
+					overrideRwRef: water.rwRef,
+					overrideRwRefTempC: water.rwRefTempC
+				}).rw;
 			};
 
 			const percentile = (arr: number[], p: number): number => {
@@ -5894,7 +6031,7 @@
 				const rwVal =
 					Number.isFinite(rwCurve[idx]) && rwCurve[idx] > 0
 						? rwCurve[idx]
-						: getRwAtDepth(d);
+						: getRwAtDepth(d, idx);
 				rwX.push(!coal && Number.isFinite(rwVal) && rwVal > 0 ? rwVal : null);
 				rwY.push(d);
 
@@ -6139,10 +6276,11 @@
 				return wellData.isDepthInActiveFilter(depth);
 			};
 
-			// Discrete CPORE core samples
+			// Discrete CPORE core samples + uncovered LAS-imported CPORE curve plugs
 			const cporeX: number[] = [];
 			const cporeY: number[] = [];
 			const cporeLabels: string[] = [];
+			const coveredCporeIdx = new Set<number>();
 			if (wellData.coreSamples && wellData.coreSamples.length > 0) {
 				const seenPoro = new Set<string>();
 				let sampleSeq = 1;
@@ -6160,6 +6298,8 @@
 								: pRaw
 							: null;
 					if (pVal !== null && pVal >= 0 && pVal <= 0.6) {
+						const { idx: nearIdx } = findNearestLogIndex(deptAll, sd, 0.5);
+						if (nearIdx >= 0) coveredCporeIdx.add(nearIdx);
 						const key = `${sd.toFixed(3)}_${pVal.toFixed(5)}`;
 						if (!seenPoro.has(key)) {
 							seenPoro.add(key);
@@ -6174,24 +6314,23 @@
 				});
 			}
 
-			// Fallback to continuous CPORE curve if no discrete samples in this zone
-			if (cporeX.length === 0) {
-				const cporeRaw = wellData.curves['CPORE'] ?? wellData.curves['CORE_PORO'];
-				if (cporeRaw && cporeRaw.length === deptAll.length) {
-					for (const idx of indices) {
-						const d = deptAll[idx];
-						const pRaw = Number(cporeRaw[idx]);
-						const pVal =
-							Number.isFinite(pRaw) && pRaw > 0
-								? pRaw > 1.0
-									? pRaw / 100.0
-									: pRaw
-								: null;
-						if (Number.isFinite(d) && pVal !== null && pVal >= 0 && pVal <= 0.6) {
-							cporeX.push(pVal);
-							cporeY.push(d);
-							cporeLabels.push('');
-						}
+			// Always union any uncovered LAS CPORE curve points so partial SCAL/RCA rows never hide LAS core
+			const cporeRaw = wellData.curves['CPORE'] ?? wellData.curves['CORE_PORO'];
+			if (cporeRaw && cporeRaw.length === deptAll.length) {
+				for (const idx of indices) {
+					if (coveredCporeIdx.has(idx)) continue;
+					const d = deptAll[idx];
+					const pRaw = Number(cporeRaw[idx]);
+					const pVal =
+						Number.isFinite(pRaw) && pRaw > 0
+							? pRaw > 1.0
+								? pRaw / 100.0
+								: pRaw
+							: null;
+					if (Number.isFinite(d) && pVal !== null && pVal >= 0 && pVal <= 0.6) {
+						cporeX.push(pVal);
+						cporeY.push(d);
+						cporeLabels.push('');
 					}
 				}
 			}
@@ -6217,8 +6356,11 @@
 
 			// --- TRACK 4: Qv / Qvn & Qv core (linear, dynamic scale) ---
 			// X-Axis: 'x5' (xaxis5)
-			const qvLabel = isQvnMode ? 'Qvn' : 'Qv';
+			const isDwQvMode = (sp.qvMethod ?? 'cec') === 'dual_water';
+			const qvLabel = isQvnMode ? 'Qvn' : isDwQvMode ? 'Qv (DW)' : 'Qv';
 			const qvUnit = isQvnMode ? 'v/v' : 'meq/mL';
+			const swbCurveForQv = wellData.curves['SWB'] ?? [];
+			const salCurveForQv = wellData.curves['RW_SAL'] ?? [];
 			const qvLogX: (number | null)[] = [];
 			const qvLogY: number[] = [];
 			for (const idx of indices) {
@@ -6230,15 +6372,31 @@
 					const rawQ = qvCurve[idx];
 					if (Number.isFinite(rawQ)) {
 						qVal = rawQ;
+					} else if (isDwQvMode) {
+						const pt = phitRaw[idx];
+						const pe = phieRaw[idx];
+						const swbVal = Number.isFinite(swbCurveForQv[idx])
+							? swbCurveForQv[idx]
+							: Number.isFinite(pt) && pt > 1e-4 && Number.isFinite(pe)
+								? Math.max(0, Math.min(1, 1 - pe / pt))
+								: Number.NaN;
+						if (Number.isFinite(swbVal)) {
+							const salVal = Number.isFinite(salCurveForQv[idx])
+								? salCurveForQv[idx]
+								: sp.waterSalinity;
+							qVal = estimateQvFromSwb(swbVal, salVal);
+						}
 					} else {
 						const phi = phitRaw[idx];
 						const rawClay = Number.isFinite(vclay[idx]) ? vclay[idx] : getVshale(idx);
 						if (Number.isFinite(phi) && phi > 0.02 && Number.isFinite(rawClay) && rawClay >= 0) {
 							const vclayBulk = Math.max(0, Math.min(1, rawClay * Math.max(0, 1 - phi)));
+							const phiSh = phiShByIdx.get(idx) ?? 0.15;
+							const vclayWet = Math.min(1, vclayBulk / Math.max(0.2, 1 - Math.min(0.8, phiSh)));
 							const rhoClay = Number.isFinite(sp.rhoDryClay) && sp.rhoDryClay > 0 ? sp.rhoDryClay : 2.71;
 							const cecClay = Number.isFinite(sp.cecClay) && sp.cecClay >= 0 ? sp.cecClay : 0.1;
 							qVal = isQvnMode
-								? Math.min(1.0, (vclayBulk * (phiShByIdx.get(idx) ?? 0.15)) / phi)
+								? Math.min(1.0, (vclayWet * phiSh) / phi)
 								: (vclayBulk * rhoClay * cecClay) / phi;
 						}
 					}
@@ -6264,6 +6422,7 @@
 			const qvCoreX: number[] = [];
 			const qvCoreY: number[] = [];
 			const qvCoreLabels: string[] = [];
+			const coveredQvIdx = new Set<number>();
 			if (wellData.coreSamples && wellData.coreSamples.length > 0) {
 				const seenQv = new Set<string>();
 				let sampleSeq = 1;
@@ -6275,6 +6434,8 @@
 					if (!isSampleInActiveFilter(s, sd)) return;
 					const qvRaw = Number(s.qv ?? s.QV ?? s.qv_core ?? s.QV_CORE);
 					if (Number.isFinite(sd) && Number.isFinite(qvRaw) && qvRaw >= 0) {
+						const { idx: nearIdx } = findNearestLogIndex(deptAll, sd, 0.5);
+						if (nearIdx >= 0) coveredQvIdx.add(nearIdx);
 						const key = `${sd.toFixed(3)}_${qvRaw.toFixed(4)}`;
 						if (!seenQv.has(key)) {
 							seenQv.add(key);
@@ -6289,18 +6450,16 @@
 				});
 			}
 
-			// Fallback to continuous QV_CORE curve if no discrete samples in this zone
-			if (qvCoreX.length === 0) {
-				const qvCoreRaw = wellData.curves['QV_CORE'];
-				if (qvCoreRaw && qvCoreRaw.length === deptAll.length) {
-					for (const idx of indices) {
-						const d = deptAll[idx];
-						const qvRaw = Number(qvCoreRaw[idx]);
-						if (Number.isFinite(d) && Number.isFinite(qvRaw) && qvRaw >= 0) {
-							qvCoreX.push(qvRaw);
-							qvCoreY.push(d);
-							qvCoreLabels.push('');
-						}
+			const qvCoreRaw = wellData.curves['QV_CORE'];
+			if (qvCoreRaw && qvCoreRaw.length === deptAll.length) {
+				for (const idx of indices) {
+					if (coveredQvIdx.has(idx)) continue;
+					const d = deptAll[idx];
+					const qvRaw = Number(qvCoreRaw[idx]);
+					if (Number.isFinite(d) && Number.isFinite(qvRaw) && qvRaw >= 0) {
+						qvCoreX.push(qvRaw);
+						qvCoreY.push(d);
+						qvCoreLabels.push('');
 					}
 				}
 			}
@@ -6358,8 +6517,41 @@
 				});
 				return out;
 			};
-			const mCore = collectCoreExponent(['m', 'M', 'm_core', 'M_CORE'], 0.5, 6);
-			const nCore = collectCoreExponent(['n', 'N', 'n_core', 'N_CORE'], 0.5, 8);
+			const mCore = collectCoreExponent(
+				[
+					'm',
+					'M',
+					'm_core',
+					'M_CORE',
+					'core_m',
+					'CORE_M',
+					'cementation',
+					'cementation_factor',
+					'cementation_exponent',
+					'cement_exp',
+					'm_exp',
+					'm_exponent'
+				],
+				0.5,
+				6
+			);
+			const nCore = collectCoreExponent(
+				[
+					'n',
+					'N',
+					'n_core',
+					'N_CORE',
+					'core_n',
+					'CORE_N',
+					'saturation_exponent',
+					'sat_exponent',
+					'sat_exp',
+					'n_exp',
+					'n_exponent'
+				],
+				0.5,
+				8
+			);
 
 			if (mCore.x.length > 0) {
 				traces.push({
@@ -6380,15 +6572,23 @@
 				});
 			}
 
-			// --- n track: Archie saturation exponent (scalar from parameters) & core n ---
+			// --- n track: Archie / per-zone saturation exponent (N_CALC or scalar) & core n ---
 			// X-Axis: 'x7' (xaxis7)
+			const nCalcCurve = wellData.curves['N_CALC'] ?? [];
 			const nArchie = Number.isFinite(sp.n) && sp.n > 0 ? sp.n : 2.0;
 			const nLogX: (number | null)[] = [];
 			const nLogY: number[] = [];
+			let nHasCurve = false;
 			for (const idx of indices) {
 				const d = deptAll[idx];
 				if (!Number.isFinite(d)) continue;
-				nLogX.push(isCoalIdx(idx) ? null : nArchie);
+				const nCurveVal = nCalcCurve[idx];
+				if (Number.isFinite(nCurveVal) && nCurveVal > 0) {
+					nHasCurve = true;
+					nLogX.push(isCoalIdx(idx) ? null : nCurveVal);
+				} else {
+					nLogX.push(isCoalIdx(idx) ? null : nArchie);
+				}
 				nLogY.push(d);
 			}
 			const nLogFinite = finiteNums(nLogX);
@@ -6396,11 +6596,11 @@
 				traces.push({
 					type: 'scatter',
 					mode: 'lines',
-					name: 'n (Archie)',
+					name: nHasCurve ? 'n (Zone / Calc)' : 'n (Archie)',
 					x: nLogX,
 					y: nLogY.map(toDispDepth),
 					xaxis: 'x7',
-					line: { color: '#64748B', width: 1.2, dash: 'dot' },
+					line: { color: nHasCurve ? '#7C3AED' : '#64748B', width: nHasCurve ? 1.5 : 1.2, dash: nHasCurve ? 'solid' : 'dot' },
 					hovertemplate: `Depth: %{y:.2f} ${dUnit}<br>n: %{x:.2f}<extra></extra>`
 				});
 			}
@@ -6460,26 +6660,26 @@
 			const models =
 				basisMode === 'total'
 					? ([
-							{ key: 'SWT_ARCHIE', label: 'Archie (SWT)', short: 'Archie', color: '#64748B', method: 'archie' },
-							{ key: 'SWT_WAXMAN', label: 'Waxman-Smits (SWT)', short: 'WS', color: '#2563EB', method: 'waxman_smits' },
-							{ key: 'SWT_SIMANDOUX', label: 'Simandoux (SWT)', short: 'Sim', color: '#D97706', method: 'simandoux' },
-							{ key: 'SWT_INDONESIAN', label: 'Indonesian (SWT)', short: 'Indon', color: '#059669', method: 'indonesian' },
-							{ key: 'SWT_DUAL_WATER', label: 'Dual Water (SWT)', short: 'DW', color: '#7C3AED', method: 'dual_water' }
+							{ key: 'SWT_ARCHIE', label: 'Archie (SWT)', short: 'Archie', color: '#64748B', method: 'archie', derivedFromSwt: false },
+							{ key: 'SWT_WAXMAN', label: 'Waxman-Smits (SWT)', short: 'WS', color: '#2563EB', method: 'waxman_smits', derivedFromSwt: false },
+							{ key: 'SWT_SIMANDOUX', label: 'Simandoux (SWT)', short: 'Sim', color: '#D97706', method: 'simandoux', derivedFromSwt: false },
+							{ key: 'SWT_INDONESIAN', label: 'Indonesian (SWT)', short: 'Indon', color: '#059669', method: 'indonesian', derivedFromSwt: false },
+							{ key: 'SWT_DUAL_WATER', label: 'Dual Water (SWT)', short: 'DW', color: '#7C3AED', method: 'dual_water', derivedFromSwt: false }
 						] as const)
 					: basisMode === 'effective'
 						? ([
-								{ key: 'SWE_ARCHIE', label: 'Archie (SWE)', short: 'Archie', color: '#64748B', method: 'archie' },
-								{ key: 'SWE_WAXMAN', label: 'Waxman-Smits (SWE)', short: 'WS', color: '#2563EB', method: 'waxman_smits' },
-								{ key: 'SWE_SIMANDOUX', label: 'Simandoux (SWE)', short: 'Sim', color: '#D97706', method: 'simandoux' },
-								{ key: 'SWE_INDONESIAN', label: 'Indonesian (SWE)', short: 'Indon', color: '#059669', method: 'indonesian' },
-								{ key: 'SWE_DUAL_WATER', label: 'Dual Water (SWE)', short: 'DW', color: '#7C3AED', method: 'dual_water' }
+								{ key: 'SWE_ARCHIE', label: 'Archie (SWE)', short: 'Archie', color: '#64748B', method: 'archie', derivedFromSwt: true },
+								{ key: 'SWE_WAXMAN', label: 'Waxman-Smits (SWE)', short: 'WS', color: '#2563EB', method: 'waxman_smits', derivedFromSwt: true },
+								{ key: 'SWE_SIMANDOUX', label: 'Simandoux (SWE)', short: 'Sim', color: '#D97706', method: 'simandoux', derivedFromSwt: false },
+								{ key: 'SWE_INDONESIAN', label: 'Indonesian (SWE)', short: 'Indon', color: '#059669', method: 'indonesian', derivedFromSwt: false },
+								{ key: 'SWE_DUAL_WATER', label: 'Dual Water (SWE)', short: 'DW', color: '#7C3AED', method: 'dual_water', derivedFromSwt: true }
 							] as const)
 						: ([
-								{ key: 'SWT_ARCHIE', label: 'Archie (SWT)', short: 'Archie(t)', color: '#64748B', method: 'archie' },
-								{ key: 'SWT_WAXMAN', label: 'Waxman-Smits (SWT)', short: 'WS(t)', color: '#2563EB', method: 'waxman_smits' },
-								{ key: 'SWE_SIMANDOUX', label: 'Simandoux (SWE)', short: 'Sim(e)', color: '#D97706', method: 'simandoux' },
-								{ key: 'SWE_INDONESIAN', label: 'Indonesian (SWE)', short: 'Indon(e)', color: '#059669', method: 'indonesian' },
-								{ key: 'SWT_DUAL_WATER', label: 'Dual Water (SWT)', short: 'DW(t)', color: '#7C3AED', method: 'dual_water' }
+								{ key: 'SWT_ARCHIE', label: 'Archie (SWT)', short: 'Archie(t)', color: '#64748B', method: 'archie', derivedFromSwt: false },
+								{ key: 'SWT_WAXMAN', label: 'Waxman-Smits (SWT)', short: 'WS(t)', color: '#2563EB', method: 'waxman_smits', derivedFromSwt: false },
+								{ key: 'SWE_SIMANDOUX', label: 'Simandoux (SWE)', short: 'Sim(e)', color: '#D97706', method: 'simandoux', derivedFromSwt: false },
+								{ key: 'SWE_INDONESIAN', label: 'Indonesian (SWE)', short: 'Indon(e)', color: '#059669', method: 'indonesian', derivedFromSwt: false },
+								{ key: 'SWT_DUAL_WATER', label: 'Dual Water (SWT)', short: 'DW(t)', color: '#7C3AED', method: 'dual_water', derivedFromSwt: false }
 							] as const);
 
 			// Clay-bound water floor Swb (prefer backend SWB curve, fallback to 1 - PHIE / PHIT)
@@ -6534,15 +6734,40 @@
 					const depth = deptAll[idx];
 					if (!Number.isFinite(depth)) continue;
 					const coal = isCoalIdx(idx);
+					const vsh = getVshale(idx);
 					const modelValue = modelSw[idx];
+					// In All SWE mode, SWT->SWE conversion SWE = (SWT - Swb)/(1 - Swb) has
+					// error gain PHIT/PHIE = 1/(1 - Swb) and becomes singular in non-reservoir
+					// shales (low PHIE, high Swb, or high Vsh), causing rail-to-rail 0<->1 spikes.
+					let singularSwe = false;
+					if (basisMode === 'effective' && model.derivedFromSwt) {
+						const pt = phitRaw[idx];
+						const pe = phieRaw[idx];
+						const swbLocal =
+							Number.isFinite(pt) && pt > 1e-4 && Number.isFinite(pe) && pe >= 0
+								? Math.max(0, Math.min(1, 1 - pe / pt))
+								: Number.isFinite(swbCurve[idx])
+									? swbCurve[idx]
+									: 0;
+						if (
+							(Number.isFinite(pe) && pe < 0.015) ||
+							swbLocal > 0.75 ||
+							(Number.isFinite(vsh) && vsh > 0.75)
+						) {
+							singularSwe = true;
+						}
+					}
 					xs.push(
-						!coal && Number.isFinite(modelValue) && modelValue >= 0 && modelValue <= 1
+						!coal &&
+							!singularSwe &&
+							Number.isFinite(modelValue) &&
+							modelValue >= 0 &&
+							modelValue <= 1
 							? modelValue
 							: null
 					);
 					ys.push(toDispDepth(depth));
 					customIdx.push(idx);
-					const vsh = getVshale(idx);
 					vshAtDepth.push(!coal && Number.isFinite(vsh) && vsh >= 0 && vsh <= 1 ? vsh : null);
 				}
 				const isSelected = workbench.saturationParams.method === model.method;
@@ -6565,6 +6790,7 @@
 			const cswX: number[] = [];
 			const cswY: number[] = [];
 			const cswLabels: string[] = [];
+			const coveredCswIdx = new Set<number>();
 			if (wellData.coreSamples && wellData.coreSamples.length > 0) {
 				const seenCsw = new Set<string>();
 				let sampleSeq = 1;
@@ -6582,6 +6808,8 @@
 								: swRaw
 							: null;
 					if (swVal !== null && swVal >= 0 && swVal <= 1.0) {
+						const { idx: nearIdx } = findNearestLogIndex(deptAll, sd, 0.5);
+						if (nearIdx >= 0) coveredCswIdx.add(nearIdx);
 						const key = `${sd.toFixed(3)}_${swVal.toFixed(4)}`;
 						if (!seenCsw.has(key)) {
 							seenCsw.add(key);
@@ -6595,23 +6823,22 @@
 					}
 				});
 			}
-			if (cswX.length === 0) {
-				const cswRaw = wellData.curves['CSW'] ?? wellData.curves['SW_CORE'];
-				if (cswRaw && cswRaw.length === deptAll.length) {
-					for (const idx of indices) {
-						const d = deptAll[idx];
-						const swRaw = Number(cswRaw[idx]);
-						const swVal =
-							Number.isFinite(swRaw) && swRaw >= 0
-								? swRaw > 1.0
-									? swRaw / 100.0
-									: swRaw
-								: null;
-						if (Number.isFinite(d) && swVal !== null && swVal >= 0 && swVal <= 1.0) {
-							cswX.push(swVal);
-							cswY.push(d);
-							cswLabels.push('');
-						}
+			const cswRaw = wellData.curves['CSW'] ?? wellData.curves['SW_CORE'];
+			if (cswRaw && cswRaw.length === deptAll.length) {
+				for (const idx of indices) {
+					if (coveredCswIdx.has(idx)) continue;
+					const d = deptAll[idx];
+					const swRaw = Number(cswRaw[idx]);
+					const swVal =
+						Number.isFinite(swRaw) && swRaw >= 0
+							? swRaw > 1.0
+								? swRaw / 100.0
+								: swRaw
+							: null;
+					if (Number.isFinite(d) && swVal !== null && swVal >= 0 && swVal <= 1.0) {
+						cswX.push(swVal);
+						cswY.push(d);
+						cswLabels.push('');
 					}
 				}
 			}
@@ -6681,25 +6908,7 @@
 
 			// Track 2: m & m* (dynamic data-driven linear scale)
 			const allMVals = [...mFinite, ...mStarFinite, ...mCore.x];
-			let mRangeMin = 1.5;
-			let mRangeMax = 2.5;
-			if (allMVals.length > 0) {
-				const loRaw = allMVals.length >= 20 ? percentile(allMVals, 0.01) : Math.min(...allMVals);
-				const hiRaw = allMVals.length >= 20 ? percentile(allMVals, 0.99) : Math.max(...allMVals);
-				const pad = Math.max((hiRaw - loRaw) * 0.15, 0.05);
-				let lo = loRaw - pad;
-				let hi = hiRaw + pad;
-				if (hi - lo < 0.4) {
-					const mid = 0.5 * (lo + hi);
-					lo = mid - 0.2;
-					hi = mid + 0.2;
-				}
-				mRangeMin = Math.max(1.0, Math.floor(lo * 10) / 10);
-				mRangeMax = Math.min(3.5, Math.ceil(hi * 10) / 10);
-				if (mRangeMax - mRangeMin < 0.2) {
-					mRangeMax = Math.min(3.5, Number((mRangeMin + 0.4).toFixed(1)));
-				}
-			}
+			const [mRangeMin, mRangeMax] = exponentAxisRange(allMVals, [1.5, 2.5]);
 			baseLayout.xaxis3 = {
 				...baseX,
 				domain: SW_COMP_DOMAINS.m,
@@ -6712,25 +6921,7 @@
 			};
 			// Track n: saturation exponent (Archie scalar & core n), dynamic linear scale
 			const allNVals = [...nLogFinite, ...nCore.x];
-			let nRangeMin = 1.5;
-			let nRangeMax = 2.5;
-			if (allNVals.length > 0) {
-				const loN = Math.min(...allNVals);
-				const hiN = Math.max(...allNVals);
-				const padN = Math.max((hiN - loN) * 0.15, 0.05);
-				let lo = loN - padN;
-				let hi = hiN + padN;
-				if (hi - lo < 0.4) {
-					const mid = 0.5 * (lo + hi);
-					lo = mid - 0.2;
-					hi = mid + 0.2;
-				}
-				nRangeMin = Math.max(0.5, Math.floor(lo * 10) / 10);
-				nRangeMax = Math.min(5, Math.ceil(hi * 10) / 10);
-				if (nRangeMax - nRangeMin < 0.2) {
-					nRangeMax = Math.min(5, Number((nRangeMin + 0.4).toFixed(1)));
-				}
-			}
+			const [nRangeMin, nRangeMax] = exponentAxisRange(allNVals, [1.5, 2.5]);
 			baseLayout.xaxis7 = {
 				...baseX,
 				domain: SW_COMP_DOMAINS.n,
@@ -7442,6 +7633,15 @@
 					phitSh: wellData.curves['PHIT_SH'],
 					swb: wellData.curves['SWB'],
 					rwb: wellData.curves['RWB']
+				},
+				{
+					tops: wellData.tops,
+					fluidSystems: projectData.fluidSystems,
+					useFluidSystems: sp.useFluidSystems ?? true,
+					tempCurve:
+						(workbench.envCorrParams.useEnvCorrected ? wellData.curves['ENV_TEMP_C'] : undefined) ??
+						wellData.curves['TEMP_C'] ??
+						wellData.curves['TEMP']
 				}
 			);
 			const { xs, ys, vshs, depths, customIdx, coal, badhole, meanM, slope, intercept, r2 } =
@@ -7794,6 +7994,9 @@
 			const coalXs: number[] = [];
 			const coalYs: number[] = [];
 			const coalIdx: number[] = [];
+			const tightXs: number[] = [];
+			const tightYs: number[] = [];
+			const tightIdx: number[] = [];
 			const badholeXs: number[] = [];
 			const badholeYs: number[] = [];
 			const badholeIdx: number[] = [];
@@ -7823,6 +8026,10 @@
 					coalXs.push(n);
 					coalYs.push(m);
 					coalIdx.push(idx);
+				} else if (flag === 'tight') {
+					tightXs.push(n);
+					tightYs.push(m);
+					tightIdx.push(idx);
 				} else if (flag === 'badhole') {
 					badholeXs.push(n);
 					badholeYs.push(m);
@@ -7865,6 +8072,17 @@
 						y: coalYs,
 						customdata: coalIdx,
 						hovertemplate: 'COAL<br>N: %{x:.3f}<br>M: %{y:.3f}<extra></extra>'
+					})
+				);
+			}
+
+			if (tightXs.length > 0) {
+				traces.push(
+					buildTightFlagTrace({
+						x: tightXs,
+						y: tightYs,
+						customdata: tightIdx,
+						hovertemplate: 'TIGHT / CEMENT<br>N: %{x:.3f}<br>M: %{y:.3f}<extra></extra>'
 					})
 				);
 			}
@@ -8231,23 +8449,87 @@
 			}
 
 			// Archie Iso-Saturation lines (Sw = 100%, 50%, 20%): Rt = (a * Rw) / (Sw^n * phi^m)
+			// In Salinity & Temp mode with multiple active pressure systems, draw per-system Sw=100%
+			// reference lines so distinct salinity regimes aren't collapsed into a misleading median.
 			const phiLine = [0.02, 0.4];
-			for (const [sw, label, col] of [
-				[1.0, 'Sw=100% (Ro)', '#2563EB'],
-				[0.5, 'Sw=50%', '#D97706'],
-				[0.2, 'Sw=20%', '#16A34A']
-			] as const) {
-				const rtLine = phiLine.map(
-					(p) => (sp.a * sp.rwPickett) / (Math.pow(sw, sp.n) * Math.pow(p, sp.m))
-				);
-				traces.push({
-					type: 'scatter',
-					mode: 'lines',
-					name: label,
-					x: rtLine,
-					y: phiLine,
-					line: { color: col, width: 1.5, dash: sw === 1.0 ? 'solid' : 'dash' }
+			const pickettSystemLines: Array<{ name: string; rw: number }> = [];
+			if (sp.rwMode === 'salinity_temp' && (sp.useFluidSystems ?? true) && projectData.fluidSystems.length > 0) {
+				const deptP = wellData.curves['DEPT'] ?? wellData.curves['DEPTH'] ?? [];
+				const tvdP = wellData.curves['TVDSS'] ?? wellData.curves['TVD'] ?? deptP;
+				const rwCurveP = wellData.curves['RW'] ?? [];
+				const tCurveP =
+					(workbench.envCorrParams.useEnvCorrected ? wellData.curves['ENV_TEMP_C'] : undefined) ??
+					wellData.curves['TEMP_C'] ??
+					wellData.curves['TEMP'];
+				const bySys = new Map<string, number[]>();
+				for (const idx of wellData.visibleIndices) {
+					const d = deptP[idx];
+					if (!Number.isFinite(d)) continue;
+					const w = resolveFluidSystemWaterAtDepth(
+						d,
+						wellData.tops,
+						projectData.fluidSystems,
+						sp.waterSalinity,
+						true
+					);
+					const sysKey = w.fromFluidSystem && w.systemName ? w.systemName : 'Fallback';
+					const rwV =
+						Number.isFinite(rwCurveP[idx]) && rwCurveP[idx] > 0
+							? rwCurveP[idx]
+							: estimateTempAndRw(Number.isFinite(tvdP[idx]) ? tvdP[idx] : d, sp, {
+									overrideTempC: tCurveP && Number.isFinite(tCurveP[idx]) ? tCurveP[idx] : null,
+									overrideSalinityPpm: w.salinityPpm,
+									overrideRwRef: w.rwRef,
+									overrideRwRefTempC: w.rwRefTempC
+								}).rw;
+					if (!bySys.has(sysKey)) bySys.set(sysKey, []);
+					bySys.get(sysKey)!.push(rwV);
+				}
+				for (const [sName, vals] of bySys.entries()) {
+					if (vals.length === 0) continue;
+					vals.sort((a, b) => a - b);
+					const med = vals[Math.floor(vals.length / 2)];
+					if (Number.isFinite(med) && med > 0) pickettSystemLines.push({ name: sName, rw: med });
+				}
+			}
+
+			if (pickettSystemLines.length > 1) {
+				const sysPalette = ['#2563EB', '#0891B2', '#7C3AED', '#DB2777', '#EA580C', '#059669'];
+				pickettSystemLines.forEach((sys, sIdx) => {
+					const col = sysPalette[sIdx % sysPalette.length];
+					const rtLine = phiLine.map(
+						(p) => (sp.a * sys.rw) / Math.pow(p, sp.m)
+					);
+					traces.push({
+						type: 'scatter',
+						mode: 'lines',
+						name: `Ro (${sys.name} · Rw=${sys.rw.toFixed(3)})`,
+						x: rtLine,
+						y: phiLine,
+						line: { color: col, width: 1.75, dash: 'solid' }
+					});
 				});
+			} else {
+				const effRw = pickettSystemLines.length === 1 ? pickettSystemLines[0].rw : sp.rwPickett;
+				const rwLabelSuffix =
+					pickettSystemLines.length === 1 ? ` · ${pickettSystemLines[0].name}` : '';
+				for (const [sw, label, col] of [
+					[1.0, `Sw=100% (Ro${rwLabelSuffix})`, '#2563EB'],
+					[0.5, 'Sw=50%', '#D97706'],
+					[0.2, 'Sw=20%', '#16A34A']
+				] as const) {
+					const rtLine = phiLine.map(
+						(p) => (sp.a * effRw) / (Math.pow(sw, sp.n) * Math.pow(p, sp.m))
+					);
+					traces.push({
+						type: 'scatter',
+						mode: 'lines',
+						name: label,
+						x: rtLine,
+						y: phiLine,
+						line: { color: col, width: 1.5, dash: sw === 1.0 ? 'solid' : 'dash' }
+					});
+				}
 			}
 
 			baseLayout.xaxis.title = { text: 'True Resistivity Rt (ohm.m)' };
@@ -10138,7 +10420,13 @@
 			const sampleFlags = resolveSampleFlags(wellData.curves, workbench.lithoParams);
 			const coreFlagSuffix = (logIndex: number) => {
 				const f = classifySampleFlag(sampleFlags, logIndex);
-				return f === 'badhole' ? ' · ⚠ BADHOLE log depth' : f === 'coal' ? ' · COAL log depth' : '';
+				return f === 'badhole'
+					? ' · ⚠ BADHOLE log depth'
+					: f === 'coal'
+						? ' · COAL log depth'
+						: f === 'tight'
+							? ' · TIGHT / CEMENT log depth'
+							: '';
 			};
 			let coreBhLegendShown = false;
 			let coreCoalLegendShown = false;
@@ -10841,6 +11129,33 @@
 						marker: g.marker
 					});
 				}
+				const coreRows = allRows.filter((r) => r.CORE_VCLAY !== null);
+				if (coreRows.length > 0) {
+					traces.push({
+						type: 'scatter',
+						mode: 'markers',
+						name: `Core XRD (${vc.coreParity.curveName ?? 'Core'}, n=${coreRows.length})`,
+						legendgroup: 'vsh-core-xrd',
+						showlegend: xAxis === 'x',
+						x: coreRows.map((r) => r.CORE_VCLAY),
+						y: coreRows.map((r) => r.VSH_GR),
+						xaxis: xAxis,
+						yaxis: yAxis,
+						customdata: coreRows.map((r) => r.logIndex),
+						text: coreRows.map(
+							(r) =>
+								`Depth: ${fmtNum(toDispDepth(r.DEPTH), 2)}${dUnit} (${r.ZONE})<br>` +
+								`Core Clay: ${fmtNum(r.CORE_VCLAY, 3)} | VSH_GR: ${fmtNum(r.VSH_GR, 3)}`
+						),
+						hovertemplate: '%{text}<extra></extra>',
+						marker: {
+							size: 8.5,
+							symbol: 'star',
+							color: '#7C3AED',
+							line: { color: '#FFFFFF', width: 1 }
+						}
+					});
+				}
 			};
 
 			const buildGrCalibrationTraces = (xAxis: string, yAxis: string) => {
@@ -10917,17 +11232,92 @@
 					});
 				}
 
-				// Interactive Linear Calibration Line: (0,0) -> (grClean,0) -> (grClay,1) -> (maxGr,1)
+				// Reference nonlinear transform curves (faint dashed) so curvature is visible against data
+				const activeTr = lp.vshGrTransform ?? 'linear';
+				const rhoSh = Number.isFinite(lp.vshGrRhoShale) ? lp.vshGrRhoShale : 2.65;
+				const medRhob =
+					allRows.length > 0
+						? allRows.reduce((acc, r) => acc + r.RHOB, 0) / allRows.length
+						: 2.45;
+				const sampleTransformCurve = (tr: string) => {
+					const xs: number[] = [0];
+					const ys: number[] = [0];
+					const steps = 40;
+					for (let s = 0; s <= steps; s++) {
+						const igr = s / steps;
+						const grVal = gammaClean + igr * (gammaShale - gammaClean);
+						xs.push(grVal);
+						ys.push(applyVshGrTransform(igr, tr, medRhob, rhoSh));
+					}
+					xs.push(maxGr);
+					ys.push(1);
+					return { xs, ys };
+				};
+
+				const refStyles: Record<string, { color: string; dash: string }> = {
+					linear: { color: 'rgba(100, 116, 139, 0.55)', dash: 'dot' },
+					larionov_tertiary: { color: 'rgba(217, 119, 6, 0.55)', dash: 'dash' },
+					larionov_older: { color: 'rgba(5, 150, 105, 0.55)', dash: 'dashdot' },
+					clavier: { color: 'rgba(124, 58, 237, 0.55)', dash: 'longdash' },
+					steiber: { color: 'rgba(220, 38, 38, 0.5)', dash: 'dot' }
+				};
+				for (const opt of VSH_GR_TRANSFORM_OPTIONS) {
+					if (opt.value === activeTr || opt.value === 'density_ratio') continue;
+					const style = refStyles[opt.value];
+					if (!style) continue;
+					const { xs, ys } = sampleTransformCurve(opt.value);
+					traces.push({
+						type: 'scatter',
+						mode: 'lines',
+						name: `${opt.shortLabel} (ref)`,
+						x: xs,
+						y: ys,
+						xaxis: xAxis,
+						yaxis: yAxis,
+						line: { color: style.color, width: 1.3, dash: style.dash },
+						hoverinfo: 'name'
+					});
+				}
+
+				const activeCurve = sampleTransformCurve(activeTr);
+				const activeTrLabel =
+					VSH_GR_TRANSFORM_OPTIONS.find((o) => o.value === activeTr)?.shortLabel ?? 'Linear';
 				traces.push({
 					type: 'scatter',
 					mode: 'lines',
-					name: 'VSH_GR Calibration Line',
-					x: [0, gammaClean, gammaShale, maxGr],
-					y: [0, 0, 1, 1],
+					name: `Active: ${activeTrLabel}`,
+					x: activeCurve.xs,
+					y: activeCurve.ys,
 					xaxis: xAxis,
 					yaxis: yAxis,
-					line: { color: '#2563EB', width: 2.4 }
+					line: { color: '#2563EB', width: 2.6 }
 				});
+
+				const coreGrRows = allRows.filter((r) => r.CORE_VCLAY !== null);
+				if (coreGrRows.length > 0) {
+					traces.push({
+						type: 'scatter',
+						mode: 'markers',
+						name: `Core XRD (${vc.coreParity.curveName ?? 'Core'})`,
+						showlegend: xAxis === 'x',
+						x: coreGrRows.map((r) => r.GR),
+						y: coreGrRows.map((r) => r.CORE_VCLAY),
+						xaxis: xAxis,
+						yaxis: yAxis,
+						customdata: coreGrRows.map((r) => r.logIndex),
+						text: coreGrRows.map(
+							(r) =>
+								`Depth: ${fmtNum(toDispDepth(r.DEPTH), 2)}${dUnit}<br>${sourceLabel}: ${fmtNum(r.GR, 1)} gAPI | Core Clay: ${fmtNum(r.CORE_VCLAY, 3)}`
+						),
+						hovertemplate: '%{text}<extra></extra>',
+						marker: {
+							size: 8.5,
+							symbol: 'star',
+							color: '#7C3AED',
+							line: { color: '#FFFFFF', width: 1 }
+						}
+					});
+				}
 
 				traces.push({
 					type: 'scatter',
@@ -11192,6 +11582,128 @@
 					range: [-0.03, 1.03],
 					title: { text: 'VSH_GR (v/v)' }
 				};
+			} else if (subView === 'histogram') {
+				const goodGr = allRows
+					.filter((r) => r.REGIME !== 'excluded')
+					.map((r) => r.GR)
+					.filter(Number.isFinite)
+					.sort((a, b) => a - b);
+				const maxGrHist = Math.max(
+					sourceLabel === 'GR' ? 180 : 1,
+					gammaShale + 25,
+					goodGr.length ? goodGr[goodGr.length - 1] * 1.05 : 150
+				);
+				const pct = (f: number) => {
+					if (!goodGr.length) return Number.NaN;
+					const idx = (goodGr.length - 1) * f;
+					const lo = Math.floor(idx);
+					return goodGr[lo] + (goodGr[Math.ceil(idx)] - goodGr[lo]) * (idx - lo);
+				};
+				const p5 = pct(0.05);
+				const p95 = pct(0.95);
+
+				traces.push({
+					type: 'histogram',
+					name: `Good-Hole ${sourceLabel} (n=${goodGr.length})`,
+					x: goodGr,
+					nbinsx: 32,
+					xaxis: 'x',
+					yaxis: 'y',
+					marker: { color: 'rgba(37, 99, 235, 0.55)', line: { color: '#1D4ED8', width: 0.7 } }
+				});
+
+				const cdfY = goodGr.map((_, i) =>
+					goodGr.length > 1 ? (i / (goodGr.length - 1)) * 100 : 50
+				);
+				traces.push({
+					type: 'scatter',
+					mode: 'lines',
+					name: 'Empirical CDF',
+					x: goodGr,
+					y: cdfY,
+					xaxis: 'x2',
+					yaxis: 'y2',
+					line: { color: '#2563EB', width: 2.0 },
+					hovertemplate: `${sourceLabel}: %{x:.1f} gAPI<br>Percentile: %{y:.1f}%<extra></extra>`
+				});
+
+				traces.push({
+					type: 'scatter',
+					mode: 'lines',
+					name: `${sourceLabel} Clean (${gammaClean.toFixed(1)})`,
+					x: [gammaClean, gammaClean],
+					y: [0, 100],
+					xaxis: 'x2',
+					yaxis: 'y2',
+					line: { color: '#D97706', width: 2.0, dash: 'dash' }
+				});
+				traces.push({
+					type: 'scatter',
+					mode: 'lines',
+					name: `${sourceLabel} Shale (${gammaShale.toFixed(1)})`,
+					x: [gammaShale, gammaShale],
+					y: [0, 100],
+					xaxis: 'x2',
+					yaxis: 'y2',
+					line: { color: '#059669', width: 2.0, dash: 'dash' }
+				});
+				if (Number.isFinite(p5) && Number.isFinite(p95)) {
+					traces.push({
+						type: 'scatter',
+						mode: 'markers+text',
+						name: 'P5 / P95 (Good-Hole)',
+						x: [p5, p95],
+						y: [5, 95],
+						xaxis: 'x2',
+						yaxis: 'y2',
+						text: [`P5: ${p5.toFixed(1)}`, `P95: ${p95.toFixed(1)}`],
+						textposition: ['top right', 'bottom left'],
+						textfont: { family: 'Inter', size: 10, color: '#334155' },
+						marker: { size: 7.5, symbol: 'diamond', color: ['#D97706', '#059669'] }
+					});
+				}
+
+				baseLayout.xaxis.domain = [0, 0.47];
+				baseLayout.xaxis.range = [0, Number(maxGrHist.toFixed(0))];
+				baseLayout.xaxis.title = { text: `${sourceLabel} Good-Hole Distribution (gAPI)` };
+				baseLayout.yaxis.title = { text: 'Sample Count' };
+
+				baseLayout.xaxis2 = {
+					...baseLayout.xaxis,
+					domain: [0.57, 1.0],
+					anchor: 'y2',
+					range: [0, Number(maxGrHist.toFixed(0))],
+					title: { text: `${sourceLabel} (gAPI)` }
+				};
+				baseLayout.yaxis2 = {
+					...baseLayout.yaxis,
+					anchor: 'x2',
+					range: [0, 102],
+					title: { text: 'Cumulative Frequency (%)' }
+				};
+				baseLayout.shapes = [
+					...(baseLayout.shapes ?? []),
+					{
+						type: 'line',
+						xref: 'x',
+						yref: 'paper',
+						x0: gammaClean,
+						x1: gammaClean,
+						y0: 0,
+						y1: 1,
+						line: { color: '#D97706', width: 2, dash: 'dash' }
+					},
+					{
+						type: 'line',
+						xref: 'x',
+						yref: 'paper',
+						x0: gammaShale,
+						x1: gammaShale,
+						y0: 0,
+						y1: 1,
+						line: { color: '#059669', width: 2, dash: 'dash' }
+					}
+				];
 			} else {
 				buildVshDepthOverlayTraces('x', 'y');
 				buildVshDepthResidualTraces('x2', 'y2');
@@ -11234,63 +11746,327 @@
 		) {
 			const sr = workbench.scalResult;
 			const sp = workbench.scalParams;
-			const sw = sr?.sw ?? Array.from({ length: 41 }, (_, i) => Number((i / 40).toFixed(3)));
-			const krw =
-				sr?.krw ??
-				sw.map((s) => {
-					const se = Math.min(
-						1,
-						Math.max(0, (s - sp.swirr) / Math.max(1e-6, 1 - sp.swirr - sp.sor))
-					);
-					return sp.krw_max * Math.pow(se, sp.nw);
-				});
-			const kro =
-				sr?.kro ??
-				sw.map((s) => {
-					const se = Math.min(
-						1,
-						Math.max(0, (s - sp.swirr) / Math.max(1e-6, 1 - sp.swirr - sp.sor))
-					);
-					return sp.kro_max * Math.pow(1 - se, sp.no);
-				});
-			const fw =
-				sr?.fw ??
-				sw.map((_, i) => {
-					const kw = krw[i] / Math.max(1e-6, sp.mu_w);
-					const ko = kro[i] / Math.max(1e-6, sp.mu_o);
-					return kw + ko > 0 ? kw / (kw + ko) : 0;
-				});
+			const viewFs = projectData.relpermFluidSystem;
+			const isLogY = projectData.relpermPlotScale === 'semilog';
+			const isNorm = projectData.relpermPlotSpace === 'normalized';
+			const useSlAxis = projectData.relpermGasXAxis === 'sl';
+
+			// --- 3-Phase Oil Rel-Perm Ternary Preview (Stone I / Stone II / Baker) ---
+			if (viewFs === 'three_phase') {
+				const tp = sr?.threePhase;
+				if (tp && tp.sw.length > 0) {
+					traces.push({
+						type: 'scatterternary',
+						mode: 'markers',
+						name: `kro (${tp.model.toUpperCase()})`,
+						a: tp.so,
+						b: tp.sw,
+						c: tp.sg,
+						marker: {
+							size: 8,
+							color: tp.kro,
+							colorscale: 'Viridis',
+							cmin: 0,
+							cmax: Math.max(tp.krow_at_swc, 0.1),
+							colorbar: { title: { text: 'kro' }, thickness: 12, len: 0.75 },
+							line: { width: 0.4, color: 'rgba(15,23,42,0.25)' }
+						},
+						hovertemplate:
+							'So: %{a:.3f}<br>Sw: %{b:.3f}<br>Sg: %{c:.3f}<br>kro: %{marker.color:.4f}<extra>3-Phase</extra>'
+					});
+					baseLayout.ternary = {
+						sum: 1,
+						aaxis: { title: { text: 'So (Oil)' }, min: 0, tickformat: '.1f' },
+						baxis: { title: { text: 'Sw (Water)' }, min: 0, tickformat: '.1f' },
+						caxis: { title: { text: 'Sg (Gas)' }, min: 0, tickformat: '.1f' },
+						bgcolor: '#F8FAFC'
+					};
+					baseLayout.title = {
+						text: `3-Phase Oil Rel-Perm (${tp.model.toUpperCase()}) · ${tp.consistent ? 'KROW(Swc)=KROG(0) ✓' : `Δ=${tp.endpoint_delta.toFixed(4)} ⚠`}`,
+						font: { size: 12 }
+					};
+					delete baseLayout.xaxis;
+					delete baseLayout.yaxis;
+				} else {
+					baseLayout.xaxis.title = { text: 'Click "Refresh 3-Phase Contour Grid" to evaluate Stone I / II / Baker' };
+					baseLayout.xaxis.range = [0, 1];
+					baseLayout.yaxis.range = [0, 1];
+				}
+				return { traces, layout: baseLayout };
+			}
+
+			const fs: 'water_oil' | 'gas_oil' | 'gas_water' = viewFs;
+			const fmtLogY = (arr: number[]) =>
+				isLogY ? arr.map((v) => (v > 1e-4 ? v : null)) : arr;
+
+			// Build primary phase arrays from backend result (or live client fallback)
+			let xVals: number[] = [];
+			let xNormVals: number[] = [];
+			let y1: number[] = [];
+			let y2: number[] = [];
+			let fVals: number[] = [];
+			let p1Name = 'krw (Water)';
+			let p2Name = 'kro (Oil)';
+			let fName = 'fw (Fractional Flow)';
+			let p1Color = '#2563EB';
+			let p2Color = '#16A34A';
+			let xTitle = isNorm ? 'Normalized Saturation Swn (frac)' : 'Water Saturation Sw (v/v)';
+
+			if (fs === 'gas_oil') {
+				p1Name = 'krg (Gas)';
+				p2Name = 'krog (Oil in Gas)';
+				fName = 'fg (Gas Fractional Flow)';
+				p1Color = '#DC2626';
+				p2Color = '#16A34A';
+				xTitle = isNorm
+					? 'Normalized Gas Saturation Sgn (frac)'
+					: useSlAxis
+						? 'Total Liquid Saturation Sl = 1 − Sg (v/v)'
+						: 'Gas Saturation Sg (v/v)';
+
+				const sgMax = Math.max(0.15, 1 - sp.swirr);
+				const sgMaxMob = Math.max(sp.sgc + 0.05, sgMax - sp.sorg);
+				const krog0 = projectData.relpermSyncKroEndpoint ? sp.kro_max : sp.krog_max;
+				const sg =
+					sr?.fluid_system === 'gas_oil' && sr.sg?.length
+						? sr.sg
+						: Array.from({ length: 41 }, (_, i) => Number(((i / 40) * sgMax).toFixed(4)));
+				const sgn =
+					sr?.fluid_system === 'gas_oil' && sr.sgn?.length
+						? sr.sgn
+						: sg.map((g) => Math.min(1, Math.max(0, (g - sp.sgc) / Math.max(1e-6, sgMaxMob - sp.sgc))));
+				y1 =
+					sr?.fluid_system === 'gas_oil' && sr.krg?.length
+						? sr.krg
+						: sg.map((g, idx) => (g <= sp.sgc ? 0 : sp.krg_max * Math.pow(sgn[idx], sp.ng)));
+				y2 =
+					sr?.fluid_system === 'gas_oil' && sr.krog?.length
+						? sr.krog
+						: sg.map((g) => {
+								const so = Math.min(1, Math.max(0, (sgMaxMob - g) / Math.max(1e-6, sgMaxMob)));
+								return krog0 * Math.pow(so, sp.nog);
+							});
+				fVals =
+					sr?.fluid_system === 'gas_oil' && sr.fg?.length
+						? sr.fg
+						: sg.map((_, i) => {
+								const mg = y1[i] / Math.max(1e-6, sp.mu_g);
+								const mo = y2[i] / Math.max(1e-6, sp.mu_o);
+								return mg + mo > 0 ? mg / (mg + mo) : 0;
+							});
+				xVals = useSlAxis ? sg.map((g) => Number((1 - g).toFixed(4))) : sg;
+				xNormVals = sgn;
+			} else if (fs === 'gas_water') {
+				p1Name = 'krw (Water)';
+				p2Name = 'krg (Gas)';
+				fName = 'fw (Water Fractional Flow)';
+				p1Color = '#2563EB';
+				p2Color = '#DC2626';
+				xTitle = isNorm ? 'Normalized Water Saturation Swn (frac)' : 'Water Saturation Sw (v/v)';
+
+				const sw =
+					sr?.fluid_system === 'gas_water' && sr.sw?.length
+						? sr.sw
+						: Array.from({ length: 41 }, (_, i) => Number((i / 40).toFixed(3)));
+				const se =
+					sr?.fluid_system === 'gas_water' && sr.se?.length
+						? sr.se
+						: sw.map((s) =>
+								Math.min(1, Math.max(0, (s - sp.swirr) / Math.max(1e-6, 1 - sp.swirr - sp.sgr)))
+							);
+				y1 =
+					sr?.fluid_system === 'gas_water' && sr.krw?.length
+						? sr.krw
+						: se.map((e) => sp.krw_max * Math.pow(e, sp.nw));
+				y2 =
+					sr?.fluid_system === 'gas_water' && sr.krg?.length
+						? sr.krg
+						: se.map((e) => sp.krg_max * Math.pow(1 - e, sp.ng));
+				fVals =
+					sr?.fluid_system === 'gas_water' && sr.fw?.length
+						? sr.fw
+						: sw.map((_, i) => {
+								const mw = y1[i] / Math.max(1e-6, sp.mu_w);
+								const mg = y2[i] / Math.max(1e-6, sp.mu_g);
+								return mw + mg > 0 ? mw / (mw + mg) : 0;
+							});
+				xVals = sw;
+				xNormVals = se;
+			} else {
+				const sw =
+					sr?.fluid_system !== 'gas_oil' && sr?.sw?.length
+						? sr.sw
+						: Array.from({ length: 41 }, (_, i) => Number((i / 40).toFixed(3)));
+				const se =
+					sr?.fluid_system !== 'gas_oil' && sr?.se?.length
+						? sr.se
+						: sw.map((s) =>
+								Math.min(1, Math.max(0, (s - sp.swirr) / Math.max(1e-6, 1 - sp.swirr - sp.sor)))
+							);
+				y1 =
+					sr?.fluid_system !== 'gas_oil' && sr?.krw?.length
+						? sr.krw
+						: se.map((e) => sp.krw_max * Math.pow(e, sp.nw));
+				y2 =
+					sr?.fluid_system !== 'gas_oil' && sr?.kro?.length
+						? sr.kro
+						: se.map((e) => sp.kro_max * Math.pow(1 - e, sp.no));
+				fVals =
+					sr?.fluid_system !== 'gas_oil' && sr?.fw?.length
+						? sr.fw
+						: sw.map((_, i) => {
+								const kw = y1[i] / Math.max(1e-6, sp.mu_w);
+								const ko = y2[i] / Math.max(1e-6, sp.mu_o);
+								return kw + ko > 0 ? kw / (kw + ko) : 0;
+							});
+				xVals = sw;
+				xNormVals = se;
+			}
+
+			const plotX = isNorm ? xNormVals : xVals;
+			const max1 = Math.max(...y1, 1e-6);
+			const max2 = Math.max(...y2, 1e-6);
+			const plotY1 = isNorm ? y1.map((v) => v / max1) : y1;
+			const plotY2 = isNorm ? y2.map((v) => v / max2) : y2;
+
+			// Optional P10/P90 Uncertainty Shaded Bands (Actual space only)
+			if (!isNorm && projectData.relpermShowUncertainty && sr?.uncertainty?.fluid_system === fs) {
+				const env = sr.uncertainty.envelopes;
+				const lo = env?.pessimistic;
+				const hi = env?.optimistic;
+				if (lo && hi) {
+					const xEnv =
+						fs === 'gas_oil'
+							? (useSlAxis ? (lo.sg ?? []).map((g: number) => 1 - g) : (lo.sg ?? []))
+							: (lo.sw ?? []);
+					const p1Lo = fs === 'gas_oil' ? lo.krg : lo.krw;
+					const p1Hi = fs === 'gas_oil' ? hi.krg : hi.krw;
+					const p2Lo = fs === 'gas_oil' ? lo.krog : fs === 'gas_water' ? lo.krg : lo.kro;
+					const p2Hi = fs === 'gas_oil' ? hi.krog : fs === 'gas_water' ? hi.krg : hi.kro;
+					if (xEnv.length && p1Lo && p1Hi) {
+						traces.push({
+							type: 'scatter',
+							mode: 'lines',
+							name: 'P10–P90 Band (Phase 1)',
+							showlegend: false,
+							x: xEnv,
+							y: fmtLogY(p1Hi),
+							line: { width: 0 },
+							hoverinfo: 'skip'
+						});
+						traces.push({
+							type: 'scatter',
+							mode: 'lines',
+							name: 'P10/P90 Envelope',
+							x: xEnv,
+							y: fmtLogY(p1Lo),
+							fill: 'tonexty',
+							fillcolor: fs === 'gas_oil' ? 'rgba(220,38,38,0.12)' : 'rgba(37,99,235,0.12)',
+							line: { width: 0 },
+							hoverinfo: 'skip'
+						});
+					}
+					if (xEnv.length && p2Lo && p2Hi) {
+						traces.push({
+							type: 'scatter',
+							mode: 'lines',
+							name: 'P10–P90 Band (Phase 2)',
+							showlegend: false,
+							x: xEnv,
+							y: fmtLogY(p2Hi),
+							line: { width: 0 },
+							hoverinfo: 'skip'
+						});
+						traces.push({
+							type: 'scatter',
+							mode: 'lines',
+							showlegend: false,
+							x: xEnv,
+							y: fmtLogY(p2Lo),
+							fill: 'tonexty',
+							fillcolor: fs === 'gas_water' ? 'rgba(220,38,38,0.10)' : 'rgba(22,163,74,0.12)',
+							line: { width: 0 },
+							hoverinfo: 'skip'
+						});
+					}
+				}
+			}
 
 			traces.push({
 				type: 'scatter',
 				mode: 'lines',
-				name: 'krw (Water)',
-				x: sw,
-				y: krw,
-				line: { color: '#2563EB', width: 2.2 },
-				hovertemplate: 'Sw: %{x:.3f}<br>krw: %{y:.4f}<extra></extra>'
+				name: isNorm ? `${p1Name} / kr°` : p1Name,
+				x: plotX,
+				y: fmtLogY(plotY1),
+				line: { color: p1Color, width: 2.2 },
+				hovertemplate: '%{x:.3f} → %{y:.4f}<extra>' + p1Name + '</extra>'
 			});
 			traces.push({
 				type: 'scatter',
 				mode: 'lines',
-				name: 'kro (Oil)',
-				x: sw,
-				y: kro,
-				line: { color: '#16A34A', width: 2.2 },
-				hovertemplate: 'Sw: %{x:.3f}<br>kro: %{y:.4f}<extra></extra>'
+				name: isNorm ? `${p2Name} / kr°` : p2Name,
+				x: plotX,
+				y: fmtLogY(plotY2),
+				line: { color: p2Color, width: 2.2 },
+				hovertemplate: '%{x:.3f} → %{y:.4f}<extra>' + p2Name + '</extra>'
 			});
-			traces.push({
-				type: 'scatter',
-				mode: 'lines',
-				name: 'fw (Fractional Flow)',
-				x: sw,
-				y: fw,
-				line: { color: '#D97706', width: 1.5, dash: 'dash' },
-				hovertemplate: 'Sw: %{x:.3f}<br>fw: %{y:.4f}<extra></extra>'
-			});
+			if (!isNorm && !isLogY) {
+				traces.push({
+					type: 'scatter',
+					mode: 'lines',
+					name: fName,
+					x: plotX,
+					y: fVals,
+					line: { color: '#D97706', width: 1.5, dash: 'dash' },
+					hovertemplate: '%{x:.3f} → %{y:.4f}<extra>' + fName + '</extra>'
+				});
+			}
 
-			// Measured lab Kr points (SCAL ancillary), grouped by rock type. Follows the multi-well
-			// process filter, test exclusions and the active rock-type set.
+			// Optional Buckley-Leverett Welge Tangent overlay
+			if (
+				!isNorm &&
+				!isLogY &&
+				projectData.relpermShowWelge &&
+				sr?.welge &&
+				sr.welge.tangent_x?.length >= 2 &&
+				!(fs === 'gas_oil' && useSlAxis)
+			) {
+				traces.push({
+					type: 'scatter',
+					mode: 'lines+markers',
+					name: `Welge Tangent (Sf=${sr.welge.sw_f?.toFixed(2)}, Sbt=${sr.welge.sw_avg_bt?.toFixed(2)})`,
+					x: sr.welge.tangent_x,
+					y: sr.welge.tangent_y,
+					line: { color: '#92400E', width: 1.8, dash: 'dot' },
+					marker: { size: [6, 9, 8], symbol: ['circle', 'star', 'diamond'], color: '#B45309' },
+					hovertemplate: 'Sat: %{x:.3f}<br>f: %{y:.3f}<extra>Welge</extra>'
+				});
+			}
+
+			// Optional Hysteresis Scanning Curve overlay (Killough / Carlson)
+			if (!isNorm && projectData.relpermShowHysteresis && sr?.hysteresis) {
+				const h = sr.hysteresis;
+				const hx = (arr: number[]) =>
+					fs === 'gas_oil' && useSlAxis ? arr.map((v) => 1 - v) : arr;
+				traces.push({
+					type: 'scatter',
+					mode: 'lines',
+					name: `Hyst. Imbibition (C=${h.land.land_c})`,
+					x: hx(h.s),
+					y: fmtLogY(h.kr_imbibition),
+					line: { color: '#7C3AED', width: 1.5, dash: 'dot' }
+				});
+				traces.push({
+					type: 'scatter',
+					mode: 'lines',
+					name: `${h.model === 'carlson' ? 'Carlson' : 'Killough'} Scan (Srev=${h.s_rev}, Str=${h.s_trapped})`,
+					x: hx(h.s_scan),
+					y: fmtLogY(h.kr_scan),
+					line: { color: '#7C3AED', width: 2.2 }
+				});
+			}
+
+			// Measured lab Kr points (SCAL ancillary), filtered by fluid_system, process, exclusions, method & RT
 			const krExcluded = new Set(projectData.relpermExcludedTests);
 			const krWantImb = projectData.relpermProcess === 'imbibition';
 			const krMethodFilter = projectData.relpermMethods;
@@ -11298,9 +12074,11 @@
 			const krSource = (
 				wellData.projectScalKr.length > 0 ? wellData.projectScalKr : wellData.scalKr
 			).filter((r) => {
+				const rowFs = String(r.fluid_system || 'water_oil').toLowerCase();
+				if (rowFs !== fs) return false;
 				if ((String(r.process || 'drainage').toLowerCase() === 'imbibition') !== krWantImb)
 					return false;
-				if (krExcluded.has(krTestKey(r.well_name, r.sample_name, r.depth, r.process)))
+				if (krExcluded.has(krTestKey(r.well_name, r.sample_name, r.depth, r.process, rowFs)))
 					return false;
 				if (
 					krMethodFilter.length > 0 &&
@@ -11313,67 +12091,128 @@
 				}
 				return true;
 			});
+
+			// Group by plug test first so normalized-space mode normalizes each plug by its own endpoints
+			const byPlug = new Map<string, { rt: number; rows: Record<string, any>[] }>();
+			for (const r of krSource) {
+				const pk = krTestKey(r.well_name, r.sample_name, r.depth, r.process, fs);
+				let g = byPlug.get(pk);
+				if (!g) {
+					g = {
+						rt: Number(projectData.classifyRockType(r.porosity, r.permeability)) || 1,
+						rows: []
+					};
+					byPlug.set(pk, g);
+				}
+				g.rows.push(r);
+			}
+
 			const krByRt = new Map<
 				number,
-				{ swW: number[]; krw: number[]; txtW: string[]; swO: number[]; kro: number[]; txtO: string[] }
+				{ x1: number[]; y1: number[]; t1: string[]; x2: number[]; y2: number[]; t2: string[] }
 			>();
-			for (const r of krSource) {
-				const swV = Number(r.sw);
-				if (!Number.isFinite(swV)) continue;
-				const rt = Number(projectData.classifyRockType(r.porosity, r.permeability)) || 1;
-				if (!krByRt.has(rt)) {
-					krByRt.set(rt, { swW: [], krw: [], txtW: [], swO: [], kro: [], txtO: [] });
+			for (const plug of byPlug.values()) {
+				const rawSats = plug.rows
+					.map((r) => Number(fs === 'gas_oil' ? (r.sg ?? r.sw) : r.sw))
+					.filter(Number.isFinite);
+				if (rawSats.length === 0) continue;
+				const sMin = Math.min(...rawSats);
+				const sMax = Math.max(...rawSats);
+				const span = Math.max(sMax - sMin, 1e-6);
+				const p1Key = fs === 'gas_oil' ? 'krg' : 'krw';
+				const p2Key = fs === 'gas_oil' ? 'krog' : fs === 'gas_water' ? 'krg' : 'kro';
+				const p1Vals = plug.rows.map((r) => Number(r[p1Key])).filter(Number.isFinite);
+				const p2Vals = plug.rows
+					.map((r) => Number(r[p2Key] ?? (fs === 'gas_oil' ? r.kro : undefined)))
+					.filter(Number.isFinite);
+				const k1End = p1Vals.length ? Math.max(...p1Vals, 1e-6) : 1;
+				const k2End = p2Vals.length ? Math.max(...p2Vals, 1e-6) : 1;
+
+				if (!krByRt.has(plug.rt)) {
+					krByRt.set(plug.rt, { x1: [], y1: [], t1: [], x2: [], y2: [], t2: [] });
 				}
-				const g = krByRt.get(rt)!;
-				const label = `${r.well_name ? r.well_name + ' · ' : ''}${r.sample_name ?? ''}${
-					r.process ? ' · ' + r.process : ''
-				}`;
-				if (r.krw !== null && r.krw !== undefined && Number.isFinite(Number(r.krw))) {
-					g.swW.push(swV);
-					g.krw.push(Number(r.krw));
-					g.txtW.push(label);
-				}
-				if (r.kro !== null && r.kro !== undefined && Number.isFinite(Number(r.kro))) {
-					g.swO.push(swV);
-					g.kro.push(Number(r.kro));
-					g.txtO.push(label);
+				const outG = krByRt.get(plug.rt)!;
+				for (const r of plug.rows) {
+					const sRaw = Number(fs === 'gas_oil' ? (r.sg ?? r.sw) : r.sw);
+					if (!Number.isFinite(sRaw)) continue;
+					const xCoord = isNorm
+						? (sRaw - sMin) / span
+						: fs === 'gas_oil' && useSlAxis
+							? 1 - sRaw
+							: sRaw;
+					const label = `${r.well_name ? r.well_name + ' · ' : ''}${r.sample_name ?? ''}${r.process ? ' · ' + r.process : ''}`;
+					const v1 = r[p1Key];
+					if (v1 !== null && v1 !== undefined && Number.isFinite(Number(v1))) {
+						const nv = isNorm ? Number(v1) / k1End : Number(v1);
+						if (!isLogY || nv > 1e-4) {
+							outG.x1.push(xCoord);
+							outG.y1.push(nv);
+							outG.t1.push(label);
+						}
+					}
+					const v2 = r[p2Key] ?? (fs === 'gas_oil' ? r.kro : null);
+					if (v2 !== null && v2 !== undefined && Number.isFinite(Number(v2))) {
+						const nv = isNorm ? Number(v2) / k2End : Number(v2);
+						if (!isLogY || nv > 1e-4) {
+							outG.x2.push(xCoord);
+							outG.y2.push(nv);
+							outG.t2.push(label);
+						}
+					}
 				}
 			}
+
+			const sym1 = fs === 'gas_oil' ? 'triangle-up' : 'circle';
+			const sym2 = fs === 'gas_water' ? 'triangle-up' : 'diamond';
+			const lbl1 = fs === 'gas_oil' ? 'krg' : 'krw';
+			const lbl2 = fs === 'gas_oil' ? 'krog' : fs === 'gas_water' ? 'krg' : 'kro';
 			for (const [rt, g] of [...krByRt.entries()].sort((a, b) => a[0] - b[0])) {
 				const col = getRockTypeColor(rt);
-				if (g.swW.length > 0) {
+				if (g.x1.length > 0) {
 					traces.push({
 						type: 'scatter',
 						mode: 'markers',
-						name: `Lab krw · RT ${rt}`,
+						name: `Lab ${lbl1} · RT ${rt}`,
 						legendgroup: `lab-kr-${rt}`,
-						x: g.swW,
-						y: g.krw,
-						text: g.txtW,
-						marker: { size: 7, symbol: 'circle', color: col, line: { color: '#0F172A', width: 0.8 } },
-						hovertemplate: '%{text}<br>Sw: %{x:.3f}<br>krw: %{y:.4f}<extra>Lab</extra>'
+						x: g.x1,
+						y: g.y1,
+						text: g.t1,
+						marker: { size: 7, symbol: sym1, color: col, line: { color: '#0F172A', width: 0.8 } },
+						hovertemplate: `%{text}<br>Sat: %{x:.3f}<br>${lbl1}: %{y:.4f}<extra>Lab</extra>`
 					});
 				}
-				if (g.swO.length > 0) {
+				if (g.x2.length > 0) {
 					traces.push({
 						type: 'scatter',
 						mode: 'markers',
-						name: `Lab kro · RT ${rt}`,
+						name: `Lab ${lbl2} · RT ${rt}`,
 						legendgroup: `lab-kr-${rt}`,
-						x: g.swO,
-						y: g.kro,
-						text: g.txtO,
-						marker: { size: 7, symbol: 'diamond', color: col, line: { color: '#0F172A', width: 0.8 } },
-						hovertemplate: '%{text}<br>Sw: %{x:.3f}<br>kro: %{y:.4f}<extra>Lab</extra>'
+						x: g.x2,
+						y: g.y2,
+						text: g.t2,
+						marker: { size: 7, symbol: sym2, color: col, line: { color: '#0F172A', width: 0.8 } },
+						hovertemplate: `%{text}<br>Sat: %{x:.3f}<br>${lbl2}: %{y:.4f}<extra>Lab</extra>`
 					});
 				}
 			}
 
 			baseLayout.dragmode = 'zoom';
-			baseLayout.xaxis.title = { text: 'Water Saturation Sw (v/v)' };
+			baseLayout.xaxis.title = { text: xTitle };
 			baseLayout.xaxis.range = [0, 1];
-			baseLayout.yaxis.title = { text: 'Relative Permeability / Fractional Flow (frac)' };
-			baseLayout.yaxis.range = [0, 1.05];
+			baseLayout.yaxis.title = {
+				text: isNorm
+					? 'Normalized Relative Permeability kr / kr° (frac)'
+					: isLogY
+						? 'Relative Permeability (log10)'
+						: 'Relative Permeability / Fractional Flow (frac)'
+			};
+			if (isLogY) {
+				baseLayout.yaxis.type = 'log';
+				baseLayout.yaxis.range = [-4, 0.05];
+			} else {
+				baseLayout.yaxis.type = 'linear';
+				baseLayout.yaxis.range = [0, 1.05];
+			}
 			return { traces, layout: baseLayout };
 		}
 
@@ -12524,7 +13363,7 @@
 	$effect(() => {
 		if (!PlotlyLib || !plotEl) return;
 		const mode = effectiveMode;
-		if (mode === 'porosity-comparison' || mode === 'permeability-comparison') return;
+		if (mode === 'porosity-comparison' || mode === 'permeability-comparison' || mode === 'perm-buckles') return;
 		void wellData.visibleIndices;
 		void workbench.selectedZones;
 		void workbench.depthFilter;
@@ -12535,10 +13374,14 @@
 			void wellData.curves['COAL_FLAG'];
 			void wellData.curves['COAL_FLAG_BASE'];
 			void wellData.curves['VCOAL'];
+			void wellData.curves['TIGHT_FLAG'];
+			void wellData.curves['TIGHT_FLAG_BASE'];
 			void wellData.curves['BADHOLE'];
 			void wellData.curves['BAD_HOLE'];
 			void wellData.curves['BAD_HOLE_FLAG'];
 			void workbench.lithoParams.enableCoalFlagging;
+			void workbench.lithoParams.enableTightFlagging;
+			void workbench.lithoParams.tightMineral;
 			void workbench.lithoParams.bypassManualOverrides;
 			void workbench.lithoParams.manualOverrides;
 		};
@@ -12619,6 +13462,8 @@
 			void wellData.curves['COAL_FLAG'];
 			void wellData.curves['COAL_FLAG_BASE'];
 			void wellData.curves['VCOAL'];
+			void wellData.curves['TIGHT_FLAG'];
+			void wellData.curves['TIGHT_FLAG_BASE'];
 			void wellData.curves['BADHOLE'];
 			void wellData.curves['BAD_HOLE'];
 			void wellData.curves['BAD_HOLE_FLAG'];
@@ -12635,9 +13480,15 @@
 			void wellData.curves['DTS_CORR_FLAG'];
 			void workbench.lithoParams.badholeTreatment;
 			void workbench.lithoParams.badholeNphiScope;
+			void wellData.curves['RHOB_IMP'];
+			void wellData.curves['RHOB_IMP_FLAG'];
+			void wellData.curves['NPHI_IMP'];
+			void wellData.curves['NPHI_IMP_FLAG'];
+			void wellData.curves['GR_IMP'];
 			void workbench.envCorrParams.useEnvCorrected;
 			void workbench.envCorrParams.confidenceWeighting;
 			void workbench.lithoParams.useEditedLogs;
+			void workbench.lithoParams.useImputedLogs;
 			void workbench.lithoParams.useNormalizedLogs;
 			void workbench.enhanceParams.useEnhancedLogs;
 			void workbench.lithoParams.logCorrectionMode;
@@ -12662,6 +13513,8 @@
 			void workbench.lithoParams.fluidRhob;
 			void workbench.lithoParams.siltLineAngle;
 			void workbench.lithoParams.enableCoalFlagging;
+			void workbench.lithoParams.enableTightFlagging;
+			void workbench.lithoParams.tightMineral;
 			void workbench.lithoParams.bypassManualOverrides;
 			void workbench.lithoParams.manualOverrides;
 			void workbench.lithoParams.coalRhobMax;
@@ -12754,10 +13607,13 @@
 			void wellData.coreSamples;
 			void depthDisplay.unit;
 			void workbench.rhobReconQcViewMode;
+			void workbench.rhobReconQcDepthTrackGroup;
 			void workbench.rhobReconQcImpactTrack;
 			void workbench.rhobReconQcCurve;
 			void workbench.badholeRhobParams.method;
 			void workbench.badholeRhobParams.nphiScope;
+			void workbench.badholeRhobParams.dtcScope;
+			void workbench.badholeRhobParams.dtsScope;
 			void workbench.lithoParams.badholeRhobMethod;
 			void workbench.lithoParams.badholeNphiScope;
 			void workbench.lithoParams.badholeTreatment;
@@ -12768,6 +13624,20 @@
 			void workbench.lithoParams.fluidRhob;
 			void workbench.envCorrParams.useEnvCorrected;
 			void workbench.enhanceParams.useEnhancedLogs;
+			void workbench.lithoParams.useImputedLogs;
+			void workbench.projectId;
+			void workbench.wellId;
+			void wellData.wellLoadGeneration;
+		} else if (mode === 'imputation-qc') {
+			void wellData.curves;
+			void depthDisplay.unit;
+			void workbench.imputationQcViewMode;
+			void workbench.imputationQcTargetCurve;
+			void workbench.imputationQcShowSyn;
+			void workbench.imputationQcActiveGapIdx;
+			void imputationQcZoomResetRev;
+			void workbench.imputationSummaries;
+			void workbench.imputationPreviewActive;
 			void workbench.projectId;
 			void workbench.wellId;
 			void wellData.wellLoadGeneration;
@@ -12807,6 +13677,7 @@
 			void wellData.holeSections;
 			void wellData.header;
 			void workbench.lithoParams.useNormalizedLogs;
+			void workbench.lithoParams.useImputedLogs;
 			void workbench.lithoParams.useEditedLogs;
 			void workbench.projectId;
 			void workbench.wellId;
@@ -12830,6 +13701,8 @@
 			void wellData.curves['RW'];
 			void wellData.curves['M_STAR'];
 			void wellData.curves['M_CALC'];
+			void wellData.curves['N_CALC'];
+			void wellData.curves['A_CALC'];
 			void wellData.curves['PHIT'];
 			void wellData.curves['PHIE'];
 			void wellData.curves['PHIT_SH'];
@@ -12866,6 +13739,7 @@
 			void swCompBasisMode;
 			void wellData.coreSamples;
 			void workbench.enhanceParams.useEnhancedLogs;
+			void workbench.lithoParams.useImputedLogs;
 			void workbench.lithoParams.logCorrectionMode;
 			void workbench.lithoParams.enableHcCorrection;
 			void workbench.lithoParams.useHcCorrected;
@@ -12923,6 +13797,8 @@
 			void workbench.saturationParams.method;
 			void workbench.saturationParams.m;
 			void workbench.saturationParams.waterSalinity;
+			void workbench.saturationParams.useFluidSystems;
+			void projectData.fluidSystems;
 			void workbench.saturationParams.surfaceTemp;
 			void workbench.saturationParams.tempGradient;
 			void workbench.saturationParams.rwMode;
@@ -12995,6 +13871,8 @@
 			void workbench.saturationParams.surfaceTemp;
 			void workbench.saturationParams.tempGradient;
 			void workbench.saturationParams.waterSalinity;
+			void workbench.saturationParams.useFluidSystems;
+			void projectData.fluidSystems;
 			void workbench.saturationParams.rwMode;
 			void workbench.saturationParams.rwPickett;
 			void wellData.tops;
@@ -13015,6 +13893,8 @@
 			void workbench.saturationParams.rwPickett;
 			void workbench.saturationParams.measSystem;
 			void workbench.saturationParams.waterSalinity;
+			void workbench.saturationParams.useFluidSystems;
+			void projectData.fluidSystems;
 			void workbench.saturationParams.surfaceTemp;
 			void workbench.saturationParams.tempGradient;
 			void workbench.saturationParams.bqvReferenceDepth;
@@ -13124,6 +14004,12 @@
 			void wellData.curves['RT'];
 			void wellData.curves['VCLAY'];
 			void wellData.curves['GR'];
+			void wellData.curves['RW'];
+			void wellData.tops;
+			void projectData.fluidSystems;
+			void workbench.saturationParams.rwMode;
+			void workbench.saturationParams.useFluidSystems;
+			void workbench.saturationParams.waterSalinity;
 			void workbench.saturationParams.rwPickett;
 			void workbench.saturationParams.a;
 			void workbench.saturationParams.m;
@@ -13139,18 +14025,35 @@
 			void workbench.scalResult;
 			void wellData.projectScalKr;
 			void wellData.scalKr;
+			void projectData.relpermFluidSystem;
+			void projectData.relpermPlotScale;
+			void projectData.relpermPlotSpace;
+			void projectData.relpermGasXAxis;
+			void projectData.relpermShowWelge;
+			void projectData.relpermShowUncertainty;
+			void projectData.relpermShowHysteresis;
+			void projectData.relpermThreePhaseModel;
+			void projectData.relpermSyncKroEndpoint;
 			void projectData.relpermExcludedTests;
 			void projectData.relpermProcess;
 			void projectData.relpermMethods;
 			void workbench.relpermActiveRt;
 			void workbench.scalParams.swirr;
 			void workbench.scalParams.sor;
+			void workbench.scalParams.sgc;
+			void workbench.scalParams.sorg;
+			void workbench.scalParams.sgr;
 			void workbench.scalParams.krw_max;
 			void workbench.scalParams.kro_max;
+			void workbench.scalParams.krg_max;
+			void workbench.scalParams.krog_max;
 			void workbench.scalParams.nw;
 			void workbench.scalParams.no;
+			void workbench.scalParams.ng;
+			void workbench.scalParams.nog;
 			void workbench.scalParams.mu_w;
 			void workbench.scalParams.mu_o;
+			void workbench.scalParams.mu_g;
 		} else if (mode === 'swirr-fit') {
 			void projectData.swirrResult;
 			void projectData.selectedWellNames;
@@ -13186,11 +14089,27 @@
 			void workbench.scalResult;
 			void wellData.projectScalKr;
 			void wellData.scalKr;
+			void projectData.relpermFluidSystem;
+			void projectData.relpermPlotScale;
+			void projectData.relpermPlotSpace;
+			void projectData.relpermGasXAxis;
+			void projectData.relpermShowWelge;
+			void projectData.relpermShowUncertainty;
+			void projectData.relpermShowHysteresis;
+			void projectData.relpermThreePhaseModel;
+			void projectData.relpermSyncKroEndpoint;
 			void projectData.relpermExcludedTests;
 			void projectData.relpermProcess;
 			void projectData.relpermMethods;
 			void workbench.relpermActiveRt;
 			void workbench.scalParams.model;
+			void workbench.scalParams.sgc;
+			void workbench.scalParams.sorg;
+			void workbench.scalParams.sgr;
+			void workbench.scalParams.krg_max;
+			void workbench.scalParams.krog_max;
+			void workbench.scalParams.ng;
+			void workbench.scalParams.nog;
 			void workbench.scalParams.swirr;
 			void workbench.scalParams.sor;
 			void workbench.scalParams.krw_max;
@@ -13316,7 +14235,10 @@
 				return res;
 			});
 			swCompHeaderTracks =
-				mode === 'sw-comparison' || mode === 'hc-corr-qc' || mode === 'rhob-recon-qc'
+				mode === 'sw-comparison' ||
+				mode === 'hc-corr-qc' ||
+				mode === 'rhob-recon-qc' ||
+				mode === 'imputation-qc'
 					? (nextSwHeaders ?? [])
 					: [];
 			emptyPlotMessage = untrack(() => getEmptyPlotMessage(mode, traces));
@@ -13328,6 +14250,7 @@
 				(mode === 'rhob-recon-qc' &&
 					workbench.rhobReconQcViewMode !== 'parity' &&
 					workbench.rhobReconQcViewMode !== 'xplot') ||
+				(mode === 'imputation-qc' && workbench.imputationQcViewMode === 'depth') ||
 				mode === 'enhanced-vs-raw' ||
 				mode === 'temp-pressure' ||
 				mode === 'curve-depth' ||
@@ -13383,6 +14306,7 @@
 				mode !== 'env-corr-qc' &&
 				mode !== 'hc-corr-qc' &&
 				mode !== 'rhob-recon-qc' &&
+				mode !== 'imputation-qc' &&
 				mode !== 'temp-pressure'
 			) {
 				layout.legend = {
@@ -13640,9 +14564,14 @@
 			coalNphiMin: lp.coalNphiMin,
 			useEnvCorrected: workbench.envCorrParams.useEnvCorrected,
 			confidenceWeighting: workbench.envCorrParams.confidenceWeighting,
+			useImputedLogs: lp.useImputedLogs,
 			useNormalizedLogs: lp.useNormalizedLogs,
 			useRawOriLogs: !lp.useEditedLogs,
 			useApparentElecDensity: lp.hcUseApparentDensity,
+			hcFluidType: lp.hcFluidType ?? 'auto',
+			useFiltrateInCrossplot: lp.hcUseFiltrateInCrossplot ?? true,
+			porosityMethod: lp.porosityMethod,
+			fluidDensityMode: lp.fluidDensityMode,
 			mudType: filt.mudType,
 			mudFiltrateDensity: filt.mudFiltrateDensity,
 			mudFiltrateSalinity: filt.mudFiltrateSalinity
@@ -13708,6 +14637,7 @@
 			fluidPoint: [lp.fluidNphi, lp.fluidRhob],
 			useEnvCorrected: workbench.envCorrParams.useEnvCorrected,
 			useEnhancedLogs: workbench.enhanceParams.useEnhancedLogs,
+			useImputedLogs: lp.useImputedLogs,
 			bitsizeDefault: workbench.badholeParams.bitsizeDefault
 		};
 	}
@@ -13720,6 +14650,18 @@
 					wellData.visibleIndices,
 					buildRhobReconQcParams(),
 					wellData.coreSamples
+				)
+			: null
+	);
+
+	let imputationQcSummary = $derived.by(() =>
+		effectiveMode === 'imputation-qc'
+			? summarizeImputationQc(
+					wellData.curves,
+					wellData.curves['DEPT'] ?? wellData.curves['DEPTH'] ?? [],
+					wellData.visibleIndices,
+					workbench.imputationSummaries,
+					workbench.wellId
 				)
 			: null
 	);
@@ -14154,6 +15096,110 @@
 			</div>
 		{/if}
 
+		{#if effectiveMode === 'imputation-qc'}
+			<div class="flex flex-wrap items-center gap-1">
+				<div
+					class="inline-flex rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)]"
+				>
+					{#each [
+						['depth', 'Depth QC', 'Multi-track depth plot: raw curve vs. imputed segments with gap shading & OOF synthetic QC'],
+						['parity', 'Blind Holdout', 'Contiguous-block holdout CV predicted vs. observed parity plot'],
+						['distributions', 'Distributions', 'Observed vs. imputed value histogram and NPHI–RHOB trend overlay'],
+						['matrix', 'Missing Matrix', 'Top-down depth missingness matrix (internal gaps vs. unlogged tails vs. imputed)']
+					] as [mKey, mLbl, mTip]}
+						<button
+							type="button"
+							title={mTip}
+							onclick={() =>
+								(workbench.imputationQcViewMode = mKey as
+									| 'depth'
+									| 'parity'
+									| 'distributions'
+									| 'matrix')}
+							class="h-5 border-r border-[var(--border-hairline)] px-1.5 text-[10px] font-medium whitespace-nowrap transition-colors last:border-r-0 {workbench.imputationQcViewMode ===
+							mKey
+								? 'bg-sky-600 font-semibold text-white'
+								: 'text-[var(--text-secondary)] hover:bg-slate-100'}"
+						>
+							{mLbl}
+						</button>
+					{/each}
+				</div>
+				{#if imputationQcSummary && imputationQcSummary.curves.length > 0 && (workbench.imputationQcViewMode === 'parity' || workbench.imputationQcViewMode === 'distributions')}
+					<div
+						class="inline-flex rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)]"
+					>
+						{#each imputationQcSummary.curves as cInfo}
+							{@const activeCurve =
+								(workbench.imputationQcTargetCurve || imputationQcSummary.curves[0]?.curve) ===
+								cInfo.curve}
+							<button
+								type="button"
+								onclick={() => {
+									workbench.imputationQcTargetCurve = cInfo.curve;
+									workbench.imputationQcActiveGapIdx = 0;
+								}}
+								class="mono-num h-5 border-r border-[var(--border-hairline)] px-1.5 text-[10px] font-medium whitespace-nowrap transition-colors last:border-r-0 {activeCurve
+									? 'bg-cyan-700 font-semibold text-white'
+									: 'text-[var(--text-secondary)] hover:bg-slate-100'}"
+							>
+								{cInfo.curve} ({cInfo.filledCount})
+							</button>
+						{/each}
+					</div>
+				{/if}
+				{#if workbench.imputationQcViewMode === 'depth' && imputationQcSummary && imputationQcSummary.curves.some((c) => c.hasSyn)}
+					<button
+						type="button"
+						onclick={() => (workbench.imputationQcShowSyn = !workbench.imputationQcShowSyn)}
+						title="Toggle continuous out-of-fold synthetic prediction (*_IMP_SYN) in good hole"
+						class="h-5 rounded-xs border px-1.5 text-[10px] font-medium whitespace-nowrap {workbench.imputationQcShowSyn
+							? 'border-teal-600 bg-teal-50 text-teal-800'
+							: 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)]'}"
+					>
+						{workbench.imputationQcShowSyn ? '✓' : '○'} OOF Syn
+					</button>
+				{/if}
+				{#if workbench.imputationQcViewMode === 'depth' && imputationQcSummary && imputationQcSummary.allGaps.length > 0}
+					{@const nGaps = imputationQcSummary.allGaps.length}
+					{@const idx = workbench.imputationQcActiveGapIdx}
+					<div
+						class="inline-flex items-center rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[10px]"
+					>
+						<button
+							type="button"
+							title="Previous imputed gap"
+							onclick={() =>
+								(workbench.imputationQcActiveGapIdx = idx <= 1 ? nGaps : idx - 1)}
+							class="h-5 border-r border-[var(--border-hairline)] px-1.5 text-[var(--text-secondary)] hover:bg-slate-100"
+						>
+							‹
+						</button>
+						<button
+							type="button"
+							title="Click to reset zoom to full active interval"
+							onclick={() => {
+								workbench.imputationQcActiveGapIdx = 0;
+								imputationQcZoomResetRev += 1;
+							}}
+							class="mono-num h-5 border-r border-[var(--border-hairline)] px-1.5 font-medium text-sky-800 hover:bg-sky-50"
+						>
+							{idx === 0 ? `All (${nGaps} gaps)` : `Gap ${idx}/${nGaps}`}
+						</button>
+						<button
+							type="button"
+							title="Next imputed gap"
+							onclick={() =>
+								(workbench.imputationQcActiveGapIdx = idx >= nGaps ? 1 : idx + 1)}
+							class="h-5 px-1.5 text-[var(--text-secondary)] hover:bg-slate-100"
+						>
+							›
+						</button>
+					</div>
+				{/if}
+			</div>
+		{/if}
+
 		{#if effectiveMode === 'rhob-recon-qc'}
 			<div class="flex flex-wrap items-center gap-1">
 				<div
@@ -14212,26 +15258,51 @@
 					</div>
 				{/if}
 				{#if workbench.rhobReconQcViewMode === 'depth'}
-					<div
-						class="inline-flex rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)]"
-					>
-						{#each [
-							['phit', 'PHID · Core', 'Track 4: Apparent density porosity (Raw vs. Reconstructed) + Core CPORE'],
-							['delta', 'ΔRHOB', 'Track 4: Zero-centered good-hole residual and badhole ΔRHOB recovery']
-						] as [iKey, iLbl, iTip]}
-							<button
-								type="button"
-								title={iTip}
-								onclick={() => (workbench.rhobReconQcImpactTrack = iKey as 'phit' | 'delta')}
-								class="h-5 border-r border-[var(--border-hairline)] px-1.5 text-[10px] font-medium whitespace-nowrap transition-colors last:border-r-0 {workbench.rhobReconQcImpactTrack ===
-								iKey
-									? 'bg-teal-700 font-semibold text-white'
-									: 'text-[var(--text-secondary)] hover:bg-slate-100'}"
-							>
-								{iLbl}
-							</button>
-						{/each}
-					</div>
+					{#if rhobReconQcSummary?.hasRawDtc || rhobReconQcSummary?.hasRawDts}
+						<div
+							class="inline-flex rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)]"
+						>
+							{#each [
+								['nuclear', 'Nuclear', 'Depth strip: Borehole (+DRHO) · GR/DTC · RHOB · NPHI · PHID/ΔRHOB'],
+								['sonic', 'Sonic', 'Depth strip: Borehole (+DRHO) · GR · DTC (Raw/SYN/Recon) · DTS · Vp/Vs']
+							] as [gKey, gLbl, gTip]}
+								<button
+									type="button"
+									title={gTip}
+									onclick={() =>
+										(workbench.rhobReconQcDepthTrackGroup = gKey as 'nuclear' | 'sonic')}
+									class="h-5 border-r border-[var(--border-hairline)] px-1.5 text-[10px] font-medium whitespace-nowrap transition-colors last:border-r-0 {workbench.rhobReconQcDepthTrackGroup ===
+									gKey
+										? 'bg-purple-700 font-semibold text-white'
+										: 'text-[var(--text-secondary)] hover:bg-slate-100'}"
+								>
+									{gLbl}
+								</button>
+							{/each}
+						</div>
+					{/if}
+					{#if workbench.rhobReconQcDepthTrackGroup === 'nuclear' || (!rhobReconQcSummary?.hasRawDtc && !rhobReconQcSummary?.hasRawDts)}
+						<div
+							class="inline-flex rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)]"
+						>
+							{#each [
+								['phit', 'PHID · Core', 'Track 4: Apparent density porosity (Raw vs. Reconstructed) + Core CPORE'],
+								['delta', 'ΔRHOB', 'Track 4: Zero-centered good-hole residual and badhole ΔRHOB recovery']
+							] as [iKey, iLbl, iTip]}
+								<button
+									type="button"
+									title={iTip}
+									onclick={() => (workbench.rhobReconQcImpactTrack = iKey as 'phit' | 'delta')}
+									class="h-5 border-r border-[var(--border-hairline)] px-1.5 text-[10px] font-medium whitespace-nowrap transition-colors last:border-r-0 {workbench.rhobReconQcImpactTrack ===
+									iKey
+										? 'bg-teal-700 font-semibold text-white'
+										: 'text-[var(--text-secondary)] hover:bg-slate-100'}"
+								>
+									{iLbl}
+								</button>
+							{/each}
+						</div>
+					{/if}
 				{/if}
 			</div>
 		{/if}
@@ -14316,13 +15387,7 @@
 							type="button"
 							onclick={() => {
 								workbench.hcQcSummaryTab = tKey as 'curves' | 'regimes';
-								workbench.rightGridSubTab = 'data';
-								if (
-									workbench.rightPaneTab === 'crossplot' ||
-									workbench.rightPaneTab === 'missing'
-								) {
-									workbench.rightPaneTab = 'split';
-								}
+								workbench.rightPaneTab = 'split';
 							}}
 							class="h-5 border-r border-[var(--border-hairline)] px-1.5 text-[10px] font-medium whitespace-nowrap transition-colors last:border-r-0 {workbench.hcQcSummaryTab ===
 							tKey
@@ -14442,6 +15507,63 @@
 					>
 						Log-Log
 					</button>
+				{:else if workbench.swirrCrossplotTab === 'relperm' && projectData.relpermFluidSystem !== 'three_phase'}
+					<div class="inline-flex rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)]">
+						{#each [['linear', 'Linear'], ['semilog', 'Semi-Log']] as [sk, sl]}
+							<button
+								type="button"
+								onclick={() => (projectData.relpermPlotScale = sk as 'linear' | 'semilog')}
+								title="Toggle linear vs semi-log Y-axis (inspect low-Kr breakthrough tails)"
+								class="h-5 px-1.5 text-[10px] font-medium transition-colors first:border-r first:border-[var(--border-hairline)] {projectData.relpermPlotScale === sk
+									? 'bg-blue-600 font-semibold text-white'
+									: 'text-[var(--text-secondary)] hover:bg-slate-100'}"
+							>
+								{sl}
+							</button>
+						{/each}
+					</div>
+					<div class="inline-flex rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)]">
+						{#each [['actual', 'Actual'], ['normalized', 'Norm']] as [spKey, spLbl]}
+							<button
+								type="button"
+								onclick={() => (projectData.relpermPlotSpace = spKey as 'actual' | 'normalized')}
+								title="Compare actual saturations vs normalized kr/kr° vs Sn space across pooled plugs"
+								class="h-5 px-1.5 text-[10px] font-medium transition-colors first:border-r first:border-[var(--border-hairline)] {projectData.relpermPlotSpace === spKey
+									? 'bg-blue-600 font-semibold text-white'
+									: 'text-[var(--text-secondary)] hover:bg-slate-100'}"
+							>
+								{spLbl}
+							</button>
+						{/each}
+					</div>
+					{#if projectData.relpermFluidSystem === 'gas_oil' && projectData.relpermPlotSpace === 'actual'}
+						<div class="inline-flex rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)]">
+							{#each [['sg', 'Sg'], ['sl', 'Sl']] as [gxKey, gxLbl]}
+								<button
+									type="button"
+									onclick={() => (projectData.relpermGasXAxis = gxKey as 'sg' | 'sl')}
+									title="Switch X-axis between Gas Saturation Sg (Eclipse SGOF) and Liquid Saturation Sl (CMG *SLT)"
+									class="h-5 px-1.5 text-[10px] font-medium transition-colors first:border-r first:border-[var(--border-hairline)] {projectData.relpermGasXAxis === gxKey
+										? 'bg-blue-600 font-semibold text-white'
+										: 'text-[var(--text-secondary)] hover:bg-slate-100'}"
+								>
+									{gxLbl}
+								</button>
+							{/each}
+						</div>
+					{/if}
+					{#if projectData.relpermPlotSpace === 'actual' && projectData.relpermPlotScale === 'linear'}
+						<button
+							type="button"
+							onclick={() => (projectData.relpermShowWelge = !projectData.relpermShowWelge)}
+							title="Overlay Buckley-Leverett Welge shock-front tangent on fractional flow"
+							class="h-5 rounded-xs border px-1.5 text-[10px] font-medium transition-colors {projectData.relpermShowWelge
+								? 'border-amber-600 bg-amber-50 font-semibold text-amber-800'
+								: 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-slate-100'}"
+						>
+							Welge
+						</button>
+					{/if}
 				{:else if workbench.swirrCrossplotTab !== 'relperm'}
 					<button
 						type="button"
@@ -14673,7 +15795,7 @@
 			</div>
 		{:else if effectiveMode === 'vsh-qc'}
 			<div class="flex items-center gap-1">
-				{#each [['dual', 'Dual', 'VSH_GR × VSH_DN Parity Crossplot + GR Calibration Curve Fit'], ['gr-fit', 'GR Fit', 'GR vs. VSH_DN Calibration Curve + ΔVsh vs. Depth'], ['depth-error', 'Depth Err', 'VSH_GR vs. VSH_DN Overlay + ΔVsh Residual Track']] as [vKey, vLbl, vTip]}
+				{#each [['dual', 'Dual', 'VSH_GR × VSH_DN Parity Crossplot + Depth Overlay'], ['gr-fit', 'GR Fit', 'GR vs. VSH_DN Nonlinear Calibration Curves + Parity'], ['histogram', 'Hist / CDF', 'Good-Hole Non-Coal GR Histogram & Cumulative Frequency with Clean/Shale Baselines'], ['depth-error', 'Depth Err', 'VSH_GR vs. VSH_DN Overlay + ΔVsh Residual Track']] as [vKey, vLbl, vTip]}
 					<button
 						type="button"
 						title={vTip}
@@ -15090,6 +16212,138 @@
 		</div>
 	{/if}
 
+	{#if effectiveMode === 'imputation-qc' && imputationQcSummary && imputationQcSummary.curves.length > 0 && workbench.imputationQcViewMode !== 'matrix'}
+		{#if workbench.imputationQcViewMode === 'depth'}
+			<div
+				class="mono-num flex shrink-0 flex-col gap-1 border-b border-[var(--border-hairline)] bg-slate-50/90 px-2.5 py-1 text-[10px]"
+			>
+				<div class="flex flex-wrap items-center gap-1.5 text-slate-700">
+					<span
+						class="rounded-xs border px-1.5 py-0 font-sans text-[9.5px] font-semibold {workbench.imputationPreviewActive
+							? 'border-amber-300 bg-amber-50 text-amber-900'
+							: 'border-cyan-200 bg-cyan-50 text-cyan-900'}"
+					>
+						{workbench.imputationPreviewActive ? 'Preview (Unsaved)' : 'Saved *_IMP'}
+					</span>
+					{#each imputationQcSummary.curves as cInfo (cInfo.curve)}
+						{@const cv = cInfo.summary?.cv_metrics}
+						{@const edgeStatus = cInfo.summary?.edge_qc_status ?? 'ok'}
+						{@const preds = cInfo.summary?.predictors_used}
+						<span
+							title={preds?.length ? `Predictors for ${cInfo.curve}: ${preds.join(', ')}` : `${cInfo.curve} imputation summary`}
+							class="inline-flex flex-wrap items-center gap-x-1.5 rounded-xs border border-slate-200/90 bg-white px-1.5 py-0.5 text-[9.5px] text-slate-700"
+						>
+							<strong class="font-sans text-slate-900">{cInfo.curve}</strong>
+							<span>
+								<strong class="text-sky-800">{cInfo.filledCount}</strong> pts ({cInfo.gaps.length}g)
+							</span>
+							{#if cv && cv.rmse != null}
+								<span class="text-slate-600">RMSE <strong>{cv.rmse.toFixed(3)}</strong></span>
+							{/if}
+							{#if cv && cv.r2 != null}
+								<span>
+									R²
+									<strong
+										class={cv.r2 >= 0.75
+											? 'text-emerald-700'
+											: cv.r2 >= 0.5
+												? 'text-amber-700'
+												: 'text-red-700'}
+									>
+										{cv.r2.toFixed(2)}
+									</strong>
+								</span>
+							{/if}
+							{#if cv && cv.ccc != null}
+								<span class="text-slate-600">CCC <strong>{cv.ccc.toFixed(2)}</strong></span>
+							{/if}
+							{#if cInfo.summary?.max_edge_step != null}
+								<span>
+									Δ
+									<strong
+										class={edgeStatus === 'fail'
+											? 'text-red-700'
+											: edgeStatus === 'warn'
+												? 'text-amber-700'
+												: 'text-emerald-700'}
+									>
+										{cInfo.summary.max_edge_step.toFixed(3)}
+									</strong>
+								</span>
+							{/if}
+						</span>
+					{/each}
+				</div>
+			</div>
+		{:else}
+			{@const activeCurveInfo =
+				imputationQcSummary.curves.find((c) => c.curve === workbench.imputationQcTargetCurve) ??
+				imputationQcSummary.curves[0]}
+			{@const cv = activeCurveInfo?.summary?.cv_metrics}
+			{@const edgeStatus = activeCurveInfo?.summary?.edge_qc_status ?? 'ok'}
+			<div
+				class="mono-num flex shrink-0 flex-wrap items-center justify-between gap-x-2.5 gap-y-1 border-b border-[var(--border-hairline)] bg-slate-50/90 px-2.5 py-1 text-[10px]"
+			>
+				<div class="flex flex-wrap items-center gap-x-2.5 text-slate-700">
+					<span
+						class="rounded-xs border px-1.5 py-0 font-sans text-[9.5px] font-semibold {workbench.imputationPreviewActive
+							? 'border-amber-300 bg-amber-50 text-amber-900'
+							: 'border-cyan-200 bg-cyan-50 text-cyan-900'}"
+					>
+						{workbench.imputationPreviewActive ? 'Preview (Unsaved)' : 'Saved *_IMP'} · {activeCurveInfo.curve}
+					</span>
+					<span>
+						Filled: <strong class="text-sky-800">{activeCurveInfo.filledCount}</strong> pts
+						({activeCurveInfo.gaps.length} gap{activeCurveInfo.gaps.length === 1 ? '' : 's'})
+					</span>
+					{#if cv && cv.rmse != null}
+						<span>
+							Holdout RMSE: <strong>{cv.rmse.toFixed(4)}</strong>
+						</span>
+					{/if}
+					{#if cv && cv.r2 != null}
+						<span>
+							R²:
+							<strong
+								class={cv.r2 >= 0.75
+									? 'text-emerald-700'
+									: cv.r2 >= 0.5
+										? 'text-amber-700'
+										: 'text-red-700'}
+							>
+								{cv.r2.toFixed(2)}
+							</strong>
+						</span>
+					{/if}
+					{#if cv && cv.ccc != null}
+						<span>
+							CCC: <strong>{cv.ccc.toFixed(2)}</strong>
+						</span>
+					{/if}
+					{#if activeCurveInfo?.summary?.max_edge_step != null}
+						<span>
+							Max Edge Δ:
+							<strong
+								class={edgeStatus === 'fail'
+									? 'text-red-700'
+									: edgeStatus === 'warn'
+										? 'text-amber-700'
+										: 'text-emerald-700'}
+							>
+								{activeCurveInfo.summary.max_edge_step.toFixed(3)}
+							</strong>
+						</span>
+					{/if}
+				</div>
+				{#if activeCurveInfo?.summary?.predictors_used?.length}
+					<span class="font-sans text-[9.5px] text-slate-500">
+						Predictors: {activeCurveInfo.summary.predictors_used.join(', ')}
+					</span>
+				{/if}
+			</div>
+		{/if}
+	{/if}
+
 	{#if effectiveMode === 'rhob-recon-qc' && rhobReconQcSummary && rhobReconQcSummary.totalSamples > 0}
 		{@const rhobMethodLabel =
 			rhobReconQcSummary.methodUsed === 'multivariate'
@@ -15177,10 +16431,24 @@
 					<span class="text-purple-800">
 						DTC: <strong>{rhobReconQcSummary.dtcReconstructedCount}</strong> pts{#if rhobReconQcSummary.dtcGoodHoleRmse !== null} · RMSE <strong>{rhobReconQcSummary.dtcGoodHoleRmse.toFixed(1)}</strong> {rhobReconQcSummary.dtcUnit}{/if}
 					</span>
+				{:else if rhobReconQcSummary.hasRawDtc}
+					<span
+						class="text-slate-500"
+						title="DTC curve is present on this well. Enable DTC Repair in QAQC → Badhole Reconstruction to repair cycle skips / mud arrivals."
+					>
+						DTC: <strong>{rhobReconQcSummary.dtcScope && rhobReconQcSummary.dtcScope !== 'off' ? '0 pts (clean)' : 'off'}</strong>
+					</span>
 				{/if}
 				{#if rhobReconQcSummary.hasDtsReconstructed || rhobReconQcSummary.hasDtsSynthetic}
 					<span class="text-teal-800">
 						DTS: <strong>{rhobReconQcSummary.dtsReconstructedCount}</strong> pts{#if rhobReconQcSummary.dtsGoodHoleRmse !== null} · RMSE <strong>{rhobReconQcSummary.dtsGoodHoleRmse.toFixed(1)}</strong> {rhobReconQcSummary.dtsUnit}{/if}
+					</span>
+				{:else if rhobReconQcSummary.hasRawDts}
+					<span
+						class="text-slate-500"
+						title="DTS curve is present on this well. Enable DTS Repair in QAQC → Badhole Reconstruction to repair washout shear / Vp-Vs anomalies."
+					>
+						DTS: <strong>{rhobReconQcSummary.dtsScope && rhobReconQcSummary.dtsScope !== 'off' ? '0 pts (clean)' : 'off'}</strong>
 					</span>
 				{/if}
 			</div>
@@ -15451,10 +16719,10 @@
 				<div class="flex flex-wrap items-center gap-x-2 text-[9.5px]">
 					{#if hcQcSummary.coreCount > 0 && hcQcSummary.coreRmseRaw !== null && hcQcSummary.coreRmseHc !== null}
 						<span
-							title={`Core CPORE RMSE (n=${hcQcSummary.coreCount}${hcQcSummary.coreHcCount > 0 ? `, HC n=${hcQcSummary.coreHcCount}: ${hcQcSummary.coreHcRmseRaw?.toFixed(3)} → ${hcQcSummary.coreHcRmseHc?.toFixed(3)}` : ''})`}
+							title={`N-D Crossplot Core CPORE RMSE (n=${hcQcSummary.coreCount}${hcQcSummary.coreHcCount > 0 ? `, HC n=${hcQcSummary.coreHcCount}: ${hcQcSummary.coreHcRmseRaw?.toFixed(3)} → ${hcQcSummary.coreHcRmseHc?.toFixed(3)}` : ''})`}
 							class="text-slate-700"
 						>
-							Core RMSE: <strong>{hcQcSummary.coreRmseRaw.toFixed(3)}</strong> →
+							{hcQcSummary.porosityReroutedToPreHc ? 'Xplot' : 'Core'} RMSE: <strong>{hcQcSummary.coreRmseRaw.toFixed(3)}</strong> →
 							<strong
 								class={hcQcSummary.coreRmseHc <= hcQcSummary.coreRmseRaw
 									? 'text-emerald-700'
@@ -15463,6 +16731,14 @@
 								{hcQcSummary.coreRmseHc.toFixed(3)}
 							</strong>
 						</span>
+						{#if hcQcSummary.porosityReroutedToPreHc && hcQcSummary.coreRmseActivePhit !== null}
+							<span
+								title="Active Density + Fluid (RHO_FL) PHIT vs. Core CPORE RMSE (uses pre-HC RHOB so HC is not double-stripped; HC Corr drives VCLAY → PHIE)"
+								class="text-sky-800"
+							>
+								Active PHIT RMSE: <strong>{hcQcSummary.coreRmseActivePhit.toFixed(3)}</strong>{#if hcQcSummary.coreRmseActivePhie !== null} (PHIE {hcQcSummary.coreRmseActivePhie.toFixed(3)}){/if}
+							</span>
+						{/if}
 					{/if}
 					<button
 						type="button"
@@ -16153,12 +17429,12 @@
 				{:else if swCompBasisMode === 'total'}
 					All models aligned on Total porosity basis (PHIT · (1 − Swt))
 				{:else}
-					All models aligned on Effective porosity basis (PHIE · (1 − Swe))
+					All models aligned on Effective basis (PHIE·(1−Swe)); SWT-derived models masked in non-reservoir shales (PHIE &lt; 1.5 p.u., Swb &gt; 0.75, or Vsh &gt; 0.75)
 				{/if}
 			</span>
 		</div>
 	{/if}
-	{#if (effectiveMode === 'sw-comparison' || effectiveMode === 'hc-corr-qc' || effectiveMode === 'rhob-recon-qc') && swCompHeaderTracks.length > 0}
+	{#if (effectiveMode === 'sw-comparison' || effectiveMode === 'hc-corr-qc' || effectiveMode === 'rhob-recon-qc' || effectiveMode === 'imputation-qc') && swCompHeaderTracks.length > 0}
 		<div
 			class="flex shrink-0 items-stretch border-b border-slate-200 bg-slate-50/90 select-none"
 		>
@@ -16265,6 +17541,8 @@
 		class="relative min-h-0 flex-1 overflow-hidden"
 		style:display={effectiveMode === 'porosity-comparison' ||
 		effectiveMode === 'permeability-comparison' ||
+		effectiveMode === 'perm-buckles' ||
+		(effectiveMode === 'imputation-qc' && workbench.imputationQcViewMode === 'matrix') ||
 		isRtExplainView
 			? 'none'
 			: undefined}
@@ -16295,10 +17573,17 @@
 			</div>
 		{/if}
 	</div>
+	{#if effectiveMode === 'imputation-qc' && workbench.imputationQcViewMode === 'matrix'}
+		<div class="min-h-0 flex-1 overflow-hidden">
+			<MissingDataMatrix />
+		</div>
+	{/if}
 	{#if effectiveMode === 'porosity-comparison'}
 		<div class="min-h-0 flex-1"><PorosityComparisonCanvas /></div>
 	{:else if effectiveMode === 'permeability-comparison'}
 		<div class="min-h-0 flex-1"><PermeabilityComparisonCanvas /></div>
+	{:else if effectiveMode === 'perm-buckles'}
+		<div class="min-h-0 flex-1"><PermBucklesCanvas /></div>
 	{:else if isRtExplainView}
 		<div class="min-h-0 flex-1"><RtExplainabilityCanvas /></div>
 	{/if}
@@ -16374,6 +17659,63 @@
 			{/if}
 			<div class="flex items-center gap-2">
 				{#if workbench.scope === 'single-well'}
+					{#if workbench.singleWellStep === 'litho-poro'}
+						<select
+							value=""
+							title="Split lassoed points into contiguous depth intervals and apply a manual lithology flag override"
+							onchange={(e) => {
+								const v = e.currentTarget.value;
+								e.currentTarget.value = '';
+								if (!v) return;
+								if (v.startsWith('tight:')) {
+									workbench.requestLithoQuickFlag({
+										tightMode: 'flag',
+										tightMineral: v.slice(6) as any,
+										clearSelectionAfter: true
+									});
+								} else if (v === 'clear-tight') {
+									workbench.requestLithoQuickFlag({
+										tightMode: 'clear',
+										clearSelectionAfter: true
+									});
+								} else if (v === 'coal') {
+									workbench.requestLithoQuickFlag({
+										coalMode: 'flag',
+										clearSelectionAfter: true
+									});
+								} else if (v === 'clear-coal') {
+									workbench.requestLithoQuickFlag({
+										coalMode: 'clear',
+										clearSelectionAfter: true
+									});
+								} else if (v === 'badhole') {
+									workbench.requestLithoQuickFlag({
+										badholeMode: 'flag',
+										clearSelectionAfter: true
+									});
+								} else if (v === 'clear-badhole') {
+									workbench.requestLithoQuickFlag({
+										badholeMode: 'clear',
+										clearSelectionAfter: true
+									});
+								}
+							}}
+							class="h-5 rounded-xs border border-sky-300 bg-white px-1.5 text-[10px] font-semibold text-sky-900 hover:border-sky-500"
+						>
+							<option value="" disabled>Flag selection ▾</option>
+							<option value="tight:CALCITE">💎 Tight: Calcite (VCALC)</option>
+							<option value="tight:DOLOMITE">💎 Tight: Dolomite (VDOLO)</option>
+							<option value="tight:ANHYDRITE">💎 Tight: Anhydrite (VANHY)</option>
+							<option value="tight:ANKERITE">💎 Tight: Ankerite (VANKE)</option>
+							<option value="tight:SIDERITE">💎 Tight: Siderite (VSIDE)</option>
+							<option value="tight:KEEP">💎 Tight (Keep Litho)</option>
+							<option value="coal">⬛ Coal (VCOAL)</option>
+							<option value="badhole">🔴 Badhole</option>
+							<option value="clear-tight">⚪ Clear Tight</option>
+							<option value="clear-coal">⚪ Clear Coal</option>
+							<option value="clear-badhole">🟢 Clear Badhole</option>
+						</select>
+					{/if}
 					<label
 						class="flex items-center gap-1 rounded-xs border px-1.5 py-0.5 text-[10px] font-medium {workbench.useBrushedCalculationFilter
 							? 'border-amber-300 bg-amber-100 text-amber-900'

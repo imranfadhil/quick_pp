@@ -1,18 +1,26 @@
-export type SampleFlagKind = 'normal' | 'coal' | 'badhole';
+export type SampleFlagKind = 'normal' | 'coal' | 'tight' | 'badhole';
 
 export interface CrossplotFlagOptions {
 	enableCoalFlagging?: boolean;
+	enableTightFlagging?: boolean;
 	bypassManualOverrides?: boolean;
-	manualOverrides?: ReadonlyArray<{ enabled?: boolean; coalMode?: string }> | null;
+	manualOverrides?: ReadonlyArray<{
+		enabled?: boolean;
+		coalMode?: string;
+		tightMode?: string;
+	}> | null;
 }
 
 export interface ResolvedSampleFlags {
 	coal: readonly (number | null | undefined)[];
+	tight: readonly (number | null | undefined)[];
 	badhole: readonly (number | null | undefined)[];
 	showCoal: boolean;
+	showTight: boolean;
 }
 
 export const COAL_FLAG_CURVES = ['COAL_FLAG', 'VCOAL'] as const;
+export const TIGHT_FLAG_CURVES = ['TIGHT_FLAG'] as const;
 export const BADHOLE_FLAG_CURVES = ['BADHOLE', 'BAD_HOLE', 'BAD_HOLE_FLAG'] as const;
 
 export const COAL_MARKER = {
@@ -21,6 +29,14 @@ export const COAL_MARKER = {
 	symbol: 'square',
 	opacity: 0.9,
 	line: { color: '#0F172A', width: 1 }
+} as const;
+
+export const TIGHT_MARKER = {
+	size: 6.8,
+	color: '#38BDF8',
+	symbol: 'diamond',
+	opacity: 0.92,
+	line: { color: '#0369A1', width: 1.2 }
 } as const;
 
 export const BADHOLE_MARKER = {
@@ -40,17 +56,29 @@ export function shouldShowCoalFlags(options?: CrossplotFlagOptions): boolean {
 	);
 }
 
+export function shouldShowTightFlags(options?: CrossplotFlagOptions): boolean {
+	if (!options) return true;
+	if (options.enableTightFlagging) return true;
+	if (options.bypassManualOverrides) return false;
+	return (options.manualOverrides ?? []).some(
+		(o) => o.enabled !== false && o.tightMode === 'flag'
+	);
+}
+
 export function resolveSampleFlags(
 	curves: Record<string, readonly (number | null | undefined)[] | undefined>,
 	options?: CrossplotFlagOptions
 ): ResolvedSampleFlags {
 	const coal = curves['COAL_FLAG'] ?? curves['VCOAL'] ?? [];
+	const tight = curves['TIGHT_FLAG'] ?? [];
 	const badhole =
 		curves['BADHOLE'] ?? curves['BAD_HOLE'] ?? curves['BAD_HOLE_FLAG'] ?? [];
 	return {
 		coal,
+		tight,
 		badhole,
-		showCoal: shouldShowCoalFlags(options)
+		showCoal: shouldShowCoalFlags(options),
+		showTight: shouldShowTightFlags(options)
 	};
 }
 
@@ -60,17 +88,24 @@ export function isCoalFlaggedAt(flags: ResolvedSampleFlags, idx: number): boolea
 	return typeof v === 'number' && Number.isFinite(v) && v >= 0.5;
 }
 
+export function isTightFlaggedAt(flags: ResolvedSampleFlags, idx: number): boolean {
+	if (!flags.showTight) return false;
+	const v = flags.tight[idx];
+	return typeof v === 'number' && Number.isFinite(v) && v >= 0.5;
+}
+
 export function isBadholeFlaggedAt(flags: ResolvedSampleFlags, idx: number): boolean {
 	const v = flags.badhole[idx];
 	return typeof v === 'number' && Number.isFinite(v) && v >= 0.5;
 }
 
 /**
- * Classifies a depth sample as 'coal', 'badhole', or 'normal'.
- * Coal takes precedence over badhole because coal seams frequently wash out too.
+ * Classifies a depth sample as 'coal', 'tight', 'badhole', or 'normal'.
+ * Precedence: coal > tight > badhole > normal.
  */
 export function classifySampleFlag(flags: ResolvedSampleFlags, idx: number): SampleFlagKind {
 	if (isCoalFlaggedAt(flags, idx)) return 'coal';
+	if (isTightFlaggedAt(flags, idx)) return 'tight';
 	if (isBadholeFlaggedAt(flags, idx)) return 'badhole';
 	return 'normal';
 }
@@ -117,6 +152,27 @@ export function buildCoalFlagTrace(opts: FlagTraceOptions) {
 	return trace;
 }
 
+export function buildTightFlagTrace(opts: FlagTraceOptions) {
+	const trace: Record<string, any> = {
+		type: opts.type ?? 'scatter',
+		mode: 'markers',
+		name: `${opts.namePrefix ?? 'Tight / Cement'} (${opts.x.length})`,
+		x: opts.x,
+		y: opts.y,
+		marker: {
+			...TIGHT_MARKER,
+			...(opts.size !== undefined ? { size: opts.size } : {})
+		},
+		hovertemplate: opts.hovertemplate
+	};
+	if (opts.customdata) trace.customdata = opts.customdata;
+	if (opts.text) trace.text = opts.text;
+	if (opts.xaxis) trace.xaxis = opts.xaxis;
+	if (opts.yaxis) trace.yaxis = opts.yaxis;
+	if (opts.showlegend !== undefined) trace.showlegend = opts.showlegend;
+	return trace;
+}
+
 export function buildBadholeFlagTrace(opts: FlagTraceOptions) {
 	const trace: Record<string, any> = {
 		type: opts.type ?? 'scatter',
@@ -139,5 +195,9 @@ export function buildBadholeFlagTrace(opts: FlagTraceOptions) {
 }
 
 export function isFlaggedTraceName(name: string): boolean {
-	return name.startsWith('Coal Flagged') || name.startsWith('Badhole Flagged');
+	return (
+		name.startsWith('Coal Flagged') ||
+		name.startsWith('Tight / Cement') ||
+		name.startsWith('Badhole Flagged')
+	);
 }

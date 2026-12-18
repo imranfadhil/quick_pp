@@ -2,16 +2,25 @@
 	import { untrack } from 'svelte';
 	import {
 		calculateSurveyTvd,
+		convertWaterChemistry,
+		getCoreElectricalSummary,
+		getElectricalZones,
 		getFluidSystems,
 		postJson,
 		saveAncillaryItems,
+		saveElectricalZones,
 		saveFluidSystems,
-		type FluidSystem
+		type CoreElectricalZoneSummary,
+		type ElectricalZone,
+		type FluidSystem,
+		type WaterChemistryResponse
 	} from '$lib/api/client';
+	import { arpsShiftRw, rwFromSalinityGen9 } from '$lib/utils/saturation';
 	import CompactDataGrid, {
 		type GridCellMeta,
 		type GridColumn
 	} from '$lib/components/workbench/CompactDataGrid.svelte';
+	import type { GridCellChange } from '$lib/utils/dataGrid';
 	import type { RowDepthTarget } from '$lib/utils/depthNavigation';
 	import {
 		analyzePerfGroups,
@@ -46,7 +55,11 @@
 		resolveHeaderSurfaceAndWaterDepth
 	} from '$lib/utils/envCorrQc';
 	import { computeMinimumCurvature, interpolateTrajectoryOnGrid } from '$lib/utils/trajectory';
-	import { evaluateMudGasPeaks } from '$lib/utils/mudGas';
+	import { evaluateMudGasPeaks, resolveMudGasCurves } from '$lib/utils/mudGas';
+	import {
+		extractDiscreteRcaFromCurves,
+		mergeExtractedLasRcaSamples
+	} from '$lib/utils/corePlugMerge';
 	import {
 		applyBulkTopAssignment,
 		collectExistingBlockSystemPairs,
@@ -344,25 +357,110 @@
 	let newFluidGor = $state<number | null>(null);
 	let newFluidGasSg = $state<number | null>(null);
 
+	// Water Chemistry -> NaCl-eq (Schlumberger Gen-6 / Dunlap) calculator state
+	let waterChemOpen = $state(false);
+	let waterChemUnit = $state<'mg_l' | 'ppm_wt'>('mg_l');
+	let waterChemTarget = $state('');
+	let waterChemIons = $state<Record<string, number | null>>({
+		Na: null,
+		K: null,
+		Ca: null,
+		Mg: null,
+		Cl: null,
+		SO4: null,
+		HCO3: null,
+		CO3: null
+	});
+	let waterChemBusy = $state(false);
+	let waterChemError = $state<string | null>(null);
+	let waterChemResult = $state<WaterChemistryResponse | null>(null);
+
+	async function runWaterChemCalc() {
+		waterChemBusy = true;
+		waterChemError = null;
+		try {
+			const ions: Record<string, number> = {};
+			for (const [k, v] of Object.entries(waterChemIons)) {
+				if (v != null && Number.isFinite(Number(v)) && Number(v) > 0) {
+					ions[k] = Number(v);
+				}
+			}
+			waterChemResult = await convertWaterChemistry(ions, waterChemUnit, FLUID_REF_TEMP_C);
+		} catch (e: any) {
+			waterChemResult = null;
+			waterChemError = e?.message || 'Water chemistry conversion failed';
+		} finally {
+			waterChemBusy = false;
+		}
+	}
+
+	async function applyWaterChemToSystem() {
+		if (!waterChemResult || !workbench.projectId) return;
+		const target = (waterChemTarget || fluidSystems[0]?.name || '').trim();
+		if (!target) {
+			waterChemError = 'Select or enter a pressure system name first.';
+			return;
+		}
+		const idx = fluidSystems.findIndex((f) => f.name.toLowerCase() === target.toLowerCase());
+		if (idx >= 0) {
+			const cur = fluidSystems[idx];
+			fluidSystems[idx] = withFluidDerived(
+				{
+					...cur,
+					formation_water_salinity_ppm: Math.round(waterChemResult.nacl_eq_ppm_wt),
+					rw_ref: waterChemResult.rw_25c,
+					rw_ref_temp_c: FLUID_REF_TEMP_C,
+					salinity_source: 'water_chemistry'
+				},
+				cur.id
+			);
+		} else {
+			fluidSystems = [
+				...fluidSystems,
+				withFluidDerived(
+					{
+						name: target,
+						formation_water_salinity_ppm: Math.round(waterChemResult.nacl_eq_ppm_wt),
+						rw_ref: waterChemResult.rw_25c,
+						rw_ref_temp_c: FLUID_REF_TEMP_C,
+						salinity_source: 'water_chemistry',
+						oil_api: null,
+						gor_scf_stb: null,
+						gas_sg: null
+					},
+					`fs-${Date.now()}`
+				)
+			];
+		}
+		await saveFluidSystemsTab();
+		statusMsg = `Applied ${Math.round(waterChemResult.nacl_eq_ppm_wt).toLocaleString()} ppm NaCl-eq to "${target}".`;
+	}
+
 	function withFluidDerived(r: FluidSystem, id?: string): FluidRow {
 		const sal = optNum(r.formation_water_salinity_ppm);
+		const rwRef = optNum(r.rw_ref);
+		const rwRefT = optNum(r.rw_ref_temp_c);
+		const srcRaw = String(r.salinity_source ?? '').trim();
 		const api = optNum(r.oil_api);
+		let rw25: number | null = null;
+		if (rwRef != null && rwRef > 0) {
+			rw25 = Number(arpsShiftRw(rwRef, rwRefT ?? FLUID_REF_TEMP_C, FLUID_REF_TEMP_C).toFixed(4));
+		} else if (sal != null && sal > 0) {
+			rw25 = Number(rwFromSalinityGen9(FLUID_REF_TEMP_C, sal).toFixed(4));
+		}
 		return {
 			id: id ?? `fs-${r.name}`,
 			name: String(r.name ?? '').trim(),
 			formation_water_salinity_ppm: sal,
+			rw_ref: rwRef,
+			rw_ref_temp_c: rwRef != null ? (rwRefT ?? FLUID_REF_TEMP_C) : rwRefT,
+			salinity_source: srcRaw || null,
 			oil_api: api,
 			gor_scf_stb: optNum(r.gor_scf_stb),
 			gas_sg: optNum(r.gas_sg),
-			// Derived (read-only). Same Rw(T, salinity) relation as the backend saturation
-			// engine (estimate_rw_temperature_salinity), shown at a reference temperature;
-			// reservoir-temperature Rw is resolved per depth by the calculations.
-			rw_25c:
-				sal != null && sal > 0
-					? Number(
-							Math.pow(400000 / (sal * ((FLUID_REF_TEMP_C * 9) / 5 + 32)), 0.88).toFixed(4)
-						)
-					: null,
+			// Derived (read-only). Uses direct Rw_ref (Arps-shifted) or Bateman-Konen Gen-9 + Arps
+			// at 25 degC; reservoir-temperature Rw is resolved per depth by the calculations.
+			rw_25c: rw25,
 			oil_sg: api != null && api > -131 ? Number((141.5 / (131.5 + api)).toFixed(4)) : null
 		};
 	}
@@ -373,6 +471,7 @@
 		try {
 			const rows = await getFluidSystems(pid);
 			fluidSystems = rows.map((r) => withFluidDerived(r));
+			projectData.setFluidSystems(rows, pid);
 			fluidsLoadedFor = pid;
 		} catch (e: any) {
 			statusMsg = e?.message || 'Failed to load fluid systems';
@@ -387,10 +486,135 @@
 			if (!pid) {
 				fluidSystems = [];
 				fluidsLoadedFor = null;
+				electricalZones = [];
+				electricalLoadedFor = null;
 				return;
 			}
 			void loadFluidSystems(tab === 'fluids');
+			void loadElectricalZones(tab === 'electrical');
 		});
+	});
+
+	type ElectricalRow = ElectricalZone & { id: string };
+	let electricalZones = $state<ElectricalRow[]>([]);
+	let electricalLoadedFor = $state<string | null>(null);
+	let newElecZone = $state('');
+	let newElecA = $state<number | null>(null);
+	let newElecMMode = $state('');
+	let newElecM = $state<number | null>(null);
+	let newElecN = $state<number | null>(null);
+	let coreElecSummary = $state<CoreElectricalZoneSummary[]>([]);
+	let coreElecBusy = $state(false);
+	let coreElecOpen = $state(false);
+
+	function normalizeElecRow(r: Partial<ElectricalZone>, id?: string): ElectricalRow {
+		const optS = (v: unknown) => {
+			const s = String(v ?? '').trim();
+			return s && !['nan', 'none', 'null'].includes(s.toLowerCase()) ? s : null;
+		};
+		const zname = String(r.zone_name ?? '').trim();
+		return {
+			id: id ?? `ez-${zname.toLowerCase()}`,
+			zone_name: zname,
+			a: optNum(r.a),
+			m_mode: optS(r.m_mode),
+			m: optNum(r.m),
+			m_slope: optNum(r.m_slope),
+			m_intercept: optNum(r.m_intercept),
+			n: optNum(r.n),
+			m_source: optS(r.m_source),
+			n_source: optS(r.n_source),
+			exponent_basis: optS(r.exponent_basis),
+			wettability: optS(r.wettability),
+			net_stress_psi: optNum(r.net_stress_psi),
+			remarks: optS(r.remarks)
+		};
+	}
+
+	async function loadElectricalZones(force = false) {
+		const pid = workbench.projectId;
+		if (!pid || (!force && electricalLoadedFor === pid)) return;
+		try {
+			const rows = await getElectricalZones(pid);
+			electricalZones = rows.map((r) => normalizeElecRow(r));
+			projectData.setElectricalZones(rows, pid);
+			electricalLoadedFor = pid;
+		} catch (e: any) {
+			statusMsg = e?.message || 'Failed to load electrical zones';
+		}
+	}
+
+	async function saveElectricalZonesTab() {
+		if (!workbench.projectId) return;
+		const dedup = new Map<string, ElectricalRow>();
+		for (const r of electricalZones) {
+			const row = normalizeElecRow(r, r.id);
+			if (row.zone_name) dedup.set(row.zone_name.toLowerCase(), row);
+		}
+		electricalZones = [...dedup.values()].sort((a, b) => a.zone_name.localeCompare(b.zone_name));
+		const payload: ElectricalZone[] = electricalZones.map(({ id: _id, ...rest }) => rest);
+		await saveElectricalZones(workbench.projectId, payload);
+		projectData.setElectricalZones(payload, workbench.projectId);
+	}
+
+	async function loadCoreElectricalSummary() {
+		if (!workbench.projectId) return;
+		coreElecBusy = true;
+		try {
+			coreElecSummary = await getCoreElectricalSummary(workbench.projectId);
+			coreElecOpen = true;
+			if (coreElecSummary.length === 0) {
+				statusMsg = 'No core M_CORE / N_CORE measurements matched to formation zones.';
+			}
+		} catch (e: any) {
+			statusMsg = e?.message || 'Failed to summarize core M/N';
+		} finally {
+			coreElecBusy = false;
+		}
+	}
+
+	async function applyCoreSummaryToElectrical(targetZone?: string) {
+		const items = targetZone
+			? coreElecSummary.filter((s) => s.zone_name.toLowerCase() === targetZone.toLowerCase())
+			: coreElecSummary;
+		if (!items.length) return;
+		const byName = new Map(electricalZones.map((e) => [e.zone_name.toLowerCase(), e] as const));
+		for (const item of items) {
+			const key = item.zone_name.toLowerCase();
+			const cur = byName.get(key);
+			byName.set(
+				key,
+				normalizeElecRow(
+					{
+						...(cur ?? { zone_name: item.zone_name }),
+						zone_name: cur?.zone_name ?? item.zone_name,
+						a: cur?.a ?? 1.0,
+						m_mode: item.m_median != null ? cur?.m_mode || 'constant' : cur?.m_mode ?? null,
+						m: item.m_median ?? cur?.m ?? null,
+						n: item.n_median ?? cur?.n ?? null,
+						m_source: item.m_median != null ? cur?.m_source || 'scal_nobp' : cur?.m_source ?? null,
+						n_source:
+							item.n_median != null ? cur?.n_source || 'scal_restored' : cur?.n_source ?? null
+					},
+					cur?.id
+				)
+			);
+		}
+		electricalZones = [...byName.values()].sort((a, b) => a.zone_name.localeCompare(b.zone_name));
+		await saveCurrentTab();
+		statusMsg = `Populated ${items.length} zone(s) from SCAL core M/N ✓`;
+	}
+
+	const electricalZoneOptions = $derived.by(() => {
+		const seen = new Map<string, string>();
+		for (const z of [
+			...wellData.tops.map((t) => t.name),
+			...electricalZones.map((e) => e.zone_name)
+		]) {
+			const t = String(z ?? '').trim();
+			if (t && !seen.has(t.toLowerCase())) seen.set(t.toLowerCase(), t);
+		}
+		return [...seen.values()].sort((a, b) => a.localeCompare(b));
 	});
 
 	/** Pressure-system name suggestions: names used on tops plus names defined in Fluids. */
@@ -411,16 +635,18 @@
 			if (row.name) dedup.set(row.name.toLowerCase(), row);
 		}
 		fluidSystems = [...dedup.values()].sort((a, b) => a.name.localeCompare(b.name));
-		await saveFluidSystems(
-			workbench.projectId,
-			fluidSystems.map((f) => ({
-				name: f.name,
-				formation_water_salinity_ppm: f.formation_water_salinity_ppm,
-				oil_api: f.oil_api,
-				gor_scf_stb: f.gor_scf_stb,
-				gas_sg: f.gas_sg
-			}))
-		);
+		const payload: FluidSystem[] = fluidSystems.map((f) => ({
+			name: f.name,
+			formation_water_salinity_ppm: f.formation_water_salinity_ppm,
+			rw_ref: f.rw_ref ?? null,
+			rw_ref_temp_c: f.rw_ref_temp_c ?? null,
+			salinity_source: f.salinity_source ?? null,
+			oil_api: f.oil_api,
+			gor_scf_stb: f.gor_scf_stb,
+			gas_sg: f.gas_sg
+		}));
+		await saveFluidSystems(workbench.projectId, payload);
+		projectData.setFluidSystems(payload, workbench.projectId);
 	}
 
 	// Bulk assign state for Formation Tops (Block / Compartment & Pressure System)
@@ -643,6 +869,60 @@
 		evaluateMudGasPeaks(wellData.mudGasPeaks || [], workbench.saturationParams.mudGasMinTotal ?? 0)
 	);
 
+	let lasCoreSummary = $derived.by(() =>
+		extractDiscreteRcaFromCurves(wellData.curves || {}, wellData.coreSamples || [])
+	);
+
+	let lasMudGasInfo = $derived.by(() => resolveMudGasCurves(wellData.curves || {}));
+
+	let lasMudGasCurveNames = $derived.by(() => {
+		const m = lasMudGasInfo.matched;
+		return [m.tgas, m.c1, m.c2, m.c3, m.ic4, m.nc4, m.c4, m.ic5, m.nc5, m.c5].filter(
+			(v): v is string => Boolean(v)
+		);
+	});
+
+	let lasTrajectoryCurves = $derived.by(() => {
+		const curves = wellData.curves || {};
+		const found: string[] = [];
+		for (const cand of ['TVD', 'TVDSS', 'INCL', 'DEVI', 'AZIM', 'HAZI']) {
+			const arr = curves[cand];
+			if (
+				Array.isArray(arr) &&
+				arr.some((v) => typeof v === 'number' && Number.isFinite(v))
+			) {
+				found.push(cand);
+			}
+		}
+		return found;
+	});
+
+	async function seedRcaFromLasCurves() {
+		const summary = lasCoreSummary;
+		if (summary.totalLasPlugs === 0) {
+			statusMsg = 'No discrete LAS core curves found to extract.';
+			return;
+		}
+		const { merged, added, enriched } = mergeExtractedLasRcaSamples(
+			wellData.coreSamples || [],
+			summary.samples
+		);
+		if (added === 0 && enriched === 0) {
+			statusMsg = 'All discrete LAS core plugs are already tabulated in RCA ✓';
+			return;
+		}
+		for (const r of merged) {
+			r.rock_type = projectData.classifyRockType(r.porosity, r.permeability);
+		}
+		wellData.coreSamples = merged;
+		wellData.syncCoreCurvesFromSamples();
+		await saveCurrentTab();
+		const parts: string[] = [];
+		if (added > 0) parts.push(`added ${added}`);
+		if (enriched > 0) parts.push(`enriched ${enriched}`);
+		statusMsg = `Extracted LAS core curves into RCA (${parts.join(', ')}) ✓`;
+	}
+
 	// Keep quick-entry drafts aligned if user switches display unit (e.g. m <-> ft)
 	let previousDepthUnit = depthDisplay.unit;
 	$effect(() => {
@@ -664,6 +944,11 @@
 			if (newPerfBottom !== null && Number.isFinite(newPerfBottom)) {
 				newPerfBottom = Number(
 					depthFromMeters(depthToMeters(newPerfBottom, oldUnit), unit).toFixed(2)
+				);
+			}
+			if (newGasBottom !== null && Number.isFinite(newGasBottom)) {
+				newGasBottom = Number(
+					depthFromMeters(depthToMeters(newGasBottom, oldUnit), unit).toFixed(2)
 				);
 			}
 			if (newHoleTop !== null && Number.isFinite(newHoleTop)) {
@@ -715,7 +1000,7 @@
 		{ key: 'top', label: 'Top', unit: 'm', numeric: true, decimals: 1, editable: true },
 		{ key: 'bottom', label: 'Bottom', unit: 'm', numeric: true, decimals: 1, editable: true },
 		{ key: 'bit_size', label: 'Bit', unit: 'in', numeric: true, decimals: 3, editable: true },
-		{ key: 'mud_type', label: 'Mud', editable: true },
+		{ key: 'mud_type', label: 'Mud', editable: true, options: ['WBM', 'OBM', 'SBM'] },
 		{ key: 'mud_weight', label: 'MW', unit: 'ppg', numeric: true, decimals: 2, editable: true },
 		{ key: 'bht', label: 'BHT', unit: '°C', numeric: true, decimals: 1, editable: true },
 		{
@@ -771,6 +1056,14 @@
 			decimals: 0,
 			editable: true
 		},
+		{ key: 'rw_ref', label: 'Rw Ref', unit: 'Ωm', numeric: true, decimals: 4, editable: true },
+		{ key: 'rw_ref_temp_c', label: 'Ref T', unit: '°C', numeric: true, decimals: 1, editable: true },
+		{
+			key: 'salinity_source',
+			label: 'Source',
+			editable: true,
+			options: ['water_sample', 'water_chemistry', 'pickett', 'sp', 'regional', 'assumed']
+		},
 		{ key: 'oil_api', label: 'Oil API', unit: '°API', numeric: true, decimals: 1, editable: true },
 		{ key: 'gor_scf_stb', label: 'GOR', unit: 'scf/stb', numeric: true, decimals: 0, editable: true },
 		{ key: 'gas_sg', label: 'Gas SG', unit: 'air=1', numeric: true, decimals: 3, editable: true },
@@ -778,8 +1071,83 @@
 		{ key: 'oil_sg', label: 'Oil SG', unit: 'w=1', numeric: true, decimals: 3, editable: false }
 	];
 
+	const ELECTRICAL_COLS: GridColumn[] = [
+		{ key: 'zone_name', label: 'Zone (Top)', editable: true },
+		{ key: 'a', label: 'a', numeric: true, decimals: 2, editable: true },
+		{
+			key: 'm_mode',
+			label: 'm Mode',
+			editable: true,
+			options: [
+				'constant',
+				'calibrated',
+				'sethi',
+				'humble',
+				'tixier',
+				'unconsolidated',
+				'byrnes_cluff',
+				'borai',
+				'shell_lucia',
+				'nugent',
+				'lucia_vug',
+				'rasmus',
+				'curve'
+			]
+		},
+		{ key: 'm', label: 'm', numeric: true, decimals: 2, editable: true },
+		{ key: 'n', label: 'n', numeric: true, decimals: 2, editable: true },
+		{
+			key: 'm_source',
+			label: 'm Source',
+			editable: true,
+			options: [
+				'scal_nobp',
+				'scal_ambient',
+				'water_leg_calib',
+				'pickett',
+				'correlation',
+				'log_curve',
+				'regional_analog'
+			]
+		},
+		{
+			key: 'n_source',
+			label: 'n Source',
+			editable: true,
+			options: [
+				'scal_restored',
+				'scal_cleaned',
+				'scal_ambient',
+				'shf_reconciled',
+				'regional_analog',
+				'default'
+			]
+		},
+		{
+			key: 'exponent_basis',
+			label: 'Basis',
+			editable: true,
+			options: ['apparent', 'intrinsic']
+		},
+		{
+			key: 'wettability',
+			label: 'Wettability',
+			editable: true,
+			options: ['water_wet', 'mixed_wet', 'oil_wet', 'neutral']
+		},
+		{ key: 'm_slope', label: 'm Slope', numeric: true, decimals: 2, editable: true },
+		{ key: 'm_intercept', label: 'm Int.', numeric: true, decimals: 2, editable: true },
+		{ key: 'net_stress_psi', label: 'NOBP', unit: 'psi', numeric: true, decimals: 0, editable: true },
+		{ key: 'remarks', label: 'Remarks', editable: true }
+	];
+
 	const CONTACT_COLS: GridColumn[] = [
-		{ key: 'type', label: 'Contact Type', editable: true },
+		{
+			key: 'type',
+			label: 'Contact Type',
+			editable: true,
+			options: ['OWC', 'GOC', 'GWC', 'FWL', 'ODT', 'WUT', 'GDT']
+		},
 		{ key: 'depth', label: 'Depth (TVDss)', unit: 'm', numeric: true, decimals: 1, editable: true },
 		{ key: 'depth_md', label: 'Depth (MDDF)', unit: 'm', numeric: true, decimals: 1, editable: false }
 	];
@@ -789,8 +1157,13 @@
 		{ key: 'top', label: 'Top', unit: 'm', numeric: true, decimals: 1, editable: true },
 		{ key: 'bottom', label: 'Bottom', unit: 'm', numeric: true, decimals: 1, editable: true },
 		{ key: 'description', label: 'Description', editable: true },
-		{ key: 'test_type', label: 'Test', editable: true },
-		{ key: 'fluid_type', label: 'Fluid', editable: true },
+		{ key: 'test_type', label: 'Test', editable: true, options: ['DST', 'MDT', 'RFT', 'PLT', 'Perf'] },
+		{
+			key: 'fluid_type',
+			label: 'Fluid',
+			editable: true,
+			options: ['Oil', 'Gas', 'Condensate', 'Water', 'Oil+Water', 'Gas+Water', 'Dry']
+		},
 		{ key: 'kh_reported', label: 'kh', unit: 'mD·m', numeric: true, decimals: 1, editable: true }
 	];
 
@@ -875,14 +1248,16 @@
 		return null;
 	}
 
-	function handlePerfCellChange(rowIndex: number, key: string, newValue: any) {
-		if (isPerfDstField(key)) {
-			wellData.perforations = syncPerfGroupCellEdit(
-				wellData.perforations,
-				rowIndex,
-				key,
-				newValue
-			);
+	function handlePerfCellsChange(changes: GridCellChange[]) {
+		for (const ch of changes) {
+			if (isPerfDstField(ch.key)) {
+				wellData.perforations = syncPerfGroupCellEdit(
+					wellData.perforations,
+					ch.rowIndex,
+					ch.key,
+					ch.newValue
+				);
+			}
 		}
 		void saveCurrentTab();
 	}
@@ -965,8 +1340,20 @@
 	const SCAL_KR_COLS: GridColumn[] = [
 		{ key: 'sample_name', label: 'Sample', editable: true },
 		{ key: 'depth', label: 'Depth', unit: 'm', numeric: true, decimals: 2, editable: true },
-		{ key: 'process', label: 'Process', editable: true, width: '84px' },
-		{ key: 'method', label: 'Method', editable: true, width: '96px' },
+		{
+			key: 'process',
+			label: 'Process',
+			editable: true,
+			width: '84px',
+			options: ['imbibition', 'drainage']
+		},
+		{
+			key: 'method',
+			label: 'Method',
+			editable: true,
+			width: '96px',
+			options: ['steady_state', 'unsteady_state', 'centrifuge']
+		},
 		{
 			key: 'porosity',
 			label: 'CPORE',
@@ -1019,14 +1406,26 @@
 		{ key: 'sample_name', label: 'Sample', editable: false },
 		{ key: 'depth', label: 'Depth', unit: 'm', numeric: true, decimals: 2, editable: false },
 		{ key: 'base_perm_md', label: 'Base k', unit: 'mD', numeric: true, decimals: 2, editable: true },
-		{ key: 'base_perm_type', label: 'Base k type', editable: true, width: '90px' },
+		{
+			key: 'base_perm_type',
+			label: 'Base k type',
+			editable: true,
+			width: '90px',
+			options: ['ko_swc', 'kw_sor', 'kair', 'klinkenberg']
+		},
 		{ key: 'mu_w_cp', label: 'μw', unit: 'cP', numeric: true, decimals: 3, editable: true },
 		{ key: 'mu_o_cp', label: 'μo', unit: 'cP', numeric: true, decimals: 3, editable: true },
 		{ key: 'temperature_c', label: 'Temp', unit: 'degC', numeric: true, decimals: 1, editable: true },
 		{ key: 'net_stress_psi', label: 'Net stress', unit: 'psi', numeric: true, decimals: 0, editable: true },
 		{ key: 'amott_index', label: 'Amott-Harvey', numeric: true, decimals: 2, editable: true },
 		{ key: 'usbm_index', label: 'USBM', numeric: true, decimals: 2, editable: true },
-		{ key: 'wettability', label: 'Wettability', editable: true, width: '90px' },
+		{
+			key: 'wettability',
+			label: 'Wettability',
+			editable: true,
+			width: '90px',
+			options: ['water_wet', 'mixed_wet', 'oil_wet', 'neutral']
+		},
 		{ key: 'remarks', label: 'Remarks', editable: true }
 	];
 	const KR_COND_FIELDS = SCAL_KR_COND_COLS.map((c) => c.key).filter(
@@ -1340,6 +1739,7 @@
 	]);
 
 	let isRecalculating = $state(false);
+	let surveyCalcError = $state<string | null>(null);
 
 	function recomputeSurveyTrajectoryLocally() {
 		if (!wellData.survey || wellData.survey.length === 0) return;
@@ -1349,28 +1749,75 @@
 		wellData.survey = computeMinimumCurvature(wellData.survey, elevMeters);
 	}
 
+	/** Apply backend-authoritative minimum-curvature TVD/TVDSS results to well state. */
+	function applyAuthoritativeBackendTvd(res: any) {
+		if (Array.isArray(res?.surveys) && res.surveys.length > 0) {
+			wellData.survey = res.surveys;
+		}
+		const dept = wellData.curves['DEPT'] ?? wellData.curves['DEPTH'];
+		const tvdCurve = res?.tvd_curve;
+		const tvdssCurve = res?.tvdss_curve;
+		if (
+			dept &&
+			dept.length > 0 &&
+			tvdCurve &&
+			tvdssCurve &&
+			typeof tvdCurve === 'object' &&
+			typeof tvdssCurve === 'object'
+		) {
+			const tvdArr: number[] = new Array(dept.length);
+			const tvdssArr: number[] = new Array(dept.length);
+			let matched = 0;
+			for (let i = 0; i < dept.length; i++) {
+				const d = dept[i];
+				const key = d != null && Number.isFinite(d) ? String(d) : '';
+				const tv = key ? tvdCurve[key] : undefined;
+				const tss = key ? tvdssCurve[key] : undefined;
+				if (typeof tv === 'number' && Number.isFinite(tv)) {
+					tvdArr[i] = tv;
+					tvdssArr[i] = typeof tss === 'number' && Number.isFinite(tss) ? tss : Number.NaN;
+					matched++;
+				} else {
+					tvdArr[i] = Number.NaN;
+					tvdssArr[i] = Number.NaN;
+				}
+			}
+			if (matched > 0) {
+				wellData.curves = {
+					...wellData.curves,
+					TVD: tvdArr,
+					TVDSS: tvdssArr
+				};
+				return;
+			}
+		}
+		// If backend stored TVD/TVDSS at station MDs without a log depth grid, keep unsaved preview grid
+		if (dept && dept.length > 0 && wellData.survey.length > 0) {
+			const elevMeters =
+				typeof res?.df_elev === 'number' && Number.isFinite(res.df_elev)
+					? res.df_elev
+					: wellData.datumElevationInfo.hasElevation
+						? wellData.datumElevationInfo.elevationMeters
+						: 0;
+			const trajCurves = interpolateTrajectoryOnGrid(dept, wellData.survey, elevMeters);
+			if (trajCurves) {
+				wellData.curves = {
+					...wellData.curves,
+					TVD: trajCurves.tvd,
+					TVDSS: trajCurves.tvdss
+				};
+			}
+		}
+	}
+
 	async function recalculateSurvey() {
 		if (!workbench.projectId || !workbench.wellId) return;
 		isRecalculating = true;
 		statusMsg = null;
+		surveyCalcError = null;
 		try {
+			// Preview locally before persisting; backend calculate_tvd is authoritative on save
 			recomputeSurveyTrajectoryLocally();
-
-			// Interpolate continuous TVD / TVDSS curves if depth grid is present
-			const dept = wellData.curves['DEPT'] ?? wellData.curves['DEPTH'];
-			const elevMeters = wellData.datumElevationInfo.hasElevation
-				? wellData.datumElevationInfo.elevationMeters
-				: 0;
-			if (dept && dept.length > 0) {
-				const trajCurves = interpolateTrajectoryOnGrid(dept, wellData.survey, elevMeters);
-				if (trajCurves) {
-					wellData.curves = {
-						...wellData.curves,
-						TVD: trajCurves.tvd,
-						TVDSS: trajCurves.tvdss
-					};
-				}
-			}
 
 			// Persist surveys to backend
 			await saveAncillaryItems(
@@ -1381,18 +1828,17 @@
 				wellData.survey
 			);
 
-			// Call backend calculate_tvd endpoint if available
-			try {
-				await calculateSurveyTvd(workbench.projectId, workbench.wellId);
-			} catch (err) {
-				console.warn('Backend calculate_tvd notice:', err);
-			}
+			// Authoritative backend minimum-curvature TVD / TVDSS computation
+			const tvdRes = await calculateSurveyTvd(workbench.projectId, workbench.wellId);
+			applyAuthoritativeBackendTvd(tvdRes);
 
 			statusMsg = wellData.datumElevationInfo.hasElevation
-				? `Survey & TVDSS recalculated (${wellData.datumElevationInfo.label}) ✓`
-				: 'Survey & TVDDF recalculated (No DF/KB Datum) ✓';
+				? `Survey & TVDSS recalculated on server (${wellData.datumElevationInfo.label}) ✓`
+				: 'Survey & TVDDF recalculated on server (No DF/KB Datum) ✓';
 		} catch (e: any) {
-			statusMsg = `Recalculation error: ${e?.message || 'Failed'}`;
+			const msg = e?.message || 'Backend TVD calculation failed';
+			surveyCalcError = `Authoritative TVD calculation failed: ${msg}`;
+			statusMsg = `Recalculation error: ${msg}`;
 		} finally {
 			isRecalculating = false;
 		}
@@ -1410,7 +1856,7 @@
 		}
 	});
 
-	async function handleSurveyCellChange(_rowIndex: number, _key: string, _newValue: any) {
+	async function handleSurveyCellsChange(_changes: GridCellChange[]) {
 		recomputeSurveyTrajectoryLocally();
 		await saveCurrentTab();
 	}
@@ -1439,6 +1885,9 @@
 						name: cur.name,
 						formation_water_salinity_ppm:
 							vals.formation_water_salinity_ppm ?? cur.formation_water_salinity_ppm,
+						rw_ref: cur.rw_ref ?? null,
+						rw_ref_temp_c: cur.rw_ref_temp_c ?? null,
+						salinity_source: cur.salinity_source ?? null,
 						oil_api: vals.oil_api ?? cur.oil_api,
 						gor_scf_stb: vals.gor_scf_stb ?? cur.gor_scf_stb,
 						gas_sg: vals.gas_sg ?? cur.gas_sg
@@ -1453,6 +1902,53 @@
 			newFluidApi = null;
 			newFluidGor = null;
 			newFluidGasSg = null;
+			await saveCurrentTab();
+			return;
+		}
+		if (activeTab === 'electrical') {
+			if (!workbench.projectId) return;
+			const zname = newElecZone.trim();
+			if (!zname) {
+				statusMsg = 'Enter a zone name before adding an electrical row.';
+				return;
+			}
+			const idx = electricalZones.findIndex(
+				(e) => e.zone_name.toLowerCase() === zname.toLowerCase()
+			);
+			const mVal = optNum(newElecM);
+			const mModeVal = newElecMMode.trim() || (mVal != null ? 'constant' : null);
+			if (idx >= 0) {
+				const cur = electricalZones[idx];
+				electricalZones[idx] = normalizeElecRow(
+					{
+						...cur,
+						a: optNum(newElecA) ?? cur.a,
+						m_mode: mModeVal ?? cur.m_mode,
+						m: mVal ?? cur.m,
+						n: optNum(newElecN) ?? cur.n
+					},
+					cur.id
+				);
+			} else {
+				electricalZones = [
+					...electricalZones,
+					normalizeElecRow(
+						{
+							zone_name: zname,
+							a: optNum(newElecA),
+							m_mode: mModeVal,
+							m: mVal,
+							n: optNum(newElecN)
+						},
+						`ez-${Date.now()}`
+					)
+				];
+			}
+			newElecZone = '';
+			newElecA = null;
+			newElecMMode = '';
+			newElecM = null;
+			newElecN = null;
 			await saveCurrentTab();
 			return;
 		}
@@ -1749,6 +2245,28 @@
 			}
 			return;
 		}
+		if (activeTab === 'electrical') {
+			if (!workbench.projectId || !indices.length) return;
+			const removeSet = new Set(indices);
+			const removedNames = electricalZones
+				.filter((_, i) => removeSet.has(i))
+				.map((e) => e.zone_name.toLowerCase());
+			electricalZones = electricalZones.filter((_, i) => !removeSet.has(i));
+			try {
+				await saveCurrentTab();
+				await loadElectricalZones(true);
+				const reappeared = electricalZones.filter((e) =>
+					removedNames.includes(e.zone_name.toLowerCase())
+				).length;
+				statusMsg =
+					reappeared > 0
+						? `Cleared ${removeSet.size} zone(s); ${reappeared} still referenced by tops ✓`
+						: `Deleted ${removeSet.size} ${removeSet.size === 1 ? 'row' : 'rows'} ✓`;
+			} catch (e: any) {
+				statusMsg = e?.message || 'Delete failed';
+			}
+			return;
+		}
 		if (!workbench.projectId || !workbench.wellId || !indices.length) return;
 		const removeSet = new Set(indices);
 		const removedCount = removeSet.size;
@@ -1875,6 +2393,9 @@
 							formation_water_salinity_ppm: optNum(
 								r.formation_water_salinity_ppm ?? r.salinity ?? r.water_salinity
 							),
+							rw_ref: optNum(r.rw_ref ?? r.rw),
+							rw_ref_temp_c: optNum(r.rw_ref_temp_c ?? r.rw_temp_c ?? r.ref_temp_c),
+							salinity_source: String(r.salinity_source ?? r.source ?? '').trim() || null,
 							oil_api: optNum(r.oil_api ?? r.api),
 							gor_scf_stb: optNum(r.gor_scf_stb ?? r.gor),
 							gas_sg: optNum(r.gas_sg ?? r.gas_gravity)
@@ -1884,6 +2405,34 @@
 				);
 			});
 			fluidSystems = [...byName.values()];
+		} else if (activeTab === 'electrical') {
+			const byName = new Map(electricalZones.map((e) => [e.zone_name.toLowerCase(), e] as const));
+			pastedRows.forEach((r, i) => {
+				const zname = String(r.zone_name ?? r.zone ?? r.name ?? '').trim();
+				if (!zname) return;
+				byName.set(
+					zname.toLowerCase(),
+					normalizeElecRow(
+						{
+							zone_name: zname,
+							a: optNum(r.a),
+							m_mode: String(r.m_mode ?? r.mode ?? '').trim() || null,
+							m: optNum(r.m),
+							m_slope: optNum(r.m_slope),
+							m_intercept: optNum(r.m_intercept),
+							n: optNum(r.n),
+							m_source: String(r.m_source ?? '').trim() || null,
+							n_source: String(r.n_source ?? '').trim() || null,
+							exponent_basis: String(r.exponent_basis ?? r.basis ?? '').trim() || null,
+							wettability: String(r.wettability ?? '').trim() || null,
+							net_stress_psi: optNum(r.net_stress_psi ?? r.nobp),
+							remarks: String(r.remarks ?? '').trim() || null
+						},
+						`ez-${now}-${i}`
+					)
+				);
+			});
+			electricalZones = [...byName.values()];
 		} else if (activeTab === 'contacts') {
 			const mapped = pastedRows
 				.map((r, i) => {
@@ -2085,6 +2634,20 @@
 			statusMsg = null;
 			try {
 				await saveFluidSystemsTab();
+				statusMsg = 'Saved ✓';
+			} catch (e: any) {
+				statusMsg = e?.message || 'Save failed';
+			} finally {
+				isSaving = false;
+			}
+			return;
+		}
+		if (activeTab === 'electrical') {
+			if (!workbench.projectId) return;
+			isSaving = true;
+			statusMsg = null;
+			try {
+				await saveElectricalZonesTab();
 				statusMsg = 'Saved ✓';
 			} catch (e: any) {
 				statusMsg = e?.message || 'Save failed';
@@ -2412,25 +2975,8 @@
 					wellData.pressureTests
 				);
 			} else if (activeTab === 'survey') {
+				surveyCalcError = null;
 				recomputeSurveyTrajectoryLocally();
-				const dept = wellData.curves['DEPT'] ?? wellData.curves['DEPTH'];
-				const elevMeters = wellData.datumElevationInfo.hasElevation
-					? wellData.datumElevationInfo.elevationMeters
-					: 0;
-				if (dept && dept.length > 0) {
-					const trajCurves = interpolateTrajectoryOnGrid(
-						dept,
-						wellData.survey,
-						elevMeters
-					);
-					if (trajCurves) {
-						wellData.curves = {
-							...wellData.curves,
-							TVD: trajCurves.tvd,
-							TVDSS: trajCurves.tvdss
-						};
-					}
-				}
 				await saveAncillaryItems(
 					workbench.projectId,
 					workbench.wellId,
@@ -2438,6 +2984,16 @@
 					'surveys',
 					wellData.survey
 				);
+				if (wellData.survey.length > 0) {
+					try {
+						const tvdRes = await calculateSurveyTvd(workbench.projectId, workbench.wellId);
+						applyAuthoritativeBackendTvd(tvdRes);
+					} catch (tvdErr: any) {
+						const msg = tvdErr?.message || 'Backend TVD calculation failed';
+						surveyCalcError = `Survey rows saved, but authoritative TVD/TVDSS calculation failed: ${msg}`;
+						throw new Error(surveyCalcError);
+					}
+				}
 			}
 			if (wellData.getPendingCascadingCurves('qaqc-env').length > 0) {
 				await wellData.saveModuleComputed('qaqc-env', 'QAQC Curves Saved ✓');
@@ -2462,39 +3018,41 @@
 		}
 	}
 
-	async function handleScalCellChange(rowIndex: number, key: string, _newValue: any) {
-		const row = wellData.scalPc[rowIndex];
-		if (
-			row &&
-			['porosity', 'permeability', 'depth', 'sample_name', 'experiment_type'].includes(key)
-		) {
-			const sname = String(row.sample_name || '').trim();
-			if (sname) {
-				const por =
-					row.porosity !== null &&
-					row.porosity !== undefined &&
-					Number.isFinite(Number(row.porosity))
-						? Number(row.porosity)
+	async function handleScalCellsChange(changes: GridCellChange[]) {
+		for (const ch of changes) {
+			const row = wellData.scalPc[ch.rowIndex];
+			if (
+				row &&
+				['porosity', 'permeability', 'depth', 'sample_name', 'experiment_type'].includes(ch.key)
+			) {
+				const sname = String(row.sample_name || '').trim();
+				if (sname) {
+					const por =
+						row.porosity !== null &&
+						row.porosity !== undefined &&
+						Number.isFinite(Number(row.porosity))
+							? Number(row.porosity)
+							: null;
+					const normPor = por !== null ? (por > 1.0 ? por / 100.0 : por) : null;
+					const perm =
+						row.permeability !== null &&
+						row.permeability !== undefined &&
+						Number.isFinite(Number(row.permeability))
+							? Number(row.permeability)
+							: null;
+					const depth = Number.isFinite(Number(row.depth)) ? Number(row.depth) : null;
+					const expType = row.experiment_type
+						? String(row.experiment_type).trim().toLowerCase()
 						: null;
-				const normPor = por !== null ? (por > 1.0 ? por / 100.0 : por) : null;
-				const perm =
-					row.permeability !== null &&
-					row.permeability !== undefined &&
-					Number.isFinite(Number(row.permeability))
-						? Number(row.permeability)
-						: null;
-				const depth = Number.isFinite(Number(row.depth)) ? Number(row.depth) : null;
-				const expType = row.experiment_type
-					? String(row.experiment_type).trim().toLowerCase()
-					: null;
 
-				for (const r of wellData.scalPc) {
-					if (String(r.sample_name || '').trim() === sname) {
-						if (key === 'porosity') r.porosity = normPor;
-						if (key === 'permeability') r.permeability = perm;
-						if (key === 'depth' && depth !== null) r.depth = depth;
-						if (key === 'experiment_type' && expType) r.experiment_type = expType;
-						r.rock_type = projectData.classifyRockType(r.porosity, r.permeability);
+					for (const r of wellData.scalPc) {
+						if (String(r.sample_name || '').trim() === sname) {
+							if (ch.key === 'porosity') r.porosity = normPor;
+							if (ch.key === 'permeability') r.permeability = perm;
+							if (ch.key === 'depth' && depth !== null) r.depth = depth;
+							if (ch.key === 'experiment_type' && expType) r.experiment_type = expType;
+							r.rock_type = projectData.classifyRockType(r.porosity, r.permeability);
+						}
 					}
 				}
 			}
@@ -2559,13 +3117,16 @@
 		statusMsg = `Filled facies for ${applied} ${applied === 1 ? 'plug' : 'plugs'} ✓`;
 	}
 
-	async function handleCoreCellChange(rowIndex: number, _key: string, _newValue: any) {
-		const row = wellData.coreSamples[rowIndex];
-		if (row) {
-			if (row.porosity !== null && row.porosity !== undefined && Number(row.porosity) > 1.0) {
-				row.porosity = Number(row.porosity) / 100.0;
+	async function handleCoreCellsChange(changes: GridCellChange[]) {
+		const touched = new Set(changes.map((c) => c.rowIndex));
+		for (const rowIndex of touched) {
+			const row = wellData.coreSamples[rowIndex];
+			if (row) {
+				if (row.porosity !== null && row.porosity !== undefined && Number(row.porosity) > 1.0) {
+					row.porosity = Number(row.porosity) / 100.0;
+				}
+				row.rock_type = projectData.classifyRockType(row.porosity, row.permeability);
 			}
-			row.rock_type = projectData.classifyRockType(row.porosity, row.permeability);
 		}
 		await saveCurrentTab();
 	}
@@ -3135,7 +3696,7 @@
 	<div
 		class="grid shrink-0 grid-cols-3 border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)] text-[10px] font-semibold"
 	>
-		{#each [['hole_sections', `Hole (${wellData.holeSections.length})`], ['tops', `Tops (${wellData.tops.length})`], ['fluids', `Fluids (${fluidSystems.length})`], ['contacts', `Contacts (${wellData.contacts.length})`], ['perfs', `Perfs (${wellData.perforations.length})`], ['mud_gas', `Mud Gas (${wellData.mudGasPeaks.length})`], ['core', `RCA (${wellData.coreSamples.length})`], ['scal', `SCAL (${wellData.scalPc.length})`], ['scal_kr', `Kr (${wellData.scalKr.length})`], ['pressure', `Press (${wellData.pressureTests.length})`], ['survey', `Survey (${wellData.survey.length})`]] as [key, lbl]}
+		{#each [['hole_sections', `Hole (${wellData.holeSections.length})`], ['tops', `Tops (${wellData.tops.length})`], ['fluids', `Fluids (${fluidSystems.length})`], ['electrical', `Elec (${electricalZones.filter((e) => e.m != null || e.n != null || e.m_mode != null || e.a != null).length}/${electricalZones.length})`], ['contacts', `Contacts (${wellData.contacts.length})`], ['perfs', `Perfs (${wellData.perforations.length})`], ['mud_gas', `Mud Gas (${wellData.mudGasPeaks.length})`], ['core', `RCA (${wellData.coreSamples.length})`], ['scal', `SCAL (${wellData.scalPc.length})`], ['scal_kr', `Kr (${wellData.scalKr.length})`], ['pressure', `Press (${wellData.pressureTests.length})`], ['survey', `Survey (${wellData.survey.length})`]] as [key, lbl]}
 			<button
 				type="button"
 				onclick={() => setActiveTab(key as AncillaryTab)}
@@ -3375,6 +3936,68 @@
 			<datalist id="qpp-fluid-systems-datalist">
 				{#each pressureSystemOptions as sys (sys)}
 					<option value={sys}></option>
+				{/each}
+			</datalist>
+		{:else if activeTab === 'electrical'}
+			<input
+				type="text"
+				list="qpp-electrical-zones-datalist"
+				placeholder="Zone (Top)"
+				title="Stratigraphic zone name matching Formation Tops"
+				bind:value={newElecZone}
+				class="h-6 w-24 min-w-0 flex-1 rounded-sm border border-[var(--border-hairline)] bg-white px-1.5 text-xs"
+			/>
+			<input
+				type="number"
+				step="0.05"
+				min="0.4"
+				max="2.5"
+				placeholder="a"
+				title="Tortuosity factor a (default 1.0)"
+				bind:value={newElecA}
+				class="mono-num h-6 w-12 shrink-0 rounded-sm border border-[var(--border-hairline)] bg-white px-1 text-right text-xs"
+			/>
+			<select
+				bind:value={newElecMMode}
+				title="Cementation exponent m mode"
+				class="h-6 w-24 shrink-0 rounded-sm border border-[var(--border-hairline)] bg-white px-1 text-[11px]"
+			>
+				<option value="">m Mode...</option>
+				<option value="constant">constant</option>
+				<option value="sethi">sethi</option>
+				<option value="unconsolidated">unconsolidated</option>
+				<option value="byrnes_cluff">byrnes_cluff</option>
+				<option value="borai">borai</option>
+				<option value="shell_lucia">shell_lucia</option>
+				<option value="nugent">nugent (PHIS)</option>
+				<option value="lucia_vug">lucia_vug</option>
+				<option value="rasmus">rasmus (PHIS)</option>
+				<option value="calibrated">calibrated</option>
+				<option value="curve">curve (M_LOG)</option>
+			</select>
+			<input
+				type="number"
+				step="0.02"
+				min="1.0"
+				max="3.5"
+				placeholder="m"
+				title="Cementation exponent m"
+				bind:value={newElecM}
+				class="mono-num h-6 w-14 shrink-0 rounded-sm border border-[var(--border-hairline)] bg-white px-1 text-right text-xs"
+			/>
+			<input
+				type="number"
+				step="0.02"
+				min="1.0"
+				max="4.5"
+				placeholder="n"
+				title="Saturation exponent n"
+				bind:value={newElecN}
+				class="mono-num h-6 w-14 shrink-0 rounded-sm border border-[var(--border-hairline)] bg-white px-1 text-right text-xs"
+			/>
+			<datalist id="qpp-electrical-zones-datalist">
+				{#each electricalZoneOptions as z (z)}
+					<option value={z}></option>
 				{/each}
 			</datalist>
 		{:else if activeTab === 'contacts'}
@@ -4065,7 +4688,7 @@
 				editable={true}
 				getRowDepthTarget={(row) => intervalTargetFromRow(row, 'top', 'bottom', 'name')}
 				emptyMessage='No hole sections defined. Add intervals above (Bit Size, Mud Type, MW, BHT, Salinity, Rmf, Filt ρ), click "Seed from LAS Header", or paste from Excel.'
-				oncellchange={() => saveCurrentTab()}
+				oncellschange={() => saveCurrentTab()}
 				onpasteRows={handlePasteRows}
 				ondeleteRow={handleDeleteRow}
 				ondeleteRows={handleDeleteRows}
@@ -4231,7 +4854,7 @@
 						editable={true}
 						getRowDepthTarget={(row) => pointMdTargetFromRow(row, 'depth', 'name')}
 						emptyMessage="No formation tops. Add above, drag markers on log, or paste from Excel."
-						oncellchange={() => saveCurrentTab()}
+						oncellschange={() => saveCurrentTab()}
 						onpasteRows={handlePasteRows}
 						ondeleteRow={handleDeleteRow}
 						ondeleteRows={handleDeleteRows}
@@ -4243,11 +4866,109 @@
 				<div
 					class="shrink-0 border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2 py-1 text-[9.5px] text-[var(--text-muted)]"
 				>
-					Project-level, shared by all wells. Fill only what applies: salinity for water,
-					API/GOR for an oil leg, Gas SG for a gas leg. Contacts decide which phase applies at
-					each depth. Blank fields fall back to the module settings. Used by: Sw (Rw from
-					salinity), environmental corrections (formation salinity), dynamic HC correction
-					(fluid densities), and FPT QC (expected vs fitted gradients).
+					<div class="flex items-center justify-between gap-2">
+						<span>
+							Project-level, shared by all wells. Provide NaCl-eq salinity (ppm wt) or measured
+							<span class="mono-num">Rw Ref @ T</span> (takes precedence via Arps). Source tags:
+							<span class="mono-num">water_sample</span>, <span class="mono-num">water_chemistry</span>,
+							<span class="mono-num">pickett</span>, <span class="mono-num">sp</span>,
+							<span class="mono-num">regional_analog</span>.
+						</span>
+						<button
+							type="button"
+							onclick={() => {
+								waterChemOpen = !waterChemOpen;
+								if (waterChemOpen && !waterChemTarget && fluidSystems.length > 0) {
+									waterChemTarget = fluidSystems[0].name;
+								}
+							}}
+							class="shrink-0 rounded-2xs border border-sky-300 bg-sky-50 px-1.5 py-0.5 text-[9.5px] font-semibold text-sky-800 hover:bg-sky-100"
+						>
+							{waterChemOpen ? 'Hide Water Chem ▲' : 'Water Chem → NaCl-eq ▼'}
+						</button>
+					</div>
+					{#if waterChemOpen}
+						<div class="mt-1.5 space-y-1.5 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-2 text-[10px]">
+							<div class="flex flex-wrap items-center justify-between gap-1.5">
+								<span class="font-semibold text-[var(--text-primary)]">
+									Dunlap / Schlumberger Gen-6 Ion → NaCl Equivalent
+								</span>
+								<div class="flex items-center gap-1.5">
+									<select
+										bind:value={waterChemUnit}
+										class="h-5 rounded-2xs border border-[var(--border-hairline)] bg-[var(--bg-app)] px-1 text-[10px] text-[var(--text-primary)]"
+									>
+										<option value="mg_l">mg/L (lab)</option>
+										<option value="ppm_wt">ppm wt (mg/kg)</option>
+									</select>
+									<input
+										type="text"
+										list="fluid-system-names"
+										bind:value={waterChemTarget}
+										placeholder="Target system..."
+										class="h-5 w-28 rounded-2xs border border-[var(--border-hairline)] bg-[var(--bg-app)] px-1 text-[10px] text-[var(--text-primary)]"
+									/>
+									<datalist id="fluid-system-names">
+										{#each pressureSystemOptions as opt}
+											<option value={opt}></option>
+										{/each}
+									</datalist>
+								</div>
+							</div>
+							<div class="grid grid-cols-4 gap-1">
+								{#each ['Na', 'K', 'Ca', 'Mg', 'Cl', 'SO4', 'HCO3', 'CO3'] as ion}
+									<label class="flex flex-col gap-0.5 text-[9px] text-[var(--text-secondary)]">
+										<span class="font-mono font-semibold">{ion}</span>
+										<input
+											type="number"
+											min="0"
+											step="10"
+											bind:value={waterChemIons[ion]}
+											placeholder="0"
+											class="mono-num h-5 rounded-2xs border border-[var(--border-hairline)] bg-[var(--bg-app)] px-1 text-[10px] text-[var(--text-primary)]"
+										/>
+									</label>
+								{/each}
+							</div>
+							<div class="flex items-center justify-between gap-1.5">
+								<button
+									type="button"
+									disabled={waterChemBusy}
+									onclick={runWaterChemCalc}
+									class="rounded-2xs bg-sky-600 px-2 py-0.5 text-[10px] font-semibold text-white hover:bg-sky-700 disabled:opacity-50"
+								>
+									{waterChemBusy ? 'Converting…' : 'Convert to NaCl-eq'}
+								</button>
+								{#if waterChemResult}
+									<button
+										type="button"
+										onclick={applyWaterChemToSystem}
+										class="rounded-2xs bg-emerald-600 px-2 py-0.5 text-[10px] font-semibold text-white hover:bg-emerald-700"
+									>
+										Apply to "{waterChemTarget || fluidSystems[0]?.name || 'System'}"
+									</button>
+								{/if}
+							</div>
+							{#if waterChemError}
+								<p class="text-[9.5px] text-red-600">{waterChemError}</p>
+							{/if}
+							{#if waterChemResult}
+								<div class="rounded-2xs border border-sky-200 bg-sky-50/70 px-1.5 py-1 text-[9.5px] text-sky-950">
+									<div>
+										NaCl-eq: <strong class="mono-num">{Math.round(waterChemResult.nacl_eq_ppm_wt).toLocaleString()} ppm wt</strong>
+										· Rw@25°C: <strong class="mono-num">{waterChemResult.rw_25c.toFixed(4)} Ω·m</strong>
+										· ρw: <strong class="mono-num">{waterChemResult.brine_density_gcc.toFixed(4)} g/cc</strong>
+										{#if waterChemResult.charge_balance_error_pct != null}
+											· CBE: <strong class="mono-num">{waterChemResult.charge_balance_error_pct > 0 ? '+' : ''}{waterChemResult.charge_balance_error_pct}%</strong>
+										{/if}
+									</div>
+									{#each waterChemResult.warnings as w}
+										<div class="mt-0.5 text-amber-800">⚠ {w}</div>
+									{/each}
+								</div>
+							{/if}
+						</div>
+					{/if}
 				</div>
 				<div class="min-h-0 flex-1">
 					<CompactDataGrid
@@ -4256,7 +4977,85 @@
 						editable={true}
 						navigationMode="none"
 						emptyMessage="No pressure systems. Tag tops with a Pressure System, or add one above."
-						oncellchange={() => saveCurrentTab()}
+						oncellschange={() => saveCurrentTab()}
+						onpasteRows={handlePasteRows}
+						ondeleteRow={handleDeleteRow}
+						ondeleteRows={handleDeleteRows}
+					/>
+				</div>
+			</div>
+		{:else if activeTab === 'electrical'}
+			<div class="flex h-full flex-col">
+				<div
+					class="shrink-0 border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2 py-1 text-[9.5px] text-[var(--text-muted)]"
+				>
+					<div class="flex items-center justify-between gap-2">
+						<span>
+							Project-level electrical parameters per stratigraphic zone (from Tops). Leave blank to inherit well fallback (constant or continuous <span class="mono-num">m(Φ)</span>).
+						</span>
+						<button
+							type="button"
+							disabled={coreElecBusy}
+							onclick={loadCoreElectricalSummary}
+							class="shrink-0 rounded-2xs border border-indigo-300 bg-indigo-50 px-1.5 py-0.5 text-[9.5px] font-semibold text-indigo-800 hover:bg-indigo-100 disabled:opacity-50"
+							title="Aggregate SCAL M_CORE and N_CORE measurements by stratigraphic zone across all project wells"
+						>
+							{coreElecBusy ? 'Scanning Core…' : 'Core SCAL M/N Summary'}
+						</button>
+					</div>
+					{#if coreElecOpen && coreElecSummary.length > 0}
+						<div class="mt-1.5 space-y-1 rounded-xs border border-indigo-200 bg-indigo-50/60 p-1.5 text-[9.5px] text-indigo-950">
+							<div class="flex items-center justify-between">
+								<span class="font-semibold">Project SCAL Core M_CORE / N_CORE by Zone</span>
+								<div class="flex items-center gap-1.5">
+									<button
+										type="button"
+										onclick={() => applyCoreSummaryToElectrical()}
+										class="rounded-2xs bg-indigo-600 px-1.5 py-0.5 text-[9px] font-semibold text-white hover:bg-indigo-700"
+									>
+										Apply All Medians
+									</button>
+									<button
+										type="button"
+										onclick={() => (coreElecOpen = false)}
+										class="text-[9px] text-indigo-700 hover:underline"
+									>
+										Hide
+									</button>
+								</div>
+							</div>
+							{#each coreElecSummary as cs (cs.zone_name)}
+								<div class="flex items-center justify-between gap-2 border-t border-indigo-200/70 pt-0.5">
+									<div class="min-w-0">
+										<span class="font-semibold">{cs.zone_name}</span>
+										<span class="mono-num ml-1.5">
+											{#if cs.m_median != null}m={cs.m_median} (n={cs.m_count}){/if}
+											{#if cs.n_median != null} · n={cs.n_median} (n={cs.n_count}){/if}
+										</span>
+										{#if cs.warnings.length > 0}
+											<div class="text-[8.5px] text-amber-800">⚠ {cs.warnings.join(' · ')}</div>
+										{/if}
+									</div>
+									<button
+										type="button"
+										onclick={() => applyCoreSummaryToElectrical(cs.zone_name)}
+										class="shrink-0 rounded-2xs border border-indigo-300 bg-white px-1.5 py-0.5 text-[9px] font-semibold text-indigo-800 hover:bg-indigo-100"
+									>
+										Apply
+									</button>
+								</div>
+							{/each}
+						</div>
+					{/if}
+				</div>
+				<div class="min-h-0 flex-1">
+					<CompactDataGrid
+						columns={ELECTRICAL_COLS}
+						bind:rows={electricalZones}
+						editable={true}
+						navigationMode="none"
+						emptyMessage="No zones found. Add Formation Tops or add a zone row above."
+						oncellschange={() => saveCurrentTab()}
 						onpasteRows={handlePasteRows}
 						ondeleteRow={handleDeleteRow}
 						ondeleteRows={handleDeleteRows}
@@ -4270,7 +5069,7 @@
 				editable={true}
 				getRowDepthTarget={contactDepthTarget}
 				emptyMessage="No fluid contacts (OWC/GOC/FWL)."
-				oncellchange={() => saveCurrentTab()}
+				oncellschange={() => saveCurrentTab()}
 				onpasteRows={handlePasteRows}
 				ondeleteRow={handleDeleteRow}
 				ondeleteRows={handleDeleteRows}
@@ -4283,7 +5082,7 @@
 				getRowDepthTarget={(row) => intervalTargetFromRow(row, 'top', 'bottom', 'name')}
 				cellMeta={perfCellMeta}
 				emptyMessage="No perforation intervals. Add above or paste (Name, Top, Bottom, Description) from Excel."
-				oncellchange={handlePerfCellChange}
+				oncellschange={handlePerfCellsChange}
 				onpasteRows={handlePasteRows}
 				ondeleteRow={handleDeleteRow}
 				ondeleteRows={handleDeleteRows}
@@ -4311,13 +5110,22 @@
 								workbench.singleWellStep = 'saturation';
 								workbench.crossplotTemplateOverride = 'mud-gas';
 							}}
-							disabled={wellData.mudGasPeaks.length === 0}
+							disabled={wellData.mudGasPeaks.length === 0 && !lasMudGasInfo.available}
 							class="rounded-2xs border border-blue-200 bg-blue-50 px-1.5 py-0.5 text-[9.5px] font-semibold text-blue-700 hover:bg-blue-100 disabled:opacity-40"
 						>
 							Haworth Plot
 						</button>
 					</div>
 				</div>
+				{#if lasMudGasInfo.available}
+					<div
+						class="flex shrink-0 items-center justify-between gap-1.5 border-b border-emerald-200 bg-emerald-50/70 px-2 py-1 text-[9.5px] text-emerald-900"
+					>
+						<span>
+							<strong>LAS mud-gas curves active</strong> ({lasMudGasCurveNames.join(', ')}) — plotted on log track &amp; Haworth analysis; table below is for discrete shows.
+						</span>
+					</div>
+				{/if}
 				{#if evaluatedMudGasPeaks.length > 0}
 					<div
 						class="max-h-28 overflow-y-auto border-b border-[var(--border-hairline)] bg-[var(--bg-app)] px-2 py-1 text-[9.5px]"
@@ -4354,7 +5162,7 @@
 						editable={true}
 						getRowDepthTarget={(row) => intervalTargetFromRow(row, 'depth', 'depth_bottom', 'name')}
 						emptyMessage="No discrete mud-gas peaks. Transcribe gas peaks from PDF mud logs above, paste from Excel, or import CSV/Excel."
-						oncellchange={() => saveCurrentTab()}
+						oncellschange={() => saveCurrentTab()}
 						onpasteRows={handlePasteRows}
 						ondeleteRow={handleDeleteRow}
 						ondeleteRows={handleDeleteRows}
@@ -4362,17 +5170,46 @@
 				</div>
 			</div>
 		{:else if activeTab === 'core'}
-			<CompactDataGrid
-				columns={CORE_COLS}
-				bind:rows={wellData.coreSamples}
-				editable={true}
-				getRowDepthTarget={(row) => pointMdTargetFromRow(row, 'depth', 'sample_name')}
-				emptyMessage="No RCA core plugs (CPORE, CPERM, CGD, Facies). Add above or paste from Excel."
-				oncellchange={handleCoreCellChange}
-				onpasteRows={handlePasteRows}
-				ondeleteRow={handleDeleteRow}
-				ondeleteRows={handleDeleteRows}
-			/>
+			<div class="flex h-full min-h-0 flex-col">
+				{#if lasCoreSummary.totalLasPlugs > 0}
+					<div
+						class="flex shrink-0 flex-wrap items-center justify-between gap-1.5 border-b border-[var(--border-hairline)] bg-[var(--bg-app,#f8fafc)] px-2 py-1 text-[10px]"
+					>
+						<span class="text-[var(--text-secondary)]">
+							<strong>LAS core curves:</strong>
+							{lasCoreSummary.detectedCurves.map((c) => `${c.count} ${c.name}`).join(' · ')}
+						</span>
+						{#if lasCoreSummary.uncoveredCount > 0 || lasCoreSummary.enrichableCount > 0}
+							<button
+								type="button"
+								disabled={isSaving}
+								onclick={seedRcaFromLasCurves}
+								title="Populate discrete LAS core curves into the editable RCA table (preserves existing SCAL/RCA plugs)"
+								class="h-5 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 text-[10px] font-semibold text-[var(--accent-primary)] hover:bg-blue-50 disabled:opacity-50"
+							>
+								+ Extract from LAS Curves{lasCoreSummary.uncoveredCount > 0
+									? ` (+${lasCoreSummary.uncoveredCount})`
+									: ''}
+							</button>
+						{:else}
+							<span class="font-semibold text-emerald-700">All LAS plugs tabulated ✓</span>
+						{/if}
+					</div>
+				{/if}
+				<div class="min-h-0 flex-1">
+					<CompactDataGrid
+						columns={CORE_COLS}
+						bind:rows={wellData.coreSamples}
+						editable={true}
+						getRowDepthTarget={(row) => pointMdTargetFromRow(row, 'depth', 'sample_name')}
+						emptyMessage="No RCA core plugs (CPORE, CPERM, CGD, Facies). Add above, extract from LAS curves, or paste from Excel."
+						oncellschange={handleCoreCellsChange}
+						onpasteRows={handlePasteRows}
+						ondeleteRow={handleDeleteRow}
+						ondeleteRows={handleDeleteRows}
+					/>
+				</div>
+			</div>
 		{:else if activeTab === 'scal'}
 			<CompactDataGrid
 				columns={SCAL_PC_COLS}
@@ -4380,7 +5217,7 @@
 				editable={true}
 				getRowDepthTarget={(row) => pointMdTargetFromRow(row, 'depth', 'sample_name')}
 				emptyMessage="No SCAL capillary pressure (Pc, Sw) pairs. Add multiple pairs per sample/depth above or paste from Excel."
-				oncellchange={handleScalCellChange}
+				oncellschange={handleScalCellsChange}
 				onpasteRows={handlePasteRows}
 				ondeleteRow={handleDeleteRow}
 				ondeleteRows={handleDeleteRows}
@@ -4394,7 +5231,7 @@
 						editable={true}
 						getRowDepthTarget={(row) => pointMdTargetFromRow(row, 'depth', 'sample_name')}
 						emptyMessage="No measured relative permeability (Sw, krw, kro). Add points above or paste from Excel (sample_name, depth, sw, krw, kro, process, method)."
-						oncellchange={() => saveCurrentTab()}
+						oncellschange={() => saveCurrentTab()}
 						onpasteRows={handlePasteRows}
 						ondeleteRow={handleDeleteRow}
 						ondeleteRows={handleDeleteRows}
@@ -4425,7 +5262,7 @@
 									editable={true}
 									navigationMode="none"
 									emptyMessage="No Kr plugs."
-									oncellchange={() => saveKrConditions()}
+									oncellschange={() => saveKrConditions()}
 								/>
 							</div>
 						{/if}
@@ -4439,23 +5276,51 @@
 				editable={true}
 				getRowDepthTarget={(row) => pointMdTargetFromRow(row, 'depth', 'remarks')}
 				emptyMessage="No formation pressure tests. Add above or paste (Depth, Pressure, Mobility, Perm, Temp, Remarks) from Excel."
-				oncellchange={() => saveCurrentTab()}
+				oncellschange={() => saveCurrentTab()}
 				onpasteRows={handlePasteRows}
 				ondeleteRow={handleDeleteRow}
 				ondeleteRows={handleDeleteRows}
 			/>
 		{:else}
-			<CompactDataGrid
-				columns={surveyColumns}
-				bind:rows={wellData.survey}
-				editable={true}
-				getRowDepthTarget={(row) => pointMdTargetFromRow(row, 'md')}
-				emptyMessage="No directional survey rows."
-				oncellchange={handleSurveyCellChange}
-				onpasteRows={handlePasteRows}
-				ondeleteRow={handleDeleteRow}
-				ondeleteRows={handleDeleteRows}
-			/>
+			<div class="flex h-full min-h-0 flex-col">
+				{#if lasTrajectoryCurves.length > 0}
+					<div
+						class="flex shrink-0 items-center justify-between gap-1.5 border-b border-emerald-200 bg-emerald-50/70 px-2 py-1 text-[9.5px] text-emerald-900"
+					>
+						<span>
+							<strong>LAS trajectory curves active</strong> ({lasTrajectoryCurves.join(', ')}) — driving TVDSS depth display &amp; FPT directly.
+						</span>
+					</div>
+				{/if}
+				{#if surveyCalcError}
+					<div
+						role="alert"
+						class="mb-2 flex items-center justify-between gap-2 rounded-xs border border-red-300 bg-red-50 px-2.5 py-1.5 text-[11px] font-medium text-red-800"
+					>
+						<span>{surveyCalcError}</span>
+						<button
+							type="button"
+							onclick={() => (surveyCalcError = null)}
+							class="shrink-0 text-[10px] font-semibold text-red-700 underline hover:text-red-900"
+						>
+							Dismiss
+						</button>
+					</div>
+				{/if}
+				<div class="min-h-0 flex-1">
+					<CompactDataGrid
+						columns={surveyColumns}
+						bind:rows={wellData.survey}
+						editable={true}
+						getRowDepthTarget={(row) => pointMdTargetFromRow(row, 'md')}
+						emptyMessage="No directional survey rows."
+						oncellschange={handleSurveyCellsChange}
+						onpasteRows={handlePasteRows}
+						ondeleteRow={handleDeleteRow}
+						ondeleteRows={handleDeleteRows}
+					/>
+				</div>
+			</div>
 		{/if}
 	</div>
 
@@ -4464,7 +5329,7 @@
 		class="flex h-9 shrink-0 items-center justify-between border-t border-[var(--border-hairline)] bg-[var(--bg-app)] px-2.5"
 	>
 		<span class="truncate text-[11px] text-[var(--text-muted)]">
-			{statusMsg ?? 'Double-click cells to edit · Check rows to delete · Ctrl+V from Excel'}
+			{statusMsg ?? 'Click & type to edit · Drag fill handle / Ctrl+D · Ctrl+C/V · Ctrl+Z undo'}
 		</span>
 		<button
 			type="button"

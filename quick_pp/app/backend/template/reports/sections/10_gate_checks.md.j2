@@ -25,6 +25,17 @@ Automated subsurface verification rules (`{{ gate_checks[0].id if gate_checks el
 > Zero critical subsurface anomalies or unmitigated flag conditions were detected for this project dataset.
 {% endif %}
 
+{% if calc_run_provenance and calc_run_provenance|length > 0 %}
+
+### {{ sec_num }}.3 Calculation & Equation Provenance Ledger (`CalcRun`)
+
+| Well | Module | Method / Equation | Basis | Version / SHA | Run ID | Timestamp (UTC) | Warnings |
+| :--- | :--- | :--- | :---: | :--- | :---: | :--- | :---: |
+{% for r in calc_run_provenance %}
+| `{{ r.well_name }}` | `{{ r.module }}` | `{{ r.method }}` | {{ r.basis if r.basis else '—' }} | `v{{ r.code_version or '—' }}{% if r.git_sha %} ({{ r.git_sha }}){% endif %}` | `#{{ r.run_id[:8] }}` | {{ r.ts_utc[:19]|replace('T', ' ') if r.ts_utc else '—' }} | {{ r.warnings|length if r.warnings else 0 }} |
+{% endfor %}
+{% endif %}
+
 {% if custom_notes %}
 > **Petrophysicist Peer-Review Note:** {{ custom_notes }}
 {% endif %}

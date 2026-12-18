@@ -11,7 +11,7 @@ import pandas as pd
 
 from quick_pp import logger
 from quick_pp.config import Config
-from quick_pp.utils import length_a_b, line_intersection
+from quick_pp.utils import nd_triangle_coords
 
 
 def normalize_volumetric(phit, **volumetrics):
@@ -314,6 +314,146 @@ def density_porosity(rhob, rho_matrix, rho_fluid: float = 1.0):
     return phi_d
 
 
+def shale_corrected_density_porosity(
+    rhob, rho_matrix, vshale, rho_shale, rho_fluid: float = 1.0
+):
+    """Compute shale-corrected (effective) density porosity.
+
+    Removes the shale contribution from the bulk density before converting to porosity,
+    treating shale as a separate component of density ``rho_shale``:
+
+    .. math::
+
+        \\phi_{e,D} = \\frac{(\\rho_{ma} - \\rho_b) - V_{sh}(\\rho_{ma} - \\rho_{sh})}{\\rho_{ma} - \\rho_{fl}}
+
+    Equivalent to ``phi_D - Vsh * phi_D,sh`` with
+    ``phi_D,sh = (rho_ma - rho_sh) / (rho_ma - rho_fl)`` (the apparent density porosity of
+    shale). The result is an effective porosity; it is not clipped, so negative values remain
+    visible for QC.
+
+    Args:
+        rhob (np.ndarray or float): Bulk density log [g/cm³].
+        rho_matrix (np.ndarray or float): Clean matrix (grain) density [g/cm³].
+        vshale (np.ndarray or float): Shale volume [fraction].
+        rho_shale (np.ndarray or float): Bulk density of nearby pure shale [g/cm³].
+        rho_fluid (float, optional): Pore fluid density [g/cm³]. Defaults to 1.0.
+
+    Returns:
+        np.ndarray or float: Shale-corrected density porosity [fraction]. NaN where
+        ``rho_matrix == rho_fluid``.
+
+    References:
+        Asquith, G. and Krygowski, D. (2004). Basic Well Log Analysis, 2nd ed., AAPG Methods
+        in Exploration 16, Ch. 6 (Shaly sand analysis).
+
+        Bateman, R.M. (2012). Openhole Log Analysis and Formation Evaluation, 2nd ed., SPE.
+    """
+    rhob_a = np.asarray(rhob, dtype=float)
+    rho_ma_a = np.asarray(rho_matrix, dtype=float)
+    vsh_a = np.clip(np.asarray(vshale, dtype=float), 0.0, 1.0)
+    rho_sh_a = np.asarray(rho_shale, dtype=float)
+    rho_fl_a = np.asarray(rho_fluid, dtype=float)
+    denom = np.where(np.abs(rho_ma_a - rho_fl_a) > 1e-6, rho_ma_a - rho_fl_a, np.nan)
+    phi = ((rho_ma_a - rhob_a) - vsh_a * (rho_ma_a - rho_sh_a)) / denom
+    return float(phi) if np.ndim(phi) == 0 else phi
+
+
+def kerogen_corrected_density_porosity(
+    rhob,
+    rho_ma_inorg,
+    vkero,
+    rho_fluid: float = 1.0,
+    rho_kerogen: float = 1.20,
+):
+    """Compute exact kerogen-corrected total density porosity and effective matrix density.
+
+    Solves the exact bulk-volume density balance treating solid kerogen (``vkero``, bulk v/v)
+    as part of the solid rock matrix rather than pore space:
+
+    .. math::
+
+        \\rho_b = (1 - \\phi_t - V_{ker}) \\rho_{ma,inorg} + V_{ker} \\rho_{ker} + \\phi_t \\rho_{fl}
+
+    giving closed-form total porosity and solid-matrix-normalized effective grain density:
+
+    .. math::
+
+        \\phi_t = \\frac{\\rho_{ma,inorg} - \\rho_b - V_{ker}(\\rho_{ma,inorg} - \\rho_{ker})}{\\rho_{ma,inorg} - \\rho_{fl}},
+        \\qquad
+        \\rho_{ma,eff} = \\rho_{ma,inorg} - \\frac{V_{ker}}{1 - \\phi_t}(\\rho_{ma,inorg} - \\rho_{ker})
+
+    Args:
+        rhob (np.ndarray or float): Bulk density log (g/cc).
+        rho_ma_inorg (np.ndarray or float): Inorganic mineral matrix density (g/cc).
+        vkero (np.ndarray or float): Bulk solid kerogen volume fraction (v/v).
+        rho_fluid (np.ndarray or float, optional): Pore fluid density (g/cc). Defaults to 1.0.
+        rho_kerogen (float, optional): Kerogen grain density (g/cc). Defaults to 1.20.
+
+    Returns:
+        tuple[np.ndarray, np.ndarray]: ``(phi_d_corr, rho_ma_eff)``.
+    """
+    rhob_a = np.asarray(rhob, dtype=float)
+    rho_ma_a = np.asarray(rho_ma_inorg, dtype=float)
+    vk_a = np.clip(np.nan_to_num(np.asarray(vkero, dtype=float), nan=0.0), 0.0, 0.50)
+    rho_fl_a = np.asarray(rho_fluid, dtype=float)
+
+    denom = np.where(np.abs(rho_ma_a - rho_fl_a) > 1e-6, rho_ma_a - rho_fl_a, np.nan)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        phi_d = (rho_ma_a - rhob_a - vk_a * (rho_ma_a - float(rho_kerogen))) / denom
+        phi_solid = np.clip(
+            1.0 - np.clip(np.nan_to_num(phi_d, nan=0.0), 0.0, 0.80), 0.20, 1.0
+        )
+        f_ker_mat = np.clip(vk_a / phi_solid, 0.0, 0.90)
+        rho_ma_eff = rho_ma_a - f_ker_mat * (rho_ma_a - float(rho_kerogen))
+    return phi_d, rho_ma_eff
+
+
+def kerogen_strip_logs(
+    rhob,
+    nphi,
+    vkero,
+    rho_kerogen: float = 1.20,
+    nphi_kerogen: float = 0.65,
+):
+    """Strip solid bulk kerogen response from bulk density and neutron logs.
+
+    Maps bulk ``(RHOB, NPHI)`` to kerogen-free inorganic-plus-pore rock space:
+
+    .. math::
+
+        \\rho_{b,inorg} = \\frac{\\rho_b - V_{ker} \\rho_{ker}}{1 - V_{ker}},
+        \\qquad
+        \\text{NPHI}_{inorg} = \\frac{\\text{NPHI} - V_{ker} \\text{NPHI}_{ker}}{1 - V_{ker}}
+
+    Multiplying any porosity computed in the stripped space by ``(1 - V_{ker})``
+    recovers the exact bulk-volume-conserved total porosity across ``den``,
+    ``neu_den``, and ``avg_*`` porosity methods.
+
+    Args:
+        rhob (np.ndarray): Bulk density log (g/cc).
+        nphi (np.ndarray): Neutron porosity log (v/v).
+        vkero (np.ndarray): Bulk kerogen volume fraction (v/v).
+        rho_kerogen (float, optional): Kerogen grain density (g/cc). Defaults to 1.20.
+        nphi_kerogen (float, optional): Kerogen apparent neutron hydrogen index (v/v). Defaults to 0.65.
+
+    Returns:
+        tuple[np.ndarray, np.ndarray, np.ndarray]: ``(rhob_inorg, nphi_inorg, rock_scale)``
+        where ``rock_scale = 1.0 - vkero_clipped``.
+    """
+    rhob_a = np.asarray(rhob, dtype=float)
+    nphi_a = np.asarray(nphi, dtype=float)
+    vk_a = np.clip(np.nan_to_num(np.asarray(vkero, dtype=float), nan=0.0), 0.0, 0.50)
+    scale = 1.0 - vk_a
+    with np.errstate(invalid="ignore", divide="ignore"):
+        rhob_inorg = np.where(
+            vk_a > 1e-6, (rhob_a - vk_a * float(rho_kerogen)) / scale, rhob_a
+        )
+        nphi_inorg = np.where(
+            vk_a > 1e-6, (nphi_a - vk_a * float(nphi_kerogen)) / scale, nphi_a
+        )
+    return rhob_inorg, nphi_inorg, scale
+
+
 def dt_matrix(
     vsand=0,
     vclay=0,
@@ -382,7 +522,9 @@ def sonic_porosity_wyllie(dt, dt_matrix, dt_fluid):
         f"Calculating Wyllie sonic porosity with fluid transit time: {dt_fluid} us/ft"
     )
     phi_s = (dt - dt_matrix) / (dt_fluid - dt_matrix)
-    logger.debug(f"Wyllie sonic porosity range: {phi_s.min():.3f} - {phi_s.max():.3f}")
+    logger.debug(
+        f"Wyllie sonic porosity range: {float(np.nanmin(phi_s)):.3f} - {float(np.nanmax(phi_s)):.3f}"
+    )
     return phi_s
 
 
@@ -404,7 +546,7 @@ def sonic_porosity_hunt_raymer(dt, dt_matrix, dt_fluid):
     c = (dt_matrix / (2 * dt_fluid)) - 1
     phi_s = -c - (c**2 + (dt_matrix / dt) - 1) ** 0.5
     logger.debug(
-        f"Hunt-Raymer sonic porosity range: {phi_s.min():.3f} - {phi_s.max():.3f}"
+        f"Hunt-Raymer sonic porosity range: {float(np.nanmin(phi_s)):.3f} - {float(np.nanmax(phi_s)):.3f}"
     )
     return phi_s
 
@@ -418,20 +560,29 @@ def neu_den_xplot_poro_pt(
     dry_clay_point: tuple = (),
     fluid_point: tuple = (1.0, 1.0),
 ):
-    """Calculate porosity given a pair of neutron porosity and bulk density data point.
-    This function is designed to process a single data point.
+    """Calculate signed crossplot porosity for a single (NPHI, RHOB) point.
+
+    Uses signed barycentric triangle coordinates (`nd_triangle_coords`) so that
+    dense/tight matrix points plotting below the zero-porosity rock line yield
+    ``phi <= 0`` instead of folding into positive Euclidean distances.
+
+    References:
+        Bateman, R.M. (2012). Openhole Log Analysis and Formation Evaluation,
+            Society of Petroleum Engineers.
+        Schlumberger (1989). Log Interpretation Charts, Chart CP-1.
 
     Args:
-        nphi (float): Neutron porosity log value.
-        rhob (float): Bulk density log value.
-        model (str, optional): Lithology model, either 'ssc' (Sand Silt Clay) or 'ss' (Sand Shale). Defaults to 'ssc'.
-        dry_min1_point (tuple, optional): Neutron porosity and bulk density of mineral 1 point. Defaults to ().
-        dry_silt_point (tuple, optional): Neutron porosity and bulk density of dry silt point. Defaults to ().
-        dry_clay_point (tuple, optional): Neutron porosity and bulk density of dry clay point. Defaults to ().
-        fluid_point (tuple, optional): Neutron porosity and bulk density of fluid point. Defaults to (1.0, 1.0).
+        nphi (float): Neutron porosity log value (v/v).
+        rhob (float): Bulk density log value (g/cc).
+        model (str, optional): Lithology model, either 'ssc' (Sand Silt Clay),
+            'ss' (Sand Shale), or 'carb' (Carbonate). Defaults to 'ssc'.
+        dry_min1_point (tuple, optional): (NPHI, RHOB) of mineral 1 endpoint.
+        dry_silt_point (tuple, optional): (NPHI, RHOB) of dry silt endpoint.
+        dry_clay_point (tuple, optional): (NPHI, RHOB) of dry clay endpoint.
+        fluid_point (tuple, optional): (NPHI, RHOB) of fluid endpoint. Defaults to (1.0, 1.0).
 
     Returns:
-        float: Total porosity for the given data point.
+        float: Signed total porosity for the given data point (v/v).
     """
     logger.debug(f"Calculating neutron-density crossplot porosity with model: {model}")
     assert model in ["ssc", "ss", "carb"], (
@@ -443,31 +594,16 @@ def neu_den_xplot_poro_pt(
     C = dry_clay_point
     D = fluid_point
 
-    phit = []
     if model == "ssc":
-        # Check if the point is in the reservoir or non-reservoir section
-        thold_pt = line_intersection((A, C), (D, B))
-        thold_line = length_a_b(thold_pt, A)
-        proj_pt = line_intersection((A, C), (D, (nphi, rhob)))
-        proj_line = length_a_b(proj_pt, A)
-        if proj_line < thold_line:
-            m = (A[1] - B[1]) / (A[0] - B[0])
-        else:
-            m = (C[1] - B[1]) / (C[0] - B[0])
-
-        c = rhob - m * nphi
-        iso_poro_pt = line_intersection(((0, c), (nphi, rhob)), (D, B))
-        iso_poro_line = length_a_b(iso_poro_pt, B)
-        poro_line = length_a_b(D, B)
-        phit = iso_poro_line / poro_line
+        phi_res, v_b = nd_triangle_coords(nphi, rhob, A, B, D)
+        phi_nonres, _ = nd_triangle_coords(nphi, rhob, B, C, D)
+        # Positive barycentric weight on A (1 - phi - v_b > 0) lies on the
+        # reservoir (Sand-Silt) side of the Fluid-Silt line D-B.
+        phit = float(phi_res if (1.0 - phi_res - v_b) > 0.0 else phi_nonres)
     else:
-        m = (A[1] - C[1]) / (A[0] - C[0])
-        c = rhob - m * nphi
-        iso_poro_pt = line_intersection(((0, c), (nphi, rhob)), (D, A))
-        iso_poro_line = length_a_b(iso_poro_pt, A)
-        poro_line = length_a_b(D, A)
+        phi_val, _ = nd_triangle_coords(nphi, rhob, A, C, D)
+        phit = float(phi_val)
 
-    phit = iso_poro_line / poro_line
     logger.debug(f"Crossplot porosity: {phit:.3f}")
     return phit
 
@@ -481,22 +617,31 @@ def neu_den_xplot_poro(
     dry_clay_point: tuple = (),
     fluid_point: tuple = (1.0, 1.0),
 ):
-    """Calculate porosity given neutron porosity and bulk density logs.
+    """Calculate signed neutron-density crossplot porosity for log arrays.
 
-    This function processes arrays of log data.
+    Solves ``P = A + phi * (D - A) + v * (M - A)`` in signed barycentric
+    coordinates (`nd_triangle_coords`) for each mineral-fluid triangle so that
+    tight/dense intervals below the zero-porosity rock line return ``phi <= 0``
+    rather than folding to positive Euclidean lengths, and gas-crossover points
+    left of the clean-sand line stay in the reservoir branch.
+
+    References:
+        Bateman, R.M. (2012). Openhole Log Analysis and Formation Evaluation,
+            Society of Petroleum Engineers.
+        Schlumberger (1989). Log Interpretation Charts, Chart CP-1.
 
     Args:
-        nphi (np.ndarray or float): Neutron porosity log.
-        rhob (np.ndarray or float): Bulk density log.
-        model (str, optional): Lithology model, either 'ssc' (Sand Silt Clay), 'ss' (Sand Shale) or 'carb' (Carbonate).
-                               Defaults to 'ssc'.
-        dry_min1_point (tuple, optional): Neutron porosity and bulk density of dry min1 point. Defaults to ().
-        dry_silt_point (tuple, optional): Neutron porosity and bulk density of dry silt point. Defaults to ().
-        dry_clay_point (tuple, optional): Neutron porosity and bulk density of dry clay point. Defaults to ().
-        fluid_point (tuple, optional): Neutron porosity and bulk density of fluid point. Defaults to (1.0, 1.0).
+        nphi (np.ndarray or float): Neutron porosity log (v/v).
+        rhob (np.ndarray or float): Bulk density log (g/cc).
+        model (str, optional): Lithology model, either 'ssc' (Sand Silt Clay),
+            'ss' (Sand Shale) or 'carb' (Carbonate). Defaults to 'ssc'.
+        dry_min1_point (tuple, optional): (NPHI, RHOB) of dry min1 endpoint.
+        dry_silt_point (tuple, optional): (NPHI, RHOB) of dry silt endpoint.
+        dry_clay_point (tuple, optional): (NPHI, RHOB) of dry clay endpoint.
+        fluid_point (tuple, optional): (NPHI, RHOB) of fluid endpoint. Defaults to (1.0, 1.0).
 
     Returns:
-        np.ndarray or float: Total porosity log.
+        np.ndarray or float: Signed total porosity log (v/v).
     """
     logger.debug(
         f"Calculating neutron-density crossplot porosity for {len(nphi)} points with model: {model}"
@@ -516,29 +661,12 @@ def neu_den_xplot_poro(
     D = fluid_point
 
     if model == "ssc":
-        thold_pt = line_intersection((A, C), (D, B))
-        thold_line = length_a_b(thold_pt, A)
-        proj_pt = line_intersection((A, C), (D, (nphi_arr, rhob_arr)))
-        proj_line = length_a_b(proj_pt, A)
-        m_res = (A[1] - B[1]) / (A[0] - B[0])
-        m_nonres = (C[1] - B[1]) / (C[0] - B[0])
-        m = np.where(proj_line < thold_line, m_res, m_nonres)
-        c = rhob_arr - m * nphi_arr
-        iso_poro_pt = line_intersection(
-            ((np.zeros_like(c), c), (nphi_arr, rhob_arr)), (D, B)
-        )
-        iso_poro_line = length_a_b(iso_poro_pt, B)
-        poro_line = length_a_b(D, B)
-        phit = iso_poro_line / poro_line
+        phi_res, v_b = nd_triangle_coords(nphi_arr, rhob_arr, A, B, D)
+        phi_nonres, _ = nd_triangle_coords(nphi_arr, rhob_arr, B, C, D)
+        in_res = (1.0 - phi_res - v_b) > 0.0
+        phit = np.where(in_res, phi_res, phi_nonres)
     else:
-        m = (A[1] - C[1]) / (A[0] - C[0])
-        c = rhob_arr - m * nphi_arr
-        iso_poro_pt = line_intersection(
-            ((np.zeros_like(c), c), (nphi_arr, rhob_arr)), (D, A)
-        )
-        iso_poro_line = length_a_b(iso_poro_pt, A)
-        poro_line = length_a_b(D, A)
-        phit = iso_poro_line / poro_line
+        phit, _ = nd_triangle_coords(nphi_arr, rhob_arr, A, C, D)
 
     logger.debug(
         f"Crossplot porosity range: {np.nanmin(phit):.3f} - {np.nanmax(phit):.3f}"
@@ -588,51 +716,114 @@ def porosity_correction_averaging(
 
 
 def porosity_trend(tvdss, unit="ft"):
-    """Calculate porosity trend based on TVDSS (Schmoker, 1982)
+    """Carbonate porosity-depth compaction trend (Schmoker & Halley, 1982).
+
+    ``phi = 0.4173 * exp(-z / 8197)`` with z in ft (``exp(-z / 2498)`` with z in m). The
+    correlation was derived for South Florida carbonates; use it as a regional compaction
+    reference for carbonates, not as a general sandstone trend.
 
     Args:
-        tvdss (np.ndarray or float): True Vertical Depth Subsea.
+        tvdss (np.ndarray or float): True vertical depth subsea.
         unit (str, optional): Unit of depth, either 'ft' or 'm'. Defaults to 'ft'.
 
     Returns:
-        np.ndarray or float: Porosity trend.
+        np.ndarray or float: Porosity trend [fraction v/v].
+
+    References:
+        Schmoker, J.W. and Halley, R.B. (1982). Carbonate Porosity Versus Depth: A Predictable
+        Relation for South Florida. AAPG Bulletin, 66(12), 2561-2570.
     """
     logger.debug(f"Calculating porosity trend with unit: {unit}")
-    assert unit in ["ft", "m"], "Please specify either ft or m as unit."
-    if unit == "ft":
-        phi_trend = 41.73 * np.exp(-tvdss / 8197)
-    else:
-        phi_trend = 41.73 * np.exp(-tvdss / 2498)
-
-    logger.debug(f"Porosity trend range: {phi_trend.min():.3f} - {phi_trend.max():.3f}")
-    return phi_trend
+    if unit not in ("ft", "m"):
+        raise ValueError("Please specify either ft or m as unit.")
+    z = np.asarray(tvdss, dtype=float)
+    decay = 8197.0 if unit == "ft" else 2498.0
+    phi_trend = 0.4173 * np.exp(-z / decay)
+    return float(phi_trend) if np.ndim(phi_trend) == 0 else phi_trend
 
 
-def nmr_porosity(t2_dist, t2_bins, t2_cutoff=33):
-    """Calculate NMR porosity from T2 distribution.
+def nmr_bin_porosities(t2_dist, t2_bins, cbw_cutoff=3.0, bvi_cutoff=33.0):
+    """Partition an NMR T2 distribution into standard porosity components.
 
-    Total porosity is the sum of all T2 distribution amplitudes.
-    Effective porosity is the sum of T2 distribution amplitudes above the T2 cutoff.
+    Each amplitude in ``t2_dist`` is the incremental porosity of its T2 bin. Bins are assigned
+    by bin T2 value:
+
+    * ``MCBW`` (clay-bound water): T2 < ``cbw_cutoff``
+    * ``MBVI`` (capillary-bound / irreducible water): ``cbw_cutoff`` <= T2 < ``bvi_cutoff``
+    * ``MFFI`` (free fluid index): T2 >= ``bvi_cutoff``
+    * ``TCMR`` (total NMR porosity) = MCBW + MBVI + MFFI
+    * ``MPHI`` (effective NMR porosity) = MBVI + MFFI = TCMR - MCBW
+
+    Typical cutoffs are 3 ms for CBW, and 33 ms (sandstone) or ~92 ms (carbonate) for BVI.
 
     Args:
-        t2_dist (array-like): T2 distribution amplitudes
-        t2_bins (array-like): T2 time bins corresponding to distribution
-        t2_cutoff (float, optional): T2 cutoff time in ms. Defaults to 33ms.
+        t2_dist (array-like): Incremental porosity per bin [v/v]. 1-D (one sample) or 2-D
+            ``(n_depths, n_bins)``.
+        t2_bins (array-like): T2 value of each bin [ms], length ``n_bins``.
+        cbw_cutoff (float, optional): CBW cutoff [ms]. Defaults to 3.0.
+        bvi_cutoff (float, optional): BVI / free-fluid cutoff [ms]. Defaults to 33.0.
 
     Returns:
-        tuple: Total porosity and effective porosity (phit, phie)
+        dict: ``TCMR``, ``MCBW``, ``MBVI``, ``MFFI``, ``MPHI`` (floats for 1-D input, arrays
+        of length ``n_depths`` for 2-D input).
+
+    References:
+        Coates, G.R., Xiao, L. and Prammer, M.G. (1999). NMR Logging: Principles and
+        Applications. Halliburton Energy Services, Ch. 3.
     """
-    logger.debug(f"Calculating NMR porosity with T2 cutoff: {t2_cutoff}ms")
+    if not float(cbw_cutoff) < float(bvi_cutoff):
+        raise ValueError("cbw_cutoff must be smaller than bvi_cutoff.")
+    dist = np.asarray(t2_dist, dtype=float)
+    bins = np.asarray(t2_bins, dtype=float).ravel()
+    if dist.shape[-1] != bins.shape[0]:
+        raise ValueError(
+            f"t2_dist last axis ({dist.shape[-1]}) must match len(t2_bins) ({bins.shape[0]})."
+        )
+    cbw_mask = bins < float(cbw_cutoff)
+    ffi_mask = bins >= float(bvi_cutoff)
+    bvi_mask = ~cbw_mask & ~ffi_mask
+    mcbw = np.sum(dist[..., cbw_mask], axis=-1)
+    mbvi = np.sum(dist[..., bvi_mask], axis=-1)
+    mffi = np.sum(dist[..., ffi_mask], axis=-1)
+    out = {
+        "TCMR": mcbw + mbvi + mffi,
+        "MCBW": mcbw,
+        "MBVI": mbvi,
+        "MFFI": mffi,
+        "MPHI": mbvi + mffi,
+    }
+    if dist.ndim == 1:
+        out = {k: float(v) for k, v in out.items()}
+    return out
 
-    # Total porosity is sum of all T2 amplitudes
-    phit = np.sum(t2_dist)
 
-    # Effective porosity is sum of amplitudes above T2 cutoff
-    phie = np.sum(t2_dist[t2_bins >= t2_cutoff])
+def nmr_porosity(t2_dist, t2_bins, cbw_cutoff=3.0):
+    """Calculate total and effective NMR porosity from a T2 distribution.
 
-    logger.debug(f"NMR total porosity range: {phit.min():.3f} - {phit.max():.3f}")
-    logger.debug(f"NMR effective porosity range: {phie.min():.3f} - {phie.max():.3f}")
+    Total porosity (TCMR) is the sum of all bin amplitudes. Effective porosity (MPHI) excludes
+    clay-bound water, i.e. the bins with T2 below ``cbw_cutoff`` (default 3 ms). For the
+    BVI / FFI split use `nmr_bin_porosities`.
 
+    Args:
+        t2_dist (array-like): Incremental porosity per bin [v/v]. 1-D (one sample) or 2-D
+            ``(n_depths, n_bins)``; bins are summed along the last axis.
+        t2_bins (array-like): T2 value of each bin [ms].
+        cbw_cutoff (float, optional): Clay-bound water T2 cutoff [ms]. Defaults to 3.0.
+
+    Returns:
+        tuple: ``(phit, phie)`` — total (TCMR) and effective (MPHI) porosity.
+    """
+    logger.debug(f"Calculating NMR porosity with CBW cutoff: {cbw_cutoff} ms")
+    dist = np.asarray(t2_dist, dtype=float)
+    bins = np.asarray(t2_bins, dtype=float).ravel()
+    if dist.shape[-1] != bins.shape[0]:
+        raise ValueError(
+            f"t2_dist last axis ({dist.shape[-1]}) must match len(t2_bins) ({bins.shape[0]})."
+        )
+    phit = np.sum(dist, axis=-1)
+    phie = np.sum(dist[..., bins >= float(cbw_cutoff)], axis=-1)
+    if dist.ndim == 1:
+        return float(phit), float(phie)
     return phit, phie
 
 

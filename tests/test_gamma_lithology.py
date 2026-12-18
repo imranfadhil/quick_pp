@@ -330,3 +330,187 @@ def test_multi_mineral_rejects_rows_without_enough_measurements(client_and_state
     )
     assert response.status_code == 400
     assert "enough valid measurements" in response.json()["detail"]
+
+
+def test_vsh_nonlinear_transforms_and_nan_safety():
+    from quick_pp.lithology import (
+        apply_vsh_gr_transform,
+        gr_index,
+        shale_volume_clavier,
+        shale_volume_density_ratio,
+        shale_volume_larinov_older,
+        shale_volume_larinov_tertiary,
+        shale_volume_steiber,
+    )
+
+    igr = np.array([0.0, 0.5, 1.0, np.nan])
+    # Endpoints 0 and 1 map to ~0 and ~1, NaN stays NaN, and at IGR=0.5:
+    # Larionov Tertiary (~0.216) < Steiber (0.250) < Clavier (~0.307) < Larionov Older (0.330) < Linear (0.500)
+    v_lin = apply_vsh_gr_transform(igr, "linear")
+    v_lt = apply_vsh_gr_transform(igr, "larionov_tertiary")
+    v_lo = apply_vsh_gr_transform(igr, "larionov_older")
+    v_cl = apply_vsh_gr_transform(igr, "clavier")
+    v_st = apply_vsh_gr_transform(igr, "steiber")
+
+    assert np.isnan(v_lt[3]) and np.isnan(v_cl[3]) and np.isnan(v_st[3])
+    assert v_lt[1] < v_st[1] < v_cl[1] < v_lo[1] < v_lin[1]
+    np.testing.assert_allclose(v_lt[1], shale_volume_larinov_tertiary(0.5))
+    np.testing.assert_allclose(v_lo[1], shale_volume_larinov_older(0.5))
+    np.testing.assert_allclose(v_cl[1], shale_volume_clavier(0.5))
+    np.testing.assert_allclose(v_st[1], shale_volume_steiber(0.5))
+
+    # Density-ratio transform scales IGR by RHOB / rho_shale
+    rhob = np.array([2.2, 2.385, 2.65, 2.4])
+    v_dr = shale_volume_density_ratio(igr, rhob=rhob, rho_shale=2.65)
+    np.testing.assert_allclose(v_dr[1], 0.5 * (2.385 / 2.65), rtol=1e-6)
+    assert np.isnan(v_dr[3])
+
+    # gr_index preserves NaNs instead of propagating all-NaN
+    gr_with_nan = np.array([20.0, np.nan, 70.0, 120.0])
+    out_igr = gr_index(gr_with_nan)
+    assert np.isnan(out_igr[1])
+    assert (
+        np.isfinite(out_igr[0]) and np.isfinite(out_igr[2]) and np.isfinite(out_igr[3])
+    )
+    np.testing.assert_allclose(out_igr[0], 0.0, atol=1e-6)
+    np.testing.assert_allclose(out_igr[3], 1.0, atol=1e-6)
+
+    # Percentile-based robust gr_index ignores single extreme spike
+    gr_spike = np.concatenate([np.linspace(20.0, 120.0, 20), np.array([900.0])])
+    out_rob = gr_index(gr_spike, p_low=5.0, p_high=95.0)
+    assert (
+        out_rob[10] > 0.4
+    )  # Midpoint (~72.6 gAPI) stays near 0.5 despite 900 gAPI spike
+
+
+def test_vsh_gr_workspace_nonlinear_and_top_bottom_baselines(client_and_state):
+    client, state = client_and_state
+    state["df"] = pd.DataFrame(
+        {
+            "DEPTH": [1000.0, 1050.0, 1100.0],
+            "TVD": [1000.0, 1020.0, 1100.0],
+            "GR": [70.0, 80.0, 90.0],
+            "RHOB": [2.35, 2.40, 2.45],
+            "NPHI": [0.20, 0.22, 0.24],
+            "BADHOLE": [0.0, 0.0, 0.0],
+        }
+    )
+    root = "/quick_pp/workspace/projects/1/wells/W"
+
+    # Top->bottom sloped baselines along MD:
+    # Clean: 20 -> 40 (at 1050 -> 30); Shale: 120 -> 140 (at 1050 -> 130)
+    # So GR=[70, 80, 90] has constant IGR = [0.5, 0.5, 0.5]!
+    res = client.post(
+        root + "/lithology",
+        json={
+            "model": "vsh_gr",
+            "gamma_source": "gr",
+            "gr_clean": 20.0,
+            "gr_clay": 120.0,
+            "gr_clean_bottom": 40.0,
+            "gr_shale_bottom": 140.0,
+            "vsh_gr_baseline_mode": "top_bottom",
+            "vsh_gr_depth_basis": "md",
+            "vsh_gr_transform": "larionov_tertiary",
+        },
+    )
+    assert res.status_code == 200, res.text
+    data = res.json()["data"]
+    assert "VSH_GR" in data
+    assert "IGR" in data
+    assert "GR_CLEAN_LINE" in data
+    assert "GR_SHALE_LINE" in data
+    np.testing.assert_allclose(data["GR_CLEAN_LINE"], [20.0, 30.0, 40.0])
+    np.testing.assert_allclose(data["GR_SHALE_LINE"], [120.0, 130.0, 140.0])
+    np.testing.assert_allclose(data["IGR"], [0.5, 0.5, 0.5])
+    expected_lar = 0.083 * (2.0 ** (3.7 * 0.5) - 1.0)
+    np.testing.assert_allclose(data["VSH_GR"], [expected_lar] * 3, rtol=1e-5)
+    np.testing.assert_allclose(data["VCLAY"], [expected_lar] * 3, rtol=1e-5)
+
+    # Same baselines interpolated along TVD (1020 is 20% of 1000->1100, so clean=24, shale=124)
+    res_tvd = client.post(
+        root + "/lithology",
+        json={
+            "model": "vsh_gr",
+            "gamma_source": "gr",
+            "gr_clean": 20.0,
+            "gr_clay": 120.0,
+            "gr_clean_bottom": 40.0,
+            "gr_shale_bottom": 140.0,
+            "vsh_gr_baseline_mode": "top_bottom",
+            "vsh_gr_depth_basis": "tvd",
+            "vsh_gr_transform": "linear",
+        },
+    )
+    assert res_tvd.status_code == 200, res_tvd.text
+    tvd_data = res_tvd.json()["data"]
+    np.testing.assert_allclose(tvd_data["GR_CLEAN_LINE"], [20.0, 24.0, 40.0])
+    np.testing.assert_allclose(tvd_data["GR_SHALE_LINE"], [120.0, 124.0, 140.0])
+
+
+def test_vsh_gr_interval_baselines_and_guarded_composite(client_and_state):
+    client, state = client_and_state
+    state["df"] = pd.DataFrame(
+        {
+            "DEPTH": [1000.0, 1050.0, 1100.0, 1150.0],
+            "GR": [70.0, 70.0, 100.0, 100.0],
+            # Row 0: clean water sand (VSH_DN low, good hole) -> composite min(GR, DN) applies
+            # Row 1: badhole -> composite must keep VSH_GR
+            # Row 2: gas crossover (RHOB=2.10 -> PHID=0.333, NPHI=0.10 -> diff=0.233 > 0.06) -> composite must keep VSH_GR
+            # Row 3: good hole -> composite applies
+            "RHOB": [2.35, 2.35, 2.10, 2.40],
+            "NPHI": [0.18, 0.18, 0.10, 0.22],
+            "BADHOLE": [0.0, 1.0, 0.0, 0.0],
+            "VSH_DN": [0.10, 0.10, 0.05, 0.20],
+        }
+    )
+    root = "/quick_pp/workspace/projects/1/wells/W"
+
+    # Two distinct intervals with step jump at 1100m and per-interval transform override
+    res = client.post(
+        root + "/lithology",
+        json={
+            "model": "vsh_gr",
+            "gamma_source": "gr",
+            "vsh_gr_baseline_mode": "intervals",
+            "vsh_gr_transform": "linear",
+            "vsh_gr_composite_mode": "min_gr_dn",
+            "vsh_gr_intervals": [
+                {
+                    "top_depth": 1000.0,
+                    "bottom_depth": 1100.0,
+                    "gr_clean_top": 20.0,
+                    "gr_clean_bottom": 20.0,
+                    "gr_shale_top": 120.0,
+                    "gr_shale_bottom": 120.0,
+                    "zone": "Zone A",
+                },
+                {
+                    "top_depth": 1100.0,
+                    "bottom_depth": 1150.0,
+                    "gr_clean_top": 50.0,
+                    "gr_clean_bottom": 50.0,
+                    "gr_shale_top": 150.0,
+                    "gr_shale_bottom": 150.0,
+                    "zone": "Zone B",
+                    "transform": "steiber",
+                },
+            ],
+        },
+    )
+    assert res.status_code == 200, res.text
+    vsh = res.json()["data"]["VSH_GR"]
+    # Row 0: IGR=0.5 (linear), good-hole -> min(0.5, 0.10) = 0.10
+    np.testing.assert_allclose(vsh[0], 0.10, atol=1e-4)
+    # Row 1: BADHOLE=1 -> guarded, keeps VSH_GR = 0.50
+    np.testing.assert_allclose(vsh[1], 0.50, atol=1e-4)
+    # Row 2: Zone B steiber(0.5) = 0.25, gas crossover -> guarded, keeps 0.25 (not pulled to 0.05!)
+    np.testing.assert_allclose(vsh[2], 0.25, atol=1e-4)
+    # Row 3: Zone B steiber(0.5) = 0.25, good-hole -> min(0.25, 0.20) = 0.20
+    np.testing.assert_allclose(vsh[3], 0.20, atol=1e-4)
+
+
+def test_deliverables_core_curves_include_vsh_gr():
+    from quick_pp.deliverables.static_model import CLEAN_CPI_CORE_CURVES
+
+    assert "VSH_GR" in CLEAN_CPI_CORE_CURVES

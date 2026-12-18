@@ -1,18 +1,20 @@
 {
 	"name": "frontend",
 	"private": true,
-	"version": "0.3.10",
+	"version": "0.3.11",
 	"type": "module",
 	"scripts": {
 		"dev": "vite dev",
 		"build": "svelte-kit sync && vite build",
 		"preview": "vite preview",
 		"prepare": "svelte-kit sync || echo ''",
-		"check": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json",
+		"check": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json --fail-on-warnings",
 		"check:watch": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json --watch",
 		"format": "prettier --write .",
 		"lint": "prettier --check .",
-		"gen:api": "openapi-typescript http://localhost:8000/openapi.json -o src/lib/api/schema.d.ts"
+		"test": "node --test --test-concurrency=1 tests/*.test.mjs",
+		"gen:api": "openapi-typescript http://localhost:8000/openapi.json -o src/lib/api/openapi.generated.d.ts",
+		"gen:api:file": "openapi-typescript src/lib/api/openapi.generated.json -o src/lib/api/openapi.generated.d.ts"
 	},
 	"devDependencies": {
 		"@dnd-kit-svelte/svelte": "^0.1.5",

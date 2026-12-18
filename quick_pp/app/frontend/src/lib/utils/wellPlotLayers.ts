@@ -14,9 +14,12 @@ export type WellPlotLayerId =
 	| 'hcCorr'
 	| 'enhancedLogs'
 	| 'logBlocking'
+	| 'cpiUncertainty'
 	| 'tsOverlay'
 	| 'contacts'
-	| 'fptContacts';
+	| 'fptContacts'
+	| 'coreTies'
+	| 'coreGhost';
 
 export type WellPlotLayerCategory = 'tracks' | 'curves' | 'processing' | 'markers';
 
@@ -171,11 +174,12 @@ export const WELL_PLOT_LAYERS: readonly WellPlotLayerDef[] = [
 	},
 	{
 		id: 'sxo',
-		label: 'Flushed Sxo',
+		label: 'Flushed Sxo & Split',
 		shortLabel: 'Sxo',
 		category: 'curves',
-		trackHint: 'Track 8',
-		description: 'Show or hide flushed-zone water saturation (SXOT/SXOE) overlay on Track 8',
+		trackHint: 'T8 & BV',
+		description:
+			'Toggle flushed-zone Sxo curve and Residual (hatched) vs. Movable (solid) HC split on Saturation and Bulk Volumes tracks',
 		accent: 'violet'
 	},
 
@@ -219,6 +223,16 @@ export const WELL_PLOT_LAYERS: readonly WellPlotLayerDef[] = [
 		accent: 'slate'
 	},
 	{
+		id: 'cpiUncertainty',
+		label: 'CPI Uncertainty',
+		shortLabel: 'Uncertainty',
+		category: 'processing',
+		trackHint: 'P90–P10',
+		description:
+			'Show or hide shaded P90–P10 petrophysical uncertainty envelopes on Porosity (Track 5) and Saturation (Track 8)',
+		accent: 'indigo'
+	},
+	{
 		id: 'tsOverlay',
 		label: 'Thin-Bed (TS)',
 		shortLabel: 'TS Overlay',
@@ -247,6 +261,26 @@ export const WELL_PLOT_LAYERS: readonly WellPlotLayerDef[] = [
 		description:
 			'Show full-width FPT contact lines (GOC / OWC / GWC) and P10–P90 bands across all tracks',
 		accent: 'sky'
+	},
+	{
+		id: 'coreTies',
+		label: 'Core Ties',
+		shortLabel: 'Core Ties',
+		category: 'markers',
+		trackHint: 'T5·T6',
+		description:
+			'Show or hide core depth-matching tie-point vectors and draggable handles (C# / T#) on the well plot',
+		accent: 'blue'
+	},
+	{
+		id: 'coreGhost',
+		label: 'Core Ghost',
+		shortLabel: 'Core Ghost',
+		category: 'markers',
+		trackHint: 'Unshifted',
+		description:
+			'Overlay original unshifted core plug markers (hollow amber circles/diamonds) on Tracks 5 & 6',
+		accent: 'amber'
 	}
 ];
 
@@ -270,9 +304,12 @@ export const DEFAULT_LAYER_VALUES: Record<WellPlotLayerId, boolean> = {
 	hcCorr: true,
 	enhancedLogs: true,
 	logBlocking: true,
+	cpiUncertainty: true,
 	tsOverlay: true,
 	contacts: true,
-	fptContacts: true
+	fptContacts: true,
+	coreTies: true,
+	coreGhost: true
 };
 
 export const WELL_PLOT_PRESETS: readonly WellPlotPresetDef[] = [
@@ -296,9 +333,12 @@ export const WELL_PLOT_PRESETS: readonly WellPlotPresetDef[] = [
 			hcCorr: false,
 			enhancedLogs: false,
 			logBlocking: false,
+			cpiUncertainty: false,
 			tsOverlay: false,
 			contacts: true,
-			fptContacts: false
+			fptContacts: false,
+			coreTies: false,
+			coreGhost: false
 		}
 	},
 	{
@@ -321,9 +361,12 @@ export const WELL_PLOT_PRESETS: readonly WellPlotPresetDef[] = [
 			hcCorr: true,
 			enhancedLogs: true,
 			logBlocking: false,
+			cpiUncertainty: false,
 			tsOverlay: false,
 			contacts: false,
-			fptContacts: false
+			fptContacts: false,
+			coreTies: false,
+			coreGhost: false
 		}
 	},
 	{
@@ -346,15 +389,18 @@ export const WELL_PLOT_PRESETS: readonly WellPlotPresetDef[] = [
 			hcCorr: false,
 			enhancedLogs: false,
 			logBlocking: false,
+			cpiUncertainty: false,
 			tsOverlay: false,
 			contacts: true,
-			fptContacts: true
+			fptContacts: true,
+			coreTies: false,
+			coreGhost: false
 		}
 	},
 	{
 		id: 'upscaling',
 		label: 'Upscaling',
-		description: 'Blocked step-logs and Thomas-Stieber thin-bed overlays for reservoir summary',
+		description: 'Blocked step-logs, CPI uncertainty envelopes, and Thomas-Stieber overlays for reservoir summary',
 		values: {
 			dualDepth: true,
 			fptTrack: false,
@@ -371,9 +417,12 @@ export const WELL_PLOT_PRESETS: readonly WellPlotPresetDef[] = [
 			hcCorr: false,
 			enhancedLogs: false,
 			logBlocking: true,
+			cpiUncertainty: true,
 			tsOverlay: true,
 			contacts: true,
-			fptContacts: false
+			fptContacts: false,
+			coreTies: false,
+			coreGhost: false
 		}
 	}
 ];
@@ -384,8 +433,8 @@ const SINGLE_WELL_CONTEXT_LAYERS: Record<string, WellPlotLayerId[]> = {
 	'litho-poro': ['hcCorr', 'fluidInPore', 'tsOverlay', 'dtc', 'sp'],
 	perm: ['mobility', 'logBlocking', 'fptTrack', 'fluidInPore'],
 	saturation: ['contacts', 'bulkVolTrack', 'sxo', 'mudGasTrack', 'fptContacts', 'fluidInPore', 'logBlocking'],
-	ressum: ['logBlocking', 'contacts', 'bulkVolTrack', 'tsOverlay', 'fluidInPore'],
-	scal: ['bulkVolTrack', 'fluidInPore', 'contacts', 'mobility'],
+	ressum: ['cpiUncertainty', 'logBlocking', 'contacts', 'bulkVolTrack', 'tsOverlay', 'fluidInPore'],
+	scal: ['coreTies', 'coreGhost', 'bulkVolTrack', 'fluidInPore', 'contacts', 'mobility'],
 	toc: ['toc', 'spectralGr', 'dtc', 'envCorr'],
 	report: ['contacts', 'bulkVolTrack', 'logBlocking', 'fluidInPore', 'dualDepth']
 };

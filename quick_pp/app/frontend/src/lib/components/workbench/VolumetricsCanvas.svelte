@@ -393,7 +393,7 @@
 								Cumulative Exceedance Probability (1 - CDF) & Frequency Distribution
 							</h4>
 							<p class="text-[11px] text-[var(--text-secondary)]">
-								{activeData.name} • Monte Carlo Realizations ($N = {activeResult.n_samples}$)
+								{activeData.name} • Monte Carlo Realizations (N = {activeResult.n_samples})
 							</p>
 						</div>
 						<div class="flex items-center gap-3 text-[11px]">

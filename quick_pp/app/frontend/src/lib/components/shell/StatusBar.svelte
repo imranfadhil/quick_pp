@@ -284,6 +284,17 @@
 				{/if}
 				• {wellData.availableCurves.length} curves
 			</span>
+			{#if wellData.staleCurveNames.length > 0}
+				<button
+					type="button"
+					onclick={() => void wellData.refreshStaleCurves()}
+					class="mono-num inline-flex cursor-pointer items-center gap-1 rounded-xs border border-amber-300 bg-amber-50 px-1.5 py-0 text-[9.5px] font-semibold text-amber-800 transition-colors hover:bg-amber-100"
+					title={`Upstream curve changed; downstream curves flagged STALE: ${wellData.staleCurveNames.join(', ')}. Click to refresh.`}
+				>
+					<span class="inline-block h-1.5 w-1.5 rounded-full bg-amber-500"></span>
+					STALE ({wellData.staleCurveNames.length})
+				</button>
+			{/if}
 		{:else if projectData.summary}
 			<span class="text-[var(--border-hairline)]">|</span>
 			<span class="mono-num">

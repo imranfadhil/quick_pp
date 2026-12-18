@@ -2,6 +2,9 @@
 	import { onMount } from 'svelte';
 	import { API_BASE, api, authHeaders } from '$lib/api/client';
 	import ParameterSection from '$lib/components/workbench/ParameterSection.svelte';
+	import CalculationProvenanceDrawer, {
+		type CalculationProvenanceEnvelope
+	} from '$lib/components/workbench/CalculationProvenanceDrawer.svelte';
 	import SavedParamsIndicator from '$lib/components/workbench/SavedParamsIndicator.svelte';
 	import ZoneFilterPicker from '$lib/components/ZoneFilterPicker.svelte';
 	import { depthDisplay } from '$lib/state/depthDisplay.svelte';
@@ -14,6 +17,31 @@
 	} from '$lib/state/projectData.svelte';
 	import { workbench } from '$lib/state/workbench.svelte';
 	import { getRockTypeColor } from '$lib/utils/petrophysicsColors';
+
+	let rtClassifierProvenanceEnvelope = $derived.by((): CalculationProvenanceEnvelope => {
+		const backendEnv = projectData.getModuleProvenance('rt_classifier');
+		if (backendEnv) return backendEnv;
+		return {
+			module: 'rt_classifier',
+			method: `rt_classifier_${projectData.drtClassifierModel}`,
+			basis: projectData.poroSatBasis ?? 'total',
+			ssot_anchor: 'mw-standalone-rt-classifier',
+			ssot_anchors: [
+				'mw-standalone-rt-classifier',
+				'method-rt-classifier',
+				'method-rock-typing-methods'
+			],
+			triggered_by: 'ui',
+			saved: null,
+			params_used: {
+				classifier_model: { value: projectData.drtClassifierModel, origin: 'user' },
+				drt_method: { value: projectData.drtMethod, origin: 'user' },
+				features: { value: projectData.drtSelectedFeatures, origin: 'user' },
+				cv_scheme: { value: 'Blind-Well GroupKFold', origin: 'calibrated' },
+				test_size: { value: projectData.drtClassifierTestSize, origin: 'user' }
+			}
+		};
+	});
 
 	const RAW_RT_FEATURES: Array<{
 		key: DrtFeatureKey;
@@ -275,6 +303,14 @@
 				throw new Error(
 					String((error as any)?.detail ?? 'Rock type classifier training failed')
 				);
+			}
+			if ((data as any).provenance) {
+				projectData.setModuleProvenance('rt_classifier', {
+					...(data as any).provenance,
+					module: 'rt_classifier',
+					ssot_anchor: 'mw-standalone-rt-classifier',
+					ssot_anchors: ['mw-standalone-rt-classifier', 'method-rt-classifier', 'method-rock-typing-methods']
+				});
 			}
 			if ((data as any).diagnostics?.models_status) {
 				projectData.rtSavedModelsStatus = (data as any).diagnostics.models_status;
@@ -674,6 +710,17 @@
 							/>
 							<span class="text-[var(--text-muted)]">v/v</span>
 						</div>
+						<button
+							type="button"
+							onclick={() => {
+								workbench.multiWellStep = 'qaqc';
+								workbench.mwQaqcMode = 'core-parity';
+								workbench.mwCoreParityFilter = 'attention';
+							}}
+							class="text-[9.5px] font-semibold text-blue-700 hover:underline"
+						>
+							Diagnose CPORE mismatches in Step 2 Core Parity QC →
+						</button>
 						<div class="space-y-1 border-t border-[var(--border-hairline)] pt-1">
 							<div class="text-[8.5px] font-semibold tracking-wider text-[var(--text-muted)] uppercase">
 								Manual exclusions (project-level, all modules)
@@ -1206,6 +1253,16 @@
 				</div>
 			{/if}
 		</ParameterSection>
+
+		<div class="m-2">
+			<CalculationProvenanceDrawer
+				envelope={rtClassifierProvenanceEnvelope}
+				title="RT Classifier & CV Provenance"
+				scopeLevel="project"
+				runHistory={projectData.getModuleRunHistory(['rt_classifier', 'rt-classifier', 'rock_typing'])}
+				onRerun={() => void trainAndValidateClassifier()}
+			/>
+		</div>
 
 		{#if projectData.error}
 			<div

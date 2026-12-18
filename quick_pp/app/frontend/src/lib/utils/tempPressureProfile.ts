@@ -10,6 +10,8 @@
  */
 
 import { parseHeaderWaterDepthMeters, type EnvQcParamsInput } from './envCorrQc.ts';
+import { resolveGeothermalModel } from './geothermal.ts';
+import { toFiniteOrNull } from './numericGuards.ts';
 import { computeMinimumCurvature } from './trajectory.ts';
 
 export type TempDisplayUnit = 'degC' | 'degF';
@@ -36,10 +38,7 @@ function isFiniteNum(v: unknown): v is number {
  * (`Number(null) === 0` in JS, which otherwise pins null `tvdss` fields to surface depth 0).
  */
 function parseOptionalFinite(v: unknown): number | null {
-	if (v === null || v === undefined || typeof v === 'boolean') return null;
-	if (typeof v === 'string' && v.trim() === '') return null;
-	const n = typeof v === 'number' ? v : Number(v);
-	return Number.isFinite(n) ? n : null;
+	return toFiniteOrNull(v);
 }
 
 export function cToDisplayTemp(tempC: number, unit: TempDisplayUnit): number {
@@ -140,25 +139,32 @@ function resolveEnvironmentGeometry(
 	envParams: EnvQcParamsInput,
 	header: Record<string, any>,
 	_depthUnit: 'm' | 'ft',
-	kbM: number
+	kbM: number,
+	config: Record<string, any> = {}
 ) {
 	const hdrWdM = parseHeaderWaterDepthMeters(header);
 	const paramWdM =
 		isFiniteNum(envParams.waterDepth) && envParams.waterDepth > 0 ? envParams.waterDepth : 0;
 	const wdM = envParams.offshore ? (paramWdM > 0 ? paramWdM : (hdrWdM ?? 0)) : 0;
-	const offshore = Boolean(envParams.offshore && wdM > 0);
-	// In TVD (from KB/DF), seabed is at water_depth + air_gap (KB).
-	// In TVDSS (below MSL), seabed is directly at water_depth!
-	const seabedTvdM = offshore ? wdM + kbM : 0;
-	const seabedTvdssM = offshore ? wdM : 0;
 
-	const surfTempC =
-		(((isFiniteNum(envParams.surfaceTemp) ? envParams.surfaceTemp : 75.0) - 32.0) * 5.0) / 9.0;
-	const seabedTempC = isFiniteNum(envParams.seabedTempC) ? envParams.seabedTempC : 4.0;
-	const topTempC = offshore ? seabedTempC : surfTempC;
-
-	const gradFPer100Ft = isFiniteNum(envParams.tempGrad) ? envParams.tempGrad : 1.5;
-	const gradCPerKm = gradFPer100Ft * (5.0 / 9.0) * (1000.0 / 30.48);
+	const geo = resolveGeothermalModel({
+		surfaceTempC: parseOptionalFinite(config?.surface_temp_c),
+		surfaceTempF: isFiniteNum(envParams.surfaceTemp) ? envParams.surfaceTemp : null,
+		gradientCPerKm: parseOptionalFinite(config?.temp_gradient_c_per_km),
+		gradientFPer100Ft: isFiniteNum(envParams.tempGrad) ? envParams.tempGrad : null,
+		offshore: Boolean(envParams.offshore),
+		waterDepthM: wdM,
+		seabedTempC: isFiniteNum(envParams.seabedTempC)
+			? envParams.seabedTempC
+			: parseOptionalFinite(config?.seabed_temp_c),
+		kbElevationM: kbM
+	});
+	const offshore = geo.offshore;
+	const seabedTvdM = geo.seabedTvdM;
+	const seabedTvdssM = geo.seabedTvdssM;
+	const topTempC = geo.topTempC;
+	const gradCPerKm = geo.gradientCPerKm;
+	const gradFPer100Ft = geo.gradientFPer100Ft;
 
 	const rawMw =
 		isFiniteNum(envParams.mudWeight) && envParams.mudWeight > 0
@@ -167,8 +173,7 @@ function resolveEnvironmentGeometry(
 	const mwVal = Number.isFinite(rawMw) && rawMw > 0 ? rawMw : 9.5;
 	const mudWeightPpg = mwVal <= 3.0 ? mwVal * PPG_PER_GCC : mwVal;
 
-	const tempCAtTvdM = (tvdM: number) =>
-		topTempC + (gradCPerKm * Math.max(0, tvdM - seabedTvdM)) / 1000.0;
+	const tempCAtTvdM = geo.tempCAtTvdM;
 
 	const hydroPsiAtTvdssM = (tvdssM: number, tvdM: number) => {
 		if (offshore && wdM > 0) {
@@ -251,7 +256,7 @@ export function buildTempPressurePlot(opts: BuildTempPressurePlotOptions): {
 		.trim()
 		.toLowerCase()
 		.startsWith('f');
-	const geom = resolveEnvironmentGeometry(envParams, header, depthUnit, kbM);
+	const geom = resolveEnvironmentGeometry(envParams, header, depthUnit, kbM, config);
 
 	// Compute directional survey trajectory stations when `survey` table rows are available
 	const computedSurvey =

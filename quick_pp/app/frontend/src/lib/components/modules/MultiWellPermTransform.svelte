@@ -3,6 +3,9 @@
 	import { api } from '$lib/api/client';
 	import NumericScrubber from '$lib/components/workbench/NumericScrubber.svelte';
 	import ParameterSection from '$lib/components/workbench/ParameterSection.svelte';
+	import CalculationProvenanceDrawer, {
+		type CalculationProvenanceEnvelope
+	} from '$lib/components/workbench/CalculationProvenanceDrawer.svelte';
 	import SavedParamsIndicator from '$lib/components/workbench/SavedParamsIndicator.svelte';
 	import {
 		projectData,
@@ -723,6 +726,9 @@
 			if (error || !data) {
 				throw new Error(String((error as any)?.detail ?? 'Perm transform failed'));
 			}
+			if ((data as any).provenance) {
+				projectData.setModuleProvenance('perm_transform', (data as any).provenance);
+			}
 			if (!useCurrentFits && !restoredFits) {
 				projectData.permTransformManualEdits = false;
 			}
@@ -956,6 +962,53 @@
 			projectData.isComputingMultiWell = false;
 		}
 	}
+
+	let permTransformDraftParams = $derived.by(() => ({
+		equation_type: projectData.permTransformEquationType,
+		data_source: projectData.permTransformDataSource,
+		fit_scope: projectData.permTransformFitScope,
+		constrain_physical: Boolean(projectData.permTransformConstrainPhysical)
+	}));
+
+	let permTransformProvenanceEnvelope = $derived.by((): CalculationProvenanceEnvelope => {
+		const backendEnv = projectData.getModuleProvenance('perm_transform');
+		if (backendEnv) return backendEnv;
+		const res = projectData.permTransformResult as any;
+		const eq = projectData.permTransformEquationType;
+		const anchors = ['mw-step-4-perm-transform', 'method-perm-transform-models'];
+		if (eq === 'cloud_transform') anchors.push('method-cloud-transform');
+		return {
+			module: 'perm_transform',
+			method: eq,
+			basis: projectData.poroSatBasis ?? 'total',
+			ssot_anchor: anchors[0],
+			ssot_anchors: anchors,
+			triggered_by: 'ui',
+			saved: null,
+			params_used: {
+				equation_type: { value: eq, origin: 'user' },
+				data_source: { value: projectData.permTransformDataSource, origin: 'user' },
+				fit_scope: { value: projectData.permTransformFitScope, origin: 'user' },
+				constrain_physical: { value: Boolean(projectData.permTransformConstrainPhysical), origin: 'user' },
+				...(eq === 'cloud_transform'
+					? {
+							cloud_seed: { value: projectData.permTransformCloudSeed, origin: 'user' },
+							cloud_estimator: { value: projectData.permTransformCloudEstimator, origin: 'user' }
+						}
+					: {})
+			},
+			units: { PERM_TRANS: 'mD' },
+			core_parity: res?.global_fit?.count
+				? {
+						curve: res.perm_label ?? 'CPERM',
+						n: res.global_fit.count,
+						r2: res.global_fit.r2,
+						rmse: res.global_fit.rmse,
+						basis: projectData.permTransformDataSource === 'core' ? 'log10(mD)' : 'log'
+					}
+				: null
+		};
+	});
 
 	async function savePermTransform() {
 		await projectData.saveMultiWellComputed('perm-transform');
@@ -2030,6 +2083,17 @@
 				{/if}
 			</ParameterSection>
 		{/if}
+
+		<div class="m-2">
+			<CalculationProvenanceDrawer
+				envelope={permTransformProvenanceEnvelope}
+				title="Permeability Transform Equation & Provenance"
+				scopeLevel="project"
+				draftParams={permTransformDraftParams}
+				runHistory={projectData.getModuleRunHistory(['perm_transform', 'perm-transform'])}
+				onRerun={() => void executePermTransform(false)}
+			/>
+		</div>
 
 		{#if projectData.error}
 			<div

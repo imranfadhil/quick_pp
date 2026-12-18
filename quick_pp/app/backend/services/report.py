@@ -876,34 +876,89 @@ def _collect_relperm_summary(
                     well = proj.get_well(wn)
                     rows = well.get_scal_relperm_data()
                     conds = {
-                        (c["sample_name"], round(float(c["depth"]), 2)): c
+                        (
+                            c["sample_name"],
+                            round(float(c["depth"]), 2),
+                            str(c.get("fluid_system") or "water_oil"),
+                        ): c
                         for c in well.get_relperm_conditions()
                     }
                 except Exception:
                     continue
-                groups: Dict[Tuple[str, float, str], List[Dict[str, Any]]] = {}
+                groups: Dict[Tuple[str, float, str, str], List[Dict[str, Any]]] = {}
                 for r in rows:
+                    fs = str(r.get("fluid_system") or "water_oil")
                     key = (
                         str(r["sample_name"]),
                         round(float(r["depth"]), 2),
+                        fs,
                         str(r.get("process") or "drainage"),
                     )
                     groups.setdefault(key, []).append(r)
-                for (sname, depth, process), g in sorted(
-                    groups.items(), key=lambda kv: (kv[0][1], kv[0][0], kv[0][2])
+                for (sname, depth, fs, process), g in sorted(
+                    groups.items(),
+                    key=lambda kv: (kv[0][2], kv[0][1], kv[0][0], kv[0][3]),
                 ):
-                    g = sorted(g, key=lambda x: float(x["sw"]))
-                    sw = [float(x["sw"]) for x in g]
+                    sat_key = "sg" if fs == "gas_oil" else "sw"
+                    g = sorted(
+                        g,
+                        key=lambda x: float(
+                            x.get(sat_key)
+                            if x.get(sat_key) is not None
+                            else x.get("sw") or 0.0
+                        ),
+                    )
+                    sat = [
+                        float(
+                            x.get(sat_key)
+                            if x.get(sat_key) is not None
+                            else x.get("sw") or 0.0
+                        )
+                        for x in g
+                    ]
                     krw = [x.get("krw") for x in g]
                     kro = [x.get("kro") for x in g]
-                    ep = extract_relperm_endpoints(sw, krw, kro)
-                    flags = qc_relperm_sample(sw, krw, kro)
-                    cond = conds.get((sname, depth), {})
+                    krg = [x.get("krg") for x in g]
+                    krog = [
+                        x.get("krog") if x.get("krog") is not None else x.get("kro")
+                        for x in g
+                    ]
+                    cond = (
+                        conds.get((sname, depth, fs))
+                        or conds.get((sname, depth, "water_oil"))
+                        or {}
+                    )
+                    ep = extract_relperm_endpoints(
+                        sat,
+                        krw=krw,
+                        kro=kro,
+                        krg=krg,
+                        krog=krog,
+                        fluid_system=fs,
+                        swc_test=cond.get("swc_test"),
+                    )
+                    flags = qc_relperm_sample(
+                        sat,
+                        krw=krw,
+                        kro=kro,
+                        krg=krg,
+                        krog=krog,
+                        fluid_system=fs,
+                        swc_test=cond.get("swc_test"),
+                        method=next(
+                            (x.get("method") for x in g if x.get("method")), None
+                        ),
+                        mu_w=cond.get("mu_w_cp"),
+                        mu_o=cond.get("mu_o_cp"),
+                        net_stress_psi=cond.get("net_stress_psi"),
+                        base_perm_type=cond.get("base_perm_type"),
+                    )
                     measured.append(
                         {
                             "well": wn,
                             "sample": sname,
                             "depth": depth,
+                            "fluid_system": fs,
                             "process": process,
                             "method": next(
                                 (x.get("method") for x in g if x.get("method")), None
@@ -911,10 +966,26 @@ def _collect_relperm_summary(
                             "porosity": g[0].get("porosity"),
                             "permeability": g[0].get("permeability"),
                             "n_points": len(g),
-                            "swc": ep.get("swc"),
-                            "sor": ep.get("sor"),
-                            "krw_at_sor": ep.get("krw_at_sor"),
-                            "kro_at_swc": ep.get("kro_at_swc"),
+                            "swc": ep.get("swc") if fs != "gas_oil" else ep.get("sgc"),
+                            "sor": ep.get("sorg")
+                            if fs == "gas_oil"
+                            else (
+                                ep.get("sgr") if fs == "gas_water" else ep.get("sor")
+                            ),
+                            "krw_at_sor": ep.get("krg_at_sorg")
+                            if fs == "gas_oil"
+                            else (
+                                ep.get("krw_at_sgr")
+                                if fs == "gas_water"
+                                else ep.get("krw_at_sor")
+                            ),
+                            "kro_at_swc": ep.get("krog_at_sg0")
+                            if fs == "gas_oil"
+                            else (
+                                ep.get("krg_at_swc")
+                                if fs == "gas_water"
+                                else ep.get("kro_at_swc")
+                            ),
                             "wettability": cond.get("wettability"),
                             "amott_index": cond.get("amott_index"),
                             "qc": ", ".join(
@@ -930,39 +1001,108 @@ def _collect_relperm_summary(
 
     rt_rows: List[Dict[str, Any]] = []
     saved = _load_saved_project_module_entry(int(project_id), "relperm", target_zones)
-    sets = (saved.get("params") or {}).get("relperm_rt_sets") if saved else None
-    if isinstance(sets, dict):
-        for key, s in sets.items():
+    saved_params = (saved.get("params") or {}) if saved else {}
+
+    def _append_rt_sets(sets_obj: Any, fs_code: str, fs_label: str) -> None:
+        if not isinstance(sets_obj, dict):
+            return
+        rows_local: List[Dict[str, Any]] = []
+        for key, s in sets_obj.items():
             if not isinstance(s, dict):
                 continue
             model = str(s.get("model") or "corey").lower()
-            if model == "let":
-                shape_w = f"L {_safe_float(s.get('lw')):.2f} / E {_safe_float(s.get('ew')):.2f} / T {_safe_float(s.get('tw')):.2f}"
-                shape_o = f"L {_safe_float(s.get('lo')):.2f} / E {_safe_float(s.get('eo')):.2f} / T {_safe_float(s.get('to')):.2f}"
-            elif model == "brooks_corey":
-                shape_w = shape_o = f"λ {_safe_float(s.get('lam')):.2f}"
+            if fs_code == "gas_oil":
+                if model == "let":
+                    shape_1 = f"L {_safe_float(s.get('lg')):.2f} / E {_safe_float(s.get('eg')):.2f} / T {_safe_float(s.get('tg')):.2f}"
+                    shape_2 = f"L {_safe_float(s.get('log')):.2f} / E {_safe_float(s.get('eog')):.2f} / T {_safe_float(s.get('tog')):.2f}"
+                elif model == "brooks_corey":
+                    shape_1 = shape_2 = f"λ {_safe_float(s.get('lam')):.2f}"
+                else:
+                    shape_1 = f"{_safe_float(s.get('ng')):.2f}"
+                    shape_2 = f"{_safe_float(s.get('nog')):.2f}"
+                rows_local.append(
+                    {
+                        "fluid_system": fs_label,
+                        "rt": "Field" if key == "all" else f"RT {key}",
+                        "_sort": -1 if key == "all" else _safe_float(key, 999.0),
+                        "model": model.replace("_", "-").upper(),
+                        "swirr": _safe_float(s.get("sgc")),
+                        "sor": _safe_float(s.get("sorg")),
+                        "krw_max": _safe_float(s.get("krg_max")),
+                        "kro_max": _safe_float(s.get("krog_max")),
+                        "shape_w": shape_1,
+                        "shape_o": shape_2,
+                        "n_samples": int(_safe_float(s.get("n_samples"), 0.0)),
+                        "process": str(s.get("process") or "—"),
+                        "source": "Edited by hand"
+                        if s.get("source") == "edited"
+                        else "Fitted to lab tests",
+                    }
+                )
+            elif fs_code == "gas_water":
+                if model == "let":
+                    shape_1 = f"L {_safe_float(s.get('lw')):.2f} / E {_safe_float(s.get('ew')):.2f} / T {_safe_float(s.get('tw')):.2f}"
+                    shape_2 = f"L {_safe_float(s.get('lg')):.2f} / E {_safe_float(s.get('eg')):.2f} / T {_safe_float(s.get('tg')):.2f}"
+                elif model == "brooks_corey":
+                    shape_1 = shape_2 = f"λ {_safe_float(s.get('lam')):.2f}"
+                else:
+                    shape_1 = f"{_safe_float(s.get('nw')):.2f}"
+                    shape_2 = f"{_safe_float(s.get('ng')):.2f}"
+                rows_local.append(
+                    {
+                        "fluid_system": fs_label,
+                        "rt": "Field" if key == "all" else f"RT {key}",
+                        "_sort": -1 if key == "all" else _safe_float(key, 999.0),
+                        "model": model.replace("_", "-").upper(),
+                        "swirr": _safe_float(s.get("swirr")),
+                        "sor": _safe_float(s.get("sgr")),
+                        "krw_max": _safe_float(s.get("krw_max")),
+                        "kro_max": _safe_float(s.get("krg_max")),
+                        "shape_w": shape_1,
+                        "shape_o": shape_2,
+                        "n_samples": int(_safe_float(s.get("n_samples"), 0.0)),
+                        "process": str(s.get("process") or "—"),
+                        "source": "Edited by hand"
+                        if s.get("source") == "edited"
+                        else "Fitted to lab tests",
+                    }
+                )
             else:
-                shape_w = f"{_safe_float(s.get('nw')):.2f}"
-                shape_o = f"{_safe_float(s.get('no')):.2f}"
-            rt_rows.append(
-                {
-                    "rt": "Field" if key == "all" else f"RT {key}",
-                    "_sort": -1 if key == "all" else _safe_float(key, 999.0),
-                    "model": model.replace("_", "-").upper(),
-                    "swirr": _safe_float(s.get("swirr")),
-                    "sor": _safe_float(s.get("sor")),
-                    "krw_max": _safe_float(s.get("krw_max")),
-                    "kro_max": _safe_float(s.get("kro_max")),
-                    "shape_w": shape_w,
-                    "shape_o": shape_o,
-                    "n_samples": int(_safe_float(s.get("n_samples"), 0.0)),
-                    "process": str(s.get("process") or "—"),
-                    "source": "Edited by hand"
-                    if s.get("source") == "edited"
-                    else "Fitted to lab tests",
-                }
-            )
-        rt_rows.sort(key=lambda r: r["_sort"])
+                if model == "let":
+                    shape_1 = f"L {_safe_float(s.get('lw')):.2f} / E {_safe_float(s.get('ew')):.2f} / T {_safe_float(s.get('tw')):.2f}"
+                    shape_2 = f"L {_safe_float(s.get('lo')):.2f} / E {_safe_float(s.get('eo')):.2f} / T {_safe_float(s.get('to')):.2f}"
+                elif model == "brooks_corey":
+                    shape_1 = shape_2 = f"λ {_safe_float(s.get('lam')):.2f}"
+                else:
+                    shape_1 = f"{_safe_float(s.get('nw')):.2f}"
+                    shape_2 = f"{_safe_float(s.get('no')):.2f}"
+                rows_local.append(
+                    {
+                        "fluid_system": fs_label,
+                        "rt": "Field" if key == "all" else f"RT {key}",
+                        "_sort": -1 if key == "all" else _safe_float(key, 999.0),
+                        "model": model.replace("_", "-").upper(),
+                        "swirr": _safe_float(s.get("swirr")),
+                        "sor": _safe_float(s.get("sor")),
+                        "krw_max": _safe_float(s.get("krw_max")),
+                        "kro_max": _safe_float(s.get("kro_max")),
+                        "shape_w": shape_1,
+                        "shape_o": shape_2,
+                        "n_samples": int(_safe_float(s.get("n_samples"), 0.0)),
+                        "process": str(s.get("process") or "—"),
+                        "source": "Edited by hand"
+                        if s.get("source") == "edited"
+                        else "Fitted to lab tests",
+                    }
+                )
+        rows_local.sort(key=lambda r: r["_sort"])
+        rt_rows.extend(rows_local)
+
+    _append_rt_sets(saved_params.get("relperm_rt_sets"), "water_oil", "Water–Oil")
+    _append_rt_sets(saved_params.get("relperm_gas_oil_rt_sets"), "gas_oil", "Gas–Oil")
+    _append_rt_sets(
+        saved_params.get("relperm_gas_water_rt_sets"), "gas_water", "Gas–Water"
+    )
     return measured, rt_rows
 
 
@@ -1051,13 +1191,21 @@ _COMPUTED_CURVE_NAMES = {
     "R35",
     "RFN",
     "BADHOLE",
+    "BADHOLE_SEV",
+    "BADHOLE_REASON",
     "BAD_HOLE",
     "BAD_HOLE_FLAG",
     "BS",
     "DCALI",
+    "CALI_OVALITY",
+    "RHOB_DTC_PRED",
+    "RHOB_DTC_RESID",
     "CALI_FLAG",
     "DRHO_FLAG",
+    "BOUNDS_FLAG",
     "RUGOSITY_FLAG",
+    "RHOB_DTC_FLAG",
+    "OVALITY_FLAG",
     "HOLE_SEVERITY",
     "RXO_EST",
     "DI_EST",
@@ -1084,6 +1232,8 @@ _COMPUTED_CURVE_NAMES = {
     "TEMP_GRAD",
     "M_CALC",
     "M_STAR",
+    "N_CALC",
+    "A_CALC",
     "B",
     "CWA",
     "AVG_ERROR",
@@ -1143,6 +1293,9 @@ def _classify_curve_provenance(curve_names: Sequence[str]) -> Dict[str, List[str
         "VANKE",
         "VSH_GR",
         "VSH_DN",
+        "IGR",
+        "GR_CLEAN_LINE",
+        "GR_SHALE_LINE",
     }
     for c in curve_names:
         u = str(c).upper()
@@ -1765,6 +1918,64 @@ def _gather_and_analyze_fpt_data(
         "shared_reference": shared_reference,
     }
     return fpt_summary, valid_points
+
+
+_REPORT_TIGHT_CEMENT_COLS = ("VCALC", "VDOLO", "VANHY", "VANKE", "VSIDE")
+
+
+def _resolve_report_litho_model_key(
+    full_df: pd.DataFrame, raw_litho_key: str = ""
+) -> str:
+    """Resolve the active lithology model key from config or evaluated curves.
+
+    Excludes tight-streak cement rows (TIGHT_FLAG >= 0.5) when checking carbonate/
+    evaporite columns so clastic wells with tight calcite/dolomite/anhydrite
+    streaks are not misclassified as multi-mineral.
+    """
+    key = str(raw_litho_key or "").strip().lower()
+    if key in ("multi_mineral", "multimineral", "multi-mineral"):
+        return "multi_mineral"
+    if key in ("carbonate", "carb", "single_carbonate", "double_carbonate"):
+        return "carbonate"
+    if key in ("ssc", "sand_silt_clay", "kuttan"):
+        return "ssc"
+    if key in ("sand_shale", "vsh_nd", "ss"):
+        return "sand_shale"
+    if key in ("vsh_gr", "gr", "gamma_ray"):
+        return "vsh_gr"
+    if key == "vsh_bulk":
+        return "vsh_bulk"
+
+    tight_mask = (
+        pd.to_numeric(full_df["TIGHT_FLAG"], errors="coerce").fillna(0.0) >= 0.5
+        if (not full_df.empty and "TIGHT_FLAG" in full_df.columns)
+        else None
+    )
+
+    def _has_pos(
+        col_name: str, threshold: float = 0.005, exclude_tight: bool = False
+    ) -> bool:
+        if full_df.empty or col_name not in full_df.columns:
+            return False
+        s_num = pd.to_numeric(full_df[col_name], errors="coerce")
+        if exclude_tight and tight_mask is not None:
+            s_num = s_num[~tight_mask]
+        s_num = s_num.dropna()
+        return bool((s_num > threshold).any())
+
+    has_carb_evap = any(
+        _has_pos(c, exclude_tight=(c in _REPORT_TIGHT_CEMENT_COLS))
+        for c in ("VCALC", "VDOLO", "VANHY", "VHALI", "VGYPS")
+    )
+    has_ssc_cols = _has_pos("VSAND") and _has_pos("VSILT")
+
+    if has_carb_evap:
+        return "multi_mineral"
+    if has_ssc_cols:
+        return "ssc"
+    if _has_pos("VCLAY") or _has_pos("VSH_GR"):
+        return "ssc" if _has_pos("VSAND") else "vsh_gr"
+    return "ssc"
 
 
 # ---------------------------------------------------------------------------
@@ -4126,6 +4337,81 @@ def build_report_context(
             }
         )
 
+    # Well x Zone Core-to-Log Parity & Root-Cause Breakdown (SSOT quick_pp.core_parity)
+    well_zone_core_parity: List[Dict[str, Any]] = []
+    try:
+        from quick_pp.core_parity import evaluate_well_zone_core_parity
+
+        if (
+            not full_df.empty
+            and "WELL_NAME" in full_df.columns
+            and "CPORE" in full_df.columns
+        ):
+            wz_dfs = []
+            for wn in unique_wells_for_parity:
+                sub_w = full_df[
+                    full_df["WELL_NAME"].astype(str).str.strip().str.upper()
+                    == wn.strip().upper()
+                ].copy()
+                if sub_w.empty:
+                    continue
+                if "ZONES" in sub_w.columns and target_zones_upper:
+                    tz_w = (
+                        sub_w["ZONES"]
+                        .astype(str)
+                        .str.strip()
+                        .str.upper()
+                        .isin(target_zones_upper)
+                    )
+                    if tz_w.any():
+                        sub_w = sub_w[tz_w]
+                if not sub_w.empty:
+                    sub_w["WELL_NAME"] = wn
+                    wz_dfs.append(sub_w)
+            if wz_dfs:
+                wz_res = evaluate_well_zone_core_parity(
+                    wz_dfs,
+                    poro_curve=core_poro_curve,
+                    exclude_badhole=True,
+                    exclude_coal=True,
+                    run_lag_scan=True,
+                    max_shift_m=5.0,
+                    lag_step_m=0.15,
+                )
+                for cell in wz_res.get("cells", []):
+                    p_st = cell.get("poro") or {}
+                    diag = cell.get("diagnosis") or {}
+                    lag = cell.get("lag") or {}
+                    hints = diag.get("sub_hints") or []
+                    well_zone_core_parity.append(
+                        {
+                            "well_name": cell.get("well_name"),
+                            "zone": cell.get("zone"),
+                            "poro_curve": p_st.get("curve", core_poro_curve),
+                            "n_plugs": int(p_st.get("count") or 0),
+                            "excluded": int(p_st.get("excluded_count") or 0),
+                            "rmse": p_st.get("rmse"),
+                            "unbiased_rmse": p_st.get("unbiased_rmse"),
+                            "bias": p_st.get("bias"),
+                            "ccc": p_st.get("ccc"),
+                            "within_2pu_pct": p_st.get("within_2pu_pct"),
+                            "best_lag_m": lag.get("best_lag_m")
+                            if lag.get("evaluated")
+                            else None,
+                            "lag_confidence": lag.get("confidence")
+                            if lag.get("evaluated")
+                            else None,
+                            "status": diag.get("status", "NO_DATA"),
+                            "diagnosis": diag.get("diagnosis_label", ""),
+                            "primary_diagnosis": diag.get("primary_diagnosis", ""),
+                            "top_hint": hints[0] if hints else "",
+                        }
+                    )
+    except Exception:
+        logger.debug(
+            "Non-fatal error computing zonal core parity for report", exc_info=True
+        )
+
     # Spec 2.2: Dynamic Rock Typing & Permeability Regression via `scipy.stats.linregress`
     # Supports FZI, Winland R35, Lucia RFN, and Vshale DRT methods + PHIE primary porosity
     # + global & multivariate permeability transform fits.
@@ -6291,31 +6577,7 @@ def build_report_context(
         s_num = pd.to_numeric(full_df[col_name], errors="coerce").dropna()
         return bool((s_num > threshold).any())
 
-    has_carb_evap = any(
-        _has_positive_col(c) for c in ("VCALC", "VDOLO", "VANHY", "VHALI", "VGYPS")
-    )
-    has_ssc_cols = _has_positive_col("VSAND") and _has_positive_col("VSILT")
-
-    if raw_litho_key in ("multi_mineral", "multimineral", "multi-mineral"):
-        resolved_litho_key = "multi_mineral"
-    elif raw_litho_key in ("carbonate", "carb", "single_carbonate", "double_carbonate"):
-        resolved_litho_key = "carbonate"
-    elif raw_litho_key in ("ssc", "sand_silt_clay", "kuttan"):
-        resolved_litho_key = "ssc"
-    elif raw_litho_key in ("sand_shale", "vsh_nd", "ss"):
-        resolved_litho_key = "sand_shale"
-    elif raw_litho_key in ("vsh_gr", "gr", "gamma_ray"):
-        resolved_litho_key = "vsh_gr"
-    elif raw_litho_key == "vsh_bulk":
-        resolved_litho_key = "vsh_bulk"
-    elif has_carb_evap:
-        resolved_litho_key = "multi_mineral"
-    elif has_ssc_cols:
-        resolved_litho_key = "ssc"
-    elif _has_positive_col("VCLAY") or _has_positive_col("VSH_GR"):
-        resolved_litho_key = "ssc" if _has_positive_col("VSAND") else "vsh_gr"
-    else:
-        resolved_litho_key = "ssc"
+    resolved_litho_key = _resolve_report_litho_model_key(full_df, raw_litho_key)
 
     carb_cfg = (
         merged_configs.get("carbonate")
@@ -6372,7 +6634,31 @@ def build_report_context(
             "Binary Sand-Shale Neutron-Density Crossplot Model (Vsh from N-D)"
         )
     elif resolved_litho_key == "vsh_gr":
-        litho_model_display = "Gamma Ray Shale Volume Index (Vsh,GR) Model"
+        gamma_cfg = (
+            merged_configs.get("gamma")
+            if isinstance(merged_configs.get("gamma"), dict)
+            else {}
+        )
+        tr_key = str(gamma_cfg.get("vsh_gr_transform") or "linear").strip().lower()
+        bm_key = (
+            str(gamma_cfg.get("vsh_gr_baseline_mode") or "constant").strip().lower()
+        )
+        tr_labels = {
+            "linear": "Linear IGR",
+            "larionov_tertiary": "Larionov (1969) Tertiary",
+            "larionov_older": "Larionov (1969) Older Rocks",
+            "clavier": "Clavier (1971)",
+            "steiber": "Steiber (1970)",
+            "density_ratio": "Density-Ratio Mass-to-Volume",
+        }
+        bm_labels = {
+            "constant": "Constant Baselines",
+            "top_bottom": "Top–Bottom Sloped Baselines",
+            "intervals": "Interval / Zonal Baselines",
+        }
+        tr_disp = tr_labels.get(tr_key, tr_key)
+        bm_disp = bm_labels.get(bm_key, bm_key)
+        litho_model_display = f"Gamma Ray Shale Volume (Vsh,GR) — {tr_disp}, {bm_disp}"
     elif resolved_litho_key == "vsh_bulk":
         litho_model_display = "Bulk Shale from GR / CGR Density-Balance Model"
     else:
@@ -6426,6 +6712,40 @@ def build_report_context(
         "indonesian": "Indonesian Shaly-Sand Water Saturation Model",
         "dual_water": "Dual-Water Shaly-Sand Water Saturation Model",
     }.get(raw_sw_key, "Archie Clean-Sand Water Saturation Model")
+
+    perm_prov_cfg = (
+        merged_configs.get("perm_provenance")
+        if isinstance(merged_configs.get("perm_provenance"), dict)
+        else {}
+    )
+    perm_params_cfg = (
+        merged_configs.get("perm_params")
+        if isinstance(merged_configs.get("perm_params"), dict)
+        else {}
+    )
+    raw_perm_key = (
+        str(
+            merged_configs.get("perm_model_key")
+            or perm_prov_cfg.get("method")
+            or perm_params_cfg.get("method")
+            or "choo"
+        )
+        .strip()
+        .lower()
+    )
+    perm_model_display = {
+        "choo": "Choo Sand-Silt-Clay Empirical Model",
+        "kozeny_carman": "Kozeny-Carman Pore-Geometry Model",
+        "timur": "Timur (1968) Porosity-Swirr Model",
+        "tixier": "Tixier (1949) Porosity-Swirr Model",
+        "coates": "Coates (1974) Free-Fluid Model",
+        "morris_biggs": "Morris-Biggs (1967) Fluid-Specific Model",
+    }.get(raw_perm_key, f"{raw_perm_key.title()} Empirical Permeability Model")
+    perm_swirr_info_cfg = (
+        perm_prov_cfg.get("swirr_info")
+        if isinstance(perm_prov_cfg.get("swirr_info"), dict)
+        else {}
+    )
 
     dry_sand_pt = merged_configs.get("dry_sand_point")
     dry_clay_pt = merged_configs.get("dry_clay_point")
@@ -6909,6 +7229,23 @@ def build_report_context(
                 ).sum()
             )
 
+    from quick_pp.qaqc import estimate_hc_hydrogen_index as _est_hi_hc
+
+    _cfg_rho_hc = _safe_float(merged_configs.get("rho_hc"), 0.80)
+    _cfg_hi_override = merged_configs.get("hi_hc_override")
+    if _cfg_hi_override is None:
+        _cfg_hi_override = merged_configs.get("hi_hc")
+    _cfg_hi_hc = (
+        _safe_float(_cfg_hi_override, 0.90)
+        if _cfg_hi_override is not None
+        else float(
+            _est_hi_hc(
+                _cfg_rho_hc,
+                str(merged_configs.get("hc_fluid_type") or "auto"),
+            )
+        )
+    )
+
     hc_corr_summary: Dict[str, Any] = {
         "applied": bool(has_hc_curves),
         "used_for_porosity": bool(
@@ -6917,8 +7254,8 @@ def build_report_context(
         "method": raw_hc_method,
         "method_label": _HC_METHOD_LABELS.get(raw_hc_method, raw_hc_method),
         "shale_cutoff": round(hc_shale_cut_val, 2),
-        "rho_hc": _safe_float(merged_configs.get("rho_hc"), 0.80),
-        "hi_hc": _safe_float(merged_configs.get("hi_hc"), 0.90),
+        "rho_hc": _cfg_rho_hc,
+        "hi_hc": _cfg_hi_hc,
         "flagged_count": hc_flagged_count,
         "flagged_pct": hc_flagged_pct,
         "coal_skipped_count": hc_coal_skipped,
@@ -7238,8 +7575,8 @@ def build_report_context(
         "cali_deriv_threshold": cali_deriv_lim,
         "badhole_treatment": bh_treat_display,
         "badhole_criteria_used": ", ".join(bh_crit_parts),
-        "rho_hc": _safe_float(merged_configs.get("rho_hc"), 0.80),
-        "hi_hc": _safe_float(merged_configs.get("hi_hc"), 0.90),
+        "rho_hc": _cfg_rho_hc,
+        "hi_hc": _cfg_hi_hc,
         "hc_applied": hc_corr_summary["applied"],
         "hc_method": hc_corr_summary["method"],
         "hc_method_label": hc_corr_summary["method_label"],
@@ -7473,6 +7810,18 @@ def build_report_context(
         "core_perm_trans_stats": core_perm_trans_stats,
         "core_perm_log_stats": core_perm_log_stats,
         "perm_source": req_perm_source,
+        "perm_model_key": raw_perm_key,
+        "perm_model_display": perm_model_display,
+        "perm_swirr_mode": (
+            perm_swirr_info_cfg.get("mode_used") or perm_params_cfg.get("swirr_mode")
+        ),
+        "perm_swirr_curve": (
+            perm_swirr_info_cfg.get("curve_used") or perm_params_cfg.get("swirr_curve")
+        ),
+        "perm_swirr_circularity_risk": bool(
+            perm_swirr_info_cfg.get("circularity_risk", False)
+        ),
+        "perm_provenance": perm_prov_cfg or None,
         "core_shift_applied": core_shift_active,
         "core_shift_mode": core_shift_mode_raw,
         "core_shift_mode_label": core_shift_mode_label,
@@ -7611,6 +7960,10 @@ def build_report_context(
         "borai": "Borai (1987) Low-Porosity Carbonate [a=1]",
         "shell": "Shell / Lucia (1983) Carbonate [a=1]",
         "shell_lucia": "Shell / Lucia (1983) Carbonate [a=1]",
+        "nugent": "Nugent (1984) Vuggy Carbonate [PHIS/PHIT, a=1]",
+        "lucia_vug": "Lucia (1983/2007) Separate-Vug Ratio [a=1]",
+        "rasmus": "Rasmus (1983) Fractured Carbonate [PHIS/PHIT, a=1]",
+        "curve": "External Continuous m(z) Log Curve",
     }
 
     swb_mode_key = str(merged_configs.get("sw_swb_mode") or "phie_phit").lower()
@@ -7642,6 +7995,48 @@ def build_report_context(
         v = merged_configs.get(cfg_key)
         return round(float(v), digits) if isinstance(v, (int, float)) else None
 
+    fs_sal_meta = merged_configs.get("fluid_systems_salinity")
+    fs_sal_systems: list[dict[str, Any]] = []
+    if isinstance(fs_sal_meta, dict) and isinstance(fs_sal_meta.get("systems"), dict):
+        for s_name, s_info in fs_sal_meta["systems"].items():
+            if not isinstance(s_info, dict):
+                continue
+            fs_sal_systems.append(
+                {
+                    "name": str(s_name),
+                    "salinity_ppm": s_info.get("value"),
+                    "rw_ref": s_info.get("rw_ref"),
+                    "rw_ref_temp_c": s_info.get("rw_ref_temp_c"),
+                    "salinity_source": s_info.get("salinity_source"),
+                    "rw_p50": s_info.get("rw_p50"),
+                    "rows": s_info.get("rows"),
+                }
+            )
+
+    ze_meta = merged_configs.get("zone_electrical")
+    ze_zones: list[dict[str, Any]] = []
+    if isinstance(ze_meta, dict) and isinstance(ze_meta.get("zones"), dict):
+        for z_name, z_info in ze_meta["zones"].items():
+            if not isinstance(z_info, dict):
+                continue
+            ze_zones.append(
+                {
+                    "zone_name": str(z_name),
+                    "a": z_info.get("a"),
+                    "m_mode": z_info.get("m_mode"),
+                    "m": z_info.get("m"),
+                    "m_p50": z_info.get("m_p50"),
+                    "m_p10": z_info.get("m_p10"),
+                    "m_p90": z_info.get("m_p90"),
+                    "n": z_info.get("n"),
+                    "m_source": z_info.get("m_source"),
+                    "n_source": z_info.get("n_source"),
+                    "exponent_basis": z_info.get("exponent_basis"),
+                    "wettability": z_info.get("wettability"),
+                    "rows": z_info.get("rows"),
+                }
+            )
+
     sw_params = {
         "model_key": raw_sw_key,
         "model_name": sw_model_display,
@@ -7649,6 +8044,9 @@ def build_report_context(
         "fwl_basis": fwl_basis_str,
         "median_target_tvdss": median_target_tvdss,
         "salinity": int(_safe_float(merged_configs.get("water_salinity"), 35000.0)),
+        "fluid_systems_salinity": fs_sal_systems,
+        "zone_electrical": ze_zones,
+        "temp_source": merged_configs.get("temp_source"),
         "rw": rw_val,
         "temp": res_temp,
         "temp_basis": temp_basis,
@@ -8215,11 +8613,95 @@ def build_report_context(
             "pay_zones": fs["n_pay_zones"],
         }
 
+    zone_ancillary_rows: List[Dict[str, Any]] = []
+    try:
+        from quick_pp.core.zone_inventory import (
+            UNASSIGNED_ZONE_KEY,
+            aggregate_field_zone_inventory,
+        )
+
+        proj_sum = get_project_summary(pid)
+        selected_well_set = {w["name"] for w in wells_inventory}
+        scoped_summary_wells = [
+            sw
+            for sw in (proj_sum.get("wells") or [])
+            if sw.get("name") in selected_well_set
+        ]
+        summary_zones = list(proj_sum.get("all_zones") or [])
+        if scoped_summary_wells and summary_zones:
+            z_agg = aggregate_field_zone_inventory(scoped_summary_wells, summary_zones)
+            # Sort zones in median-depth stratigraphic order when top depths are available
+            z_depth_med: Dict[str, float] = {}
+            for z in summary_zones:
+                z_low = z.strip().lower()
+                z_depths = [
+                    float(t["depth"])
+                    for sw in scoped_summary_wells
+                    for t in (sw.get("formation_tops") or [])
+                    if str(t.get("name") or "").strip().lower() == z_low
+                    and t.get("depth") is not None
+                ]
+                if z_depths:
+                    z_depth_med[z] = float(np.median(z_depths))
+            ordered_z = sorted(
+                summary_zones,
+                key=lambda z: (
+                    z not in z_depth_med,
+                    z_depth_med.get(z, 0.0),
+                    z.lower(),
+                ),
+            )
+            if UNASSIGNED_ZONE_KEY in z_agg:
+                ordered_z.append(UNASSIGNED_ZONE_KEY)
+            for z in ordered_z:
+                row = z_agg.get(z)
+                if not row:
+                    continue
+                is_un = z == UNASSIGNED_ZONE_KEY
+                qc_notes: List[str] = []
+                if row.get("mixed_core_basis"):
+                    qc_notes.append("Mixed API RP 40 core basis")
+                if row.get("spatial_bias_warning"):
+                    qc_notes.append(
+                        f"Concentration: {row.get('dominant_core_well')} "
+                        f"({row.get('dominant_core_share_pct')}%)"
+                    )
+                if row.get("unshifted_core_wells", 0) > 0:
+                    qc_notes.append(f"{row['unshifted_core_wells']}w unshifted core")
+                if row.get("pressure_zone_conflicts", 0) > 0:
+                    qc_notes.append(
+                        f"{row['pressure_zone_conflicts']} MDT zone-tag conflict(s)"
+                    )
+                per_well_rca = {
+                    sw["name"]: (
+                        int(
+                            (sw.get("zone_ancillary") or {})
+                            .get(z, {})
+                            .get("rca_plugs", 0)
+                        )
+                        if z in (sw.get("zone_ancillary") or {})
+                        else None
+                    )
+                    for sw in scoped_summary_wells
+                }
+                zone_ancillary_rows.append(
+                    {
+                        "zone": "Out-of-Zone / Unassigned" if is_un else z,
+                        "is_unassigned": is_un,
+                        **row,
+                        "per_well_rca": per_well_rca,
+                        "qc_flags": "; ".join(qc_notes) if qc_notes else "OK",
+                    }
+                )
+    except Exception as exc:
+        logger.warning("Skipping per-zone ancillary inventory table: %s", exc)
+
     ctx_payload: Dict[str, Any] = {
         "project_id": pid,
         "project_name": project_name,
         "well_names": [w["name"] for w in wells_inventory],
         "wells": wells_inventory,
+        "zone_ancillary_rows": zone_ancillary_rows,
         "all_zones": all_zones_seen or ["Main Reservoir"],
         "target_zones": resolved_target_zones,
         "total_logged_thickness": round(total_logged_thickness, 1),
@@ -8282,11 +8764,72 @@ def build_report_context(
         "_fpt_points": raw_fpt_points,
         "anomaly_flags": anomaly_flags,
         "well_core_parity": well_core_parity,
+        "well_zone_core_parity": well_zone_core_parity,
         "_full_df": full_df,
     }
+    ctx_payload["calc_run_provenance"] = _collect_calc_run_provenance(
+        pid, [str(w.get("name")) for w in selected_wells_meta if w.get("name")]
+    )
     ctx_payload["gate_checks"] = validate_fdp_report_payload(ctx_payload)
     ctx_payload["gate_summary"] = summarize_gate_checks(ctx_payload["gate_checks"])
     return ctx_payload
+
+
+def _collect_calc_run_provenance(
+    project_id: int, well_names: Sequence[str]
+) -> List[Dict[str, Any]]:
+    """Load the latest immutable CalcRun per (well, module) for report audit traceability."""
+    if not well_names:
+        return []
+    try:
+        from quick_pp.app.backend.services.provenance import _serialize_calc_run
+        from quick_pp.app.backend.utils.db import get_db
+        from quick_pp.database.models import CalcRun
+        from quick_pp.database.models import Well as WellModel
+
+        target_set = {str(w).strip().lower() for w in well_names if str(w).strip()}
+        rows_out: List[Dict[str, Any]] = []
+        with get_db() as session:
+            wells = (
+                session.query(WellModel)
+                .filter(WellModel.project_id == int(project_id))
+                .all()
+            )
+            well_id_to_name = {
+                int(w.well_id): str(w.name)
+                for w in wells
+                if str(w.name).strip().lower() in target_set
+            }
+            q = session.query(CalcRun).filter(CalcRun.project_id == int(project_id))
+            runs = q.order_by(CalcRun.ts_utc.desc()).limit(300).all()
+            seen: set[tuple[Optional[int], str]] = set()
+            for r in runs:
+                if r.well_id is not None and int(r.well_id) not in well_id_to_name:
+                    continue
+                key = (
+                    int(r.well_id) if r.well_id is not None else None,
+                    str(r.module or "").lower(),
+                )
+                if key in seen:
+                    continue
+                seen.add(key)
+                ser = _serialize_calc_run(r)
+                ser["well_name"] = (
+                    well_id_to_name.get(int(r.well_id), "—")
+                    if r.well_id is not None
+                    else "PROJECT"
+                )
+                rows_out.append(ser)
+        rows_out.sort(
+            key=lambda x: (
+                0 if x.get("well_name") == "PROJECT" else 1,
+                str(x.get("well_name") or ""),
+                str(x.get("module") or ""),
+            )
+        )
+        return rows_out
+    except Exception:
+        return []
 
 
 def validate_fdp_report_payload(context: Dict[str, Any]) -> List[Dict[str, str]]:
@@ -9230,9 +9773,32 @@ def synthesize_domain_ai_commentary(
             "saturation_narrative": (
                 f"Water saturation ($S_w$) in well **`{focal_well}`** was evaluated using the **{sw_p.get('model_name')}** "
                 f"{sw_model_clause}. "
-                f"Formation water resistivity was parameterized at $R_w = {sw_p.get('rw', 0.08):.3f}\\text{{ }}\\Omega\\cdot\\text{{m}}$ "
-                f"at ${sw_p.get('temp', 75.0):.1f}^\\circ\\text{{C}}$ (${sw_p.get('salinity', 35000):,}\\text{{ ppm NaCl}}$) "
-                f"with electrical exponents $a={sw_p.get('a', 1.0)}, m={sw_p.get('m', 2.0)}, n={sw_p.get('n', 2.0)}$ "
+                + (
+                    "Formation water properties were resolved per pressure system from Project Fluids ("
+                    + "; ".join(
+                        f"**{s['name']}**: "
+                        + (
+                            f"$R_{{w,\\text{{ref}}}}={s['rw_ref']:.4f}\\text{{ }}\\Omega\\cdot\\text{{m}}$ @ {s.get('rw_ref_temp_c', 25):.0f}°C"
+                            if s.get("rw_ref") is not None
+                            else f"{int(round(float(s['salinity_ppm']))):,} ppm NaCl"
+                            if s.get("salinity_ppm") is not None
+                            else "fallback"
+                        )
+                        + (
+                            f", $R_{{w,P50}}={s['rw_p50']:.4f}\\text{{ }}\\Omega\\cdot\\text{{m}}$"
+                            if s.get("rw_p50") is not None
+                            else ""
+                        )
+                        for s in (sw_p.get("fluid_systems_salinity") or [])
+                    )
+                    + ") "
+                    if sw_p.get("fluid_systems_salinity")
+                    else (
+                        f"Formation water resistivity was parameterized at $R_w = {sw_p.get('rw', 0.08):.3f}\\text{{ }}\\Omega\\cdot\\text{{m}}$ "
+                        f"at ${sw_p.get('temp', 75.0):.1f}^\\circ\\text{{C}}$ (${sw_p.get('salinity', 35000):,}\\text{{ ppm NaCl}}$) "
+                    )
+                )
+                + f"with electrical exponents $a={sw_p.get('a', 1.0)}, m={sw_p.get('m', 2.0)}, n={sw_p.get('n', 2.0)}$ "
                 f"and a target-reservoir Free Water Level at $FWL = {sw_p.get('fwl', 2943.0):.1f}\\text{{ m TVDss}}$."
             ),
             "shf_scal_narrative": "",
@@ -9317,9 +9883,28 @@ def synthesize_domain_ai_commentary(
             ),
             "saturation_narrative": (
                 f"Water saturation ($S_w$) was evaluated using the **{sw_p.get('model_name')}** {sw_model_clause}. "
-                f"Formation water resistivity was anchored at "
-                f"$R_w = {sw_p.get('rw', 0.08):.3f}\\text{{ }}\\Omega\\cdot\\text{{m}}$ at ${sw_p.get('temp', 75.0):.1f}^\\circ\\text{{C}}$ "
-                f"(${sw_p.get('salinity', 35000):,}\\text{{ ppm NaCl}}$) with electrical exponents $a={sw_p.get('a', 1.0)}, "
+                + (
+                    "Formation water properties were resolved per pressure system from Project Fluids ("
+                    + "; ".join(
+                        f"**{s['name']}**: "
+                        + (
+                            f"$R_{{w,\\text{{ref}}}}={s['rw_ref']:.4f}\\text{{ }}\\Omega\\cdot\\text{{m}}$ @ {s.get('rw_ref_temp_c', 25):.0f}°C"
+                            if s.get("rw_ref") is not None
+                            else f"{int(round(float(s['salinity_ppm']))):,} ppm NaCl"
+                            if s.get("salinity_ppm") is not None
+                            else "fallback"
+                        )
+                        for s in (sw_p.get("fluid_systems_salinity") or [])
+                    )
+                    + ") "
+                    if sw_p.get("fluid_systems_salinity")
+                    else (
+                        f"Formation water resistivity was anchored at "
+                        f"$R_w = {sw_p.get('rw', 0.08):.3f}\\text{{ }}\\Omega\\cdot\\text{{m}}$ at ${sw_p.get('temp', 75.0):.1f}^\\circ\\text{{C}}$ "
+                        f"(${sw_p.get('salinity', 35000):,}\\text{{ ppm NaCl}}$) "
+                    )
+                )
+                + f"with electrical exponents $a={sw_p.get('a', 1.0)}, "
                 f"m={sw_p.get('m', 2.0)}, n={sw_p.get('n', 2.0)}$ and a target-reservoir Free Water Level at "
                 f"$FWL = {sw_p.get('fwl', 2943.0):.1f}\\text{{ m TVDss}}$."
             ),

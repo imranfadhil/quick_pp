@@ -85,6 +85,26 @@ def _safe_float(val: Any, default: Optional[float] = None) -> Optional[float]:
         return default
 
 
+def _format_vsh_uncertainty_source(ctx: DeliverablesContext) -> str:
+    """Summarize the configured Vshale GR transform & baseline provenance for the matrix."""
+    transforms: List[str] = []
+    modes: List[str] = []
+    for w in ctx.wells:
+        gamma_cfg = w.config.get("gamma") if isinstance(w.config, dict) else None
+        if isinstance(gamma_cfg, dict):
+            tr = str(gamma_cfg.get("vsh_gr_transform") or "").strip().lower()
+            bm = str(gamma_cfg.get("vsh_gr_baseline_mode") or "").strip().lower()
+            if tr:
+                transforms.append(tr)
+            if bm:
+                modes.append(bm)
+    if not transforms and not modes:
+        return "GR_ND_ENDPOINTS (CBW/PHIE coupled)"
+    tr_lbl = transforms[0] if transforms else "linear"
+    bm_lbl = modes[0] if modes else "constant"
+    return f"GR_ENDPOINTS ({tr_lbl}, {bm_lbl} baseline; CBW/PHIE coupled)"
+
+
 def _extract_well_param(
     ctx: DeliverablesContext, keys: Tuple[str, ...], default: float
 ) -> Tuple[float, str]:
@@ -1566,7 +1586,7 @@ def build_petrophysical_uncertainty_matrix(
             "+0.05",
             "0.00",
             "-0.05",
-            "GR_ND_ENDPOINTS (CBW/PHIE coupled)",
+            _format_vsh_uncertainty_source(ctx),
             {"d_vsh": 0.05},
             {"d_vsh": -0.05},
         ),

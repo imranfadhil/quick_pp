@@ -1,0 +1,211 @@
+{
+  "description": "Cross-language golden vectors for continuous cementation exponent m(phi) empirical models.",
+  "rtol": 1e-06,
+  "atol": 1e-06,
+  "cases": [
+    {
+      "model": "sethi",
+      "phi": 0.02,
+      "salinity_ppm": 35000.0,
+      "expected_m": 2.03
+    },
+    {
+      "model": "sethi",
+      "phi": 0.08,
+      "salinity_ppm": 35000.0,
+      "expected_m": 1.9699999999999998
+    },
+    {
+      "model": "sethi",
+      "phi": 0.15,
+      "salinity_ppm": 35000.0,
+      "expected_m": 1.9
+    },
+    {
+      "model": "sethi",
+      "phi": 0.25,
+      "salinity_ppm": 35000.0,
+      "expected_m": 1.7999999999999998
+    },
+    {
+      "model": "sethi",
+      "phi": 0.35,
+      "salinity_ppm": 35000.0,
+      "expected_m": 1.6999999999999997
+    },
+    {
+      "model": "tixier",
+      "phi": 0.02,
+      "salinity_ppm": 35000.0,
+      "expected_m": 1.9461350224619678
+    },
+    {
+      "model": "tixier",
+      "phi": 0.08,
+      "salinity_ppm": 35000.0,
+      "expected_m": 1.916570201715646
+    },
+    {
+      "model": "tixier",
+      "phi": 0.15,
+      "salinity_ppm": 35000.0,
+      "expected_m": 1.8889258281002568
+    },
+    {
+      "model": "tixier",
+      "phi": 0.25,
+      "salinity_ppm": 35000.0,
+      "expected_m": 1.84799690655495
+    },
+    {
+      "model": "tixier",
+      "phi": 0.35,
+      "salinity_ppm": 35000.0,
+      "expected_m": 1.7992793003707384
+    },
+    {
+      "model": "unconsolidated",
+      "phi": 0.02,
+      "salinity_ppm": 35000.0,
+      "expected_m": 1.834
+    },
+    {
+      "model": "unconsolidated",
+      "phi": 0.08,
+      "salinity_ppm": 35000.0,
+      "expected_m": 1.786
+    },
+    {
+      "model": "unconsolidated",
+      "phi": 0.15,
+      "salinity_ppm": 35000.0,
+      "expected_m": 1.73
+    },
+    {
+      "model": "unconsolidated",
+      "phi": 0.25,
+      "salinity_ppm": 35000.0,
+      "expected_m": 1.6500000000000001
+    },
+    {
+      "model": "unconsolidated",
+      "phi": 0.35,
+      "salinity_ppm": 35000.0,
+      "expected_m": 1.57
+    },
+    {
+      "model": "byrnes_cluff",
+      "phi": 0.02,
+      "salinity_ppm": 50000.0,
+      "expected_m": 1.5174564846508278
+    },
+    {
+      "model": "byrnes_cluff",
+      "phi": 0.08,
+      "salinity_ppm": 50000.0,
+      "expected_m": 1.7976878484023795
+    },
+    {
+      "model": "byrnes_cluff",
+      "phi": 0.15,
+      "salinity_ppm": 50000.0,
+      "expected_m": 1.9247574425927954
+    },
+    {
+      "model": "byrnes_cluff",
+      "phi": 0.25,
+      "salinity_ppm": 50000.0,
+      "expected_m": 1.95
+    },
+    {
+      "model": "byrnes_cluff",
+      "phi": 0.35,
+      "salinity_ppm": 50000.0,
+      "expected_m": 1.95
+    },
+    {
+      "model": "borai",
+      "phi": 0.02,
+      "salinity_ppm": 35000.0,
+      "expected_m": 1.6354838709677422
+    },
+    {
+      "model": "borai",
+      "phi": 0.08,
+      "salinity_ppm": 35000.0,
+      "expected_m": 1.9131147540983608
+    },
+    {
+      "model": "borai",
+      "phi": 0.15,
+      "salinity_ppm": 35000.0,
+      "expected_m": 2.0177083333333337
+    },
+    {
+      "model": "borai",
+      "phi": 0.25,
+      "salinity_ppm": 35000.0,
+      "expected_m": 2.08013698630137
+    },
+    {
+      "model": "borai",
+      "phi": 0.35,
+      "salinity_ppm": 35000.0,
+      "expected_m": 2.1107142857142858
+    },
+    {
+      "model": "shell_lucia",
+      "phi": 0.02,
+      "salinity_ppm": 35000.0,
+      "expected_m": 2.8200000000000003
+    },
+    {
+      "model": "shell_lucia",
+      "phi": 0.08,
+      "salinity_ppm": 35000.0,
+      "expected_m": 2.1075
+    },
+    {
+      "model": "shell_lucia",
+      "phi": 0.15,
+      "salinity_ppm": 35000.0,
+      "expected_m": 1.9966666666666668
+    },
+    {
+      "model": "shell_lucia",
+      "phi": 0.25,
+      "salinity_ppm": 35000.0,
+      "expected_m": 1.9460000000000002
+    },
+    {
+      "model": "shell_lucia",
+      "phi": 0.35,
+      "salinity_ppm": 35000.0,
+      "expected_m": 1.9242857142857144
+    },
+    {
+      "model": "nugent",
+      "phi": 0.18,
+      "salinity_ppm": 35000.0,
+      "phis": 0.1,
+      "phi_vug": null,
+      "expected_m": 2.6855460738393084
+    },
+    {
+      "model": "lucia_vug",
+      "phi": 0.2,
+      "salinity_ppm": 35000.0,
+      "phis": null,
+      "phi_vug": 0.06,
+      "expected_m": 2.402
+    },
+    {
+      "model": "rasmus",
+      "phi": 0.18,
+      "salinity_ppm": 35000.0,
+      "phis": 0.12,
+      "phi_vug": null,
+      "expected_m": 1.522033233760307
+    }
+  ]
+}

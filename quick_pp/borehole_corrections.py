@@ -773,6 +773,27 @@ def detect_sonic_cycle_skip(
         trust_gardner = np.isfinite(dt_gardner) & (~wash_arr) & (rho >= 1.90)
         cs = cs & (~trust_gardner | ((dt_usft - dt_gardner) > 25.0))
 
+        # When RHOB is missing (NaN) outside confirmed mud arrivals, avoid falsely masking
+        # multi-sample porous beds / lithology shifts as cycle skips: require short impulsive
+        # spikes (<= 4 samples) unless washout mud-arrival threshold is reached.
+        cs_np = cs.fillna(False).to_numpy(dtype=bool)
+        missing_rho = ~np.isfinite(rho)
+        if np.any(cs_np & missing_rho):
+            n_dt = cs_np.size
+            idx = 0
+            while idx < n_dt:
+                if cs_np[idx]:
+                    end = idx
+                    while end + 1 < n_dt and cs_np[end + 1]:
+                        end += 1
+                    run_len = end - idx + 1
+                    if run_len > 4 and np.all(missing_rho[idx : end + 1]):
+                        cs_np[idx : end + 1] = False
+                    idx = end + 1
+                else:
+                    idx += 1
+            cs = pd.Series(cs_np, index=s.index)
+
     mud_arrival = np.isfinite(dt_usft) & (
         (wash_arr & (dt_usft >= float(mud_dt_threshold))) | (dt_usft >= 188.0)
     )
@@ -1274,18 +1295,25 @@ def apply_environmental_corrections(
             )
 
     pef_col = _first_col(out_df, ("PEF", "PE", "PEFZ", "PEFL"))
-    pef_invalid = barite_arr.copy()
+    heavy_mud_barite = np.isfinite(mw_ppg) & (mw_ppg > 12.0)
+    pef_invalid = barite_arr | heavy_mud_barite
     if pef_col:
         pef_raw = pd.to_numeric(out_df[pef_col], errors="coerce")
         pef_spike_barite = pef_raw.notna().to_numpy() & (
             pef_raw.to_numpy(dtype=float) > float(pef_barite_limit)
         )
-        pef_invalid = barite_arr | pef_spike_barite
+        pef_invalid = barite_arr | heavy_mud_barite | pef_spike_barite
         if "PEF" in skip_set:
             pef_corr = pef_raw
             notes.append("PEF barite masking bypassed (skipped).")
         else:
             pef_corr = pef_raw.where(~pd.Series(pef_invalid, index=idx))
+        if np.any(heavy_mud_barite) and not np.any(barite_arr):
+            max_mw = float(np.nanmax(mw_ppg[heavy_mud_barite]))
+            notes.append(
+                f"Heavy mud weight ({max_mw:.2f} ppg > 12.0 ppg) detected: likely barite-weighted mud; "
+                "PEF masked in PEF_ENV_CORR and flagged unreliable due to barium photoelectric absorption."
+            )
         if np.any(pef_spike_barite) and not np.any(barite_arr):
             notes.append(
                 f"PEF spikes > {float(pef_barite_limit):g} b/e- detected (suspected barite mud): "

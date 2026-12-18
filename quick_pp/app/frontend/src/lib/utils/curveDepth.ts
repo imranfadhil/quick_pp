@@ -75,7 +75,7 @@ export function curveDepthSeries(
 	depths: number[],
 	indices: number[],
 	selected: string,
-	mode: 'math' | 'splice' | 'manage',
+	mode: 'math' | 'splice' | 'trim' | 'manage',
 	runs: string[],
 	comparison: CurveDepthComparison | null
 ) {

@@ -19,6 +19,7 @@
 		'RT_ENV_CORR',
 		'DT_ENV_CORR'
 	];
+	const CANONICAL_PROVENANCE_INPUTS = ['GR', 'RT', 'NPHI', 'RHOB', 'DTC', 'CALI', 'PEF'];
 	const QC_CONF_CURVES = [
 		'GR_QC_CONF',
 		'NPHI_QC_CONF',
@@ -29,6 +30,7 @@
 	];
 	const NORM_CURVES = ['GR_NORM', 'NPHI_NORM', 'RHOB_NORM', 'DTC_NORM', 'DT_NORM', 'RT_NORM'];
 	const ENH_CURVES = ['GR_ENH', 'NPHI_ENH', 'RHOB_ENH'];
+	const BH_RECON_CURVES = ['RHOB_DEN_CORR', 'NPHI_NEU_CORR', 'DTC_CORR', 'DTS_CORR'];
 
 	let curvePool = $derived.by(() => {
 		if (scope === 'multi-well') {
@@ -36,6 +38,13 @@
 		}
 		return new Set(Object.keys(wellData.curves).map((c) => c.toUpperCase()));
 	});
+
+	let impCurvesPresent = $derived(
+		Array.from(curvePool).filter((c) => c.endsWith('_IMP') && !c.endsWith('_IMP_FLAG'))
+	);
+	let hasImp = $derived(impCurvesPresent.length > 0);
+	let bhReconCurvesPresent = $derived(BH_RECON_CURVES.filter((c) => curvePool.has(c)));
+	let hasBhRecon = $derived(bhReconCurvesPresent.length > 0);
 
 	let oriCount = $derived.by(() => {
 		if (scope === 'multi-well') {
@@ -54,12 +63,58 @@
 	let hasEnh = $derived(ENH_CURVES.some((c) => curvePool.has(c)));
 	let hasCoreRhoMa = $derived(showCoreRhoMa && workbench.scalParams.gd_calibrated);
 
+	let mappedInputSources = $derived.by(() => {
+		if (scope !== 'single-well') return [];
+		const out: Array<{
+			curve: string;
+			label: string;
+			tooltip: string;
+			tone: 'import' | 'analyst' | 'pending';
+			hasWarning: boolean;
+		}> = [];
+		for (const c of CANONICAL_PROVENANCE_INPUTS) {
+			if (!wellData.curves[c]) continue;
+			const info = wellData.isCurveEdited(c);
+			if (info.edited && info.label) {
+				out.push({
+					curve: c,
+					label: info.label,
+					tooltip: info.tooltip || info.reason || info.label,
+					tone: info.tone ?? 'analyst',
+					hasWarning: Boolean(info.unitWarning)
+				});
+			}
+		}
+		return out;
+	});
+
 	let hasAnyLayer = $derived(
-		oriCount > 0 || hasEnvCorr || hasQcConf || hasNorm || hasEnh || hasCoreRhoMa
+		oriCount > 0 ||
+			hasImp ||
+			hasBhRecon ||
+			hasEnvCorr ||
+			hasQcConf ||
+			hasNorm ||
+			hasEnh ||
+			hasCoreRhoMa ||
+			mappedInputSources.length > 0
+	);
+
+	let hasToggleableLayer = $derived(
+		oriCount > 0 ||
+			hasImp ||
+			hasBhRecon ||
+			hasEnvCorr ||
+			hasQcConf ||
+			hasNorm ||
+			hasEnh ||
+			hasCoreRhoMa
 	);
 
 	let anyActive = $derived(
 		(oriCount > 0 && workbench.lithoParams.useEditedLogs) ||
+			(hasImp && workbench.lithoParams.useImputedLogs) ||
+			(hasBhRecon && workbench.lithoParams.badholeRhobUseQaqc) ||
 			(hasEnvCorr && workbench.envCorrParams.useEnvCorrected) ||
 			(hasQcConf && workbench.envCorrParams.confidenceWeighting) ||
 			(hasNorm && workbench.lithoParams.useNormalizedLogs) ||
@@ -73,6 +128,8 @@
 
 	function bypassAll() {
 		if (oriCount > 0) workbench.lithoParams.useEditedLogs = false;
+		if (hasImp) workbench.lithoParams.useImputedLogs = false;
+		if (hasBhRecon) workbench.lithoParams.badholeRhobUseQaqc = false;
 		if (hasEnvCorr) workbench.envCorrParams.useEnvCorrected = false;
 		if (hasQcConf) workbench.envCorrParams.confidenceWeighting = false;
 		if (hasNorm) workbench.lithoParams.useNormalizedLogs = false;
@@ -83,6 +140,8 @@
 
 	function enableDefaults() {
 		if (oriCount > 0) workbench.lithoParams.useEditedLogs = true;
+		if (hasImp) workbench.lithoParams.useImputedLogs = true;
+		if (hasBhRecon) workbench.lithoParams.badholeRhobUseQaqc = true;
 		if (hasEnvCorr) workbench.envCorrParams.useEnvCorrected = true;
 		if (hasQcConf) workbench.envCorrParams.confidenceWeighting = true;
 		notifyChange();
@@ -97,24 +156,26 @@
 			<span class="font-semibold tracking-wide text-[var(--text-secondary)] uppercase">
 				Upstream Log Inputs
 			</span>
-			{#if anyActive}
-				<button
-					type="button"
-					onclick={bypassAll}
-					title="Non-destructively turn off all upstream edits & corrections to evaluate on raw logs"
-					class="font-semibold text-amber-700 hover:underline"
-				>
-					All Raw (Bypass)
-				</button>
-			{:else}
-				<button
-					type="button"
-					onclick={enableDefaults}
-					title="Re-enable active curve edits and environmental corrections"
-					class="font-semibold text-blue-700 hover:underline"
-				>
-					Restore Active
-				</button>
+			{#if hasToggleableLayer}
+				{#if anyActive}
+					<button
+						type="button"
+						onclick={bypassAll}
+						title="Non-destructively turn off all upstream edits & corrections to evaluate on raw logs"
+						class="font-semibold text-amber-700 hover:underline"
+					>
+						All Raw (Bypass)
+					</button>
+				{:else}
+					<button
+						type="button"
+						onclick={enableDefaults}
+						title="Re-enable active curve edits and environmental corrections"
+						class="font-semibold text-blue-700 hover:underline"
+					>
+						Restore Active
+					</button>
+				{/if}
 			{/if}
 		</div>
 
@@ -136,6 +197,46 @@
 						: 'border-amber-300 bg-amber-50/70 text-amber-800 line-through opacity-80'}"
 				>
 					{on ? '✓' : '○'} Edits ({oriCount})
+				</button>
+			{/if}
+
+			{#if hasImp}
+				{@const on = workbench.lithoParams.useImputedLogs}
+				<button
+					type="button"
+					aria-pressed={on}
+					onclick={() => {
+						workbench.lithoParams.useImputedLogs = !on;
+						notifyChange();
+					}}
+					title={on
+						? `Using QA/QC imputed gap-filled logs (${impCurvesPresent.join(', ')}). Click to evaluate on raw logs with gaps.`
+						: `Imputed logs (${impCurvesPresent.join(', ')}) present on well but off. Click to feed *_IMP downstream.`}
+					class="mono-num rounded-xs border px-1.5 py-0.5 text-[9.5px] font-semibold transition-colors {on
+						? 'border-cyan-600 bg-cyan-50 text-cyan-800'
+						: 'border-slate-300 bg-white text-[var(--text-muted)]'}"
+				>
+					{on ? '✓' : '○'} *_IMP ({impCurvesPresent.length})
+				</button>
+			{/if}
+
+			{#if hasBhRecon}
+				{@const on = workbench.lithoParams.badholeRhobUseQaqc}
+				<button
+					type="button"
+					aria-pressed={on}
+					onclick={() => {
+						workbench.lithoParams.badholeRhobUseQaqc = !on;
+						notifyChange();
+					}}
+					title={on
+						? `Reusing Step-2 badhole reconstructed curves (${bhReconCurvesPresent.join(', ')}). Click to recompute on the fly or bypass.`
+						: `Step-2 badhole reconstructed curves (${bhReconCurvesPresent.join(', ')}) present but bypassed. Click to reuse them.`}
+					class="mono-num rounded-xs border px-1.5 py-0.5 text-[9.5px] font-semibold transition-colors {on
+						? 'border-amber-600 bg-amber-50 text-amber-800'
+						: 'border-slate-300 bg-white text-[var(--text-muted)]'}"
+				>
+					{on ? '✓' : '○'} BH Recon ({bhReconCurvesPresent.length})
 				</button>
 			{/if}
 
@@ -239,5 +340,26 @@
 				</button>
 			{/if}
 		</div>
+
+		{#if mappedInputSources.length > 0}
+			<div
+				class="mt-1 flex flex-wrap items-center gap-1 border-t border-[var(--border-hairline)]/70 pt-1"
+			>
+				<span class="text-[9px] font-medium text-[var(--text-muted)]">Sources:</span>
+				{#each mappedInputSources as src (src.curve)}
+					<span
+						title={src.tooltip}
+						class="mono-num rounded-xs border px-1 py-0.2 text-[8.5px] font-medium {src.tone ===
+						'import'
+							? 'border-sky-200 bg-sky-50 text-sky-800'
+							: src.tone === 'pending'
+								? 'border-dashed border-amber-400 bg-amber-50/80 text-amber-900'
+								: 'border-amber-300 bg-amber-50 text-amber-800'}"
+					>
+						<strong>{src.curve}</strong> · {src.label}{src.hasWarning ? ' ⚠' : ''}
+					</span>
+				{/each}
+			</div>
+		{/if}
 	</div>
 {/if}

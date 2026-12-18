@@ -1,10 +1,16 @@
 <script lang="ts">
 	import { tick } from 'svelte';
+	import { API_BASE } from '$lib/api/client';
 	import {
 		workbench,
 		type SingleWellStep,
 		type MultiWellStep
 	} from '$lib/state/workbench.svelte';
+
+	const DOCS_URL =
+		(import.meta.env.VITE_DOCS_URL as string | undefined)?.trim() ||
+		'https://quick-pp.readthedocs.io/';
+	const SWAGGER_URL = `${API_BASE}/docs`;
 
 	let searchQuery = $state('');
 	let containerRef = $state<HTMLDivElement | null>(null);
@@ -47,17 +53,17 @@
 			isStandalone: false
 		},
 		{
-			id: 'sw-step-4-perm',
+			id: 'sw-step-4-saturation',
 			num: 'Step 4',
-			title: 'Permeability Estimation (Choo, Kozeny-Carman, Timur, Tixier, Coates)',
-			stepId: 'perm',
+			title: 'Saturation & Fluid Typing (Archie, WS, Simandoux, Indonesian, DW)',
+			stepId: 'saturation',
 			isStandalone: false
 		},
 		{
-			id: 'sw-step-5-saturation',
+			id: 'sw-step-5-perm',
 			num: 'Step 5',
-			title: 'Saturation & Fluid Typing (Archie, WS, Simandoux, Indonesian, DW)',
-			stepId: 'saturation',
+			title: 'Permeability Estimation (Choo, K-C, Timur, Tixier, Coates, Morris-Biggs)',
+			stepId: 'perm',
 			isStandalone: false
 		},
 		{
@@ -249,13 +255,23 @@
 
 		<div class="flex items-center gap-2">
 			<a
-				href="/docs/"
+				href={DOCS_URL}
 				target="_blank"
 				rel="noreferrer"
 				title="Open full ReadTheDocs website"
 				class="flex h-7 items-center gap-1 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 text-[11px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
 			>
 				<span>MkDocs</span>
+				<span class="text-[10px]">↗</span>
+			</a>
+			<a
+				href={SWAGGER_URL}
+				target="_blank"
+				rel="noreferrer"
+				title="Open FastAPI Swagger API reference"
+				class="flex h-7 items-center gap-1 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 text-[11px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
+			>
+				<span>API Docs</span>
 				<span class="text-[10px]">↗</span>
 			</a>
 			<button
@@ -387,10 +403,11 @@
 				<p class="text-[11px] text-[var(--text-muted)]">
 					Single-well petrophysics executes a rigorous 7-step sequential pipeline—starting
 					with Well Header, Hole Sections & Minimum Curvature Trajectory setup, followed by
-					borehole environmental/invasion QC, mineral/porosity evaluation, empirical
-					permeability, fluid saturation, cutoff sensitivity & upscaling, and automated CPI
-					reporting—complemented by two standalone modules for Core & Pc Preparation
-					(including multi-log grain density) and Source Rock (TOC) evaluation.
+					borehole environmental/invasion QC, mineral/porosity evaluation, resistivity-based
+					fluid saturation &amp; fluid typing, empirical permeability (Buckles-first Swirr),
+					cutoff sensitivity &amp; upscaling, and automated CPI reporting—complemented by two
+					standalone modules for Core &amp; Pc Preparation (including multi-log grain density)
+					and Source Rock (TOC) evaluation.
 				</p>
 
 				<!-- Visual Step Path Progression -->
@@ -487,7 +504,7 @@
 			</div>
 
 			<!-- SW STEP 1: WELL & ANCILLARY -->
-			{#if matchesSearch('well header hole sections mud weight bit size rmf salinity bht ancillary tops fault block pressure system fluids contacts core facies auto-facies description scal relperm perf dst commingled fpt remarks mobility trajectory minimum curvature tvd tvdss')}
+			{#if matchesSearch('well header hole sections mud weight bit size rmf salinity bht ancillary tops fault block pressure system fluids electrical properties a m n contacts core facies auto-facies description scal relperm gas oil perf dst commingled fpt remarks mobility trajectory minimum curvature tvd tvdss')}
 				<section
 					id="sw-step-1-ancillary"
 					class="space-y-2.5 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-3.5 shadow-2xs"
@@ -517,10 +534,11 @@
 						Hole Sections (primary mud-program source: Bit Size, Mud Type/Weight/Salinity,
 						Rm/Rmf/Rmc, BHT, KCl%, Barite, with bidirectional Rmf &harr; salinity sync),
 						formation tops (with fault_block / pressure_system tags), project Fluids per
-						pressure system, fluid contacts, RCA core (+ rule-based auto-facies from core
-						descriptions, m/n &amp; drying method), mud-gas peaks, SCAL Pc, measured Rel-Perm,
-						single/commingled Perf/DST intervals, FPT pressure/mobility points (with
-						remark-driven auto-QC), depth-linked grid editing, and SPE Minimum Curvature
+						pressure system, zoned Electrical Properties (a, m, n), fluid contacts, harmonized
+						LAS/ancillary RCA core (+ rule-based auto-facies from core descriptions, m/n &amp;
+						drying method), mud-gas peaks, SCAL Pc, multi-fluid Rel-Perm (water-oil, gas-oil,
+						gas-water), single/commingled Perf/DST intervals, FPT pressure/mobility points
+						(with remark-driven auto-QC), depth-linked grid editing, and SPE Minimum Curvature
 						TVD / TVDSS trajectories.
 					</p>
 
@@ -553,7 +571,7 @@
 			{/if}
 
 			<!-- SW STEP 2: QAQC -->
-			{#if matchesSearch('qaqc bad hole caliper drho bit size rugosity environmental correction invasion rxo di sigma confidence p&t temperature pressure deconvolution imputation splice depth alignment tie in sp baseline')}
+			{#if matchesSearch('qaqc bad hole caliper drho rhob dtc bit size rugosity environmental correction invasion rxo di sigma confidence p&t temperature pressure deconvolution imputation depth trim nullify parquet snapshot provenance staleness splice depth alignment tie in sp baseline')}
 				<section
 					id="sw-step-2-qaqc"
 					class="space-y-2.5 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-3.5 shadow-2xs"
@@ -579,12 +597,14 @@
 					</div>
 
 					<p>
-						Executes 4-criterion bad-hole flagging using Hole Section bit sizes (or change-point
-						auto-BS), applies WL/LWD borehole environmental and 2–4 curve radial invasion
-						corrections with perturbation-propagated uncertainty (σ) and sensor confidence
-						(Borehole Env QC, Invasion Profile &amp; P&amp;T Profile), audits Inter-Log Depth
-						Alignment (|∂f/∂z| NCC &amp; sliding drift) and SP baseline drift, harmonizes
-						vertical resolution via 1D Huber deconvolution, and performs imputation, curve
+						Executes 4-criterion &amp; RHOB–DTC bad-hole flagging using Hole Section bit sizes
+						(or change-point auto-BS), applies WL/LWD borehole environmental and 2–4 curve
+						radial invasion corrections with perturbation-propagated uncertainty (σ) and sensor
+						confidence (Borehole Env QC, Invasion Profile &amp; P&amp;T Profile), audits
+						Inter-Log Depth Alignment (|∂f/∂z| NCC &amp; sliding drift) and SP baseline drift,
+						harmonizes vertical resolution via 1D Huber deconvolution, and performs imputation
+						(with Imputation QC), depth-based curve trimming/nullification (with pre-trim
+						Parquet snapshots &amp; restore), curve provenance &amp; targeted staleness, curve
 						editing, and multi-run splicing.
 					</p>
 
@@ -619,7 +639,7 @@
 			{/if}
 
 			<!-- SW STEP 3: LITHO-PORO -->
-			{#if matchesSearch('lithology porosity vsh vclay ssc carbonate limestone dolomite pef vug sp thomas stieber slsqp mineral phie phit rho_fl fluid density coal badhole rhob reconstruct hc correction manual override')}
+			{#if matchesSearch('lithology porosity vsh vclay ssc carbonate limestone dolomite pef vug sp thomas stieber slsqp mineral phie phit rho_fl fluid density coal tight streak kerogen vkero badhole rhob reconstruct hc correction manual override')}
 				<section
 					id="sw-step-3-litho-poro"
 					class="space-y-2.5 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-3.5 shadow-2xs"
@@ -647,10 +667,11 @@
 						Calculates shale volume (GR/CGR/SGR/CGR_SYN, SP, or min(GR, SP)), solves
 						matrix-relative mineral endmembers (Sand-Silt-Clay, Single/Double-Mineral Carbonate
 						via N-D or linearized PEF U = PEF·ρ_b + separate-vug porosity PHI_VUG, Thomas-Stieber
-						thin beds, or selectable-log SLSQP multi-mineral inversion), repairs washouts via
-						Bad-Hole DTC / RHOB / NPHI / DTS Reconstruction, applies coal/badhole-safe NPHI–RHOB HC correction,
-						and derives PHIT &amp; PHIE (CPORE parity on the project-basis curve) with continuous RHO_FL and
-						reversible manual overrides.
+						thin beds, or selectable-log SLSQP multi-mineral inversion), flags coal seams and
+						tight streaks (COAL_FLAG, TIGHT_FLAG), repairs washouts via Bad-Hole DTC / RHOB /
+						NPHI / DTS Reconstruction, applies source-rock kerogen ρ_ma stripping (VKERO) and
+						coal/badhole-safe NPHI–RHOB HC correction, and derives PHIT &amp; PHIE (CPORE parity
+						on the project-basis curve) with continuous RHO_FL and reversible manual overrides.
 					</p>
 
 					<div
@@ -683,86 +704,20 @@
 				</section>
 			{/if}
 
-			<!-- SW STEP 4: PERMEABILITY -->
-			{#if matchesSearch('permeability choo kozeny carman timur coates tixier thomas stieber perm cperm dst kh commingled calibration')}
-				<section
-					id="sw-step-4-perm"
-					class="space-y-2.5 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-3.5 shadow-2xs"
-				>
-					<div class="flex items-center justify-between">
-						<div class="flex items-center gap-2">
-							<span
-								class="flex h-5 w-5 items-center justify-center rounded-xs bg-emerald-100 font-bold text-emerald-800"
-								>4</span
-							>
-							<h4 class="text-xs font-bold text-[var(--text-primary)]">
-								Step 4: Continuous Empirical Permeability Estimation (InspectorPerm)
-							</h4>
-						</div>
-						<button
-							type="button"
-							onclick={() => handleJumpToWorkbenchStep('single-well', 'perm')}
-							class="rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2 py-0.5 text-[10px] font-bold text-[var(--accent-primary)] hover:bg-[var(--accent-primary)] hover:text-white"
-						>
-							Open Step
-						</button>
-					</div>
-
-					<p>
-						Derives continuous single-well absolute permeability (PERM) using five empirical
-						models (Choo, Kozeny-Carman, Timur, Tixier, Coates-Dumanoir) with optional
-						Thomas-Stieber thin-bed sand-lamina weighting, core plug (CPERM) parity
-						calibration, and single-interval or commingled Perf/DST kh reconciliation
-						(TVD/MD integration &amp; per-interval kh_share). Rock-type Hydraulic Flow Units
-						(Amaefule FZI, Winland r35, Lucia RFN) and power-law PERM_TRANS regressions live
-						in Multi-Well Steps 3 &amp; 4.
-					</p>
-
-					<div
-						class="space-y-1.5 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-2.5"
-					>
-						<div
-							class="text-[10px] font-bold tracking-wider text-[var(--text-muted)] uppercase"
-						>
-							Core Equations
-						</div>
-						<div class="font-mono text-[11px] text-[var(--text-primary)]">
-							Choo (Sand-Silt-Clay): k = A · φ_t^B / 10^(6·V_clay + 3·V_silt), &nbsp;B = m·((2 / C) + 1) + 2<br />
-							Kozeny-Carman: k = φ_t³ / (5 · S² · (1 - φ_t)²)<br />
-							Timur (1968): k = 0.136 · (100·φ_t)^4.4 / (100·Swirr)²<br />
-							Tixier (1949): k = (250 · φ_t³ / Swirr)² = 62,500 · φ_t⁶ / Swirr²<br />
-							Coates (1974): k = ((100·φ_e² / a) · (1 - Swirr) / Swirr)² &nbsp;(a = 1)<br />
-							Thin-Bed Option (TS): k_h = (1 - V_sh,lam) · k_sand(φ_t,sand, V_sh,dis)
-						</div>
-					</div>
-
-					<div class="grid grid-cols-2 gap-2 text-[10px]">
-						<div>
-							<span class="font-bold text-[var(--text-primary)]">Inputs:</span> PHIT, VCLAY,
-							VSILT (or VSHALE), Swirr, optional TS (PHIT_SAND, VSH_LAM, VSH_DIS), CPERM
-						</div>
-						<div>
-							<span class="font-bold text-[var(--text-primary)]">Outputs:</span> PERM (mD), Core
-							Metrics (log₁₀ RMSE, MAE, Factor Error, R²), 5-Method Comparison Plot
-						</div>
-					</div>
-				</section>
-			{/if}
-
-			<!-- SW STEP 5: SATURATION -->
+			<!-- SW STEP 4: SATURATION -->
 			{#if matchesSearch('saturation archie waxman smits simandoux dual water rwb indonesian swt swe sxo sxot sxoe bulk volumes cbw bvwe bvhc buckles mobility m calibration water leg hingle pickett sp rw cec bqv mud gas haworth pixler fluid typing manual override')}
 				<section
-					id="sw-step-5-saturation"
+					id="sw-step-4-saturation"
 					class="space-y-2.5 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-3.5 shadow-2xs"
 				>
 					<div class="flex items-center justify-between">
 						<div class="flex items-center gap-2">
 							<span
 								class="flex h-5 w-5 items-center justify-center rounded-xs bg-sky-100 font-bold text-sky-800"
-								>5</span
+								>4</span
 							>
 							<h4 class="text-xs font-bold text-[var(--text-primary)]">
-								Step 5: Water Saturation &amp; Fluid Typing (InspectorSaturation)
+								Step 4: Water Saturation &amp; Fluid Typing (InspectorSaturation)
 							</h4>
 						</div>
 						<button
@@ -778,13 +733,14 @@
 						Solves for Total Water Saturation (SWT) and Effective Water Saturation (SWE) via
 						Archie, Waxman-Smits (Qv from CEC, Juhasz Qvn, or crossplot-calibrated BQv),
 						Simandoux, Indonesian, or Dual Water (exact closed-form/bracketed solver &amp;
-						shale/Clavier-temp Rwb) with optional Thomas-Stieber RSAND_TS. Evaluates 3-tier
-						model-consistent flushed-zone saturation (SXOT/SXOE: Tier 1 Rxo+Rmf, Tier 2 Poupon
-						fallback, Tier 0 OBM) and mass-balanced Bulk Fluid Volumes (CBW + BVWE + BVHC = PHIT;
-						BVH_RES + BVH_MOV = BVHC in WBM) on the center-pane Bulk Fluid Volume track and
-						right-pane Bulk Vol QC (Buckles &amp; Mobility). Also supports SP Rw, paired Pickett
-						&amp; linear Hingle plots, water-leg m (including Dual Water m0), empirical m(φ),
-						Haworth/Pixler mud-gas analysis, and well-scoped manual overrides.
+						shale/Clavier-temp Rwb) with optional Thomas-Stieber RSAND_TS. Runs before Step 5
+						Permeability because resistivity saturation is independent of k while feeding
+						Buckles Swirr, Morris-Biggs GAS_FLAG, and DST net-pay cutoffs (whereas Multi-Well
+						Step 5 SHF is capillary-based and intentionally follows Step 4 Perm Transform).
+						Evaluates 3-tier model-consistent flushed-zone saturation (SXOT/SXOE) and
+						mass-balanced Bulk Fluid Volumes (CBW + BVWE + BVHC = PHIT; BVH_RES + BVH_MOV =
+						BVHC in WBM), plus SP Rw, Pickett &amp; Hingle plots, water-leg m &amp; empirical
+						m(φ), Haworth/Pixler mud-gas analysis, and well-scoped manual overrides.
 					</p>
 
 					<div
@@ -799,7 +755,7 @@
 							Arps Rw(T): Rw(T) = Rw(T_ref) · (T_ref + 21.5) / (T + 21.5)<br />
 							Archie: Swt = (a · Rw / (φ_t^m · Rt))^(1 / n)<br />
 							Waxman-Smits: 1 / Rt = (φ_t^m* · Swt^n* / a*) · (1 / Rw + B · Qv / Swt)<br />
-							Simandoux: 1 / Rt = (V_sh / R_sh)·Sw + (φ_e^m / (a·Rw))·Sw^n<br />
+							Simandoux (1963): 1 / Rt = V_sh / R_sh + (φ_e^m / (a·Rw))·Sw^n &nbsp;|&nbsp; Bardon-Pied (1969): 1 / Rt = (V_sh / R_sh)·Sw + (φ_e^m / (a·Rw))·Sw^n<br />
 							Indonesian: 1 / √Rt = [√(V_sh^(2 - V_sh) / R_sh) + √(φ_e^m / (a·Rw))] · Sw^(n/2)<br />
 							Water-Leg m: m = ln(a·Rw / Rt) / ln(φ) &nbsp;|&nbsp; Sethi (1979): m = 2.05 − φ &nbsp;|&nbsp; Borai (1987): m = 2.2 − 0.035 / (φ + 0.042)<br />
 							Basis: φ_t · (1 − Swt) = φ_e · (1 − Swe) &nbsp;|&nbsp; Swb = 1 − φ_e / φ_t &nbsp;|&nbsp; Swe = (Swt − Swb) / (1 − Swb)
@@ -823,6 +779,79 @@
 						<div>
 							<span class="font-bold text-[var(--text-primary)]">Outputs:</span> SWT, SWE,
 							SXOT, SXOE, CBW, BVWE, BVW, BVHC, BVH_RES, BVH_MOV, M_CALC, FLUID_TYPE
+						</div>
+					</div>
+				</section>
+			{/if}
+
+			<!-- SW STEP 5: PERMEABILITY -->
+			{#if matchesSearch('permeability choo kozeny carman timur coates tixier morris biggs modified buckles swirr thomas stieber carbonate vug perm cperm dst kh commingled calibration')}
+				<section
+					id="sw-step-5-perm"
+					class="space-y-2.5 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-3.5 shadow-2xs"
+				>
+					<div class="flex items-center justify-between">
+						<div class="flex items-center gap-2">
+							<span
+								class="flex h-5 w-5 items-center justify-center rounded-xs bg-emerald-100 font-bold text-emerald-800"
+								>5</span
+							>
+							<h4 class="text-xs font-bold text-[var(--text-primary)]">
+								Step 5: Continuous Empirical Permeability Estimation (InspectorPerm)
+							</h4>
+						</div>
+						<button
+							type="button"
+							onclick={() => handleJumpToWorkbenchStep('single-well', 'perm')}
+							class="rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2 py-0.5 text-[10px] font-bold text-[var(--accent-primary)] hover:bg-[var(--accent-primary)] hover:text-white"
+						>
+							Open Step
+						</button>
+					</div>
+
+					<p>
+						Derives continuous single-well absolute permeability (PERM) using seven empirical
+						models (Choo, Kozeny-Carman, Timur, Tixier, Coates, Morris-Biggs, and Modified
+						Morris-Biggs) with Buckles-first depth-varying Swirr (Buckles BVW/φ with inline
+						irreducibility, TVDSS transition-zone &amp; wet-well QC, basis alignment, SWB
+						clay-bound water floor &amp; optional SWIRR_BUCKLES emission; independent NMR/SCAL
+						SWIRR curve promoted when present; Constant + SCAL presets as fallback),
+						collinearity-safe 1-click log₁₀ core calibration (CPERM), optional Thomas-Stieber
+						thin-bed weighting &amp; carbonate matrix-porosity vug guard, configurable physical
+						bounds, and single/commingled Perf/DST kh reconciliation. Rock-type Hydraulic Flow
+						Units (FZI, Winland r35, Lucia RFN) and PERM_TRANS regressions live in Multi-Well
+						Steps 3 &amp; 4.
+					</p>
+
+					<div
+						class="space-y-1.5 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-2.5"
+					>
+						<div
+							class="text-[10px] font-bold tracking-wider text-[var(--text-muted)] uppercase"
+						>
+							Core Equations
+						</div>
+						<div class="font-mono text-[11px] text-[var(--text-primary)]">
+							Choo (Sand-Silt-Clay): k = A · φ_t^B / 10^(c_clay·V_clay + c_silt·V_silt), &nbsp;B = m·((2 / C) + 1) + 2<br />
+							Kozeny-Carman: k = φ³ / (5 · S² · (1 - φ)²)<br />
+							Timur (1968): k = a · (100·φ)^b / (100·Swirr)^c &nbsp;(a=0.136, b=4.4, c=2.0)<br />
+							Tixier (1949): k = (C · φ³ / Swirr)² &nbsp;(C=250)<br />
+							Coates (1974): k = ((100·φ^b / a) · (1 - Swirr) / Swirr)^c &nbsp;(a=1, b=2, c=2)<br />
+							Morris-Biggs (1967): k = (C · φ³ / Swirr)² &nbsp;(C=250 oil, 79 gas, or auto Gas Flag)<br />
+							Mod. Morris-Biggs: k = (C · φ_e² · max(φ_t − V_bwi, 0) / V_bwi)² &nbsp;(V_bwi = CBW + φ_e·Swirr_e)<br />
+							Swirr Priority: Buckles BVW/φ (default, SWB-floored) | SWIRR/SWI Curve | Constant<br />
+							Thin-Bed Option (TS): k_h = (1 - V_sh,lam) · k_sand(φ_t,sand, V_sh,dis)
+						</div>
+					</div>
+
+					<div class="grid grid-cols-2 gap-2 text-[10px]">
+						<div>
+							<span class="font-bold text-[var(--text-primary)]">Inputs:</span> PHIT/PHIE (SSOT), VCLAY,
+							VSILT (or VSHALE), Step 4 SWT/SWE &amp; GAS_FLAG, Buckles BVW / SWIRR curve, optional PHI_VUG / TS, CPERM
+						</div>
+						<div>
+							<span class="font-bold text-[var(--text-primary)]">Outputs:</span> PERM (mD), SWIRR_BUCKLES,
+							Core Metrics &amp; log₁₀ Calibration, PERM_DST, 7-Method Comparison Plot
 						</div>
 					</div>
 				</section>
@@ -1161,7 +1190,7 @@
 			</div>
 
 			<!-- MW STEP 1: INVENTORY -->
-			{#if matchesSearch('inventory mnemonic aliasing units')}
+			{#if matchesSearch('inventory zone level ancillary mnemonic aliasing units')}
 				<section
 					id="mw-step-1-inventory"
 					class="space-y-2.5 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-3.5 shadow-2xs"
@@ -1173,7 +1202,7 @@
 								>1</span
 							>
 							<h4 class="text-xs font-bold text-[var(--text-primary)]">
-								Step 1: Multi-Well Inventory & Mnemonic Aliasing
+								Step 1: Multi-Well &amp; Zone-Level Inventory &amp; Mnemonic Aliasing
 								(MultiWellInventory)
 							</h4>
 						</div>
@@ -1187,15 +1216,16 @@
 					</div>
 
 					<p>
-						Audits curve completeness across all wells, harmonizes vendor-specific
-						mnemonics (e.g. RHOZ, ZDEN → RHOB) into canonical families, and converts
-						units to standard petrophysical conventions.
+						Audits log and ancillary completeness across all field wells at both well and
+						zone granularity (core, SCAL, FPT, perforations, tops, contacts), harmonizes
+						vendor-specific mnemonics (e.g. RHOZ, ZDEN → RHOB) into canonical families, and
+						enforces Energistics UoM validation.
 					</p>
 				</section>
 			{/if}
 
 			<!-- MW STEP 2: FIELD QA/QC & NORMALIZATION -->
-			{#if matchesSearch('normalization quantile marker key well drift badhole environmental conditioning imputation missing matrix')}
+			{#if matchesSearch('normalization quantile marker key well drift badhole environmental conditioning imputation missing matrix core parity cpore phit triage')}
 				<section
 					id="mw-step-2-qaqc"
 					class="space-y-2.5 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-3.5 shadow-2xs"
@@ -1207,7 +1237,7 @@
 								>2</span
 							>
 							<h4 class="text-xs font-bold text-[var(--text-primary)]">
-								Step 2: Field QA/QC, Conditioning &amp; Stratigraphic Normalization (MultiWellQaqc)
+								Step 2: Field QA/QC, Conditioning, Core Parity &amp; Stratigraphic Normalization (MultiWellQaqc)
 							</h4>
 						</div>
 						<button
@@ -1221,9 +1251,10 @@
 
 					<p>
 						Executes batch multi-well bad-hole flagging and WL/LWD borehole environmental
-						conditioning, pooled/per-well missing-data imputation (*_IMP / *_ORI), and
-						eliminates tool vintage calibration drift across drilling campaigns using a
-						cored Key Well within a regionally extensive marker formation.
+						conditioning, pooled/per-well missing-data imputation (*_IMP / *_ORI), field-wide
+						Core vs. Porosity parity triage (CPORE vs. PHIT/PHIE), and eliminates tool vintage
+						calibration drift across drilling campaigns using a cored Key Well within a
+						regionally extensive marker formation.
 					</p>
 
 					<div
@@ -1550,7 +1581,7 @@
 			{/if}
 
 			<!-- MW STANDALONE 1: SCAL & RELPERM -->
-			{#if matchesSearch('scal swirr swr j vs sw ptsd pore throat prt relative permeability corey let swof relperm fractional flow eclipse')}
+			{#if matchesSearch('scal swirr swr j vs sw ptsd pore throat prt relative permeability corey let swof sgof gas oil sof3 relperm fractional flow eclipse')}
 				<section
 					id="mw-standalone-scal-relperm"
 					class="space-y-2.5 rounded-sm border border-amber-200 bg-amber-50/30 p-3.5 shadow-2xs"
@@ -1579,9 +1610,10 @@
 						Converts MICP, porous-plate, and centrifuge Pc curves using explicit lab/reservoir
 						IFT &amp; contact angles, fits PRT-synchronized Swirr and Leverett J vs. Swn or
 						raw Sw (profile-likelihood Swr estimation with 95% uncertainty interval), plots
-						Washburn Pore-Throat Size Distributions by PRT, models dynamic relative
-						permeability (Brooks-Corey, Modified Corey, LET, or pooled measured ancillary
-						Rel-Perm) and fractional flow, and exports ECLIPSE SWOF decks.
+						Washburn Pore-Throat Size Distributions by PRT, models multi-fluid dynamic
+						relative permeability (water-oil, gas-oil, gas-water &amp; 3-phase Stone/Baker
+						SOF3 via Brooks-Corey, Modified Corey, LET, or pooled measured ancillary Rel-Perm)
+						and fractional flow, and exports GATE-11 validated ECLIPSE SWOF / SGOF decks.
 					</p>
 
 					<div class="space-y-1.5 rounded-xs border border-amber-200 bg-white/70 p-2.5">
@@ -1778,7 +1810,7 @@
 	<div
 		class="flex h-9 shrink-0 items-center justify-between border-t border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-4 text-[10px] text-[var(--text-muted)]"
 	>
-		<span>quick_pp SSOT Technical Reference v0.3.10</span>
+		<span>quick_pp SSOT Technical Reference v0.3.11</span>
 		<div class="flex items-center gap-2">
 			<span>Press <strong>Esc</strong> to close</span>
 		</div>

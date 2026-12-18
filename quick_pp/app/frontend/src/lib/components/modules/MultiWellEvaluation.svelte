@@ -26,6 +26,13 @@
 		ratio: number | null;
 	};
 	type Point = { DEPTH: number; before: number | null; after: number | null };
+	type PoroParityEntry = {
+		count: number;
+		before: { rmse: number | null; bias: number | null; ccc: number | null; within_2pu_pct: number | null };
+		after: { rmse: number | null; bias: number | null; ccc: number | null; within_2pu_pct: number | null };
+		rmse_delta: number | null;
+		bias_delta: number | null;
+	};
 	type Result = {
 		well_name: string;
 		zone: string;
@@ -34,6 +41,10 @@
 		rows?: number;
 		fingerprint?: string;
 		metrics?: Record<Curve, Metric>;
+		core_parity?: {
+			phit?: PoroParityEntry;
+			phie?: PoroParityEntry;
+		} | null;
 	};
 	type Request = {
 		well_names: string[];
@@ -57,7 +68,7 @@
 	let selected = $state<string[]>([]);
 	let previewRequest = $state<Request | null>(null);
 	let previewId = $state<string | null>(null);
-	let detailProfiles = $state<Record<Curve, Point[]> | null>(null);
+	let detailProfiles = $state<(Record<Curve, Point[]> & { PHIE?: Point[]; SWE?: Point[]; CPORE?: Array<{ DEPTH: number; value: number }> }) | null>(null);
 	let detailLoading = $state(false);
 	let detailError = $state<string | null>(null);
 	let detailGeneration = 0;
@@ -253,12 +264,38 @@
 			porosity: { ...common, method: lp.porosityMethod, lithology_model: lp.model },
 			permeability: {
 				method: pp.method,
+				lithology_model: lp.model,
+				sat_basis: projectData.poroSatBasis,
 				m: pp.m,
 				A: pp.A,
-				B: pp.B,
+				B: pp.autoB ? null : pp.B,
 				C: pp.C,
+				auto_B: pp.autoB,
+				use_continuous_m: pp.useContinuousM,
+				c_clay: pp.cClay,
+				c_silt: pp.cSilt,
 				s: pp.s,
+				timur_a: pp.timurA,
+				timur_b: pp.timurB,
+				timur_c: pp.timurC,
+				coates_a: pp.coatesA,
+				coates_b: pp.coatesB,
+				coates_c: pp.coatesC,
+				tixier_c: pp.tixierC,
+				mb_fluid: pp.mbFluid,
+				mb_c: pp.mbC,
+				mbm_c: pp.mbmC,
 				swirr: pp.swirr,
+				swirr_mode: pp.swirrMode,
+				swirr_curve: pp.swirrMode === 'curve' ? (pp.swirrCurve || null) : null,
+				swirr_fallback: pp.swirrFallback,
+				swirr_basis: pp.swirrBasis,
+				bvw_irr: pp.bvwIrr,
+				enforce_swb_floor: pp.enforceSwbFloor,
+				save_swirr_curve: pp.saveSwirrCurve,
+				use_matrix_porosity: pp.useMatrixPorosity,
+				perm_min: pp.clampPerm ? pp.permMin : null,
+				perm_max: pp.clampPerm ? pp.permMax : null,
 				use_thomas_stieber: ts.enabled && ts.useInPerm
 			},
 			saturation: {
@@ -266,6 +303,9 @@
 				rw_mode: sp.rwMode,
 				meas_system: sp.measSystem,
 				water_salinity: sp.waterSalinity,
+				use_fluid_systems: sp.useFluidSystems ?? true,
+				fluid_fallback_mode: sp.fluidFallbackMode ?? 'default',
+				use_fpt_temp: sp.useFptTemp ?? true,
 				rw: sp.rwPickett,
 				a: sp.a,
 				m: sp.m,
@@ -293,7 +333,7 @@
 							water_point: [lp.fluidNphi, lp.fluidRhob],
 							rho_water: lp.rhoWater,
 							rho_hc: lp.rhoHc,
-							hi_hc: effectiveHcHydrogenIndex(lp),
+							hi_hc_override: lp.hcHiAuto === false ? lp.hiHc : null,
 							hc_fluid_type: lp.hcFluidType ?? 'auto',
 							mode: lp.hcFluidMode,
 							use_apparent_elec_density: lp.hcUseApparentDensity,
@@ -517,12 +557,19 @@
 						previewRequest?.lithology.model ?? workbench.lithoParams.model
 					)} · Porosity: {String(
 						previewRequest?.porosity.method ?? workbench.lithoParams.porosityMethod
-					)} · Permeability: {String(
-						previewRequest?.permeability.method ?? workbench.permParams.method
 					)} · Saturation: {String(
 						previewRequest?.saturation.method ?? workbench.saturationParams.method
+					)} · Permeability: {String(
+						previewRequest?.permeability.method ?? workbench.permParams.method
 					)}
 				</p>
+				{#if (previewRequest?.permeability.swirr_mode ?? workbench.permParams.swirrMode) === 'buckles' && ['timur', 'tixier', 'coates', 'morris_biggs', 'morris_biggs_modified'].includes(String(previewRequest?.permeability.method ?? workbench.permParams.method))}
+					<p class="mt-1 rounded bg-amber-50 px-2 py-1 text-[11px] text-amber-900">
+						Note: Buckles Swirr applies a single shared BVW_irr ({Number(
+							previewRequest?.permeability.bvw_irr ?? workbench.permParams.bvwIrr
+						).toFixed(3)} v/v) across all selected wells — appropriate for a consistent rock quality/zone. For heterogeneous multi-facies fields, run per zone or use Multi-Well Rock Typing + PERM_TRANS.
+					</p>
+				{/if}
 			</div>
 			<details class="mt-2 rounded border border-[var(--border-hairline)] p-2">
 				<summary class="cursor-pointer font-semibold">Full parameter snapshot</summary>
@@ -579,6 +626,7 @@
 		{#if detailProfiles && detail?.metrics && detail.rows}
 			<BatchEvaluationPlot
 				profiles={detailProfiles}
+				cporePoints={detailProfiles.CPORE ?? []}
 				metrics={detail.metrics}
 				rows={detail.rows}
 				well={detail.well_name}
@@ -642,10 +690,13 @@
 									{#each curves as curve}<th class="p-1"
 											>{curve} {curve === 'PERM' ? '×' : 'Δ'}</th
 										>{/each}
+									<th class="p-1" title="Core Porosity (CPORE) RMSE Before → After">CPORE RMSE</th>
 								</tr></thead
 							>
 							<tbody>
 								{#each results as r}
+									{@const basisKey = projectData.poroSatBasis === 'effective' ? 'phie' : 'phit'}
+									{@const cp = r.core_parity?.[basisKey] ?? r.core_parity?.phit ?? r.core_parity?.phie}
 									<tr
 										class="border-b border-[var(--border-hairline)] {detailKey ===
 										key(r.well_name, r.zone)
@@ -705,6 +756,24 @@
 												{format(value)}
 											</td>
 										{/each}
+										<td
+											class="mono-num p-1 whitespace-nowrap {cp?.rmse_delta == null
+												? 'text-[var(--text-muted)]'
+												: cp.rmse_delta <= -0.002
+													? 'bg-emerald-50 font-semibold text-emerald-800'
+													: cp.rmse_delta >= 0.002
+														? 'bg-red-50 font-semibold text-red-800'
+														: 'text-[var(--text-primary)]'}"
+											title={cp
+												? `CPORE parity (n=${cp.count}): RMSE ${format(cp.before?.rmse)} → ${format(cp.after?.rmse)} | Bias ${format(cp.before?.bias)} → ${format(cp.after?.bias)} | CCC ${format(cp.before?.ccc)} → ${format(cp.after?.ccc)}`
+												: 'No overlapping CPORE plugs in this zone'}
+										>
+											{#if cp?.after?.rmse != null}
+												{cp.after.rmse.toFixed(3)}{#if cp.rmse_delta != null} ({cp.rmse_delta >= 0 ? '+' : ''}{cp.rmse_delta.toFixed(3)}){/if}
+											{:else}
+												—
+											{/if}
+										</td>
 									</tr>
 								{/each}
 							</tbody>

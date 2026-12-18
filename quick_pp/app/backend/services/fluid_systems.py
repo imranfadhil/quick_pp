@@ -26,12 +26,28 @@ import pandas as pd
 from quick_pp import logger
 from quick_pp.database import objects as db_objects
 
-FLUID_SYSTEM_FIELDS: Tuple[str, ...] = (
+FLUID_SYSTEM_NUMERIC_FIELDS: Tuple[str, ...] = (
     "formation_water_salinity_ppm",
+    "rw_ref",
+    "rw_ref_temp_c",
     "oil_api",
     "gor_scf_stb",
     "gas_sg",
 )
+FLUID_SYSTEM_STR_FIELDS: Tuple[str, ...] = ("salinity_source",)
+FLUID_SYSTEM_FIELDS: Tuple[str, ...] = (
+    *FLUID_SYSTEM_NUMERIC_FIELDS,
+    *FLUID_SYSTEM_STR_FIELDS,
+)
+
+# Default relative Rw uncertainty (half-width / 1-sigma guidance) by provenance tier
+SALINITY_SOURCE_REL_UNCERTAINTY: Dict[str, float] = {
+    "water_sample": 0.05,
+    "water_chemistry": 0.07,
+    "pickett": 0.10,
+    "sp": 0.15,
+    "regional_analog": 0.25,
+}
 
 # scf/stb -> Sm3/Sm3
 SCF_STB_TO_SM3_SM3 = 0.1781076067
@@ -45,7 +61,16 @@ def _opt_float(val: Any) -> Optional[float]:
     return f if np.isfinite(f) else None
 
 
-def load_fluid_system_map(project_id: int) -> Dict[str, Dict[str, Optional[float]]]:
+def _opt_str(val: Any) -> Optional[str]:
+    if val is None:
+        return None
+    s = str(val).strip()
+    if not s or s.lower() in ("nan", "none", "null"):
+        return None
+    return s
+
+
+def load_fluid_system_map(project_id: int) -> Dict[str, Dict[str, Any]]:
     """Stored fluid systems keyed by lower-case name. Returns {} on any failure."""
     # Resolve get_db at call time via the database service so the session source is the
     # same one the calling endpoint uses (and test fixtures that patch it apply here too).
@@ -58,12 +83,16 @@ def load_fluid_system_map(project_id: int) -> Dict[str, Dict[str, Optional[float
     except Exception as exc:
         logger.debug(f"Fluid systems unavailable for project {project_id}: {exc}")
         return {}
-    out: Dict[str, Dict[str, Optional[float]]] = {}
+    out: Dict[str, Dict[str, Any]] = {}
     for rec in df.to_dict(orient="records"):
         name = str(rec.get("name") or "").strip()
         if not name:
             continue
-        vals = {f: _opt_float(rec.get(f)) for f in FLUID_SYSTEM_FIELDS}
+        vals: Dict[str, Any] = {
+            f: _opt_float(rec.get(f)) for f in FLUID_SYSTEM_NUMERIC_FIELDS
+        }
+        for sf in FLUID_SYSTEM_STR_FIELDS:
+            vals[sf] = _opt_str(rec.get(sf))
         if any(v is not None for v in vals.values()):
             out[name.lower()] = {"name": name, **vals}
     return out
@@ -90,7 +119,8 @@ class FluidSystemRows:
 
     keys: np.ndarray
     values: Dict[str, np.ndarray]
-    systems: Dict[str, Dict[str, Optional[float]]] = field(default_factory=dict)
+    systems: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+    sources: np.ndarray = field(default_factory=lambda: np.array([], dtype=object))
 
     def array(self, name: str) -> np.ndarray:
         return self.values[name]
@@ -115,22 +145,219 @@ class FluidSystemRows:
 
 
 def resolve_fluid_system_rows(
-    df: pd.DataFrame, systems: Dict[str, Dict[str, Optional[float]]]
+    df: pd.DataFrame, systems: Dict[str, Dict[str, Any]]
 ) -> FluidSystemRows:
     """Map ``systems`` onto the rows of ``df`` via its ``PRESSURE_SYSTEM`` column."""
+    from quick_pp.saturation import salinity_from_rw
+
     n = len(df)
     keys = row_system_keys(df)
-    values = {f: np.full(n, np.nan, dtype=float) for f in FLUID_SYSTEM_FIELDS}
+    values = {f: np.full(n, np.nan, dtype=float) for f in FLUID_SYSTEM_NUMERIC_FIELDS}
+    sources = np.full(n, "", dtype=object)
     if systems and n:
         for key, sys_vals in systems.items():
             mask = keys == key
             if not mask.any():
                 continue
-            for f in FLUID_SYSTEM_FIELDS:
+            for f in FLUID_SYSTEM_NUMERIC_FIELDS:
                 v = sys_vals.get(f)
                 if v is not None:
                     values[f][mask] = float(v)
-    return FluidSystemRows(keys=keys, values=values, systems=systems)
+            # If direct measured rw_ref is provided without explicit salinity, derive
+            # NaCl-equivalent salinity via Bateman-Konen Gen-9 + Arps so brine density,
+            # neutron Cl, and continuous-m stay consistent with rw_ref.
+            rw_ref_val = sys_vals.get("rw_ref")
+            if (
+                rw_ref_val is not None
+                and rw_ref_val > 0
+                and sys_vals.get("formation_water_salinity_ppm") is None
+            ):
+                t_ref = (
+                    float(sys_vals["rw_ref_temp_c"])
+                    if sys_vals.get("rw_ref_temp_c") is not None
+                    else 25.0
+                )
+                derived_sal = float(salinity_from_rw(float(rw_ref_val), temp_c=t_ref))
+                if np.isfinite(derived_sal) and derived_sal > 0:
+                    values["formation_water_salinity_ppm"][mask] = derived_sal
+            src_val = sys_vals.get("salinity_source")
+            if src_val:
+                sources[mask] = str(src_val)
+    return FluidSystemRows(keys=keys, values=values, systems=systems, sources=sources)
+
+
+def resolve_water_salinity_and_rw(
+    rows: FluidSystemRows,
+    temp_c: np.ndarray,
+    default_salinity: float = 35000.0,
+    fallback_mode: str = "default",
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, Optional[Dict[str, Any]]]:
+    """Resolve per-row salinity (ppm wt), Rw (ohm.m), relative Rw uncertainty, and metadata.
+
+    Precedence per row:
+      1. Pressure system ``rw_ref @ rw_ref_temp_c`` (Arps-shifted directly to ``temp_c``).
+      2. Pressure system ``formation_water_salinity_ppm`` (Bateman-Konen Gen-9 + Arps).
+      3. When ``fallback_mode == 'nearest_salinity'`` and at least one row matched a Fluid System,
+         untagged/blank rows inherit **salinity / Rw_ref only** from the nearest tagged pressure
+         system along depth (``ffill`` then ``bfill``) — hydrocarbon PVT (oil API, GOR, gas SG)
+         is never propagated across stratigraphic boundaries.
+      4. Request fallback ``default_salinity`` (Bateman-Konen Gen-9 + Arps).
+    """
+    from quick_pp.saturation import estimate_rw_temperature_salinity, salinity_from_rw
+
+    t_arr = np.asarray(temp_c, dtype=float)
+    n = len(rows.keys)
+    fb_mode = str(fallback_mode or "default").strip().lower()
+    if fb_mode not in ("default", "nearest_salinity"):
+        fb_mode = "default"
+    sal_default = max(float(default_salinity), 100.0)
+    sal_arr = np.full(n, sal_default, dtype=float)
+    rw_arr = np.asarray(
+        estimate_rw_temperature_salinity(t_arr, sal_arr), dtype=float
+    ).ravel()
+    rel_unc_arr = np.full(n, 0.15, dtype=float)
+
+    rw_ref_arr = rows.values["rw_ref"]
+    rw_ref_t_arr = rows.values["rw_ref_temp_c"]
+    sal_fs_arr = rows.values["formation_water_salinity_ppm"]
+
+    has_rw_ref = np.isfinite(rw_ref_arr) & (rw_ref_arr > 0.0)
+    has_sal_fs = np.isfinite(sal_fs_arr) & (sal_fs_arr > 0.0)
+    from_fs = has_rw_ref | has_sal_fs
+
+    if has_sal_fs.any():
+        sal_arr = np.where(has_sal_fs, np.maximum(sal_fs_arr, 100.0), sal_arr)
+        rw_sal = np.asarray(
+            estimate_rw_temperature_salinity(t_arr, sal_arr), dtype=float
+        ).ravel()
+        rw_arr = np.where(has_sal_fs, rw_sal, rw_arr)
+
+    if has_rw_ref.any():
+        t_ref_c = np.where(np.isfinite(rw_ref_t_arr), rw_ref_t_arr, 25.0)
+        t_ref_f = np.maximum(t_ref_c * 9.0 / 5.0 + 32.0, 40.0)
+        t_f = np.maximum(t_arr * 9.0 / 5.0 + 32.0, 40.0)
+        rw_shifted = rw_ref_arr * (t_ref_f + 6.77) / (t_f + 6.77)
+        rw_arr = np.where(has_rw_ref, rw_shifted, rw_arr)
+        # Ensure sal_arr is populated from rw_ref wherever explicit salinity was blank
+        need_sal = has_rw_ref & ~has_sal_fs
+        if need_sal.any():
+            derived_sal = np.asarray(
+                salinity_from_rw(rw_ref_arr[need_sal], t_ref_c[need_sal]), dtype=float
+            ).ravel()
+            sal_arr[need_sal] = np.maximum(
+                np.where(np.isfinite(derived_sal), derived_sal, sal_default), 100.0
+            )
+
+    # Provenance-based default relative Rw uncertainty
+    if len(rows.sources) == n:
+        for i in range(n):
+            src = str(rows.sources[i] or "").strip().lower()
+            if src in SALINITY_SOURCE_REL_UNCERTAINTY:
+                rel_unc_arr[i] = SALINITY_SOURCE_REL_UNCERTAINTY[src]
+            elif has_rw_ref[i]:
+                rel_unc_arr[i] = SALINITY_SOURCE_REL_UNCERTAINTY["water_sample"]
+
+    propagated_mask = np.zeros(n, dtype=bool)
+    if fb_mode == "nearest_salinity" and from_fs.any() and not from_fs.all():
+        # Propagate ONLY water salinity / Rw_ref (ffill then bfill) to untagged intervals.
+        sal_matched = pd.Series(np.where(from_fs, sal_arr, np.nan), dtype=float)
+        sal_prop = sal_matched.ffill().bfill().to_numpy(dtype=float)
+
+        # Preserve direct rw_ref if the nearest tagged system supplied measured rw_ref
+        rw_ref_matched = pd.Series(
+            np.where(has_rw_ref, rw_ref_arr, np.nan), dtype=float
+        )
+        rw_ref_t_matched = pd.Series(
+            np.where(
+                has_rw_ref,
+                np.where(np.isfinite(rw_ref_t_arr), rw_ref_t_arr, 25.0),
+                np.nan,
+            ),
+            dtype=float,
+        )
+        # Track whether nearest tagged row used rw_ref vs salinity (so a salinity-only system
+        # between an rw_ref system and an untagged zone doesn't leak stale rw_ref across it)
+        kind_matched = pd.Series(
+            np.where(has_rw_ref, 2.0, np.where(has_sal_fs, 1.0, np.nan)), dtype=float
+        )
+        kind_prop = kind_matched.ffill().bfill().to_numpy(dtype=float)
+        rw_ref_prop = rw_ref_matched.ffill().bfill().to_numpy(dtype=float)
+        rw_ref_t_prop = rw_ref_t_matched.ffill().bfill().to_numpy(dtype=float)
+
+        untagged = (~from_fs) & np.isfinite(sal_prop)
+        if untagged.any():
+            propagated_mask = untagged
+            sal_arr = np.where(untagged, np.maximum(sal_prop, 100.0), sal_arr)
+            rw_from_sal = np.asarray(
+                estimate_rw_temperature_salinity(t_arr, sal_arr), dtype=float
+            ).ravel()
+            rw_arr = np.where(untagged, rw_from_sal, rw_arr)
+
+            prop_rw_ref = (
+                untagged
+                & (kind_prop == 2.0)
+                & np.isfinite(rw_ref_prop)
+                & (rw_ref_prop > 0.0)
+            )
+            if prop_rw_ref.any():
+                t_ref_f_p = np.maximum(
+                    np.where(np.isfinite(rw_ref_t_prop), rw_ref_t_prop, 25.0)
+                    * 9.0
+                    / 5.0
+                    + 32.0,
+                    40.0,
+                )
+                t_f_p = np.maximum(t_arr * 9.0 / 5.0 + 32.0, 40.0)
+                rw_shifted_p = rw_ref_prop * (t_ref_f_p + 6.77) / (t_f_p + 6.77)
+                rw_arr = np.where(prop_rw_ref, rw_shifted_p, rw_arr)
+
+            # Extrapolating salinity across a stratigraphic boundary carries higher uncertainty
+            rel_unc_arr = np.where(untagged, np.maximum(rel_unc_arr, 0.20), rel_unc_arr)
+
+    if not from_fs.any():
+        return sal_arr, rw_arr, rel_unc_arr, None
+
+    used: Dict[str, Any] = {}
+    for key, sys_vals in rows.systems.items():
+        mask = (rows.keys == key) & from_fs
+        cnt = int(mask.sum())
+        if not cnt:
+            continue
+        rw_med = (
+            round(float(np.nanmedian(rw_arr[mask])), 4)
+            if np.isfinite(rw_arr[mask]).any()
+            else None
+        )
+        sal_med = (
+            round(float(np.nanmedian(sal_arr[mask])), 1)
+            if np.isfinite(sal_arr[mask]).any()
+            else None
+        )
+        used[str(sys_vals["name"])] = {
+            "value": sys_vals.get("formation_water_salinity_ppm")
+            if sys_vals.get("formation_water_salinity_ppm") is not None
+            else sal_med,
+            "rw_ref": sys_vals.get("rw_ref"),
+            "rw_ref_temp_c": (
+                sys_vals.get("rw_ref_temp_c")
+                if sys_vals.get("rw_ref_temp_c") is not None
+                else (25.0 if sys_vals.get("rw_ref") is not None else None)
+            ),
+            "salinity_source": sys_vals.get("salinity_source"),
+            "rw_p50": rw_med,
+            "rows": cnt,
+        }
+
+    prop_count = int(propagated_mask.sum())
+    meta = {
+        "rows": int(from_fs.sum()),
+        "total_rows": n,
+        "propagated_rows": prop_count,
+        "fallback_rows": int(n - from_fs.sum() - prop_count),
+        "fallback_mode": fb_mode,
+        "systems": used,
+    }
+    return sal_arr, rw_arr, rel_unc_arr, meta
 
 
 def load_fluid_system_rows(project_id: int, df: pd.DataFrame) -> FluidSystemRows:
@@ -200,6 +427,15 @@ def expected_phase_densities(
         else None
     )
     sal = sys_vals.get("formation_water_salinity_ppm")
+    if sal is None and sys_vals.get("rw_ref") is not None and sys_vals["rw_ref"] > 0:
+        from quick_pp.saturation import salinity_from_rw
+
+        t_ref = (
+            float(sys_vals["rw_ref_temp_c"])
+            if sys_vals.get("rw_ref_temp_c") is not None
+            else 25.0
+        )
+        sal = float(salinity_from_rw(float(sys_vals["rw_ref"]), temp_c=t_ref))
     api = sys_vals.get("oil_api")
     gor = sys_vals.get("gor_scf_stb")
     sg = sys_vals.get("gas_sg")

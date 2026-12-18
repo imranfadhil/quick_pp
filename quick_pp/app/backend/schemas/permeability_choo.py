@@ -1,4 +1,4 @@
-from typing import List
+from typing import List, Optional
 
 from pydantic import BaseModel, Field
 
@@ -14,6 +14,19 @@ class Data(BaseModel):
 class InputData(BaseModel):
     """Input data wrapper for Choo permeability endpoint."""
 
+    m: float = Field(2.0, description="Cementation exponent (used when B is omitted)")
+    A: Optional[float] = Field(
+        None, description="Choo prefactor constant A (default 1.65e7)"
+    )
+    B: Optional[float] = Field(
+        None,
+        description="Porosity exponent B; when omitted, derived as m * ((2 / C) + 1) + 2",
+    )
+    C: Optional[float] = Field(
+        None, description="Choo pore-geometry constant C (default 1.78)"
+    )
+    c_clay: float = Field(6.0, description="Clay log10 attenuation coefficient")
+    c_silt: float = Field(3.0, description="Silt log10 attenuation coefficient")
     data: List[Data] = Field(
         [
             Data(vclay=0.662, vsilt=0.264, phit=0.102),

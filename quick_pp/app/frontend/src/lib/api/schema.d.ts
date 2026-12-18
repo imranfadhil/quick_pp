@@ -1,7 +1,98 @@
 /**
- * Generated OpenAPI TypeScript definitions for quick_pp FastAPI backend.
- * Can be regenerated via `npm run gen:api`.
+ * Frontend API TypeScript definitions anchored to the auto-generated OpenAPI contract
+ * (`./openapi.generated.d.ts`).
+ *
+ * - All `/api/v1/*` and typed FastAPI endpoints come directly from `openapi.generated.d.ts`.
+ * - `LegacyNarrowedPaths` provides narrowed response shapes for older dict-returning
+ *   `/quick_pp/*` endpoints, and is compile-time locked against `GeneratedPaths` so any
+ *   renamed/removed backend route immediately fails `npm run check`.
  */
+import type {
+	components,
+	operations,
+	paths as GeneratedPaths
+} from './openapi.generated';
+
+export type { components, GeneratedPaths, operations };
+
+export interface ZoneAncillarySummary {
+	gross_thickness_m: number | null;
+	is_td_truncated: boolean;
+	occurrences: number;
+	rca_plugs: number;
+	rca_table_plugs: number;
+	rca_curve_pts: number;
+	rca_phi_k_pairs: number;
+	rca_poro: number;
+	rca_perm: number;
+	rca_perm_v: number;
+	rca_grain_density: number;
+	rca_sw_core: number;
+	rca_electrical: number;
+	rca_shifted: number;
+	rca_stress_corrected: number;
+	cored_thickness_m: number;
+	core_coverage_pct: number | null;
+	core_median_spacing_m: number | null;
+	core_stress_state: string | null;
+	core_perm_basis: string | null;
+	scal_pc_points: number;
+	scal_pc_plugs: number;
+	scal_pc_methods: string[];
+	relperm_points: number;
+	relperm_plugs: number;
+	relperm_systems: string[];
+	pressure_total: number;
+	pressure_valid: number;
+	pressure_zone_conflicts: number;
+	contact_count: number;
+	contact_types: string[];
+	perforation_count: number;
+	dst_count: number;
+	mud_gas_peaks: number;
+}
+
+export interface FieldZoneInventorySummary {
+	penetrated_wells: number;
+	cored_wells: number;
+	scal_pc_wells: number;
+	relperm_wells: number;
+	pressure_wells: number;
+	pressure_valid_wells: number;
+	contact_wells: number;
+	perf_wells: number;
+	dst_wells: number;
+	mud_gas_wells: number;
+	rca_plugs: number;
+	rca_phi_k_pairs: number;
+	rca_poro: number;
+	rca_perm: number;
+	rca_perm_v: number;
+	rca_grain_density: number;
+	rca_sw_core: number;
+	rca_electrical: number;
+	rca_shifted: number;
+	unshifted_core_wells: number;
+	mean_core_coverage_pct: number | null;
+	dominant_core_well: string | null;
+	dominant_core_share_pct: number | null;
+	spatial_bias_warning: boolean;
+	blind_well_ml_ready: boolean;
+	mixed_core_basis: boolean;
+	core_stress_states: string[];
+	core_perm_bases: string[];
+	scal_pc_points: number;
+	scal_pc_plugs: number;
+	relperm_points: number;
+	relperm_plugs: number;
+	pressure_total: number;
+	pressure_valid: number;
+	pressure_zone_conflicts: number;
+	contact_count: number;
+	perforation_count: number;
+	dst_count: number;
+	mud_gas_peaks: number;
+}
 
 export interface WellSummaryItem {
 	well_id: number;
@@ -34,17 +125,22 @@ export interface WellSummaryItem {
 		computed_curves?: string[];
 	}>;
 	zone_curves?: Record<string, string[]>;
+	zone_ancillary?: Record<string, ZoneAncillarySummary>;
+	core_basis?: { stress_state?: string | null; perm_basis?: string | null } | null;
 	formation_top_count?: number;
-	fluid_contacts?: Array<{ type: string; depth: number | null }>;
+	fluid_contacts?: Array<{ type: string; depth: number | null; zone?: string | null }>;
 	fluid_contact_count?: number;
 	perforations?: Array<{
 		name: string;
 		top: number | null;
 		bottom: number | null;
 		description?: string | null;
+		has_well_test?: boolean;
 	}>;
 	perforation_count?: number;
 	pressure_test_count?: number;
+	pressure_valid_count?: number;
+	mud_gas_peak_count?: number;
 	survey_count?: number;
 	core_sample_count?: number;
 	core_availability_pct?: number;
@@ -63,6 +159,7 @@ export interface ProjectSummaryResponse {
 	all_zones: string[];
 	min_depth: number | null;
 	max_depth: number | null;
+	zone_inventory_summary?: Record<string, FieldZoneInventorySummary>;
 	wells: WellSummaryItem[];
 }
 
@@ -127,7 +224,7 @@ export interface WellBundleResponse {
 	config: Record<string, any>;
 }
 
-export interface paths {
+export interface LegacyNarrowedPaths {
 	'/quick_pp/database/projects': {
 		get: {
 			responses: {
@@ -697,3 +794,11 @@ export interface paths {
 		};
 	};
 }
+
+type AssertPathsSubset<T extends keyof GeneratedPaths> = T;
+
+/** Compile-time lock: fails `svelte-check` if any legacy path drifts from FastAPI OpenAPI. */
+export type VerifiedLegacyPaths = AssertPathsSubset<keyof LegacyNarrowedPaths>;
+
+/** Unified OpenAPI contract combining all generated FastAPI paths with narrowed legacy responses. */
+export type paths = Omit<GeneratedPaths, keyof LegacyNarrowedPaths> & LegacyNarrowedPaths;

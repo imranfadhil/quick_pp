@@ -492,7 +492,7 @@ def test_workspace_porosity_auto_routes_pre_hc_rhob_for_continuous_rho_fl(monkey
     )
 
 
-def test_phase2_backend_wiring_pef_masking_env_temp_and_sxo_hc(monkeypatch):
+def test_backend_wiring_pef_masking_env_temp_and_sxo_hc(monkeypatch):
     """Verify _apply_qc_weighted_inputs preserves PEF/DT masks, Sxo HC mode works, and saturation uses ENV_TEMP_C."""
     import pandas as pd
 
@@ -1033,7 +1033,8 @@ def test_rho_fluid_shale_guard_simandoux_min_sxo_and_non_negative_gas_app():
     """Verify non-negative RHO_G_APP, shale guard, Simandoux correction, and min_sxo_wbm floor."""
     from quick_pp.fluid_type import estimate_fluid_properties
 
-    # Shallow/low-pressure gas (15 MPa, 70 C): RHO_G_APP must be floored >= 0.0
+    # Shallow/low-pressure gas (15 MPa, 70 C): Ellis & Singer (2007) density-tool
+    # apparent electron density is legitimately negative down to -0.1883 g/cc.
     fl = estimate_fluid_properties(
         tvd=1500.0,
         surf_temp=25.0,
@@ -1042,7 +1043,7 @@ def test_rho_fluid_shale_guard_simandoux_min_sxo_and_non_negative_gas_app():
         pres_grad=10.2,
         gas_gravity=0.65,
     )
-    assert float(fl["RHO_G_APP"]) >= 0.0
+    assert -0.1883 <= float(fl["RHO_G_APP"]) < float(fl["RHO_G"])
 
     # Shale guard forces Sxo = 1.0 and RHO_FL = RHO_MF in shale (vshale >= 0.5)
     n = 10
@@ -1265,3 +1266,145 @@ def test_workspace_filtrate_primary_and_rmf_temp_precedence():
     assert run_hdr(None)["SALINITY_PPM"][0] == pytest.approx(
         salinity_from_rmf(0.25, 60.0), rel=1e-6
     )
+
+
+def test_canonical_meter_depth_not_double_converted_when_header_says_ft(monkeypatch):
+    """Imperial LAS wells converted to meters on ingest must not be multiplied by 0.3048 again.
+
+    Reproduces Heather Well 2-5-3: DEPTH is stored in meters (3350-3390 m), while
+    header_data retains raw LAS depth_unit='ft', datum_unit='ft', stop_depth=11440.0,
+    and curve_lineage records stored_unit='m' for DEPTH. Previously, _compute_continuous_rho_fluid
+    multiplied 3375 m * 0.3048 = 1029 m (56 C instead of 126 C), doubling downhole Rmf
+    and clamping SXO_EST to 1.0 across lower-Rxo hydrocarbon sands above the coal.
+    """
+    import pandas as pd
+
+    import quick_pp.app.backend.services.workspace as ws_service
+    from quick_pp.app.backend.schemas.fluid_density import FluidDensityConfig
+    from quick_pp.app.backend.services.workspace import (
+        WorkspaceHCCorrectionRequest,
+        _compute_continuous_rho_fluid,
+        workspace_hc_correction,
+    )
+
+    n = 12
+    depth_m = np.linspace(3355.0, 3385.0, n)
+    df = pd.DataFrame(
+        {
+            "DEPTH": depth_m,
+            "TVD": np.full(n, np.nan),
+            "TVDSS": np.full(n, np.nan),
+            "GR": np.full(n, 22.0),
+            "NPHI": np.full(n, 0.095),
+            "RHOB": np.full(n, 2.40),
+            "RT": np.full(n, 5.8),
+            "RXO": np.full(n, 3.9),
+        }
+    )
+    cfg = FluidDensityConfig(
+        mode="iterative_sxo",
+        mud_type="WBM",
+        mud_salinity_ppm=35000.0,
+        filtrate_primary="salinity",
+        temp_grad=30.0,
+        surf_temp=25.0,
+        pres_grad=10.2,
+        surf_pres=0.1013,
+        water_salinity_ppm=28000.0,
+        a=1.0,
+        m=2.0,
+        n=2.0,
+        rsh=2.0,
+    )
+
+    ref_m = _compute_continuous_rho_fluid(
+        df=df,
+        depth=df["DEPTH"],
+        rhob_v=df["RHOB"].to_numpy(),
+        rho_ma=np.full(n, RHO_MA),
+        cfg=cfg,
+        well_header={"depth_unit": "m"},
+        vshale=np.full(n, 0.08),
+    )
+
+    # Case 1: curve_lineage explicitly records DEPTH stored_unit='m'
+    hdr_lineage = {
+        "depth_unit": "ft",
+        "datum_unit": "ft",
+        "curve_lineage": [
+            {
+                "stored_curve": "DEPTH",
+                "source_mnemonic": "DEPTH",
+                "source_unit": "ft",
+                "stored_unit": "m",
+            }
+        ],
+    }
+    res_lineage = _compute_continuous_rho_fluid(
+        df=df,
+        depth=df["DEPTH"],
+        rhob_v=df["RHOB"].to_numpy(),
+        rho_ma=np.full(n, RHO_MA),
+        cfg=cfg,
+        well_header=hdr_lineage,
+        vshale=np.full(n, 0.08),
+    )
+    np.testing.assert_allclose(res_lineage["RHO_MF"], ref_m["RHO_MF"], rtol=1e-6)
+    np.testing.assert_allclose(res_lineage["SXO_EST"], ref_m["SXO_EST"], rtol=1e-6)
+    # At ~126 C, 35,000 ppm WBM has RHO_MF ~ 0.98 g/cc (NOT 1.014 at 56 C) and SXO < 0.90
+    assert float(np.median(res_lineage["RHO_MF"])) < 0.99
+    assert float(np.median(res_lineage["SXO_EST"])) < 0.90
+
+    # Case 2: No curve_lineage, but raw LAS stop_depth (11440 ft) vs stored max DEPTH (3385 m)
+    hdr_stop = {
+        "depth_unit": "ft",
+        "datum_unit": "ft",
+        "stop_depth": 11440.0,
+    }
+    res_stop = _compute_continuous_rho_fluid(
+        df=df,
+        depth=df["DEPTH"],
+        rhob_v=df["RHOB"].to_numpy(),
+        rho_ma=np.full(n, RHO_MA),
+        cfg=cfg,
+        well_header=hdr_stop,
+        vshale=np.full(n, 0.08),
+    )
+    np.testing.assert_allclose(res_stop["RHO_MF"], ref_m["RHO_MF"], rtol=1e-6)
+    np.testing.assert_allclose(res_stop["SXO_EST"], ref_m["SXO_EST"], rtol=1e-6)
+
+    # Case 3: End-to-end workspace_hc_correction (sxo_flushed_zone) flags & corrects the sand
+    monkeypatch.setattr(
+        ws_service, "_get_filtered_well_df", lambda *args, **kwargs: df.copy()
+    )
+    monkeypatch.setattr(
+        ws_service, "_update_in_memory_well_cache", lambda *args, **kwargs: None
+    )
+    monkeypatch.setattr(
+        ws_service, "_record_well_model_config", lambda *args, **kwargs: None
+    )
+    monkeypatch.setattr(
+        ws_service, "_load_well_hole_sections", lambda *args, **kwargs: []
+    )
+    monkeypatch.setattr(
+        ws_service,
+        "_load_well_depth_and_curve_units",
+        lambda *args, **kwargs: ("ft", {"DEPTH": "m"}),
+    )
+    monkeypatch.setitem(ws_service._ephemeral_well_headers, (1, "W-253"), hdr_lineage)
+    req = WorkspaceHCCorrectionRequest(
+        correction_method="sxo_flushed_zone",
+        mode="dynamic",
+        mud_type="WBM",
+        mud_filtrate_salinity=35000.0,
+        fluid_density=cfg,
+        temp_grad=30.0,
+        surf_temp=25.0,
+        pres_grad=10.2,
+        surf_pres=0.1013,
+        allow_md_as_tvd=True,
+    )
+    hc_res = workspace_hc_correction(1, "W-253", req)
+    hc_flags = np.asarray(hc_res["data"]["HC_FLAG"], dtype=float)
+    assert np.all(hc_flags >= 0.5)
+    assert np.all(np.asarray(hc_res["data"]["SHC_INV"], dtype=float) > 0.10)

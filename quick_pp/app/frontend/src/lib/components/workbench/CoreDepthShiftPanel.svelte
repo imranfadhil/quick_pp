@@ -736,10 +736,13 @@
 							{depthDisplay.unit}</span
 						>. (Esc to cancel)
 					{:else}
-						<strong>Pick Mode Active:</strong> click a core plug on T5/T6 then click its matching
-						log feature — or <strong>press &amp; drag</strong> straight from core to log. Existing
-						<span class="font-semibold text-blue-700">T#</span> handles on the plot are also
-						draggable!
+						<strong>Pick Mode Active:</strong> click a shifted core plug on T5/T6 then click its
+						matching log feature — or <strong>press &amp; drag</strong> straight from core to log.
+						{#if workbench.coreTiePick.showUnshiftedGhost}
+							Hold <strong>Alt</strong> to snap to unshifted ghost markers.
+						{/if}
+						Existing <span class="font-semibold text-blue-700">T#</span> handles on the plot are
+						also draggable (hold <strong>Shift</strong> to bypass monotonic clamping).
 					{/if}
 				</div>
 			{/if}

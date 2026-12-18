@@ -3,10 +3,15 @@
 	import { postJson } from '$lib/api/client';
 	import NumericScrubber from '$lib/components/workbench/NumericScrubber.svelte';
 	import ParameterSection from '$lib/components/workbench/ParameterSection.svelte';
+	import CalculationProvenanceDrawer, {
+		type CalculationProvenanceEnvelope
+	} from '$lib/components/workbench/CalculationProvenanceDrawer.svelte';
 	import SavedParamsIndicator from '$lib/components/workbench/SavedParamsIndicator.svelte';
 	import {
 		projectData,
+		type RelpermFluidSystem,
 		type RelpermRtSet,
+		type RelpermViewSystem,
 		type SwirrApplyResult,
 		type SwirrEquationType,
 		type SwirrExtractionMode,
@@ -26,7 +31,7 @@
 	} from '$lib/state/projectData.svelte';
 	import { krTestKey, wellData, type KrTestQc } from '$lib/state/wellData.svelte';
 	import { workbench } from '$lib/state/workbench.svelte';
-	import { fmtNum } from '$lib/utils/formatters';
+	import { fmtNum, roundInputNum } from '$lib/utils/formatters';
 	import { gradeR2Parity, metricCardToneClass } from '$lib/utils/coreParityMetrics';
 	import { getRockTypeColor } from '$lib/utils/petrophysicsColors';
 	import { SCAL_FLUID_SYSTEM_OPTIONS, SCAL_FLUID_DEFAULT_PARAMS, type ScalFluidSystem } from '$lib/utils/poreThroat';
@@ -50,53 +55,80 @@
 		});
 	});
 
-	// ---- Measured lab Kr: per-rock-type fit, test exclusion and saved parameter sets ----
+	// ---- Measured lab Kr: multi-fluid, per-rock-type fit, test exclusion and saved sets ----
 	let krFitMsg = $state<string | null>(null);
+	let krFitWarnings = $state<string[]>([]);
 	let isFittingKr = $state(false);
 	let showKrTests = $state(false);
+	let showSwcrSplit = $state(false);
+	let isComputingExtra = $state(false);
 
 	interface KrTest {
 		key: string;
 		well: string;
 		sample: string;
 		depth: number;
+		fluidSystem: RelpermFluidSystem;
 		process: string;
 		method: KrMethod;
 		rt: number;
 		rows: Record<string, any>[];
 		flags: KrTestQc['flags'];
+		conditions: Record<string, any> | null;
 		included: boolean;
 	}
 
-	const SHAPE_KEYS = ['nw', 'no', 'lam', 'lw', 'ew', 'tw', 'lo', 'eo', 'to'] as const;
+	const OW_SHAPE_KEYS = ['nw', 'no', 'lam', 'lw', 'ew', 'tw', 'lo', 'eo', 'to'] as const;
+	const OG_SHAPE_KEYS = ['ng', 'nog', 'lam', 'lg', 'eg', 'tg', 'log', 'eog', 'tog'] as const;
+	const GW_SHAPE_KEYS = ['nw', 'ng', 'lam', 'lw', 'ew', 'tw', 'lg', 'eg', 'tg'] as const;
 
 	const krNumOrNull = (v: any): number | null =>
 		v === null || v === undefined || v === '' || !Number.isFinite(Number(v)) ? null : Number(v);
 
-	/** Measured tests (one plug, one process) across all project wells. */
-	const krTests = $derived.by(() => {
+	function normFluidSystem(v: any): RelpermFluidSystem {
+		const s = String(v || 'water_oil').toLowerCase();
+		if (s === 'gas_oil') return 'gas_oil';
+		if (s === 'gas_water') return 'gas_water';
+		return 'water_oil';
+	}
+
+	/** All measured tests (one plug, fluid system, process) across project wells. */
+	const allKrTests = $derived.by(() => {
 		const qcByKey = new Map(
 			wellData.projectScalKrQc.map((q) => [
-				krTestKey(q.well_name, q.sample_name, q.depth, q.process),
+				krTestKey(q.well_name, q.sample_name, q.depth, q.process, q.fluid_system),
 				q
 			])
 		);
+		const condByKey = new Map<string, Record<string, any>>();
+		for (const c of wellData.projectScalKrConditions) {
+			const d = Number(c.depth);
+			const fs = normFluidSystem(c.fluid_system);
+			const ck = `${c.well_name ?? ''}|${String(c.sample_name ?? '').trim()}|${Number.isFinite(d) ? d.toFixed(2) : ''}|${fs}`;
+			condByKey.set(ck, c);
+		}
 		const excluded = new Set(projectData.relpermExcludedTests);
 		const groups = new Map<string, KrTest>();
 		for (const r of wellData.projectScalKr) {
-			const key = krTestKey(r.well_name, r.sample_name, r.depth, r.process);
+			const fs = normFluidSystem(r.fluid_system);
+			const key = krTestKey(r.well_name, r.sample_name, r.depth, r.process, fs);
 			let t = groups.get(key);
 			if (!t) {
+				const d = Number(r.depth);
+				const ck = `${r.well_name ?? ''}|${String(r.sample_name ?? '').trim()}|${Number.isFinite(d) ? d.toFixed(2) : ''}|${fs}`;
+				const ckFallback = `${r.well_name ?? ''}|${String(r.sample_name ?? '').trim()}|${Number.isFinite(d) ? d.toFixed(2) : ''}|water_oil`;
 				t = {
 					key,
 					well: String(r.well_name ?? ''),
 					sample: String(r.sample_name ?? ''),
-					depth: Number(r.depth),
+					depth: d,
+					fluidSystem: fs,
 					process: String(r.process || 'drainage').toLowerCase(),
 					method: normalizeKrMethod(r.method),
 					rt: Number(projectData.classifyRockType(r.porosity, r.permeability)) || 1,
 					rows: [],
 					flags: qcByKey.get(key)?.flags ?? [],
+					conditions: condByKey.get(ck) ?? condByKey.get(ckFallback) ?? null,
 					included: !excluded.has(key)
 				};
 				groups.set(key, t);
@@ -107,6 +139,21 @@
 			(a, b) => a.rt - b.rt || a.well.localeCompare(b.well) || a.depth - b.depth
 		);
 	});
+
+	const krCountsBySystem = $derived.by(() => {
+		const c: Record<RelpermFluidSystem, number> = { water_oil: 0, gas_oil: 0, gas_water: 0 };
+		for (const t of allKrTests) c[t.fluidSystem]++;
+		return c;
+	});
+
+	const activeTwoPhaseSystem = $derived<RelpermFluidSystem>(
+		projectData.relpermFluidSystem === 'three_phase'
+			? 'water_oil'
+			: projectData.relpermFluidSystem
+	);
+
+	/** Measured tests for the active fluid system. */
+	const krTests = $derived(allKrTests.filter((t) => t.fluidSystem === activeTwoPhaseSystem));
 	const krImbCount = $derived(krTests.filter((t) => t.process === 'imbibition').length);
 	const krDrnCount = $derived(krTests.length - krImbCount);
 	/** Tests for the active process, before the Kr method filter (for chip counts). */
@@ -126,6 +173,31 @@
 			: krTestsForProcessAllMethods.filter((t) => projectData.relpermMethods.includes(t.method))
 	);
 
+	const krBasePermTypes = $derived.by(() => {
+		const s = new Set<string>();
+		for (const t of krTestsForProcess) {
+			const bt = String(t.conditions?.base_perm_type || '').trim();
+			if (bt) s.add(bt);
+		}
+		return [...s];
+	});
+
+	const activeRtSetsMap = $derived.by(() => {
+		if (activeTwoPhaseSystem === 'gas_oil') return projectData.relpermGasOilRtSets;
+		if (activeTwoPhaseSystem === 'gas_water') return projectData.relpermGasWaterRtSets;
+		return projectData.relpermRtSets;
+	});
+
+	function setActiveRtSetsMap(next: Record<string, RelpermRtSet>) {
+		if (activeTwoPhaseSystem === 'gas_oil') {
+			projectData.relpermGasOilRtSets = next;
+		} else if (activeTwoPhaseSystem === 'gas_water') {
+			projectData.relpermGasWaterRtSets = next;
+		} else {
+			projectData.relpermRtSets = next;
+		}
+	}
+
 	function toggleKrMethod(m: KrMethod | 'all') {
 		const cur = projectData.relpermMethods;
 		projectData.relpermMethods =
@@ -139,12 +211,12 @@
 		relpermPendingSave = true;
 	}
 	const relpermSetKeys = $derived(
-		Object.keys(projectData.relpermRtSets).sort((a, b) =>
+		Object.keys(activeRtSetsMap).sort((a, b) =>
 			a === 'all' ? -1 : b === 'all' ? 1 : Number(a) - Number(b)
 		)
 	);
 
-	// Only one process present: use it rather than showing an empty fit/plot
+	// Only one process present for active system: auto-select it rather than showing an empty fit/plot
 	$effect(() => {
 		if (krTests.length === 0) return;
 		if (projectData.relpermProcess === 'imbibition' && krImbCount === 0) {
@@ -153,6 +225,28 @@
 			projectData.relpermProcess = 'imbibition';
 		}
 	});
+
+	// PHY-02: keep krog_max synced to kro_max whenever endpoint lock is active
+	$effect(() => {
+		if (projectData.relpermSyncKroEndpoint) {
+			workbench.scalParams.krog_max = workbench.scalParams.kro_max;
+		}
+	});
+
+	function switchFluidSystem(fs: RelpermViewSystem) {
+		if (projectData.relpermFluidSystem === fs) return;
+		projectData.relpermFluidSystem = fs;
+		krFitMsg = null;
+		krFitWarnings = [];
+		if (fs === 'gas_oil') {
+			projectData.relpermProcess = krDrnCount > 0 || krImbCount === 0 ? 'drainage' : 'imbibition';
+			void computeScal();
+		} else if (fs === 'three_phase') {
+			void computeThreePhase();
+		} else {
+			void computeScal();
+		}
+	}
 
 	function toggleKrTest(key: string) {
 		const s = new Set(projectData.relpermExcludedTests);
@@ -171,17 +265,42 @@
 	/** Load a saved set into the editable model parameters and recompute the curves. */
 	async function selectRelpermSet(key: string) {
 		workbench.relpermActiveRt = key;
-		const s = projectData.relpermRtSets[key];
+		const s = activeRtSetsMap[key];
 		if (s) {
 			const p = workbench.scalParams as Record<string, any>;
 			p.model = s.model;
-			p.swirr = s.swirr;
-			p.sor = s.sor;
-			p.krw_max = s.krw_max;
-			p.kro_max = s.kro_max;
-			for (const k of SHAPE_KEYS) {
-				const v = (s as Record<string, any>)[k];
-				if (typeof v === 'number' && Number.isFinite(v)) p[k] = v;
+			if (activeTwoPhaseSystem === 'gas_oil') {
+				if (typeof s.swirr === 'number' && Number.isFinite(s.swirr)) p.swirr = s.swirr;
+				if (typeof s.sgc === 'number' && Number.isFinite(s.sgc)) p.sgc = s.sgc;
+				if (typeof s.sorg === 'number' && Number.isFinite(s.sorg)) p.sorg = s.sorg;
+				if (typeof s.krg_max === 'number' && Number.isFinite(s.krg_max)) p.krg_max = s.krg_max;
+				if (typeof s.krog_max === 'number' && Number.isFinite(s.krog_max) && !projectData.relpermSyncKroEndpoint) {
+					p.krog_max = s.krog_max;
+				}
+				for (const k of OG_SHAPE_KEYS) {
+					const v = (s as Record<string, any>)[k];
+					if (typeof v === 'number' && Number.isFinite(v)) p[k] = v;
+				}
+			} else if (activeTwoPhaseSystem === 'gas_water') {
+				p.swirr = s.swirr;
+				if (s.swcr != null && Number.isFinite(s.swcr)) p.swcr = s.swcr;
+				if (typeof s.sgr === 'number' && Number.isFinite(s.sgr)) p.sgr = s.sgr;
+				p.krw_max = s.krw_max;
+				if (typeof s.krg_max === 'number' && Number.isFinite(s.krg_max)) p.krg_max = s.krg_max;
+				for (const k of GW_SHAPE_KEYS) {
+					const v = (s as Record<string, any>)[k];
+					if (typeof v === 'number' && Number.isFinite(v)) p[k] = v;
+				}
+			} else {
+				p.swirr = s.swirr;
+				p.swcr = s.swcr ?? null;
+				p.sor = s.sor;
+				p.krw_max = s.krw_max;
+				p.kro_max = s.kro_max;
+				for (const k of OW_SHAPE_KEYS) {
+					const v = (s as Record<string, any>)[k];
+					if (typeof v === 'number' && Number.isFinite(v)) p[k] = v;
+				}
 			}
 		}
 		await computeScal();
@@ -189,21 +308,44 @@
 
 	async function fitKrByRockType() {
 		krFitMsg = null;
+		krFitWarnings = [];
+		const fs = activeTwoPhaseSystem;
 		const tests = krTestsForProcess.filter((t) => t.included);
 		if (tests.length === 0) {
-			krFitMsg = `No included ${projectData.relpermProcess} tests to fit.`;
+			krFitMsg = `No included ${projectData.relpermProcess} ${fs.replace('_', '–')} tests to fit.`;
 			return;
 		}
 		const samples: Array<Record<string, any>> = [];
 		for (const t of tests) {
-			const rows = [...t.rows].sort((a, b) => Number(a.sw) - Number(b.sw));
-			const base = {
+			const satKey = fs === 'gas_oil' ? 'sg' : 'sw';
+			const rows = [...t.rows].sort(
+				(a, b) => Number(a[satKey] ?? a.sw) - Number(b[satKey] ?? b.sw)
+			);
+			const cond = t.conditions ?? {};
+			const base: Record<string, any> = {
 				label: t.key,
-				sw: rows.map((r) => Number(r.sw)),
-				krw: rows.map((r) => krNumOrNull(r.krw)),
-				kro: rows.map((r) => krNumOrNull(r.kro))
+				swc_test: krNumOrNull(cond.swc_test) ?? (fs === 'gas_oil' ? workbench.scalParams.swirr : null),
+				base_perm_md: krNumOrNull(cond.base_perm_md),
+				k_abs_md: krNumOrNull(rows[0]?.permeability),
+				base_perm_type: cond.base_perm_type ?? null,
+				method: t.method,
+				mu_w_cp: krNumOrNull(cond.mu_w_cp),
+				mu_o_cp: krNumOrNull(cond.mu_o_cp),
+				net_stress_psi: krNumOrNull(cond.net_stress_psi)
 			};
-			// Each test feeds its own rock type and the field-wide (`all`) set
+			if (fs === 'gas_oil') {
+				base.sg = rows.map((r) => Number(r.sg ?? r.sw));
+				base.krg = rows.map((r) => krNumOrNull(r.krg));
+				base.krog = rows.map((r) => krNumOrNull(r.krog ?? r.kro));
+			} else if (fs === 'gas_water') {
+				base.sw = rows.map((r) => Number(r.sw));
+				base.krw = rows.map((r) => krNumOrNull(r.krw));
+				base.krg = rows.map((r) => krNumOrNull(r.krg ?? r.kro));
+			} else {
+				base.sw = rows.map((r) => Number(r.sw));
+				base.krw = rows.map((r) => krNumOrNull(r.krw));
+				base.kro = rows.map((r) => krNumOrNull(r.kro));
+			}
 			samples.push({ ...base, rt: String(t.rt) }, { ...base, rt: 'all' });
 		}
 		const sp = workbench.scalParams;
@@ -214,41 +356,65 @@
 				fits: Record<string, Record<string, any>>;
 				samples: Array<{ label: string; rt: string; used: boolean; excluded_reason?: string }>;
 			}>('/quick_pp/scal/fit_relperm_by_rt', {
+				fluid_system: fs,
 				model,
+				objective: projectData.relpermFitObjective,
 				endpoint_stat: projectData.relpermEndpointStat,
+				rebase_to_kabs: projectData.relpermRebaseKabs,
 				samples
 			});
 			const sets: Record<string, RelpermRtSet> = {};
 			const notes: string[] = [];
+			const warns = new Set<string>();
+			const shapeKeys =
+				fs === 'gas_oil' ? OG_SHAPE_KEYS : fs === 'gas_water' ? GW_SHAPE_KEYS : OW_SHAPE_KEYS;
 			for (const [rt, f] of Object.entries(res.fits ?? {})) {
-				const fellBack = model === 'let' && (f.model_water === 'corey' || f.model_oil === 'corey');
+				const fellBack =
+					model === 'let' &&
+					(f.model_water === 'corey' || f.model_oil === 'corey' || f.model_gas === 'corey');
+				for (const w of f.warnings ?? []) warns.add(String(w));
 				const set: RelpermRtSet = {
+					fluid_system: fs,
 					model: fellBack ? 'corey' : model,
-					swirr: Number(f.swirr),
-					sor: Number(f.sor),
+					objective: projectData.relpermFitObjective,
+					swirr: krNumOrNull(f.swirr) ?? sp.swirr,
+					swcr: krNumOrNull(f.swcr),
+					sor: krNumOrNull(f.sor) ?? sp.sor,
+					sgc: krNumOrNull(f.sgc) ?? sp.sgc,
+					sorg: krNumOrNull(f.sorg) ?? sp.sorg,
+					sgr: krNumOrNull(f.sgr) ?? sp.sgr,
 					krw_max: krNumOrNull(f.krw_max) ?? sp.krw_max,
 					kro_max: krNumOrNull(f.kro_max) ?? sp.kro_max,
+					krg_max: krNumOrNull(f.krg_max) ?? sp.krg_max,
+					krog_max:
+						fs === 'gas_oil' && projectData.relpermSyncKroEndpoint
+							? sp.kro_max
+							: (krNumOrNull(f.krog_max) ?? sp.krog_max),
 					n_samples: f.n_samples,
 					n_points_krw: f.n_points_krw,
 					n_points_kro: f.n_points_kro,
+					n_points_krg: f.n_points_krg,
+					n_points_krog: f.n_points_krog,
 					rmse_krw_norm: f.rmse_krw_norm,
 					rmse_kro_norm: f.rmse_kro_norm,
+					rmse_krg_norm: f.rmse_krg_norm,
+					rmse_krog_norm: f.rmse_krog_norm,
+					log_rmse_krw_norm: f.log_rmse_krw_norm,
+					log_rmse_kro_norm: f.log_rmse_kro_norm,
+					log_rmse_krg_norm: f.log_rmse_krg_norm,
+					log_rmse_krog_norm: f.log_rmse_krog_norm,
+					warnings: f.warnings ?? [],
 					samples: f.samples,
 					process: projectData.relpermProcess,
 					source: 'lab_fit',
 					saved_at: new Date().toISOString()
 				};
-				for (const k of SHAPE_KEYS) {
+				for (const k of shapeKeys) {
 					const v = krNumOrNull(f[k]);
 					(set as Record<string, any>)[k] = v ?? (sp as Record<string, any>)[k];
 				}
 				if (fellBack) {
 					notes.push(`${rt === 'all' ? 'Field' : `RT ${rt}`}: too few points for LET, used Corey`);
-				}
-				if (f.krw_max == null || f.kro_max == null) {
-					notes.push(
-						`${rt === 'all' ? 'Field' : `RT ${rt}`}: no ${f.krw_max == null ? 'krw' : 'kro'} data, kept the current end point`
-					);
 				}
 				sets[rt] = set;
 			}
@@ -256,12 +422,13 @@
 				krFitMsg = 'No test had enough points (3) and a mobile range above 0.05 to fit.';
 				return;
 			}
-			projectData.relpermRtSets = sets;
+			setActiveRtSetsMap(sets);
+			krFitWarnings = [...warns];
 			const unused = (res.samples ?? []).filter((s) => !s.used && s.rt !== 'all');
 			const nRt = Object.keys(sets).filter((k) => k !== 'all').length;
 			krFitMsg =
-				`Fitted ${model.toUpperCase()} for ${nRt} rock type(s) and a field set from ${tests.length} ${projectData.relpermProcess} test(s).` +
-				(unused.length ? ` ${unused.length} test(s) not used (too few points or no mobile range).` : '') +
+				`Fitted ${model.toUpperCase()} (${projectData.relpermFitObjective}) for ${nRt} RT(s) + Field from ${tests.length} ${projectData.relpermProcess} test(s).` +
+				(unused.length ? ` ${unused.length} test(s) excluded.` : '') +
 				(notes.length ? ` ${notes.join('; ')}.` : '');
 			const nextKey = sets[workbench.relpermActiveRt] ? workbench.relpermActiveRt : 'all';
 			await selectRelpermSet(nextKey);
@@ -460,17 +627,213 @@
 	});
 
 	async function computeScal() {
+		if (projectData.relpermFluidSystem === 'three_phase') {
+			await computeThreePhase();
+			return;
+		}
 		projectData.isComputingMultiWell = true;
 		projectData.error = null;
 		const sp = workbench.scalParams;
+		const fs = activeTwoPhaseSystem;
 		try {
-			const [relpermRes, swofRes] = await Promise.all([
+			const amottVals = krTestsForProcess
+				.map((t) => krNumOrNull(t.conditions?.amott_index))
+				.filter((v): v is number => v !== null);
+			const meanAmott = amottVals.length
+				? amottVals.reduce((a, b) => a + b, 0) / amottVals.length
+				: null;
+
+			const relpermPayload: Record<string, any> = {
+				fluid_system: fs,
+				model: sp.model,
+				swirr: sp.swirr,
+				swcr: showSwcrSplit ? sp.swcr : null,
+				sor: sp.sor,
+				sgc: sp.sgc,
+				sorg: sp.sorg,
+				sgr: sp.sgr,
+				krw_max: sp.krw_max,
+				kro_max: sp.kro_max,
+				krg_max: sp.krg_max,
+				krog_max: projectData.relpermSyncKroEndpoint ? sp.kro_max : sp.krog_max,
+				nw: sp.nw,
+				no: sp.no,
+				ng: sp.ng,
+				nog: sp.nog,
+				lam: sp.lam,
+				lw: sp.lw,
+				ew: sp.ew,
+				tw: sp.tw,
+				lo: sp.lo,
+				eo: sp.eo,
+				to: sp.to,
+				lg: sp.lg,
+				eg: sp.eg,
+				tg: sp.tg,
+				log: sp.log,
+				eog: sp.eog,
+				tog: sp.tog,
+				mu_w: sp.mu_w,
+				mu_o: sp.mu_o,
+				mu_g: sp.mu_g,
+				amott_index: meanAmott
+			};
+
+			const deckPromise =
+				fs === 'gas_oil'
+					? postJson<{
+							table: Array<{ SG: number; KRG: number; KROG: number; PCOG: number }>;
+							sgof_keyword: string;
+						}>('/quick_pp/scal/sgof', {
+							model: sp.model,
+							swirr: sp.swirr,
+							sgc: sp.sgc,
+							sorg: sp.sorg,
+							krg_max: sp.krg_max,
+							krog_max: projectData.relpermSyncKroEndpoint ? sp.kro_max : sp.krog_max,
+							ng: sp.ng,
+							nog: sp.nog,
+							lam: sp.lam,
+							lg: sp.lg,
+							eg: sp.eg,
+							tg: sp.tg,
+							log: sp.log,
+							eog: sp.eog,
+							tog: sp.tog,
+							pcog_entry: sp.pcog_entry,
+							pcog_exponent: sp.pcog_exponent,
+							pcog_max: sp.pcog_max,
+							n_points: sp.n_points
+						})
+					: fs === 'gas_water'
+						? postJson<{ swgf_keyword: string }>('/quick_pp/scal/swgf', {
+								model: sp.model,
+								swirr: sp.swirr,
+								swcr: showSwcrSplit ? sp.swcr : null,
+								sgr: sp.sgr,
+								krw_max: sp.krw_max,
+								krg_max: sp.krg_max,
+								nw: sp.nw,
+								ng: sp.ng,
+								lam: sp.lam,
+								lw: sp.lw,
+								ew: sp.ew,
+								tw: sp.tw,
+								lg: sp.lg,
+								eg: sp.eg,
+								tg: sp.tg,
+								pc_entry: sp.pc_entry,
+								pc_exponent: sp.pc_exponent,
+								pc_max: sp.pc_max,
+								n_points: sp.n_points
+							})
+						: postJson<{
+								table: Array<{ SW: number; KRW: number; KROW: number; PCOW: number }>;
+								swof_keyword: string;
+							}>('/quick_pp/scal/swof', {
+								model: sp.model,
+								swirr: sp.swirr,
+								swcr: showSwcrSplit ? sp.swcr : null,
+								sor: sp.sor,
+								krw_max: sp.krw_max,
+								kro_max: sp.kro_max,
+								nw: sp.nw,
+								no: sp.no,
+								lam: sp.lam,
+								lw: sp.lw,
+								ew: sp.ew,
+								tw: sp.tw,
+								lo: sp.lo,
+								eo: sp.eo,
+								to: sp.to,
+								pc_entry: sp.pc_entry,
+								pc_exponent: sp.pc_exponent,
+								pc_max: sp.pc_max,
+								allow_negative_pc: sp.allow_negative_pc,
+								skjaeveland_params: sp.allow_negative_pc
+									? { cw: sp.skj_cw, aw: sp.skj_aw, co: sp.skj_co, ao: sp.skj_ao }
+									: null,
+								n_points: sp.n_points
+							});
+
+			const [relpermRes, deckRes] = await Promise.all([
 				postJson<{
+					fluid_system: RelpermFluidSystem;
 					model: string;
-					data: Array<{ sw: number; swn: number; krw: number; kro: number; fw: number }>;
-				}>('/quick_pp/scal/relperm', {
+					data: Array<Record<string, number>>;
+					welge?: any;
+					craig?: any;
+				}>('/quick_pp/scal/relperm', relpermPayload),
+				deckPromise
+			]);
+
+			const rows = relpermRes.data || [];
+			const prev = workbench.scalResult;
+			if (fs === 'gas_oil') {
+				workbench.scalResult = {
+					...(prev ?? { sw: [], se: [], krw: [], kro: [], fw: [], swofTable: [], swofKeyword: '' }),
+					fluid_system: 'gas_oil',
+					sg: rows.map((r) => r.sg),
+					sl: rows.map((r) => r.sl),
+					sgn: rows.map((r) => r.sgn),
+					krg: rows.map((r) => r.krg),
+					krog: rows.map((r) => r.krog),
+					fg: rows.map((r) => r.fg),
+					welge: relpermRes.welge ?? null,
+					craig: null,
+					sgofTable: (deckRes as any).table ?? [],
+					sgofKeyword: (deckRes as any).sgof_keyword ?? ''
+				};
+			} else if (fs === 'gas_water') {
+				workbench.scalResult = {
+					...(prev ?? { sw: [], se: [], krw: [], kro: [], fw: [], swofTable: [], swofKeyword: '' }),
+					fluid_system: 'gas_water',
+					sw: rows.map((r) => r.sw),
+					sg: rows.map((r) => r.sg),
+					se: rows.map((r) => r.swn),
+					krw: rows.map((r) => r.krw),
+					krg: rows.map((r) => r.krg),
+					fw: rows.map((r) => r.fw),
+					fg: rows.map((r) => r.fg),
+					welge: relpermRes.welge ?? null,
+					craig: null,
+					swgfKeyword: (deckRes as any).swgf_keyword ?? ''
+				};
+			} else {
+				workbench.scalResult = {
+					...(prev ?? { sw: [], se: [], krw: [], kro: [], fw: [], swofTable: [], swofKeyword: '' }),
+					fluid_system: 'water_oil',
+					sw: rows.map((r) => r.sw),
+					se: rows.map((r) => r.swn),
+					krw: rows.map((r) => r.krw),
+					kro: rows.map((r) => r.kro),
+					fw: rows.map((r) => r.fw),
+					welge: relpermRes.welge ?? null,
+					craig: relpermRes.craig ?? null,
+					swofTable: (deckRes as any).table ?? [],
+					swofKeyword: (deckRes as any).swof_keyword ?? ''
+				};
+			}
+			relpermPendingSave = true;
+		} catch (e: any) {
+			projectData.error = e?.message || 'SCAL Rel-Perm calculation error';
+		} finally {
+			projectData.isComputingMultiWell = false;
+		}
+	}
+
+	async function computeThreePhase() {
+		isComputingExtra = true;
+		projectData.error = null;
+		const sp = workbench.scalParams;
+		try {
+			const tpRes = await postJson<any>('/quick_pp/scal/three_phase', {
+				model: projectData.relpermThreePhaseModel,
+				n_grid: 21,
+				swof: {
 					model: sp.model,
 					swirr: sp.swirr,
+					swcr: showSwcrSplit ? sp.swcr : null,
 					sor: sp.sor,
 					krw_max: sp.krw_max,
 					kro_max: sp.kro_max,
@@ -483,83 +846,155 @@
 					lo: sp.lo,
 					eo: sp.eo,
 					to: sp.to
-				}),
-				postJson<{
-					table: Array<{ SW: number; KRW: number; KROW: number; PCOW: number }>;
-					swof_keyword: string;
-				}>('/quick_pp/scal/swof', {
+				},
+				sgof: {
 					model: sp.model,
 					swirr: sp.swirr,
-					sor: sp.sor,
-					krw_max: sp.krw_max,
-					kro_max: sp.kro_max,
-					nw: sp.nw,
-					no: sp.no,
+					sgc: sp.sgc,
+					sorg: sp.sorg,
+					krg_max: sp.krg_max,
+					krog_max: projectData.relpermSyncKroEndpoint ? sp.kro_max : sp.krog_max,
+					ng: sp.ng,
+					nog: sp.nog,
 					lam: sp.lam,
-					lw: sp.lw,
-					ew: sp.ew,
-					tw: sp.tw,
-					lo: sp.lo,
-					eo: sp.eo,
-					to: sp.to,
-					pc_entry: sp.pc_entry,
-					pc_exponent: sp.pc_exponent,
-					pc_max: sp.pc_max,
-					n_points: sp.n_points
-				})
-			]);
-
-			const rows = relpermRes.data || [];
-			const swArr = rows.map((r) => r.sw);
-			const seArr = rows.map((r) => r.swn);
-			const krwArr = rows.map((r) => r.krw);
-			const kroArr = rows.map((r) => r.kro);
-			const fwArr = rows.map((r, i) => {
-				const kw = krwArr[i] / Math.max(1e-6, sp.mu_w);
-				const ko = kroArr[i] / Math.max(1e-6, sp.mu_o);
-				return kw + ko > 0 ? kw / (kw + ko) : (r.fw ?? 0);
+					lg: sp.lg,
+					eg: sp.eg,
+					tg: sp.tg,
+					log: sp.log,
+					eog: sp.eog,
+					tog: sp.tog
+				}
 			});
-
 			workbench.scalResult = {
-				sw: swArr,
-				se: seArr,
-				krw: krwArr,
-				kro: kroArr,
-				fw: fwArr,
-				swofTable: swofRes.table,
-				swofKeyword: swofRes.swof_keyword
+				...(workbench.scalResult ?? {
+					sw: [],
+					se: [],
+					krw: [],
+					kro: [],
+					fw: [],
+					swofTable: [],
+					swofKeyword: ''
+				}),
+				threePhase: tpRes
 			};
+		} catch (e: any) {
+			projectData.error = e?.message || '3-Phase Rel-Perm calculation error';
+		} finally {
+			isComputingExtra = false;
+		}
+	}
+
+	async function computeUncertaintyEnvelope() {
+		isComputingExtra = true;
+		projectData.error = null;
+		const sp = workbench.scalParams;
+		const fs = activeTwoPhaseSystem;
+		try {
+			const sampleEps = wellData.projectScalKrQc
+				.filter((q) => normFluidSystem(q.fluid_system) === fs)
+				.map((q) => q.endpoints);
+			const uncRes = await postJson<any>('/quick_pp/scal/uncertainty', {
+				fluid_system: fs,
+				rt_fit: { ...sp, krog_max: projectData.relpermSyncKroEndpoint ? sp.kro_max : sp.krog_max },
+				sample_endpoints: sampleEps.length > 0 ? sampleEps : null
+			});
+			workbench.scalResult = {
+				...(workbench.scalResult ?? {
+					sw: [],
+					se: [],
+					krw: [],
+					kro: [],
+					fw: [],
+					swofTable: [],
+					swofKeyword: ''
+				}),
+				uncertainty: uncRes
+			};
+			projectData.relpermShowUncertainty = true;
+		} catch (e: any) {
+			projectData.error = e?.message || 'Uncertainty envelope error';
+		} finally {
+			isComputingExtra = false;
+		}
+	}
+
+	async function computeHysteresisPreview() {
+		isComputingExtra = true;
+		projectData.error = null;
+		const sp = workbench.scalParams;
+		try {
+			const hRes = await postJson<any>('/quick_pp/scal/hysteresis', {
+				land_c: projectData.relpermHysteresisLandC,
+				model: projectData.relpermHysteresisModel,
+				s_rev: Math.min(0.65, Math.max(0.25, 1.0 - sp.swirr - sp.sorg - 0.05)),
+				s_min: sp.sgc,
+				s_max: Math.max(0.3, 1.0 - sp.swirr),
+				kr_drain_max: sp.krg_max,
+				kr_imb_max: Math.max(0.2, sp.krg_max * 0.85),
+				n_drain: sp.ng,
+				n_imb: sp.ng + 0.5
+			});
+			workbench.scalResult = {
+				...(workbench.scalResult ?? {
+					sw: [],
+					se: [],
+					krw: [],
+					kro: [],
+					fw: [],
+					swofTable: [],
+					swofKeyword: ''
+				}),
+				hysteresis: hRes
+			};
+			projectData.relpermShowHysteresis = true;
 			relpermPendingSave = true;
 		} catch (e: any) {
-			projectData.error = e?.message || 'SCAL Rel-Perm calculation error';
+			projectData.error = e?.message || 'Hysteresis preview error';
 		} finally {
-			projectData.isComputingMultiWell = false;
+			isComputingExtra = false;
 		}
 	}
 
 	/** Copy the current model parameters into the active rock-type set (marked as edited if changed). */
 	function storeActiveRelpermSet() {
 		const key = workbench.relpermActiveRt || 'all';
+		const fs = activeTwoPhaseSystem;
 		const sp = workbench.scalParams as Record<string, any>;
-		const prev = projectData.relpermRtSets[key];
+		const prev = activeRtSetsMap[key];
+		const shapeKeys =
+			fs === 'gas_oil' ? OG_SHAPE_KEYS : fs === 'gas_water' ? GW_SHAPE_KEYS : OW_SHAPE_KEYS;
 		const next: RelpermRtSet = {
 			...(prev ?? {}),
+			fluid_system: fs,
 			model: sp.model,
+			objective: projectData.relpermFitObjective,
 			swirr: sp.swirr,
+			swcr: showSwcrSplit ? sp.swcr : null,
 			sor: sp.sor,
+			sgc: sp.sgc,
+			sorg: sp.sorg,
+			sgr: sp.sgr,
 			krw_max: sp.krw_max,
 			kro_max: sp.kro_max,
+			krg_max: sp.krg_max,
+			krog_max: projectData.relpermSyncKroEndpoint ? sp.kro_max : sp.krog_max,
 			source: prev?.source ?? 'edited',
 			saved_at: new Date().toISOString()
 		};
-		for (const k of SHAPE_KEYS) (next as Record<string, any>)[k] = sp[k];
+		for (const k of shapeKeys) (next as Record<string, any>)[k] = sp[k];
+		const compareKeys =
+			fs === 'gas_oil'
+				? ['model', 'swirr', 'sgc', 'sorg', 'krg_max', 'krog_max', ...OG_SHAPE_KEYS]
+				: fs === 'gas_water'
+					? ['model', 'swirr', 'sgr', 'krw_max', 'krg_max', ...GW_SHAPE_KEYS]
+					: ['model', 'swirr', 'swcr', 'sor', 'krw_max', 'kro_max', ...OW_SHAPE_KEYS];
 		const changed =
 			!prev ||
-			(['model', 'swirr', 'sor', 'krw_max', 'kro_max', ...SHAPE_KEYS] as string[]).some(
+			compareKeys.some(
 				(k) => (prev as Record<string, any>)[k] !== (next as Record<string, any>)[k]
 			);
 		if (changed) next.source = 'edited';
-		projectData.relpermRtSets = { ...projectData.relpermRtSets, [key]: next };
+		setActiveRtSetsMap({ ...activeRtSetsMap, [key]: next });
 	}
 
 	async function saveRelpermParams() {
@@ -572,10 +1007,8 @@
 		projectData.isComputingMultiWell = true;
 		projectData.error = null;
 		try {
-			// Project level: per-rock-type sets used by Deliverables (SWOF per SATNUM) and the report
 			storeActiveRelpermSet();
 			await projectData.persistProjectParams([], ['relperm']);
-			// Well level: kept for the single-well SCAL step and older report paths
 			if (wid) {
 				const extraConfig: Record<string, any> = {
 					scal_params: { ...workbench.scalParams }
@@ -591,9 +1024,15 @@
 				}
 			}
 			relpermPendingSave = false;
+			const sysLbl =
+				activeTwoPhaseSystem === 'gas_oil'
+					? 'Gas–Oil'
+					: activeTwoPhaseSystem === 'gas_water'
+						? 'Gas–Water'
+						: 'Water–Oil';
 			const label =
 				workbench.relpermActiveRt === 'all' ? 'field set' : `RT ${workbench.relpermActiveRt}`;
-			wellData.lastSavedMessage = `Saved Rel-Perm parameters (${label}) ✓`;
+			wellData.lastSavedMessage = `Saved ${sysLbl} Rel-Perm parameters (${label}) ✓`;
 		} catch (e: any) {
 			projectData.error = e?.message || 'Failed to save Rel-Perm parameters';
 		} finally {
@@ -601,22 +1040,35 @@
 		}
 	}
 
+	const activeDeckKeyword = $derived(
+		activeTwoPhaseSystem === 'gas_oil'
+			? (workbench.scalResult?.sgofKeyword ?? '')
+			: activeTwoPhaseSystem === 'gas_water'
+				? (workbench.scalResult?.swgfKeyword ?? '')
+				: (workbench.scalResult?.swofKeyword ?? '')
+	);
+	const activeDeckName = $derived(
+		activeTwoPhaseSystem === 'gas_oil'
+			? 'SGOF'
+			: activeTwoPhaseSystem === 'gas_water'
+				? 'SWGF'
+				: 'SWOF'
+	);
+
 	async function copySwofKeyword() {
-		const kw = workbench.scalResult?.swofKeyword;
-		if (!kw) return;
-		await navigator.clipboard.writeText(kw);
+		if (!activeDeckKeyword) return;
+		await navigator.clipboard.writeText(activeDeckKeyword);
 		copiedSwof = true;
 		setTimeout(() => (copiedSwof = false), 2000);
 	}
 
 	function downloadSwofInc() {
-		const kw = workbench.scalResult?.swofKeyword;
-		if (!kw) return;
-		const blob = new Blob([kw], { type: 'text/plain;charset=utf-8;' });
+		if (!activeDeckKeyword) return;
+		const blob = new Blob([activeDeckKeyword], { type: 'text/plain;charset=utf-8;' });
 		const url = URL.createObjectURL(blob);
 		const a = document.createElement('a');
 		a.href = url;
-		a.download = `${workbench.projectId || 'FIELD_SCAL'}_SWOF.INC`;
+		a.download = `${workbench.projectId || 'FIELD_SCAL'}_${activeDeckName}.INC`;
 		a.click();
 		URL.revokeObjectURL(url);
 	}
@@ -684,6 +1136,9 @@
 			);
 			if (!projectData.isLatestSwirrRequest(token)) return; // superseded
 			if (res.rules) projectData.swirrConfig.rules = res.rules;
+			if ((res as any).provenance) {
+				projectData.setModuleProvenance('swirr_corr', (res as any).provenance);
+			}
 			projectData.applySwirrFitResponse(res, pid, autoFit);
 			void projectData.persistProjectParams([], ['swirr-corr', 'shf']);
 		} catch (e: any) {
@@ -729,6 +1184,9 @@
 				}
 			);
 			projectData.swirrApplyResult = applyRes;
+			if ((applyRes as any).provenance) {
+				projectData.setModuleProvenance('swirr_corr', (applyRes as any).provenance);
+			}
 			projectData.markMultiWellComputed('swirr-corr');
 			void projectData.persistProjectParams([], ['swirr-corr', 'shf']);
 			applyActiveWellSwirrCurve(applyRes);
@@ -739,6 +1197,42 @@
 			projectData.isComputingMultiWell = false;
 		}
 	}
+
+	let scalRelpermProvenanceEnvelope = $derived.by((): CalculationProvenanceEnvelope => {
+		const isDynamic = workbench.scalSubMode !== 'static';
+		const backendEnv = projectData.getModuleProvenance('swirr_corr');
+		if (!isDynamic && backendEnv) return backendEnv;
+		const cfg = projectData.swirrConfig;
+		const relModel = workbench.scalParams.model ?? 'corey';
+		return {
+			module: 'swirr_corr',
+			method: isDynamic ? `relperm_${relModel}` : `swirr_${cfg.equationType}`,
+			basis: projectData.poroSatBasis ?? 'total',
+			ssot_anchor: 'mw-standalone-scal-relperm',
+			ssot_anchors: [
+				'mw-standalone-scal-relperm',
+				'method-scal-pc-swirr',
+				'method-relperm-and-swof'
+			],
+			triggered_by: 'ui',
+			saved: null,
+			params_used: isDynamic
+				? {
+						relperm_model: { value: relModel, origin: 'user' },
+						swirr_endpoint: { value: workbench.scalParams.swirr, origin: 'user' },
+						sor_endpoint: { value: workbench.scalParams.sor, origin: 'user' },
+						deck_validation: { value: 'GATE-11 ASCII monotonic check', origin: 'default' }
+					}
+				: {
+						equation_type: { value: cfg.equationType, origin: 'user' },
+						extraction_mode: { value: cfg.extractionMode, origin: 'user' },
+						pc_domain: { value: cfg.pcDomain ?? 'lab', origin: 'user' },
+						reference_pc_psi: { value: cfg.referencePcPsi, origin: 'user' },
+						fit_scope: { value: cfg.fitScope, origin: 'user' }
+					},
+			units: { reference_pc_psi: 'psi', SWIRR: 'v/v' }
+		};
+	});
 
 	async function saveAllWells() {
 		if (!workbench.projectId || !projectData.hasPendingMultiWell('swirr-corr')) return;
@@ -995,7 +1489,7 @@
 		<div
 			class="grid grid-cols-2 gap-1 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-0.5"
 		>
-			{#each [['static', '1. Swirr & Pc Fit (Static)'], ['relperm', '2. Rel-Perm & SWOF (Dynamic)']] as [mKey, mLbl]}
+			{#each [['static', '1. Swirr & Pc Fit (Static)'], ['relperm', '2. Rel-Perm & Decks (Dynamic)']] as [mKey, mLbl]}
 				<button
 					type="button"
 					onclick={() => switchScalSubMode(mKey as 'static' | 'relperm')}
@@ -1308,7 +1802,7 @@
 											<input
 												type="number"
 												step="0.01"
-												value={rule.a}
+												value={roundInputNum(rule.a, 4)}
 												onchange={(e) =>
 													updateRuleCoeff(
 														scopeKey,
@@ -1322,7 +1816,7 @@
 											<input
 												type="number"
 												step="0.01"
-												value={rule.b}
+												value={roundInputNum(rule.b, 4)}
 												onchange={(e) =>
 													updateRuleCoeff(
 														scopeKey,
@@ -1337,7 +1831,7 @@
 												<input
 													type="number"
 													step="0.01"
-													value={rule.c ?? 0.5}
+													value={roundInputNum(rule.c ?? 0.5, 4)}
 													onchange={(e) =>
 														updateRuleCoeff(
 															scopeKey,
@@ -2612,7 +3106,7 @@
 												<input
 													type="number"
 													step="0.005"
-													value={fit.a}
+													value={roundInputNum(fit.a, 4)}
 													onchange={(e) =>
 														updateShfFitParam(
 															rf,
@@ -2627,7 +3121,7 @@
 												<input
 													type="number"
 													step="0.01"
-													value={fit.b}
+													value={roundInputNum(fit.b, 3)}
 													onchange={(e) =>
 														updateShfFitParam(
 															rf,
@@ -2645,7 +3139,7 @@
 														min="0"
 														max="0.95"
 														step="0.01"
-														value={fit.swr ?? 0}
+														value={roundInputNum(fit.swr ?? 0, 3)}
 														title={fit.swr_fixed
 															? `Swr fixed at prior (${fmtNum(fit.swr ?? 0, 3)}) due to limited plugs/points`
 															: Number.isFinite(fit.swr_lo) && Number.isFinite(fit.swr_hi)
@@ -2670,7 +3164,7 @@
 													<input
 														type="number"
 														step="0.05"
-														value={fit.c ?? 1.5}
+														value={roundInputNum(fit.c ?? 1.5, 3)}
 														onchange={(e) =>
 															updateShfFitParam(
 																rf,
@@ -2686,7 +3180,7 @@
 													<input
 														type="number"
 														step="0.1"
-														value={fit.d ?? 0.5}
+														value={roundInputNum(fit.d ?? 0.5, 3)}
 														onchange={(e) =>
 															updateShfFitParam(
 																rf,
@@ -2832,11 +3326,97 @@
 				</div>
 			</ParameterSection>
 		{:else}
-			<!-- Mode 2: Rel-Perm & SWOF (Dynamic) -->
+			<!-- Mode 2: Multi-Fluid Rel-Perm & Dynamic Decks -->
+			<div class="border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2 py-1.5">
+				<div class="grid grid-cols-4 gap-1 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-0.5">
+					{#each [
+						['water_oil', `W–O (${krCountsBySystem.water_oil})`, 'Water–Oil relative permeability & SWOF'],
+						['gas_oil', `G–O (${krCountsBySystem.gas_oil})`, 'Gas–Oil relative permeability & SGOF'],
+						['gas_water', `G–W (${krCountsBySystem.gas_water})`, 'Dry-gas Water–Gas (SWFN / SGFN)'],
+						['three_phase', '3-Phase', 'Stone I / Stone II / Baker 3-phase oil kr preview']
+					] as [fsKey, fsLbl, fsTitle]}
+						<button
+							type="button"
+							title={fsTitle}
+							onclick={() => switchFluidSystem(fsKey as RelpermViewSystem)}
+							class="h-5.5 rounded-xs px-1 text-[9.5px] font-semibold transition-colors {projectData.relpermFluidSystem === fsKey
+								? 'bg-[var(--accent-primary)] text-white shadow-2xs'
+								: 'text-[var(--text-secondary)] hover:bg-slate-100 hover:text-[var(--text-primary)]'}"
+						>
+							{fsLbl}
+						</button>
+					{/each}
+				</div>
+			</div>
+
+			{#if projectData.relpermFluidSystem === 'three_phase'}
+				<ParameterSection
+					title="1. Three-Phase Oil Rel-Perm (SOF3)"
+					badge={projectData.relpermThreePhaseModel.toUpperCase()}
+					defaultOpen={true}
+				>
+					<div class="grid grid-cols-3 gap-1">
+						{#each [['stone1', 'Stone I'], ['stone2', 'Stone II'], ['baker', 'Baker Linear']] as [mKey, mLbl]}
+							<button
+								type="button"
+								onclick={() => {
+									projectData.relpermThreePhaseModel = mKey as any;
+									void computeThreePhase();
+								}}
+								class="h-6 rounded-sm border text-[10px] font-medium {projectData.relpermThreePhaseModel === mKey
+									? 'border-[var(--accent-primary)] bg-blue-50 font-semibold text-[var(--accent-primary)]'
+									: 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-slate-50'}"
+							>
+								{mLbl}
+							</button>
+						{/each}
+					</div>
+
+					{@const tp = workbench.scalResult?.threePhase}
+					{@const epDelta = Math.abs(workbench.scalParams.kro_max - (projectData.relpermSyncKroEndpoint ? workbench.scalParams.kro_max : workbench.scalParams.krog_max))}
+					<div class="mt-2 rounded-xs border p-1.5 text-[9.5px] {epDelta <= 1e-3 ? 'border-emerald-300 bg-emerald-50/70 text-emerald-950' : 'border-amber-300 bg-amber-50 text-amber-950'}">
+						<div class="flex items-center justify-between font-semibold">
+							<span>PHY-02 Endpoint Identity</span>
+							<span class="mono-num">{epDelta <= 1e-3 ? 'MATCHED ✓' : `Δ = ${fmtNum(epDelta, 4)} ⚠`}</span>
+						</div>
+						<div class="mt-0.5 text-[9px] opacity-85">
+							KROW(Swc) = {fmtNum(workbench.scalParams.kro_max, 3)} · KROG(Sg=0) = {fmtNum(projectData.relpermSyncKroEndpoint ? workbench.scalParams.kro_max : workbench.scalParams.krog_max, 3)}
+						</div>
+						{#if epDelta > 1e-3}
+							<button
+								type="button"
+								onclick={() => {
+									projectData.relpermSyncKroEndpoint = true;
+									workbench.scalParams.krog_max = workbench.scalParams.kro_max;
+									void computeThreePhase();
+								}}
+								class="mt-1 rounded-xs bg-amber-600 px-1.5 py-0.5 text-[9px] font-semibold text-white hover:bg-amber-700"
+							>
+								Sync krog,max = krow(Swc)
+							</button>
+						{/if}
+					</div>
+
+					{#if tp && tp.negative_intermediate_count > 0}
+						<div class="mt-1.5 rounded-xs border border-amber-300 bg-amber-50 p-1.5 text-[9.5px] text-amber-900">
+							⚠ Stone II produced {tp.negative_intermediate_count} negative intermediate point(s) (clipped to 0). Consider Stone I or Baker.
+						</div>
+					{/if}
+
+					<button
+						type="button"
+						disabled={isComputingExtra}
+						onclick={computeThreePhase}
+						class="mt-2 h-6 w-full rounded-xs border border-[var(--accent-primary)] bg-blue-50 text-[10px] font-semibold text-[var(--accent-primary)] hover:bg-blue-100 disabled:opacity-40"
+					>
+						{isComputingExtra ? 'Computing 3-Phase…' : 'Refresh 3-Phase Contour Grid'}
+					</button>
+				</ParameterSection>
+			{:else}
 			<ParameterSection
 				title="1. Relative Permeability Model"
-				badge={workbench.scalParams.model.toUpperCase()}
-				defaultOpen={false}
+				badge="{activeTwoPhaseSystem === 'gas_oil' ? 'G–O' : activeTwoPhaseSystem === 'gas_water' ? 'G–W' : 'W–O'} · {workbench.scalParams.model.toUpperCase()}"
+				defaultOpen={true}
 			>
 				<div class="grid grid-cols-3 gap-1">
 					{#each [['let', 'LET (3-Param)'], ['corey', 'Corey'], ['brooks_corey', 'Brooks-Corey']] as [m, lbl]}
@@ -2861,15 +3441,15 @@
 					<div
 						class="mb-1 flex items-center justify-between text-[9.5px] text-[var(--text-secondary)]"
 					>
-						<span class="font-semibold">Measured Lab Kr (SCAL)</span>
+						<span class="font-semibold">Measured Lab Kr ({activeTwoPhaseSystem.replace('_', '–').toUpperCase()})</span>
 						<span class="mono-num text-[9px] text-[var(--text-muted)]"
-							>{krTests.length} tests · {wellData.projectScalKr.length} pts</span
+							>{krTests.length} tests</span
 						>
 					</div>
 					{#if krTests.length === 0}
 						<p class="text-[9.5px] leading-snug text-[var(--text-muted)]">
-							No measured Kr in this project. Add it in Ancillary &gt; Kr or import via
-							SCAL (Kr).
+							No measured {activeTwoPhaseSystem.replace('_', '–')} Kr in this project. Add it in
+							Ancillary &gt; Kr or import via SCAL (Kr) with {activeTwoPhaseSystem === 'gas_oil' ? 'Sg/Sl, Krg, Krog' : activeTwoPhaseSystem === 'gas_water' ? 'Sw, Krw, Krg' : 'Sw, Krw, Kro'}.
 						</p>
 					{:else}
 						<div class="mb-1 grid grid-cols-2 gap-1">
@@ -2881,7 +3461,7 @@
 									pKey
 										? 'border-[var(--accent-primary)] bg-blue-50 font-semibold text-[var(--accent-primary)]'
 										: 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-slate-50'}"
-									title="Displacement process used for the fit and the plot. Waterflood SWOF tables normally use imbibition."
+									title="Displacement process used for the fit and plot. Waterflood SWOF uses imbibition; gas-cap/gas-flood SGOF normally uses drainage."
 								>
 									{pLbl}
 								</button>
@@ -2891,7 +3471,7 @@
 							<div class="mb-1 flex flex-wrap items-center gap-1 text-[9px]">
 								<span
 									class="font-semibold text-[var(--text-secondary)]"
-									title="Kr test method used for the rock-type fit. Steady-state, unsteady-state (JBN) and centrifuge Kr differ in end points and curvature."
+									title="Kr test method used for the rock-type fit."
 									>Method</span
 								>
 								<button
@@ -2916,30 +3496,65 @@
 								{/each}
 							</div>
 						{/if}
-						<div class="flex items-center gap-1">
+						<div class="mb-1 grid grid-cols-2 gap-1">
 							<select
 								bind:value={projectData.relpermEndpointStat}
 								onchange={() => (relpermPendingSave = true)}
-								class="h-6 rounded-xs border border-[var(--border-hairline)] bg-white px-1 text-[10px]"
-								title="How each rock type's end points (Swc, Sor, krw@Sor, kro@Swc) are combined across its tests"
+								class="h-6 rounded-xs border border-[var(--border-hairline)] bg-white px-1 text-[9.5px]"
+								title="How each rock type's endpoints are combined across its tests"
 							>
-								<option value="mean">Mean end points</option>
-								<option value="median">Median end points</option>
+								<option value="mean">Mean endpoints</option>
+								<option value="median">Median endpoints</option>
 							</select>
-							<button
-								type="button"
-								disabled={isFittingKr || projectData.isComputingMultiWell}
-								onclick={fitKrByRockType}
-								title="Normalise each test by its own end points, pool per rock type, fit the {workbench.scalParams.model.toUpperCase()} shape, and average the end points"
-								class="h-6 flex-1 rounded-xs border border-[var(--accent-primary)] bg-blue-50 px-2 text-[10px] font-semibold text-[var(--accent-primary)] hover:bg-blue-100 disabled:opacity-40"
+							<select
+								bind:value={projectData.relpermFitObjective}
+								onchange={() => (relpermPendingSave = true)}
+								class="h-6 rounded-xs border border-[var(--border-hairline)] bg-white px-1 text-[9.5px]"
+								title="Residual weighting: Hybrid balances high-Kr peak and low-Kr log-tail accuracy"
 							>
-								{isFittingKr ? 'Fitting…' : `Fit ${workbench.scalParams.model.toUpperCase()} by Rock Type`}
-							</button>
+								<option value="hybrid">Fit: Hybrid (Lin+Log)</option>
+								<option value="linear">Fit: Linear</option>
+								<option value="log">Fit: Log-Space</option>
+							</select>
 						</div>
+
+						{#if krBasePermTypes.length > 0}
+							<label
+								class="mb-1 flex cursor-pointer items-center justify-between rounded-xs border px-1.5 py-0.5 text-[9px] {krBasePermTypes.length > 1 && !projectData.relpermRebaseKabs ? 'border-amber-300 bg-amber-50 text-amber-900' : 'border-[var(--border-hairline)] bg-white text-[var(--text-secondary)]'}"
+								title="Rebase lab kr normalized to ko@Swc or k_air onto Klinkenberg k_abs (PHY-04)"
+							>
+								<span class="flex items-center gap-1">
+									<input
+										type="checkbox"
+										bind:checked={projectData.relpermRebaseKabs}
+										onchange={() => (relpermPendingSave = true)}
+									/>
+									<span>Rebase Kr to k_abs</span>
+								</span>
+								<span class="mono-num text-[8.5px] opacity-80">{krBasePermTypes.join(', ')}</span>
+							</label>
+						{/if}
+
+						<button
+							type="button"
+							disabled={isFittingKr || projectData.isComputingMultiWell}
+							onclick={fitKrByRockType}
+							title="Normalise each test by its own end points, pool per rock type, fit the {workbench.scalParams.model.toUpperCase()} shape, and average the end points"
+							class="h-6 w-full rounded-xs border border-[var(--accent-primary)] bg-blue-50 px-2 text-[10px] font-semibold text-[var(--accent-primary)] hover:bg-blue-100 disabled:opacity-40"
+						>
+							{isFittingKr ? 'Fitting…' : `Fit ${workbench.scalParams.model.toUpperCase()} (${projectData.relpermFitObjective}) by Rock Type`}
+						</button>
 						{#if krFitMsg}
 							<p class="mt-1 text-[9.5px] leading-snug text-[var(--text-secondary)]">
 								{krFitMsg}
 							</p>
+						{/if}
+						{#if krFitWarnings.length > 0}
+							<div class="mt-1 rounded-xs border border-amber-300 bg-amber-50 px-1.5 py-1 text-[9px] text-amber-900">
+								{#each krFitWarnings as w}
+									<div>⚠ {w}</div>
+								{/each}
+							</div>
 						{/if}
 
 						<button
@@ -2958,10 +3573,14 @@
 							>
 								{#each krTestsForProcess as t (t.key)}
 									{@const issues = t.flags.filter((f) => f.severity !== 'info')}
+									{@const condTxt = [
+										t.conditions?.base_perm_type ? `base:${t.conditions.base_perm_type}` : '',
+										t.conditions?.amott_index != null ? `I_AH:${fmtNum(t.conditions.amott_index, 2)}` : '',
+										t.conditions?.wettability ? t.conditions.wettability : ''
+									].filter(Boolean).join(' · ')}
 									<label
 										class="flex cursor-pointer items-start gap-1 border-b border-[var(--border-hairline)] px-1 py-0.5 text-[9.5px] last:border-b-0 hover:bg-slate-50"
-										title={t.flags.map((f) => `${f.severity}: ${f.message}`).join('\n') ||
-											'No QC flags'}
+										title={[condTxt, ...t.flags.map((f) => `${f.severity}: ${f.message}`)].filter(Boolean).join('\n') || 'No QC flags'}
 									>
 										<input
 											type="checkbox"
@@ -2976,6 +3595,9 @@
 										<span class="min-w-0 flex-1 truncate">
 											RT {t.rt} · {t.well} · {t.sample}
 											<span class="mono-num text-[var(--text-muted)]">@{fmtNum(t.depth, 1)}</span>
+											{#if t.conditions?.amott_index != null}
+												<span class="ml-0.5 rounded-xs bg-slate-100 px-0.5 text-[8px] text-slate-600">I={fmtNum(t.conditions.amott_index, 2)}</span>
+											{/if}
 										</span>
 										<span
 											class="shrink-0 {issues.length
@@ -2999,15 +3621,17 @@
 							class="mb-1 flex items-center justify-between text-[9.5px] text-[var(--text-secondary)]"
 						>
 							<span class="font-semibold">Saved sets (edit one, then Save Params)</span>
-							<span class="text-[9px] text-[var(--text-muted)]">* edited by hand</span>
+							<span class="text-[9px] text-[var(--text-muted)]">* edited</span>
 						</div>
 						<div class="flex flex-wrap gap-1">
 							{#each relpermSetKeys as key (key)}
-								{@const s = projectData.relpermRtSets[key]}
+								{@const s = activeRtSetsMap[key]}
 								<button
 									type="button"
 									onclick={() => selectRelpermSet(key)}
-									title="{s.model.toUpperCase()} · Swc {fmtNum(s.swirr, 3)} · Sor {fmtNum(s.sor, 3)} · krw° {fmtNum(s.krw_max, 3)} · kro° {fmtNum(s.kro_max, 3)}{s.n_samples ? ` · ${s.n_samples} test(s)` : ''}{s.source === 'edited' ? ' · edited by hand' : ''}"
+									title={activeTwoPhaseSystem === 'gas_oil'
+										? `${s.model.toUpperCase()} · Sgc ${fmtNum(s.sgc, 3)} · Sorg ${fmtNum(s.sorg, 3)} · krg° ${fmtNum(s.krg_max, 3)} · krog° ${fmtNum(s.krog_max, 3)}`
+										: `${s.model.toUpperCase()} · Swc ${fmtNum(s.swirr, 3)} · ${activeTwoPhaseSystem === 'gas_water' ? 'Sgr' : 'Sor'} ${fmtNum(activeTwoPhaseSystem === 'gas_water' ? s.sgr : s.sor, 3)}`}
 									class="mono-num inline-flex h-5 items-center gap-1 rounded-xs border px-1.5 text-[9.5px] font-medium {workbench.relpermActiveRt ===
 									key
 										? 'border-[var(--accent-primary)] bg-blue-50 font-semibold text-[var(--accent-primary)]'
@@ -3027,9 +3651,9 @@
 							type="button"
 							onclick={() => workbench.openDeliverablesExport('dynamic_model')}
 							class="mt-1.5 h-6 w-full rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[10px] font-semibold text-[var(--accent-primary)] hover:bg-blue-50"
-							title="Deliverables writes one SWOF table per SATNUM from the saved sets (rock type to SATNUM mapping, Pc from the SHF)"
+							title="Deliverables writes SWOF & SGOF tables per SATNUM from the saved sets"
 						>
-							Export SWOF by SATNUM (Deliverables)…
+							Export {activeDeckName} by SATNUM (Deliverables)…
 						</button>
 					</div>
 				{/if}
@@ -3042,9 +3666,7 @@
 							class="mb-1 flex items-center justify-between text-[9.5px] text-[var(--text-secondary)]"
 						>
 							<span class="font-semibold">Sync Sw,irr from SCAL Plugs:</span>
-							<span class="mono-num text-[9px] text-[var(--text-muted)]"
-								>Click to apply</span
-							>
+							<span class="mono-num text-[9px] text-[var(--text-muted)]">Click to apply</span>
 						</div>
 						<div class="flex flex-wrap gap-1">
 							{#each scalSwirrPresets as preset (preset.key)}
@@ -3072,178 +3694,367 @@
 					</div>
 				{/if}
 
-				<NumericScrubber
-					label="Connate Water (Sw,irr)"
-					bind:value={workbench.scalParams.swirr}
-					unit="v/v"
-					min={0.01}
-					max={0.5}
-					step={0.01}
-				/>
-				<NumericScrubber
-					label="Residual Oil (Sor)"
-					bind:value={workbench.scalParams.sor}
-					unit="v/v"
-					min={0.01}
-					max={0.5}
-					step={0.01}
-				/>
-				<NumericScrubber
-					label="Max Water Rel-Perm (krw,max)"
-					bind:value={workbench.scalParams.krw_max}
-					unit="frac"
-					min={0.05}
-					max={1.0}
-					step={0.02}
-				/>
-				<NumericScrubber
-					label="Max Oil Rel-Perm (kro,max)"
-					bind:value={workbench.scalParams.kro_max}
-					unit="frac"
-					min={0.1}
-					max={1.0}
-					step={0.02}
-				/>
-
-				{#if workbench.scalParams.model === 'corey'}
+				{#if activeTwoPhaseSystem === 'gas_oil'}
 					<NumericScrubber
-						label="Water Corey Exponent (nw)"
-						bind:value={workbench.scalParams.nw}
-						min={1.0}
-						max={8.0}
-						step={0.1}
+						label="Connate Water (Swc)"
+						bind:value={workbench.scalParams.swirr}
+						unit="v/v"
+						min={0.01}
+						max={0.55}
+						step={0.01}
 					/>
 					<NumericScrubber
-						label="Oil Corey Exponent (no)"
-						bind:value={workbench.scalParams.no}
-						min={1.0}
-						max={8.0}
-						step={0.1}
+						label="Critical Gas (Sgc)"
+						bind:value={workbench.scalParams.sgc}
+						unit="v/v"
+						min={0.0}
+						max={0.3}
+						step={0.01}
 					/>
-				{:else if workbench.scalParams.model === 'brooks_corey'}
 					<NumericScrubber
-						label="Pore-Size Distribution (λ)"
-						bind:value={workbench.scalParams.lam}
-						min={0.3}
-						max={6.0}
-						step={0.1}
+						label="Residual Oil to Gas (Sorg)"
+						bind:value={workbench.scalParams.sorg}
+						unit="v/v"
+						min={0.02}
+						max={0.45}
+						step={0.01}
 					/>
-				{:else}
+					<NumericScrubber
+						label="Max Gas Rel-Perm (krg,max)"
+						bind:value={workbench.scalParams.krg_max}
+						unit="frac"
+						min={0.05}
+						max={1.0}
+						step={0.02}
+					/>
+					<label
+						class="mt-1 flex cursor-pointer items-center justify-between rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-1.5 py-0.5 text-[9.5px] text-[var(--text-secondary)]"
+						title="Eclipse / Intersect 3-phase requirement: KROG(Sg=0) must equal KROW(Swc)"
+					>
+						<span class="flex items-center gap-1">
+							<input
+								type="checkbox"
+								bind:checked={projectData.relpermSyncKroEndpoint}
+								onchange={() => (relpermPendingSave = true)}
+							/>
+							<span>Lock krog,max = krow(Swc)</span>
+						</span>
+						<span class="mono-num font-semibold text-[var(--text-primary)]">{fmtNum(workbench.scalParams.kro_max, 3)}</span>
+					</label>
+					{#if !projectData.relpermSyncKroEndpoint}
+						<NumericScrubber
+							label="Max Oil-in-Gas Rel-Perm (krog,max)"
+							bind:value={workbench.scalParams.krog_max}
+							unit="frac"
+							min={0.1}
+							max={1.0}
+							step={0.02}
+						/>
+					{/if}
+					{#if workbench.scalParams.model === 'corey'}
+						<NumericScrubber label="Gas Corey Exponent (ng)" bind:value={workbench.scalParams.ng} min={1.0} max={8.0} step={0.1} />
+						<NumericScrubber label="Oil-in-Gas Exponent (nog)" bind:value={workbench.scalParams.nog} min={1.0} max={8.0} step={0.1} />
+					{:else if workbench.scalParams.model === 'brooks_corey'}
+						<NumericScrubber label="Pore-Size Distribution (λ)" bind:value={workbench.scalParams.lam} min={0.3} max={6.0} step={0.1} />
+					{:else}
+						<div class="grid grid-cols-2 gap-x-2">
+							<NumericScrubber label="Gas L (Lg)" bind:value={workbench.scalParams.lg} min={0.5} max={6.0} step={0.1} />
+							<NumericScrubber label="Oil-Gas L (Log)" bind:value={workbench.scalParams.log} min={0.5} max={6.0} step={0.1} />
+							<NumericScrubber label="Gas E (Eg)" bind:value={workbench.scalParams.eg} min={0.1} max={10.0} step={0.2} />
+							<NumericScrubber label="Oil-Gas E (Eog)" bind:value={workbench.scalParams.eog} min={0.1} max={10.0} step={0.2} />
+							<NumericScrubber label="Gas T (Tg)" bind:value={workbench.scalParams.tg} min={0.5} max={6.0} step={0.1} />
+							<NumericScrubber label="Oil-Gas T (Tog)" bind:value={workbench.scalParams.tog} min={0.5} max={6.0} step={0.1} />
+						</div>
+					{/if}
 					<div class="grid grid-cols-2 gap-x-2">
+						<NumericScrubber label="Gas Viscosity (μg)" bind:value={workbench.scalParams.mu_g} unit="cP" min={0.005} max={0.2} step={0.005} decimals={3} />
+						<NumericScrubber label="Oil Viscosity (μo)" bind:value={workbench.scalParams.mu_o} unit="cP" min={0.1} max={50.0} step={0.2} />
+					</div>
+				{:else if activeTwoPhaseSystem === 'gas_water'}
+					<NumericScrubber label="Connate Water (Sw,irr)" bind:value={workbench.scalParams.swirr} unit="v/v" min={0.01} max={0.55} step={0.01} />
+					<NumericScrubber label="Trapped Gas (Sgr)" bind:value={workbench.scalParams.sgr} unit="v/v" min={0.02} max={0.5} step={0.01} />
+					<NumericScrubber label="Max Water Rel-Perm (krw,max)" bind:value={workbench.scalParams.krw_max} unit="frac" min={0.05} max={1.0} step={0.02} />
+					<NumericScrubber label="Max Gas Rel-Perm (krg,max)" bind:value={workbench.scalParams.krg_max} unit="frac" min={0.1} max={1.0} step={0.02} />
+					{#if workbench.scalParams.model === 'corey'}
+						<NumericScrubber label="Water Corey Exponent (nw)" bind:value={workbench.scalParams.nw} min={1.0} max={8.0} step={0.1} />
+						<NumericScrubber label="Gas Corey Exponent (ng)" bind:value={workbench.scalParams.ng} min={1.0} max={8.0} step={0.1} />
+					{:else if workbench.scalParams.model === 'brooks_corey'}
+						<NumericScrubber label="Pore-Size Distribution (λ)" bind:value={workbench.scalParams.lam} min={0.3} max={6.0} step={0.1} />
+					{:else}
+						<div class="grid grid-cols-2 gap-x-2">
+							<NumericScrubber label="Water L (Lw)" bind:value={workbench.scalParams.lw} min={0.5} max={6.0} step={0.1} />
+							<NumericScrubber label="Gas L (Lg)" bind:value={workbench.scalParams.lg} min={0.5} max={6.0} step={0.1} />
+							<NumericScrubber label="Water E (Ew)" bind:value={workbench.scalParams.ew} min={0.1} max={10.0} step={0.2} />
+							<NumericScrubber label="Gas E (Eg)" bind:value={workbench.scalParams.eg} min={0.1} max={10.0} step={0.2} />
+							<NumericScrubber label="Water T (Tw)" bind:value={workbench.scalParams.tw} min={0.5} max={6.0} step={0.1} />
+							<NumericScrubber label="Gas T (Tg)" bind:value={workbench.scalParams.tg} min={0.5} max={6.0} step={0.1} />
+						</div>
+					{/if}
+					<div class="grid grid-cols-2 gap-x-2">
+						<NumericScrubber label="Water Viscosity (μw)" bind:value={workbench.scalParams.mu_w} unit="cP" min={0.1} max={5.0} step={0.1} />
+						<NumericScrubber label="Gas Viscosity (μg)" bind:value={workbench.scalParams.mu_g} unit="cP" min={0.005} max={0.2} step={0.005} decimals={3} />
+					</div>
+				{:else}
+					<NumericScrubber
+						label="Connate Water (Sw,irr)"
+						bind:value={workbench.scalParams.swirr}
+						unit="v/v"
+						min={0.01}
+						max={0.5}
+						step={0.01}
+					/>
+					<label class="mt-0.5 flex cursor-pointer items-center gap-1.5 text-[9.5px] text-[var(--text-secondary)]">
+						<input
+							type="checkbox"
+							bind:checked={showSwcrSplit}
+							onchange={() => {
+								if (showSwcrSplit && (workbench.scalParams.swcr == null || workbench.scalParams.swcr < workbench.scalParams.swirr)) {
+									workbench.scalParams.swcr = Number(Math.min(0.6, workbench.scalParams.swirr + 0.03).toFixed(3));
+								}
+							}}
+						/>
+						<span>Separate Critical Water (Sw,cr &gt; Sw,l)</span>
+					</label>
+					{#if showSwcrSplit && workbench.scalParams.swcr !== null}
 						<NumericScrubber
-							label="Water L (Lw)"
-							bind:value={workbench.scalParams.lw}
-							min={0.5}
-							max={6.0}
+							label="Critical Water (Sw,cr)"
+							bind:value={workbench.scalParams.swcr}
+							unit="v/v"
+							min={workbench.scalParams.swirr}
+							max={Math.max(workbench.scalParams.swirr + 0.05, 0.9 - workbench.scalParams.sor)}
+							step={0.01}
+						/>
+					{/if}
+					<NumericScrubber
+						label="Residual Oil (Sor)"
+						bind:value={workbench.scalParams.sor}
+						unit="v/v"
+						min={0.01}
+						max={0.5}
+						step={0.01}
+					/>
+					<NumericScrubber
+						label="Max Water Rel-Perm (krw,max)"
+						bind:value={workbench.scalParams.krw_max}
+						unit="frac"
+						min={0.05}
+						max={1.0}
+						step={0.02}
+					/>
+					<NumericScrubber
+						label="Max Oil Rel-Perm (kro,max)"
+						bind:value={workbench.scalParams.kro_max}
+						unit="frac"
+						min={0.1}
+						max={1.0}
+						step={0.02}
+					/>
+
+					{#if workbench.scalParams.model === 'corey'}
+						<NumericScrubber
+							label="Water Corey Exponent (nw)"
+							bind:value={workbench.scalParams.nw}
+							min={1.0}
+							max={8.0}
 							step={0.1}
 						/>
 						<NumericScrubber
-							label="Oil L (Lo)"
-							bind:value={workbench.scalParams.lo}
-							min={0.5}
+							label="Oil Corey Exponent (no)"
+							bind:value={workbench.scalParams.no}
+							min={1.0}
+							max={8.0}
+							step={0.1}
+						/>
+					{:else if workbench.scalParams.model === 'brooks_corey'}
+						<NumericScrubber
+							label="Pore-Size Distribution (λ)"
+							bind:value={workbench.scalParams.lam}
+							min={0.3}
 							max={6.0}
 							step={0.1}
 						/>
-						<NumericScrubber
-							label="Water E (Ew)"
-							bind:value={workbench.scalParams.ew}
-							min={0.1}
-							max={10.0}
-							step={0.2}
-						/>
-						<NumericScrubber
-							label="Oil E (Eo)"
-							bind:value={workbench.scalParams.eo}
-							min={0.1}
-							max={10.0}
-							step={0.2}
-						/>
-						<NumericScrubber
-							label="Water T (Tw)"
-							bind:value={workbench.scalParams.tw}
-							min={0.5}
-							max={6.0}
-							step={0.1}
-						/>
-						<NumericScrubber
-							label="Oil T (To)"
-							bind:value={workbench.scalParams.to}
-							min={0.5}
-							max={6.0}
-							step={0.1}
-						/>
+					{:else}
+						<div class="grid grid-cols-2 gap-x-2">
+							<NumericScrubber label="Water L (Lw)" bind:value={workbench.scalParams.lw} min={0.5} max={6.0} step={0.1} />
+							<NumericScrubber label="Oil L (Lo)" bind:value={workbench.scalParams.lo} min={0.5} max={6.0} step={0.1} />
+							<NumericScrubber label="Water E (Ew)" bind:value={workbench.scalParams.ew} min={0.1} max={10.0} step={0.2} />
+							<NumericScrubber label="Oil E (Eo)" bind:value={workbench.scalParams.eo} min={0.1} max={10.0} step={0.2} />
+							<NumericScrubber label="Water T (Tw)" bind:value={workbench.scalParams.tw} min={0.5} max={6.0} step={0.1} />
+							<NumericScrubber label="Oil T (To)" bind:value={workbench.scalParams.to} min={0.5} max={6.0} step={0.1} />
+						</div>
+					{/if}
+
+					<div class="grid grid-cols-2 gap-x-2">
+						<NumericScrubber label="Water Viscosity (μw)" bind:value={workbench.scalParams.mu_w} unit="cP" min={0.1} max={5.0} step={0.1} />
+						<NumericScrubber label="Oil Viscosity (μo)" bind:value={workbench.scalParams.mu_o} unit="cP" min={0.1} max={50.0} step={0.2} />
 					</div>
 				{/if}
 
-				<div class="grid grid-cols-2 gap-x-2">
-					<NumericScrubber
-						label="Water Viscosity (μw)"
-						bind:value={workbench.scalParams.mu_w}
-						unit="cP"
-						min={0.1}
-						max={5.0}
-						step={0.1}
-					/>
-					<NumericScrubber
-						label="Oil Viscosity (μo)"
-						bind:value={workbench.scalParams.mu_o}
-						unit="cP"
-						min={0.1}
-						max={50.0}
-						step={0.2}
-					/>
-				</div>
+				{#if workbench.scalResult?.welge}
+					{@const w = workbench.scalResult.welge}
+					{@const cr = workbench.scalResult.craig}
+					<div class="mt-2 grid grid-cols-2 gap-1 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-1.5 text-[9px]">
+						<div>
+							<span class="text-[var(--text-muted)]">Mobility M:</span>
+							<span class="mono-num ml-0.5 font-semibold text-[var(--text-primary)]">{w.mobility_ratio != null ? fmtNum(w.mobility_ratio, 2) : '—'}</span>
+						</div>
+						<div>
+							<span class="text-[var(--text-muted)]">Crossover:</span>
+							<span class="mono-num ml-0.5 font-semibold text-[var(--text-primary)]">{w.sat_crossover != null ? fmtNum(w.sat_crossover, 3) : '—'}</span>
+						</div>
+						<div>
+							<span class="text-[var(--text-muted)]">Shock / BT:</span>
+							<span class="mono-num ml-0.5 font-semibold text-[var(--text-primary)]">{w.sw_f != null ? `${fmtNum(w.sw_f, 2)} / ${fmtNum(w.sw_avg_bt, 2)}` : '—'}</span>
+						</div>
+						<div>
+							<span class="text-[var(--text-muted)]">{cr ? 'Craig:' : 'Ed @ BT:'}</span>
+							<span class="ml-0.5 font-semibold {cr?.wettability_mismatch ? 'text-amber-700' : 'text-[var(--text-primary)]'}">
+								{cr ? `${cr.craig_class}${cr.wettability_mismatch ? ' ⚠' : ''}` : (w.ed_bt != null ? `${fmtNum(w.ed_bt * 100, 1)}%` : '—')}
+							</span>
+						</div>
+					</div>
+				{/if}
 			</ParameterSection>
 
 			<ParameterSection
-				title="2. Eclipse SWOF Simulation Deck"
-				badge={`${workbench.scalResult?.swofTable.length ?? 0} rows`}
+				title="2. Eclipse {activeDeckName} Simulation Deck"
+				badge="{activeTwoPhaseSystem === 'gas_oil' ? (workbench.scalResult?.sgofTable?.length ?? 0) : (workbench.scalResult?.swofTable?.length ?? 0)} rows"
 				defaultOpen={false}
 			>
-				<NumericScrubber
-					label="Entry Capillary Pressure (Pd)"
-					bind:value={workbench.scalParams.pc_entry}
-					unit="psi"
-					min={0.1}
-					max={25.0}
-					step={0.2}
-				/>
-				<NumericScrubber
-					label="Capillary Exponent (1/λ)"
-					bind:value={workbench.scalParams.pc_exponent}
-					min={0.5}
-					max={6.0}
-					step={0.1}
-				/>
-				<NumericScrubber
-					label="Max Capillary Pressure"
-					bind:value={workbench.scalParams.pc_max}
-					unit="psi"
-					min={5.0}
-					max={200.0}
-					step={5.0}
-				/>
+				{#if activeTwoPhaseSystem === 'gas_oil'}
+					<NumericScrubber label="Entry Pcog (Pd)" bind:value={workbench.scalParams.pcog_entry} unit="psi" min={0.05} max={15.0} step={0.1} />
+					<NumericScrubber label="Capillary Exponent" bind:value={workbench.scalParams.pcog_exponent} min={0.5} max={6.0} step={0.1} />
+					<NumericScrubber label="Max Pcog" bind:value={workbench.scalParams.pcog_max} unit="psi" min={5.0} max={150.0} step={5.0} />
+					<div class="grid grid-cols-2 gap-x-2">
+						<NumericScrubber label="Res σ_og" bind:value={workbench.scalParams.ift_og} unit="dyn/cm" min={1.0} max={50.0} step={1.0} />
+						<NumericScrubber label="Res θ_og" bind:value={workbench.scalParams.theta_og} unit="deg" min={0.0} max={89.0} step={1.0} />
+					</div>
+				{:else}
+					<NumericScrubber label="Entry Capillary Pressure (Pd)" bind:value={workbench.scalParams.pc_entry} unit="psi" min={0.1} max={25.0} step={0.2} />
+					<NumericScrubber label="Capillary Exponent (1/λ)" bind:value={workbench.scalParams.pc_exponent} min={0.5} max={6.0} step={0.1} />
+					<NumericScrubber label="Max Capillary Pressure" bind:value={workbench.scalParams.pc_max} unit="psi" min={5.0} max={200.0} step={5.0} />
+					{#if activeTwoPhaseSystem === 'water_oil'}
+						<label class="mt-1 flex cursor-pointer items-center gap-1.5 text-[9.5px] text-[var(--text-secondary)]">
+							<input type="checkbox" bind:checked={workbench.scalParams.allow_negative_pc} />
+							<span>Imbibition Negative Pc (Skjaeveland mixed/oil-wet)</span>
+						</label>
+						{#if workbench.scalParams.allow_negative_pc}
+							<div class="mt-1 grid grid-cols-2 gap-x-2">
+								<NumericScrubber label="cw (spont)" bind:value={workbench.scalParams.skj_cw} min={0.0} max={20.0} step={0.2} />
+								<NumericScrubber label="aw" bind:value={workbench.scalParams.skj_aw} min={0.1} max={3.0} step={0.1} />
+								<NumericScrubber label="co (forced)" bind:value={workbench.scalParams.skj_co} min={-20.0} max={0.0} step={0.2} />
+								<NumericScrubber label="ao" bind:value={workbench.scalParams.skj_ao} min={0.1} max={3.0} step={0.1} />
+							</div>
+						{/if}
+					{/if}
+				{/if}
 
 				<div class="mt-1.5 flex gap-1.5">
 					<button
 						type="button"
-						disabled={!workbench.scalResult?.swofKeyword}
+						disabled={!activeDeckKeyword}
 						onclick={copySwofKeyword}
 						class="h-7 flex-1 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2 text-xs font-semibold text-[var(--text-primary)] hover:bg-slate-200 disabled:opacity-40"
 					>
-						{copiedSwof ? 'Copied SWOF ✓' : 'Copy SWOF Keyword'}
+						{copiedSwof ? `Copied ${activeDeckName} ✓` : `Copy ${activeDeckName} Keyword`}
 					</button>
 					<button
 						type="button"
-						disabled={!workbench.scalResult?.swofKeyword}
+						disabled={!activeDeckKeyword}
 						onclick={downloadSwofInc}
 						class="h-7 flex-1 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 text-xs font-semibold text-[var(--accent-primary)] hover:bg-blue-50 disabled:opacity-40"
 					>
-						Download SWOF.INC
+						Download {activeDeckName}.INC
 					</button>
 				</div>
 			</ParameterSection>
+
+			<ParameterSection
+				title="3. Uncertainty (P10/P90) & Hysteresis"
+				badge="Land C={fmtNum(projectData.relpermHysteresisLandC, 2)}"
+				defaultOpen={false}
+			>
+				<div class="space-y-2">
+					<div class="rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-1.5">
+						<div class="mb-1 flex items-center justify-between text-[9.5px] font-semibold text-[var(--text-secondary)]">
+							<span>Low / Base / High SCAL Envelopes</span>
+							{#if workbench.scalResult?.uncertainty}
+								<span class="mono-num text-[8.5px] text-blue-700">{workbench.scalResult.uncertainty.provenance}</span>
+							{/if}
+						</div>
+						<div class="flex items-center gap-1.5">
+							<button
+								type="button"
+								disabled={isComputingExtra}
+								onclick={computeUncertaintyEnvelope}
+								class="h-6 flex-1 rounded-xs border border-[var(--accent-primary)] bg-blue-50 px-2 text-[9.5px] font-semibold text-[var(--accent-primary)] hover:bg-blue-100 disabled:opacity-40"
+							>
+								Compute P10 / P90 Band
+							</button>
+							<label class="flex cursor-pointer items-center gap-1 text-[9.5px] text-[var(--text-secondary)]">
+								<input type="checkbox" bind:checked={projectData.relpermShowUncertainty} />
+								<span>Show</span>
+							</label>
+						</div>
+					</div>
+
+					<div class="rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-1.5">
+						<div class="mb-1 flex items-center justify-between text-[9.5px] font-semibold text-[var(--text-secondary)]">
+							<span>Trapping Hysteresis (EHYSTR)</span>
+							<div class="flex gap-1">
+								{#each [['killough', 'Killough'], ['carlson', 'Carlson']] as [hm, hl]}
+									<button
+										type="button"
+										onclick={() => {
+											projectData.relpermHysteresisModel = hm as any;
+											relpermPendingSave = true;
+										}}
+										class="rounded-xs border px-1 py-0.2 text-[8.5px] {projectData.relpermHysteresisModel === hm ? 'border-[var(--accent-primary)] bg-blue-50 font-semibold text-[var(--accent-primary)]' : 'border-[var(--border-hairline)] bg-white text-[var(--text-secondary)]'}"
+									>
+										{hl}
+									</button>
+								{/each}
+							</div>
+						</div>
+						<NumericScrubber
+							label="Land Trapping Constant (C)"
+							bind:value={projectData.relpermHysteresisLandC}
+							min={0.2}
+							max={10.0}
+							step={0.1}
+							onchange={() => (relpermPendingSave = true)}
+						/>
+						<div class="mt-1 flex items-center gap-1.5">
+							<button
+								type="button"
+								disabled={isComputingExtra}
+								onclick={computeHysteresisPreview}
+								class="h-6 flex-1 rounded-xs border border-[var(--border-hairline)] bg-white px-2 text-[9.5px] font-semibold text-[var(--text-primary)] hover:bg-slate-100 disabled:opacity-40"
+							>
+								Preview Scanning Curve
+							</button>
+							<label class="flex cursor-pointer items-center gap-1 text-[9.5px] text-[var(--text-secondary)]">
+								<input type="checkbox" bind:checked={projectData.relpermShowHysteresis} />
+								<span>Overlay</span>
+							</label>
+						</div>
+					</div>
+				</div>
+			</ParameterSection>
+			{/if}
 		{/if}
+
+		<div class="m-2">
+			<CalculationProvenanceDrawer
+				envelope={scalRelpermProvenanceEnvelope}
+				title="SCAL & Rel-Perm Equation & Provenance"
+				scopeLevel="project"
+				runHistory={projectData.getModuleRunHistory(['swirr_corr', 'swirr-corr'])}
+				onRerun={() =>
+					workbench.scalSubMode === 'static' ? void computeSwirrAndPc() : void computeScal()
+				}
+			/>
+		</div>
 
 		{#if projectData.error}
 			<div

@@ -633,7 +633,15 @@ def test_permeability_comparison_is_isolated_and_matches_active_method(
     comparison = client.post(f"{base}/permeability_comparison", json=payload)
     assert comparison.status_code == 200, comparison.text
     body = comparison.json()
-    assert set(body["curves"]) == {"choo", "kozeny_carman", "timur", "tixier", "coates"}
+    assert set(body["curves"]) == {
+        "choo",
+        "kozeny_carman",
+        "timur",
+        "tixier",
+        "coates",
+        "morris_biggs",
+        "morris_biggs_modified",
+    }
     assert body["curves"]["choo"] == pytest.approx(active.json()["data"]["PERM"])
     assert len(body["vshale"]) == len(body["depth"])
     assert all(v is None or 0.0 <= v <= 1.0 for v in body["vshale"])
@@ -641,7 +649,14 @@ def test_permeability_comparison_is_isolated_and_matches_active_method(
         before, ws_service._get_filtered_well_df(pid, "Well-A")
     )
     assert before_config == ws_service._ephemeral_well_configs.get((pid, "Well-A"), {})
-    for method in ("kozeny_carman", "timur", "tixier", "coates"):
+    for method in (
+        "kozeny_carman",
+        "timur",
+        "tixier",
+        "coates",
+        "morris_biggs",
+        "morris_biggs_modified",
+    ):
         independent = client.post(
             f"{base}/permeability", json={**payload, "method": method}
         )
@@ -677,7 +692,14 @@ def test_permeability_comparison_reports_per_method_errors(
     )
     assert response.status_code == 200, response.text
     body = response.json()
-    assert set(body["curves"]) == {"kozeny_carman", "timur", "tixier", "coates"}
+    assert set(body["curves"]) == {
+        "kozeny_carman",
+        "timur",
+        "tixier",
+        "coates",
+        "morris_biggs",
+        "morris_biggs_modified",
+    }
     assert "VCLAY" in body["errors"]["choo"]
 
 
@@ -3630,7 +3652,7 @@ def test_multivariate_perm_transform_core_vs_log_and_constraints(client_and_proj
     assert b_man["data"]["perm_pred"][0] == pytest.approx(perm_true[0], rel=1e-3)
 
 
-def test_phase3_env_and_hc_qc_assertions():
+def test_env_and_hc_qc_assertions():
     """Automated env & HC QC assertions detect bounds, barite PEF, vendor double-corr, and water-zone null."""
     import quick_pp.app.backend.services.workspace as ws_service
 
@@ -3701,7 +3723,7 @@ def test_phase3_env_and_hc_qc_assertions():
     assert hc_by_id["sxo_bounds"]["status"] == "pass"
 
 
-def test_phase3_standalone_rest_api_alignment(client_and_project):
+def test_standalone_rest_api_alignment(client_and_project):
     """Standalone /lithology/hc_corr, /qaqc/hc_correction, and /qaqc/environmental_corrections accept Phase 1-3 fields."""
     client, _ = client_and_project
     # 1. /lithology/hc_corr preserves vsh_gr and SSC fluid/silt endpoints
@@ -4043,3 +4065,81 @@ def test_perm_transform_apply_fits_nullifies_newly_defined_non_reservoir(
             assert pd.isna(pt_v), f"Global Apply Fits left DB PERM_TRANS={pt_v} at {dk}"
         elif dk in res_depths:
             assert pd.notna(pt_v) and float(pt_v) > 0
+
+
+def test_badhole_phase1_to_3_and_brush_override_api(client_and_project):
+    """Verify /badhole_flagging Phase 1-3 curves and /badhole_brush manual mark/clear/reset preserving BADHOLE_BASE."""
+    client, pid = client_and_project
+    depths = list(np.linspace(1000.0, 1009.0, 10))
+    r_put = client.put(
+        f"/quick_pp/database/projects/{pid}/wells/Well-A/data",
+        json={
+            "data": {
+                "DEPTH": depths,
+                "CALI": [8.5, 8.5, 12.5, 8.5, 8.5, 8.5, 8.5, 8.5, 8.5, 8.5],
+                "DRHO": [0.01, 0.01, 0.25, 0.01, -0.12, 0.01, 0.01, 0.01, 0.01, 0.01],
+                "RHOB": [2.35, 2.36, 1.75, 2.37, 2.35, 2.38, 2.39, 2.40, 2.41, 2.42],
+                "DTC": [82.0, 81.5, 82.0, 81.0, 81.5, 80.5, 80.0, 79.5, 79.0, 78.5],
+            }
+        },
+    )
+    assert r_put.status_code == 200
+
+    # 1. Run /badhole_flagging with asymmetric DRHO (-0.10) + RHOB-DTC
+    r_bh = client.post(
+        f"/quick_pp/workspace/projects/{pid}/wells/Well-A/badhole_flagging",
+        json={
+            "use_cali": True,
+            "cali_threshold": 2.0,
+            "undergauge_thold": 0.0,
+            "auto_bitsize": False,
+            "bitsize_default": 8.5,
+            "use_drho": True,
+            "drho_threshold": 0.15,
+            "drho_neg_threshold": 0.10,
+            "use_rhob_dtc": True,
+            "rhob_dtc_threshold": 0.15,
+            "rhob_dtc_min_run": 1,
+            "save": True,
+        },
+    )
+    assert r_bh.status_code == 200, r_bh.text
+    body = r_bh.json()
+    assert body["data"]["BADHOLE"][2] == 1.0
+    assert body["data"]["BADHOLE"][4] == 1.0  # negative DRHO -0.12 < -0.10
+    assert body["data"]["BADHOLE_SEV"][2] == 2.0
+    assert "BADHOLE_REASON" in body["data"]
+    assert "RHOB_DTC_PRED" in body["data"]
+    assert "RHOB_DTC_RESID" in body["data"]
+
+    # 2. Manual brush mark on index 6 (1006.0 m)
+    r_mark = client.post(
+        f"/quick_pp/workspace/projects/{pid}/wells/Well-A/badhole_brush",
+        json={"action": "mark", "depths": [1006.0], "save": True},
+    )
+    assert r_mark.status_code == 200, r_mark.text
+    mark_body = r_mark.json()
+    assert mark_body["modified_count"] == 1
+    assert mark_body["data"]["BADHOLE"][6] == 1.0
+    assert mark_body["data"]["BADHOLE_BASE"][6] == 0.0  # base preserved!
+
+    # 3. Manual brush clear on index 4 (1004.0 m)
+    r_clear = client.post(
+        f"/quick_pp/workspace/projects/{pid}/wells/Well-A/badhole_brush",
+        json={"action": "clear", "depths": [1004.0], "save": True},
+    )
+    assert r_clear.status_code == 200, r_clear.text
+    clear_body = r_clear.json()
+    assert clear_body["data"]["BADHOLE"][4] == 0.0
+    assert clear_body["data"]["BADHOLE_BASE"][4] == 1.0
+
+    # 4. Reset back to auto BADHOLE_BASE
+    r_reset = client.post(
+        f"/quick_pp/workspace/projects/{pid}/wells/Well-A/badhole_brush",
+        json={"action": "reset_to_base", "depths": [], "save": True},
+    )
+    assert r_reset.status_code == 200, r_reset.text
+    reset_body = r_reset.json()
+    assert reset_body["data"]["BADHOLE"][6] == 0.0
+    assert reset_body["data"]["BADHOLE"][4] == 1.0
+    assert reset_body["data"]["BADHOLE"][2] == 1.0

@@ -1,0 +1,64 @@
+{
+  "description": "Cross-language golden vectors for core depth shift affine, piecewise tie-points, exact inverse, and strain/inversion flags.",
+  "rtol": 1e-06,
+  "atol": 1e-06,
+  "affine": {
+    "shift": 1.75,
+    "stretch": 1.02,
+    "anchor": 2000.0,
+    "core_depths": [
+      2000.0,
+      2010.0,
+      2025.0
+    ],
+    "expected_log_depths": [
+      2001.75,
+      2011.95,
+      2027.25
+    ]
+  },
+  "piecewise": {
+    "tie_points": [
+      {
+        "coreDepth": 2000.0,
+        "logDepth": 2002.0
+      },
+      {
+        "coreDepth": 2010.0,
+        "logDepth": 2012.5
+      },
+      {
+        "coreDepth": 2020.0,
+        "logDepth": 2022.0
+      }
+    ],
+    "core_depths": [
+      1995.0,
+      2000.0,
+      2005.0,
+      2010.0,
+      2015.0,
+      2020.0,
+      2025.0
+    ],
+    "expected_log_depths": [
+      1997.0,
+      2002.0,
+      2007.25,
+      2012.5,
+      2017.25,
+      2022.0,
+      2027.0
+    ]
+  },
+  "inversion_tie_points": [
+    {
+      "coreDepth": 2000.0,
+      "logDepth": 2005.0
+    },
+    {
+      "coreDepth": 2010.0,
+      "logDepth": 2003.0
+    }
+  ]
+}

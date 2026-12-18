@@ -838,3 +838,533 @@ def test_handover_import_persists_in_list_projects_for_non_admin_and_preserves_w
     ] == pytest.approx(0.035)
     # Verify header values are JSON-serializable Python scalars (no raw numpy scalars)
     json.dumps(reloaded_well.header_data)
+
+
+def test_complete_schema_roundtrip_handover_preserves_all_domain_fields(
+    db_session, tmp_path
+):
+    """Validate lossless round-trip export -> inspect -> import for every petrophysical
+    domain table and column, including DST/well-test perforation attributes, extended
+    hole sections, mud gas peaks, fluid contact TVDSS overrides, manual MDT QC provenance,
+    core drying_method, multi-fluid-system SCAL relperm + method, SCAL relperm conditions,
+    project fluid systems & electrical zones, and curve-less ancillary-only wells.
+    """
+    from quick_pp.database.models import PERFORATION_TEST_COLUMNS
+    from quick_pp.database.objects import Well as WellObj
+    from quick_pp.handover import import_handover_archive, inspect_handover_archive
+
+    proj = Project(
+        db_session=db_session,
+        name="Full_Schema_RoundTrip",
+        description="Complete schema parity verification",
+    )
+    proj._orm_project.config_data = {
+        "shf": {"fwl_depth": 2850.5, "ift": 28.0},
+        "deliverables": {"unit_system": "METRIC", "poro_sat_basis": "total"},
+    }
+    proj.add_fluid_systems(
+        [
+            {
+                "name": "Hydrostatic_A",
+                "formation_water_salinity_ppm": 35000.0,
+                "rw_ref": 0.145,
+                "rw_ref_temp_c": 25.0,
+                "salinity_source": "produced_water",
+                "oil_api": 34.5,
+                "gor_scf_stb": 620.0,
+                "gas_sg": 0.72,
+            }
+        ],
+        replace=True,
+    )
+    proj.add_electrical_zones(
+        [
+            {
+                "zone_name": "Upper_Sand",
+                "a": 1.0,
+                "m_mode": "linear_phi",
+                "m": 1.92,
+                "m_slope": -0.45,
+                "m_intercept": 2.05,
+                "n": 2.12,
+                "m_source": "SCAL_FF",
+                "n_source": "SCAL_RI",
+                "exponent_basis": "total",
+                "wettability": "mixed_wet",
+                "net_stress_psi": 3200.0,
+                "remarks": "Overburden core plug regression",
+            }
+        ],
+        replace=True,
+    )
+
+    depths = np.linspace(2800.0, 2810.0, 11)
+    proj.read_dataframe(
+        pd.DataFrame(
+            {
+                "WELL_NAME": "WELL-FULL-1",
+                "DEPTH": depths,
+                "GR": np.linspace(35.0, 88.0, 11),
+                "RHOB": np.linspace(2.22, 2.52, 11),
+                "NPHI": np.linspace(0.24, 0.14, 11),
+                "RT": np.linspace(40.0, 2.5, 11),
+                "PHIT": np.linspace(0.23, 0.11, 11),
+                "SWT": np.linspace(0.18, 0.88, 11),
+                "PERM": np.logspace(2.4, -0.2, 11),
+            }
+        )
+    )
+    w1 = proj.get_well("WELL-FULL-1")
+    w1.header_data = {
+        "kb_elev": 48.5,
+        "df_elev": 48.5,
+        "gl_elev": 12.0,
+        "water_depth": 110.0,
+        "field": "North_Star",
+        "company": "Acme_Energy",
+        "crs": "EPSG:32631",
+    }
+    w1.update_config({"sw_m": 1.92, "sw_n": 2.12, "sw_water_salinity": 35000})
+    w1.save()
+
+    w1.add_formation_tops(
+        [
+            {
+                "name": "Upper_Sand",
+                "depth": 2800.0,
+                "fault_block": "FB-West",
+                "pressure_system": "Hydrostatic_A",
+            },
+            {
+                "name": "Lower_Shale",
+                "depth": 2807.0,
+                "fault_block": "FB-West",
+                "pressure_system": "Hydrostatic_A",
+            },
+        ],
+        replace=True,
+    )
+    w1.add_fluid_contacts(
+        [
+            {
+                "name": "Upper_Sand - OWC",
+                "depth": 2805.5,
+                "tvdss": 2756.25,
+                "zone": "Upper_Sand",
+                "contact_type": "OWC",
+                "fault_block": "FB-West",
+                "source": "MDT Gradient",
+                "remarks": "Explicit TVDSS override from pressure intersection",
+            }
+        ],
+        replace=True,
+    )
+    dst_perf_input = {
+        "name": "DST-1",
+        "top": 2801.0,
+        "bottom": 2804.5,
+        "description": "Main oil pay DST",
+        "test_type": "DST",
+        "test_date": "2025-04-18",
+        "test_quality": "GOOD",
+        "fluid_type": "OIL",
+        "q_oil": 2450.5,
+        "q_gas": 1520.0,
+        "q_water": 35.2,
+        "pwf": 3120.4,
+        "p_avg": 3890.8,
+        "viscosity": 0.65,
+        "fvf": 1.28,
+        "rw": 0.108,
+        "re": 350.0,
+        "skin": -1.4,
+        "kh_reported": 1850.0,
+        "k_reported": 528.57,
+        "h_reported": 3.5,
+    }
+    plain_perf_input = {
+        "name": "PERF-2",
+        "top": 2805.0,
+        "bottom": 2806.0,
+        "description": "Completion perf without DST",
+    }
+    w1.add_perforations([dst_perf_input, plain_perf_input], replace=True)
+
+    w1.add_hole_sections(
+        [
+            {
+                "name": '8.5" Reservoir',
+                "top": 2780.0,
+                "bottom": 2820.0,
+                "bit_size": 8.5,
+                "mud_type": "OBM",
+                "mud_weight": 11.6,
+                "mud_salinity": 180000.0,
+                "rmf": 0.12,
+                "rmf_temp": 25.0,
+                "bht": 104.5,
+                "bht_depth": 2815.0,
+                "rm": 0.16,
+                "rm_temp": 24.0,
+                "rmc": 0.24,
+                "rmc_temp": 24.5,
+                "filtrate_density": 0.82,
+                "kcl_pct": 5.5,
+                "barite": True,
+            }
+        ],
+        replace=True,
+    )
+    w1.add_mud_gas_peaks(
+        [
+            {
+                "name": "Show-1",
+                "depth": 2802.0,
+                "depth_bottom": 2803.5,
+                "tgas": 145.0,
+                "c1": 82000.0,
+                "c2": 11500.0,
+                "c3": 4200.0,
+                "ic4": 900.0,
+                "nc4": 1200.0,
+                "c4": 2100.0,
+                "ic5": 350.0,
+                "nc5": 410.0,
+                "c5": 760.0,
+                "remarks": "Strong oil show with fluorescence",
+            }
+        ],
+        replace=True,
+    )
+    w1.add_well_surveys(
+        [
+            {"md": 2800.0, "inc": 0.0, "azim": 0.0},
+            {"md": 2810.0, "inc": 4.0, "azim": 135.0},
+        ],
+        replace=True,
+    )
+    w1.add_pressure_tests(
+        [
+            {
+                "depth": 2802.5,
+                "pressure": 3890.0,
+                "pressure_uom": "psi",
+                "mobility": 45.2,
+                "permeability": 32.1,
+                "temperature": 102.0,
+                "temperature_uom": "degC",
+                "remarks": "Tight mobility initially, stabilized late",
+                "tvdss": 2753.8,
+                "fluid_type": "OIL",
+                "test_quality": "VALID",
+                "zone": "Upper_Sand",
+                "qc_source": "manual",
+                "qc_reason": "Reviewed: late-time buildup stabilized",
+            }
+        ],
+        replace=True,
+    )
+    w1.add_core_sample_with_measurements(
+        sample_name="PLUG-A1",
+        depth=2803.0,
+        facies="Clean_Channel_Sand",
+        drying_method="humidity_oven",
+        description="Medium-grained quartz arenite",
+        remark="Preserved plug",
+        measurements=[
+            {"property_name": "CPORE", "value": 0.225, "unit": "v/v"},
+            {"property_name": "CPERM", "value": 310.0, "unit": "mD"},
+            {"property_name": "RAW_DEPTH", "value": 2801.8, "unit": "ft"},
+        ],
+        pc_data=[
+            {
+                "saturation": 0.90,
+                "pressure": 1.5,
+                "experiment_type": "porous_plate",
+                "cycle": "drainage",
+            },
+            {
+                "saturation": 0.22,
+                "pressure": 65.0,
+                "experiment_type": "porous_plate",
+                "cycle": "drainage",
+            },
+        ],
+        relperm_data=[
+            {
+                "fluid_system": "water_oil",
+                "saturation": 0.22,
+                "kr": 0.0,
+                "phase": "water",
+                "process": "imbibition",
+                "method": "steady_state",
+            },
+            {
+                "fluid_system": "water_oil",
+                "saturation": 0.22,
+                "kr": 0.88,
+                "phase": "oil",
+                "process": "imbibition",
+                "method": "steady_state",
+            },
+            {
+                "fluid_system": "gas_oil",
+                "saturation": 0.15,
+                "kr": 0.05,
+                "phase": "gas",
+                "process": "drainage",
+                "method": "unsteady_state",
+            },
+            {
+                "fluid_system": "gas_oil",
+                "saturation": 0.15,
+                "kr": 0.62,
+                "phase": "oil",
+                "process": "drainage",
+                "method": "unsteady_state",
+            },
+            {
+                "fluid_system": "gas_water",
+                "saturation": 0.35,
+                "kr": 0.12,
+                "phase": "water",
+                "process": "drainage",
+                "method": "centrifuge",
+            },
+            {
+                "fluid_system": "gas_water",
+                "saturation": 0.35,
+                "kr": 0.44,
+                "phase": "gas",
+                "process": "drainage",
+                "method": "centrifuge",
+            },
+        ],
+    )
+    w1.replace_relperm_conditions(
+        [
+            {
+                "sample_name": "PLUG-A1",
+                "depth": 2803.0,
+                "fluid_system": "water_oil",
+                "base_perm_md": 285.0,
+                "base_perm_type": "ko_swc",
+                "mu_w_cp": 0.42,
+                "mu_o_cp": 1.15,
+                "mu_g_cp": 0.021,
+                "swc_test": 0.22,
+                "temperature_c": 95.0,
+                "net_stress_psi": 3200.0,
+                "amott_index": 0.35,
+                "usbm_index": 0.28,
+                "wettability": "mixed_wet",
+                "remarks": "Native-state reservoir temperature flood",
+            }
+        ]
+    )
+
+    # Add a second well with NO continuous curves (ancillary-only well)
+    w2 = WellObj(
+        db_session,
+        project_id=proj.project_id,
+        name="WELL-ANC-ONLY",
+        uwi="UWI-ANC-002",
+        depth_uom="m",
+        header_data={"kb_elev": 30.0, "field": "North_Star"},
+    )
+    w2.add_formation_tops([{"name": "Upper_Sand", "depth": 2810.0}], replace=True)
+    w2.add_perforations(
+        [
+            {
+                "name": "DST-ANC-1",
+                "top": 2812.0,
+                "bottom": 2816.0,
+                "test_type": "DST",
+                "fluid_type": "GAS",
+                "q_gas": 9800.0,
+                "kh_reported": 420.0,
+            }
+        ],
+        replace=True,
+    )
+    db_session.commit()
+
+    # Export -> Inspect -> Re-import into a brand-new project
+    zip_path = tmp_path / "Full_Schema_Handover.zip"
+    proj.export_handover_package(output_zip_path=str(zip_path))
+    zip_bytes = zip_path.read_bytes()
+
+    preview = inspect_handover_archive(zip_bytes)
+    assert set(preview["well_names"]) == {"WELL-FULL-1", "WELL-ANC-ONLY"}
+    assert preview["inventory_counts"]["perforations"] == 3
+    assert preview["inventory_counts"]["mud_gas_peaks"] == 1
+    assert preview["inventory_counts"]["scal_relperm_conditions"] == 1
+    assert preview["inventory_counts"]["fluid_systems"] == 1
+    assert preview["inventory_counts"]["electrical_zones"] == 1
+    assert preview["has_mud_gas_peaks"] is True
+    assert preview["has_fluid_systems"] is True
+    assert preview["has_electrical_zones"] is True
+
+    imp_res = import_handover_archive(
+        db_session, zip_bytes, target_project_name="Full_Schema_Rehydrated"
+    )
+    assert imp_res["success"] is True
+    assert imp_res["warnings"] == []
+    assert set(imp_res["well_names"]) == {"WELL-FULL-1", "WELL-ANC-ONLY"}
+    assert imp_res["counts"]["mud_gas_peaks"] == 1
+    assert imp_res["counts"]["scal_relperm_conditions"] == 1
+    assert imp_res["counts"]["fluid_systems"] == 1
+    assert imp_res["counts"]["electrical_zones"] == 1
+
+    imp_proj = Project.load(db_session, project_id=imp_res["project_id"])
+    iw1 = imp_proj.get_well("WELL-FULL-1")
+    iw2 = imp_proj.get_well("WELL-ANC-ONLY")
+
+    # 1. Project fluid systems & electrical zones
+    fs_df = imp_proj.get_fluid_systems(include_tops_systems=False)
+    assert len(fs_df) == 1
+    assert fs_df.iloc[0]["name"] == "Hydrostatic_A"
+    assert fs_df.iloc[0]["formation_water_salinity_ppm"] == pytest.approx(35000.0)
+    assert fs_df.iloc[0]["rw_ref"] == pytest.approx(0.145)
+    assert fs_df.iloc[0]["salinity_source"] == "produced_water"
+    assert fs_df.iloc[0]["oil_api"] == pytest.approx(34.5)
+    assert fs_df.iloc[0]["gor_scf_stb"] == pytest.approx(620.0)
+    assert fs_df.iloc[0]["gas_sg"] == pytest.approx(0.72)
+
+    ez_df = imp_proj.get_electrical_zones(include_tops_zones=False)
+    assert len(ez_df) == 1
+    assert ez_df.iloc[0]["zone_name"] == "Upper_Sand"
+    assert ez_df.iloc[0]["m_mode"] == "linear_phi"
+    assert ez_df.iloc[0]["m_slope"] == pytest.approx(-0.45)
+    assert ez_df.iloc[0]["m_intercept"] == pytest.approx(2.05)
+    assert ez_df.iloc[0]["net_stress_psi"] == pytest.approx(3200.0)
+    assert ez_df.iloc[0]["remarks"] == "Overburden core plug regression"
+
+    # 2. Formation tops with fault_block & pressure_system
+    tops_df = iw1.get_formation_tops()
+    assert len(tops_df) == 2
+    assert tops_df.iloc[0]["fault_block"] == "FB-West"
+    assert tops_df.iloc[0]["pressure_system"] == "Hydrostatic_A"
+
+    # 3. Fluid contacts with explicit TVDSS override
+    contacts_df = iw1.get_fluid_contacts()
+    assert len(contacts_df) == 1
+    assert contacts_df.iloc[0]["tvdss"] == pytest.approx(2756.25)
+    assert contacts_df.iloc[0]["fault_block"] == "FB-West"
+
+    # 4. Perforations + ALL 17 DST / well-test columns
+    perfs_df = iw1.get_perforations()
+    assert len(perfs_df) == 2
+    dst_row = perfs_df.loc[perfs_df["name"] == "DST-1"].iloc[0]
+    for col_name, _col_def, is_text in PERFORATION_TEST_COLUMNS:
+        expected = dst_perf_input[col_name]
+        if is_text:
+            assert dst_row[col_name] == expected, f"Mismatch on {col_name}"
+        else:
+            assert dst_row[col_name] == pytest.approx(expected), (
+                f"Mismatch on {col_name}"
+            )
+    plain_row = perfs_df.loc[perfs_df["name"] == "PERF-2"].iloc[0]
+    assert plain_row["test_type"] is None
+    assert plain_row["kh_reported"] is None
+
+    # 5. Hole sections + ALL 9 extended mud/temperature columns
+    hs_df = iw1.get_hole_sections()
+    assert len(hs_df) == 1
+    hs0 = hs_df.iloc[0]
+    assert hs0["bht"] == pytest.approx(104.5)
+    assert hs0["bht_depth"] == pytest.approx(2815.0)
+    assert hs0["rm"] == pytest.approx(0.16)
+    assert hs0["rm_temp"] == pytest.approx(24.0)
+    assert hs0["rmc"] == pytest.approx(0.24)
+    assert hs0["rmc_temp"] == pytest.approx(24.5)
+    assert hs0["filtrate_density"] == pytest.approx(0.82)
+    assert hs0["kcl_pct"] == pytest.approx(5.5)
+    assert bool(hs0["barite"]) is True
+
+    # 6. Mud gas peaks (all 14 fields)
+    mg_df = iw1.get_mud_gas_peaks()
+    assert len(mg_df) == 1
+    mg0 = mg_df.iloc[0]
+    assert mg0["name"] == "Show-1"
+    assert mg0["depth"] == pytest.approx(2802.0)
+    assert mg0["depth_bottom"] == pytest.approx(2803.5)
+    assert mg0["tgas"] == pytest.approx(145.0)
+    assert mg0["c1"] == pytest.approx(82000.0)
+    assert mg0["c2"] == pytest.approx(11500.0)
+    assert mg0["c3"] == pytest.approx(4200.0)
+    assert mg0["ic4"] == pytest.approx(900.0)
+    assert mg0["nc4"] == pytest.approx(1200.0)
+    assert mg0["c4"] == pytest.approx(2100.0)
+    assert mg0["ic5"] == pytest.approx(350.0)
+    assert mg0["nc5"] == pytest.approx(410.0)
+    assert mg0["c5"] == pytest.approx(760.0)
+    assert mg0["remarks"] == "Strong oil show with fluorescence"
+
+    # 7. Pressure tests with manual QC provenance preserved (not reverted to TIGHT!)
+    pt_df = iw1.get_pressure_tests()
+    assert len(pt_df) == 1
+    pt0 = pt_df.iloc[0]
+    assert pt0["test_quality"] == "VALID"
+    assert pt0["qc_source"] == "manual"
+    assert pt0["qc_reason"] == "Reviewed: late-time buildup stabilized"
+    assert pt0["tvdss"] == pytest.approx(2753.8)
+    assert pt0["mobility"] == pytest.approx(45.2)
+    assert pt0["permeability"] == pytest.approx(32.1)
+
+    # 8. Core sample facies, drying_method & custom measurement unit
+    core = iw1.get_core_data()
+    assert "PLUG-A1" in core
+    assert core["PLUG-A1"]["facies"] == "Clean_Channel_Sand"
+    assert core["PLUG-A1"]["drying_method"] == "humidity_oven"
+    assert core["PLUG-A1"]["description"] == "Medium-grained quartz arenite"
+    assert core["PLUG-A1"]["remark"] == "Preserved plug"
+    meas_units = {
+        r["property"]: r["unit"] for _, r in core["PLUG-A1"]["measurements"].iterrows()
+    }
+    assert meas_units["RAW_DEPTH"] == "ft"
+
+    # 9. SCAL RelPerm across all 3 fluid systems, process & method
+    rp_rows = iw1.get_scal_relperm_data()
+    rp_by_fs = {r["fluid_system"]: r for r in rp_rows}
+    assert set(rp_by_fs.keys()) == {"water_oil", "gas_oil", "gas_water"}
+    assert rp_by_fs["water_oil"]["process"] == "imbibition"
+    assert rp_by_fs["water_oil"]["method"] == "steady_state"
+    assert rp_by_fs["water_oil"]["kro"] == pytest.approx(0.88)
+    assert rp_by_fs["gas_oil"]["process"] == "drainage"
+    assert rp_by_fs["gas_oil"]["method"] == "unsteady_state"
+    assert rp_by_fs["gas_oil"]["krog"] == pytest.approx(0.62)
+    assert rp_by_fs["gas_oil"]["krg"] == pytest.approx(0.05)
+    assert rp_by_fs["gas_water"]["method"] == "centrifuge"
+    assert rp_by_fs["gas_water"]["krw"] == pytest.approx(0.12)
+    assert rp_by_fs["gas_water"]["krg"] == pytest.approx(0.44)
+
+    # 10. SCAL RelPerm Conditions (all 13 fields)
+    conds = iw1.get_relperm_conditions()
+    assert len(conds) == 1
+    c0 = conds[0]
+    assert c0["sample_name"] == "PLUG-A1"
+    assert c0["fluid_system"] == "water_oil"
+    assert c0["base_perm_md"] == pytest.approx(285.0)
+    assert c0["base_perm_type"] == "ko_swc"
+    assert c0["mu_w_cp"] == pytest.approx(0.42)
+    assert c0["mu_o_cp"] == pytest.approx(1.15)
+    assert c0["mu_g_cp"] == pytest.approx(0.021)
+    assert c0["swc_test"] == pytest.approx(0.22)
+    assert c0["temperature_c"] == pytest.approx(95.0)
+    assert c0["net_stress_psi"] == pytest.approx(3200.0)
+    assert c0["amott_index"] == pytest.approx(0.35)
+    assert c0["usbm_index"] == pytest.approx(0.28)
+    assert c0["wettability"] == "mixed_wet"
+    assert c0["remarks"] == "Native-state reservoir temperature flood"
+
+    # 11. Ancillary-only well without LAS curves survived round-trip with DST perf
+    assert iw2.uwi == "UWI-ANC-002"
+    assert len(iw2.get_formation_tops()) == 1
+    w2_perfs = iw2.get_perforations()
+    assert len(w2_perfs) == 1
+    assert w2_perfs.iloc[0]["name"] == "DST-ANC-1"
+    assert w2_perfs.iloc[0]["test_type"] == "DST"
+    assert w2_perfs.iloc[0]["fluid_type"] == "GAS"
+    assert w2_perfs.iloc[0]["q_gas"] == pytest.approx(9800.0)
+    assert w2_perfs.iloc[0]["kh_reported"] == pytest.approx(420.0)

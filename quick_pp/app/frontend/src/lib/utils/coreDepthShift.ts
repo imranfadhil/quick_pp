@@ -47,6 +47,39 @@ export interface LagCorrelogramPoint {
 	count: number;
 }
 
+export interface CoreTieUpsertResult {
+	tiePoints: CoreTiePoint[];
+	index: number;
+	replaced: boolean;
+}
+
+export interface TieInsertionPreview {
+	index: number;
+	replaced: boolean;
+	prevSeg: TieSegmentAnalysis | null;
+	nextSeg: TieSegmentAnalysis | null;
+	worstSeverity: TieSegmentSeverity;
+	summary: string | null;
+}
+
+export interface CorePlugSnapInput {
+	rawDepth: number;
+	displayedDepth: number;
+	label: string;
+	xPoroPct?: number | null;
+	xPermPct?: number | null;
+	hasVisibleMarker: boolean;
+}
+
+export interface CorePlugSnapMatch {
+	rawDepth: number;
+	displayedDepth: number;
+	label: string;
+	source: 'shifted' | 'ghost';
+	dotXPct: number | null;
+	track: 'porosity' | 'perm' | null;
+}
+
 /**
  * Filter valid finite tie-points and return them sorted ascending by `coreDepth`.
  */
@@ -58,6 +91,248 @@ export function normalizeTiePoints(tiePoints: readonly CoreTiePoint[]): CoreTieP
 			logDepth: Number(p.logDepth.toFixed(4))
 		}))
 		.sort((a, b) => a.coreDepth - b.coreDepth);
+}
+
+/**
+ * Insert or update a tie-point while preventing duplicate/near-duplicate `coreDepth` anchors.
+ * If an existing tie-point is within `mergeToleranceM` of `coreDepth`, it is updated in place.
+ */
+export function upsertCoreTiePoint(
+	tiePoints: readonly CoreTiePoint[],
+	coreDepth: number,
+	logDepth: number,
+	mergeToleranceM: number = 0.05
+): CoreTieUpsertResult {
+	const normalized = normalizeTiePoints(tiePoints);
+	if (!Number.isFinite(coreDepth) || !Number.isFinite(logDepth)) {
+		return { tiePoints: normalized, index: -1, replaced: false };
+	}
+	const targetCore = Number(coreDepth.toFixed(4));
+	const targetLog = Number(logDepth.toFixed(4));
+	const tol = Math.max(0, mergeToleranceM);
+
+	let matchIdx = -1;
+	let bestDist = Infinity;
+	for (let i = 0; i < normalized.length; i++) {
+		const d = Math.abs(normalized[i].coreDepth - targetCore);
+		if (d <= tol && d < bestDist) {
+			bestDist = d;
+			matchIdx = i;
+		}
+	}
+
+	const next = [...normalized];
+	let replaced = false;
+	if (matchIdx >= 0) {
+		next[matchIdx] = { coreDepth: targetCore, logDepth: targetLog };
+		replaced = true;
+	} else {
+		next.push({ coreDepth: targetCore, logDepth: targetLog });
+	}
+	const sorted = normalizeTiePoints(next);
+	const index = sorted.findIndex(
+		(tp) => Math.abs(tp.coreDepth - targetCore) < 1e-3 && Math.abs(tp.logDepth - targetLog) < 1e-3
+	);
+	return { tiePoints: sorted, index, replaced };
+}
+
+/**
+ * Evaluate the local stretch / inversion QC impact of adding or updating a candidate tie-point
+ * before committing it (used for live rubber-band feedback on the well plot).
+ */
+export function previewTiePointInsertion(
+	tiePoints: readonly CoreTiePoint[],
+	candidate: CoreTiePoint,
+	mergeToleranceM: number = 0.05
+): TieInsertionPreview {
+	const { tiePoints: hypothetical, index, replaced } = upsertCoreTiePoint(
+		tiePoints,
+		candidate.coreDepth,
+		candidate.logDepth,
+		mergeToleranceM
+	);
+	if (index < 0 || hypothetical.length < 2) {
+		return {
+			index,
+			replaced,
+			prevSeg: null,
+			nextSeg: null,
+			worstSeverity: 'ok',
+			summary: null
+		};
+	}
+
+	const segs = analyzeTiePointSegments(hypothetical);
+	const prevSeg = index > 0 ? segs[index - 1] ?? null : null;
+	const nextSeg = index < segs.length ? segs[index] ?? null : null;
+	const touching = [prevSeg, nextSeg].filter((s): s is TieSegmentAnalysis => s !== null);
+
+	let worstSeverity: TieSegmentSeverity = 'ok';
+	for (const s of touching) {
+		if (s.severity === 'bad') {
+			worstSeverity = 'bad';
+			break;
+		}
+		if (s.severity === 'warn') worstSeverity = 'warn';
+	}
+
+	const fmtSeg = (s: TieSegmentAnalysis): string => {
+		if (s.inverted) return 'INV!';
+		if (s.duplicateCore) return 'DUP!';
+		if (s.stretchPct !== null) {
+			return `${s.stretchPct >= 0 ? '+' : ''}${s.stretchPct.toFixed(1)}%`;
+		}
+		return '—';
+	};
+
+	const summary =
+		touching.length === 0
+			? null
+			: touching.some((s) => s.inverted)
+				? 'Depth Inversion!'
+				: `Stretch ${touching.map(fmtSeg).join(' / ')}`;
+
+	return {
+		index,
+		replaced,
+		prevSeg,
+		nextSeg,
+		worstSeverity,
+		summary
+	};
+}
+
+/**
+ * Clamp a dragged tie-point's `logDepth` so it stays strictly monotonic relative to adjacent ties.
+ */
+export function clampTieLogDepthForMonotonicDrag(
+	tiePoints: readonly CoreTiePoint[],
+	idx: number,
+	candidateLogDepth: number,
+	minGapM: number = 0.05
+): number {
+	if (!Number.isFinite(candidateLogDepth) || idx < 0 || idx >= tiePoints.length) {
+		return candidateLogDepth;
+	}
+	const prev = idx > 0 ? tiePoints[idx - 1] : null;
+	const next = idx < tiePoints.length - 1 ? tiePoints[idx + 1] : null;
+	const lo = prev && Number.isFinite(prev.logDepth) ? prev.logDepth + minGapM : -Infinity;
+	const hi = next && Number.isFinite(next.logDepth) ? next.logDepth - minGapM : Infinity;
+	if (lo > hi) return candidateLogDepth;
+	return Math.min(hi, Math.max(lo, candidateLogDepth));
+}
+
+/**
+ * Select the nearest visible core plug for interactive tie-point picking.
+ *
+ * By default (`allowGhostSnap = false`), only currently displayed (shifted) plugs are eligible
+ * so an unshifted ghost marker from a deeper/shallower plug can never silently hijack a pick.
+ * When `allowGhostSnap = true` (explicit Alt + Unshifted Ghost), snaps strictly to raw ghost positions.
+ */
+export function selectCorePlugSnapCandidate(opts: {
+	plugs: readonly CorePlugSnapInput[];
+	cursorY: number;
+	cursorX?: number | null;
+	plotTop: number;
+	plotHeight: number;
+	plotLeft?: number;
+	plotWidth?: number;
+	viewMin: number;
+	viewMax: number;
+	mdToPlotDepth?: (md: number) => number;
+	maxPx?: number;
+	allowGhostSnap?: boolean;
+	preferTrack?: 'porosity' | 'perm' | null;
+}): CorePlugSnapMatch | null {
+	const {
+		plugs,
+		cursorY,
+		cursorX = null,
+		plotTop,
+		plotHeight,
+		plotLeft = 0,
+		plotWidth = 0,
+		viewMin,
+		viewMax,
+		mdToPlotDepth = (md: number) => md,
+		maxPx = 14,
+		allowGhostSnap = false,
+		preferTrack = null
+	} = opts;
+	const span = viewMax - viewMin;
+	if (!Number.isFinite(span) || span <= 0 || plotHeight <= 0) return null;
+
+	const source: 'shifted' | 'ghost' = allowGhostSnap ? 'ghost' : 'shifted';
+	let best: (CorePlugSnapMatch & { score: number }) | null = null;
+
+	for (const p of plugs) {
+		if (!p.hasVisibleMarker) continue;
+		if (!Number.isFinite(p.rawDepth) || !Number.isFinite(p.displayedDepth)) continue;
+
+		const anchorDepth = source === 'ghost' ? p.rawDepth : p.displayedDepth;
+		const plotD = mdToPlotDepth(anchorDepth);
+		if (!Number.isFinite(plotD) || plotD < viewMin || plotD > viewMax) continue;
+
+		const yPx = plotTop + ((plotD - viewMin) / span) * plotHeight;
+		const dy = Math.abs(cursorY - yPx);
+		if (dy > maxPx) continue;
+
+		const hasPoro = p.xPoroPct !== undefined && p.xPoroPct !== null && Number.isFinite(p.xPoroPct);
+		const hasPerm = p.xPermPct !== undefined && p.xPermPct !== null && Number.isFinite(p.xPermPct);
+
+		let track: 'porosity' | 'perm' | null = null;
+		let dotXPct: number | null = null;
+		if (preferTrack === 'porosity' && hasPoro) {
+			track = 'porosity';
+			dotXPct = p.xPoroPct!;
+		} else if (preferTrack === 'perm' && hasPerm) {
+			track = 'perm';
+			dotXPct = p.xPermPct!;
+		} else if (hasPoro) {
+			track = 'porosity';
+			dotXPct = p.xPoroPct!;
+		} else if (hasPerm) {
+			track = 'perm';
+			dotXPct = p.xPermPct!;
+		}
+
+		let score = dy;
+		if (preferTrack !== null) {
+			const matchesTrack =
+				(preferTrack === 'porosity' && hasPoro) || (preferTrack === 'perm' && hasPerm);
+			if (matchesTrack && dotXPct !== null && cursorX !== null && plotWidth > 0) {
+				const dotXPx = plotLeft + (dotXPct / 100) * plotWidth;
+				const dx = Math.abs(cursorX - dotXPx);
+				// Combine vertical + horizontal proximity so nearby dots at similar depths disambiguate cleanly
+				score = Math.hypot(dy, dx * 0.45);
+			} else if (!matchesTrack) {
+				// Strongly prefer plugs actually plotted on the hovered track
+				score = dy + maxPx * 2;
+			}
+		}
+
+		if (!best || score < best.score) {
+			best = {
+				rawDepth: p.rawDepth,
+				displayedDepth: anchorDepth,
+				label: p.label,
+				source,
+				dotXPct,
+				track,
+				score
+			};
+		}
+	}
+
+	if (!best) return null;
+	return {
+		rawDepth: best.rawDepth,
+		displayedDepth: best.displayedDepth,
+		label: best.label,
+		source: best.source,
+		dotXPct: best.dotXPct,
+		track: best.track
+	};
 }
 
 /**

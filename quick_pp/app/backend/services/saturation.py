@@ -15,33 +15,27 @@ from quick_pp.app.backend.schemas.saturation_temp_grad import InputData as TempG
 from quick_pp.app.backend.schemas.saturation_waxman_smits import (
     InputData as WaxmanSmitsInput,
 )
+from quick_pp.app.backend.utils.json_sanitize import safe_float_or_none
 from quick_pp.saturation import (
+    LEGACY_GEOTHERMAL_DEFAULTS,
     archie_saturation,
     estimate_b_waxman_smits,
     estimate_qv,
     estimate_qvn,
     estimate_rw_from_sp,
     estimate_rw_temperature_salinity,
-    estimate_temperature_gradient,
+    formation_temperature_c,
     optimize_fwl,
+    water_chemistry_to_nacl_equivalent,
     waxman_smits_saturation,
 )
 
 router = APIRouter(prefix="/saturation", tags=["Saturation"])
 
 
-def _safe_float(val):
-    """
-    Safely convert a value to float for API output.
-    If the value is complex, returns the real part as float.
-    If conversion fails, returns 0.0 to maintain API contract.
-    """
-    try:
-        if isinstance(val, complex):
-            return float(val.real)
-        return float(val)
-    except Exception:
-        return 0.0  # fallback to 0.0 for API contract
+def _safe_float(val) -> Optional[float]:
+    """Convert ``val`` to a finite float or ``None`` (JSON ``null``); never coerces to ``0.0``."""
+    return safe_float_or_none(val)
 
 
 def _parse_and_respond(
@@ -51,7 +45,7 @@ def _parse_and_respond(
     result_key: str,
     extra_args: Optional[Dict[str, Any]] = None,
     dtypes: Optional[Dict[str, Any]] = None,
-) -> List[Dict[str, float]]:
+) -> List[Dict[str, Optional[float]]]:
     """
     Helper to parse input, call calculation, and format response for batch endpoints.
 
@@ -99,16 +93,18 @@ def _parse_and_respond(
 
 @router.post(
     "/temp_grad",
-    summary="Estimate Temperature Gradient",
+    summary="Estimate Formation Temperature (legacy fixed gradient)",
     description=(
         """
-        Estimate the temperature gradient based on depth data and specified measurement system (metric or imperial).
+        Estimate formation temperature (degC) at each depth from fixed legacy geothermal defaults.
+        Despite the route name, the output is a temperature, not a gradient.
 
-        Input model: TempGradInput (see quick_pp.app.backend.schemas.saturation_temp_grad.InputData).
+        - metric: T = 32 degC + 25 degC/km x TVD, TVD in metres
+        - imperial: T = 90 degF + 15 degF/1000 ft x TVD, TVD in feet, converted to degC
 
-        Request body must be a JSON object with the following fields:
-        - meas_system: string (required, 'metric' or 'imperial')
-        - data: list of objects, each with key 'tvdss' (float, required)
+        Output is always degC, clamped to 5-250 degC. Each record returns `TEMP_C` and the legacy
+        key `TEMP_GRAD` (same value). Prefer `/saturation/rw_at_depth`, which takes the surface
+        temperature and gradient explicitly.
 
         Example:
         {
@@ -121,35 +117,26 @@ def _parse_and_respond(
 )
 async def estimate_temperature_gradient_(
     inputs: TempGradInput,
-) -> List[Dict[str, float]]:
-    """
-    Estimate the temperature gradient for each input record.
-
-    Args:
-        inputs (TempGradInput): Input data containing a list of records with 'tvdss' (true vertical depth subsea)
-            and the measurement system ('meas_system').
-    Returns:
-        List[Dict[str, float]]: List of dictionaries with the estimated temperature gradient under the key 'TEMP_GRAD'.
-    Technical Details:
-        - Converts input data to a pandas DataFrame and enforces float type for 'tvdss'.
-        - Calls estimate_temperature_gradient with the TVDSS array and measurement system.
-        - Handles both scalar and array results, always returning a list of dicts.
-        - Uses _safe_float to ensure all outputs are valid floats.
-        - Raises HTTPException with status 400 on any error.
-    """
+) -> List[Dict[str, Optional[float]]]:
+    """Return formation temperature [degC] for each input record (legacy fixed geothermal defaults)."""
     input_dict = inputs.model_dump()
     meas_system = input_dict["meas_system"]
     try:
-        input_df = pd.DataFrame.from_records(input_dict["data"])
-        input_df["tvdss"] = input_df["tvdss"].astype(np.float64)
-        temp_grad = estimate_temperature_gradient(
-            np.asarray(input_df["tvdss"]), meas_system
+        tvd = np.asarray([row["tvdss"] for row in input_dict["data"]], dtype=float)
+        surface, gradient = LEGACY_GEOTHERMAL_DEFAULTS[meas_system]
+        tvd_m = tvd / 3.28084 if meas_system == "imperial" else tvd
+        temp_c = np.atleast_1d(
+            formation_temperature_c(
+                tvd_m,
+                surface_temp=surface,
+                gradient=gradient,
+                meas_system=meas_system,
+            )
         )
-        if np.isscalar(temp_grad):
-            result_list = [_safe_float(temp_grad)]
-        else:
-            result_list = [_safe_float(val) for val in np.asarray(temp_grad).flatten()]
-        return [{"TEMP_GRAD": val} for val in result_list]
+        return [
+            {"TEMP_C": _safe_float(val), "TEMP_GRAD": _safe_float(val)}
+            for val in temp_c
+        ]
     except Exception as e:
         raise HTTPException(
             status_code=400, detail=f"Error processing request: {e}"
@@ -161,46 +148,33 @@ async def estimate_temperature_gradient_(
     summary="Estimate Formation Water Resistivity (Rw)",
     description=(
         """
-        Estimate formation water resistivity (Rw) based on temperature gradient and water salinity.
+        Estimate formation water resistivity Rw (ohm.m) from formation temperature and
+        NaCl-equivalent salinity, using Bateman & Konen (1977) / Schlumberger Gen-9 at 75 degF
+        followed by the Arps temperature shift:
 
-        Input model: RwInput (see quick_pp.app.backend.schemas.saturation_rw.InputData).
+        Rw_75F = 0.0123 + 3647.5 / ppm^0.955;  Rw(T) = Rw_75F x (75 + 6.77) / (T_F + 6.77)
 
-        Request body must be a JSON object with the following fields:
-        - water_salinity: float (required)
-        - data: list of objects, each with key 'temp_grad' (float, required)
+        Request body:
+        - water_salinity: NaCl-equivalent salinity, ppm by weight (floored at 100 ppm)
+        - data: list of objects with 'temp_c' = formation temperature in degC.
+          The legacy key 'temp_grad' is accepted with the same meaning (temperature, not a gradient).
 
         Example:
         {
         'water_salinity': 35000.0,
-        'data': [ {'temp_grad': 0.025}, {'temp_grad': 0.030} ]
+        'data': [ {'temp_c': 85.0}, {'temp_c': 90.0} ]
         }
         """
     ),
     operation_id="estimate_formation_water_resistivity",
 )
-async def estimate_rw(inputs: RwInput) -> List[Dict[str, float]]:
-    """
-    Estimate formation water resistivity (Rw) for each input record.
-
-    Args:
-        inputs (RwInput): Input data containing water salinity and a list of temperature gradient records.
-    Returns:
-        List[Dict[str, float]]: List of dictionaries with the estimated Rw values under the key 'RW'.
-    Technical Details:
-        - Converts input data to a pandas DataFrame and enforces float type for 'temp_grad'.
-        - Calls estimate_rw_temperature_salinity with the temperature gradient array and water salinity.
-        - Handles both scalar and array results, always returning a list of dicts.
-        - Uses _safe_float to ensure all outputs are valid floats.
-        - Raises HTTPException with status 400 on any error.
-    """
+async def estimate_rw(inputs: RwInput) -> List[Dict[str, Optional[float]]]:
+    """Return Rw [ohm.m] for each formation temperature [degC] record."""
     input_dict = inputs.model_dump()
     water_salinity = input_dict["water_salinity"]
     try:
-        input_df = pd.DataFrame.from_records(input_dict["data"])
-        input_df["temp_grad"] = input_df["temp_grad"].astype(np.float64)
-        rw = estimate_rw_temperature_salinity(
-            np.asarray(input_df["temp_grad"]), water_salinity
-        )
+        temp_c = np.asarray([row["temp_c"] for row in input_dict["data"]], dtype=float)
+        rw = estimate_rw_temperature_salinity(temp_c, water_salinity)
         if np.isscalar(rw):
             result_list = [_safe_float(rw)]
         else:
@@ -222,7 +196,9 @@ async def estimate_rw(inputs: RwInput) -> List[Dict[str, float]]:
     ),
     operation_id="estimate_rw_at_depth",
 )
-async def estimate_rw_at_depth_(inputs: RwDepthInput) -> List[Dict[str, float]]:
+async def estimate_rw_at_depth_(
+    inputs: RwDepthInput,
+) -> List[Dict[str, Optional[float]]]:
     """Return formation temperature (degC) and Rw (ohm.m) for each TVD sample."""
     from quick_pp.saturation import estimate_rw_at_depth, formation_temperature_c
 
@@ -303,6 +279,48 @@ async def estimate_rw_from_sp_endpoint(inputs: RwFromSPInput) -> Dict[str, Any]:
         ) from e
 
 
+class WaterChemistryInput(BaseModel):
+    ions: Dict[str, Optional[float]] = Field(
+        ...,
+        description="Ion concentrations keyed by symbol (Na, K, Ca, Mg, Cl, SO4, HCO3, CO3, Ba, Sr, Fe, Br)",
+    )
+    unit: str = Field(
+        "mg_l",
+        description="Input concentration unit: 'mg_l' (mg/L) or 'ppm_wt' (mg/kg)",
+    )
+    temp_c: float = Field(
+        25.0,
+        description="Reference temperature (degC) for derived Rw",
+    )
+
+
+@router.post(
+    "/water_chemistry",
+    summary="Convert water-analysis ion concentrations to NaCl-equivalent salinity and Rw",
+    description=(
+        "Converts produced-water or MDT water-analysis ion concentrations into "
+        "NaCl-equivalent salinity (ppm wt) using Schlumberger Chart Gen-6 / Desai & Moore (1969) / "
+        "Dunlap & Hawthorne (1951) concentration-dependent multipliers with mg/L -> ppm wt "
+        "brine-density conversion and API RP 45 ionic charge-balance QC."
+    ),
+    operation_id="convert_water_chemistry_to_nacl_equivalent",
+)
+async def convert_water_chemistry_endpoint(
+    inputs: WaterChemistryInput,
+) -> Dict[str, Any]:
+    try:
+        clean_ions = {k: v for k, v in (inputs.ions or {}).items() if v is not None}
+        return water_chemistry_to_nacl_equivalent(
+            clean_ions, unit=inputs.unit, temp_c=inputs.temp_c
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    except Exception as e:
+        raise HTTPException(
+            status_code=400, detail=f"Error converting water chemistry: {e}"
+        ) from e
+
+
 @router.post(
     "/b_waxman_smits",
     summary="Estimate B Parameter using Waxman-Smits Model",
@@ -325,7 +343,7 @@ async def estimate_rw_from_sp_endpoint(inputs: RwFromSPInput) -> Dict[str, Any]:
     ),
     operation_id="estimate_b_parameter_waxman_smits",
 )
-async def estimate_b_waxman_smits_(inputs: BInput) -> List[Dict[str, float]]:
+async def estimate_b_waxman_smits_(inputs: BInput) -> List[Dict[str, Optional[float]]]:
     """
     Estimate the B parameter using the Waxman-Smits model for each input record.
 
@@ -369,7 +387,7 @@ async def estimate_b_waxman_smits_(inputs: BInput) -> List[Dict[str, float]]:
     ),
     operation_id="estimate_cation_exchange_capacity",
 )
-async def estimate_qv_(inputs: QvInput) -> List[Dict[str, float]]:
+async def estimate_qv_(inputs: QvInput) -> List[Dict[str, Optional[float]]]:
     """
     Estimate the cation exchange capacity per unit pore volume (Qv) for each input record.
 
@@ -432,7 +450,7 @@ async def estimate_qv_(inputs: QvInput) -> List[Dict[str, float]]:
     ),
     operation_id="estimate_normalized_qv",
 )
-async def estimate_qvn_(inputs: QvnInput) -> List[Dict[str, float]]:
+async def estimate_qvn_(inputs: QvnInput) -> List[Dict[str, Optional[float]]]:
     """
     Estimate the normalized Qv (Qvn) for the Juhasz (1981) model for each input record.
 
@@ -493,7 +511,9 @@ async def estimate_qvn_(inputs: QvnInput) -> List[Dict[str, float]]:
     ),
     operation_id="estimate_waxman_smits_water_saturation",
 )
-async def estimate_swt_waxman_smits(inputs: WaxmanSmitsInput) -> List[Dict[str, float]]:
+async def estimate_swt_waxman_smits(
+    inputs: WaxmanSmitsInput,
+) -> List[Dict[str, Optional[float]]]:
     """
     Estimate water saturation (SWT) using the Waxman-Smits model for each input record.
 
@@ -546,49 +566,42 @@ async def estimate_swt_waxman_smits(inputs: WaxmanSmitsInput) -> List[Dict[str, 
 
         Input model: ArchieInput (see quick_pp.app.backend.schemas.saturation_archie.InputData).
 
-        Request body must be a JSON object with the following field:
-        - data: list of objects, each with keys 'rt', 'rw', 'phit' (all float, required)
+        Equation (Archie, 1942): SWT = (a x Rw / (PHIT^m x Rt))^(1/n). Not clipped.
 
-        Example (truncated): { 'data': [ {'rt': 12.0, 'rw': 0.12, 'phit': 0.22}, ... ] }
+        Request body must be a JSON object with the following field:
+        - data: list of objects with 'rt', 'rw', 'phit' (required) and optional
+          'a' (default 1.0), 'm' (default 2.0), 'n' (default 2.0)
+
+        Each output record echoes the a, m and n actually used.
+
+        Example (truncated): { 'data': [ {'rt': 12.0, 'rw': 0.12, 'phit': 0.22, 'm': 2.0}, ... ] }
         """
     ),
     operation_id="estimate_archie_water_saturation",
 )
-async def estimate_swt_archie(inputs: ArchieInput) -> List[Dict[str, float]]:
-    """
-    Estimate water saturation (SWT) using Archie's equation for each input record.
-
-    Args:
-        inputs (ArchieInput): Input data for multiple samples, including rt, rw, and phit.
-    Returns:
-        List[Dict[str, float]]: List of dictionaries with the estimated water saturation under the key 'SWT'.
-    Technical Details:
-        - Converts input data to a pandas DataFrame and enforces float type for all columns.
-        - Calls archie_saturation with fixed parameters a=1, m=2, n=2 (typical for clean sandstone).
-        - Handles both scalar and array results, always returning a list of dicts.
-        - Uses _safe_float to ensure all outputs are valid floats.
-        - Raises HTTPException with status 400 on any error.
-    """
+async def estimate_swt_archie(inputs: ArchieInput) -> List[Dict[str, Optional[float]]]:
+    """Return Archie SWT per record, with the a, m and n used for each record."""
     input_dict = inputs.model_dump()
     try:
-        input_df = pd.DataFrame.from_records(input_dict["data"])
-        input_df["rt"] = input_df["rt"].astype(np.float64)
-        input_df["rw"] = input_df["rw"].astype(np.float64)
-        input_df["phit"] = input_df["phit"].astype(np.float64)
-        input_df["m"] = input_df["m"].astype(np.float64)
-        swt = archie_saturation(
-            np.asarray(input_df["rt"]),
-            np.asarray(input_df["rw"]),
-            np.asarray(input_df["phit"]),
-            1,
-            np.asarray(input_df["m"]),
-            2,
+        rows = input_dict["data"]
+        cols = {
+            k: np.asarray([r[k] for r in rows], dtype=float)
+            for k in ("rt", "rw", "phit", "a", "m", "n")
+        }
+        swt = np.atleast_1d(
+            archie_saturation(
+                cols["rt"], cols["rw"], cols["phit"], cols["a"], cols["m"], cols["n"]
+            )
         )
-        if np.isscalar(swt):
-            result_list = [_safe_float(swt)]
-        else:
-            result_list = [_safe_float(val) for val in np.asarray(swt).flatten()]
-        return [{"SWT": val} for val in result_list]
+        return [
+            {
+                "SWT": _safe_float(sw),
+                "a": float(cols["a"][i]),
+                "m": float(cols["m"][i]),
+                "n": float(cols["n"][i]),
+            }
+            for i, sw in enumerate(swt)
+        ]
     except Exception as e:
         raise HTTPException(
             status_code=400, detail=f"Error processing request: {e}"

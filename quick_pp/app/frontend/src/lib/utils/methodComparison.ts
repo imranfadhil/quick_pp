@@ -1,7 +1,26 @@
 import { postJson } from '$lib/api/client';
+import { projectData } from '$lib/state/projectData.svelte';
 import { wellData } from '$lib/state/wellData.svelte';
 import { workbench } from '$lib/state/workbench.svelte';
 import { carbonateParameters, fluidDensityParameters, thomasStieberAvailable } from '$lib/utils/lithology';
+
+export interface PermSwirrInfo {
+	mode_requested: string;
+	mode_used: string;
+	curve_used: string | null;
+	source_basis: string | null;
+	target_basis: string | null;
+	basis_converted: boolean;
+	circularity_risk: boolean;
+	coverage_pct: number;
+	fallback_rows: number;
+	swb_floored_rows?: number;
+	min: number | null;
+	median: number | null;
+	max: number | null;
+	warnings: string[];
+	notes: string[];
+}
 
 export interface MethodComparison {
 	/** Continuous rho_fl engine QC curves (RHO_FL, RHO_MF, SXO_EST, PHID_RAW_100, RHO_FL_TIER). */
@@ -18,8 +37,120 @@ export interface MethodComparison {
 	gr_source?: string | null;
 	phit?: (number | null)[] | null;
 	phie?: (number | null)[] | null;
+	phit_sand?: (number | null)[] | null;
 	coal_mask?: boolean[] | null;
+	gas_mask?: boolean[] | null;
 	vshale?: (number | null)[] | null;
+	vclay?: (number | null)[] | null;
+	vsilt?: (number | null)[] | null;
+	vsh_lam?: (number | null)[] | null;
+	swt?: (number | null)[] | null;
+	swe?: (number | null)[] | null;
+	swirr_used?: (number | null)[] | null;
+	swirr_info?: PermSwirrInfo | null;
+	porosity_curve?: string | null;
+	sat_basis?: string | null;
+	mb_fluid_summary?: string | null;
+}
+
+const SWIRR_CURVE_PRIORITY = ['SWIRR', 'SWI', 'SW_IRR', 'SWIR'];
+
+export function detectSwirrCurves(curves: Record<string, number[]>): string[] {
+	const found: string[] = [];
+	for (const name of SWIRR_CURVE_PRIORITY) {
+		const arr = curves[name];
+		if (Array.isArray(arr) && arr.some((v) => Number.isFinite(v) && v > 0)) {
+			found.push(name);
+		}
+	}
+	for (const [name, arr] of Object.entries(curves)) {
+		if (found.includes(name)) continue;
+		// Exclude auto-generated SWIRR_BUCKLES so Buckles output doesn't masquerade as an external SWIRR log
+		if (name.toUpperCase() === 'SWIRR_BUCKLES') continue;
+		if (
+			/^SWIRR/i.test(name) &&
+			Array.isArray(arr) &&
+			arr.some((v) => Number.isFinite(v) && v > 0)
+		) {
+			found.push(name);
+		}
+	}
+	return found;
+}
+
+export function buildPermRequestPayload(options?: { save?: boolean }) {
+	const lp = workbench.lithoParams;
+	const pp = workbench.permParams;
+	const curves = wellData.curves;
+	const phitSand = curves['PHIT_SAND'] ?? [];
+	const useTs =
+		thomasStieberAvailable(
+			lp.model,
+			Boolean(workbench.tsParams.enabled || phitSand.some((v) => Number.isFinite(v)))
+		) && workbench.tsParams.useInPerm;
+	const clean = (arr: number[] | undefined) =>
+		arr?.length ? arr.map((v) => (Number.isFinite(v) ? v : null)) : undefined;
+
+	const availSwirr = detectSwirrCurves(curves);
+	const resolvedSwirrCurve =
+		pp.swirrCurve && availSwirr.includes(pp.swirrCurve)
+			? pp.swirrCurve
+			: (availSwirr[0] ?? pp.swirrCurve) || null;
+	const swirrArr =
+		pp.swirrMode === 'curve' && resolvedSwirrCurve ? clean(curves[resolvedSwirrCurve]) : undefined;
+
+	return {
+		method: pp.method,
+		lithology_model: lp.model,
+		m: pp.m,
+		A: pp.A,
+		B: pp.autoB ? null : pp.B,
+		C: pp.C,
+		auto_B: pp.autoB,
+		use_continuous_m: pp.useContinuousM,
+		c_clay: pp.cClay,
+		c_silt: pp.cSilt,
+		s: pp.s,
+		timur_a: pp.timurA,
+		timur_b: pp.timurB,
+		timur_c: pp.timurC,
+		coates_a: pp.coatesA,
+		coates_b: pp.coatesB,
+		coates_c: pp.coatesC,
+		tixier_c: pp.tixierC,
+		mb_fluid: pp.mbFluid,
+		mb_c: pp.mbC,
+		mbm_c: pp.mbmC,
+		swirr: pp.swirr,
+		swirr_mode: pp.swirrMode,
+		swirr_curve: pp.swirrMode === 'curve' ? resolvedSwirrCurve : null,
+		swirr_values: swirrArr,
+		swirr_fallback: pp.swirrFallback,
+		swirr_basis: pp.swirrBasis,
+		bvw_irr: pp.bvwIrr,
+		enforce_swb_floor: pp.enforceSwbFloor,
+		save_swirr_curve: pp.saveSwirrCurve,
+		use_matrix_porosity: pp.useMatrixPorosity,
+		perm_min: pp.clampPerm ? pp.permMin : null,
+		perm_max: pp.clampPerm ? pp.permMax : null,
+		use_thomas_stieber: useTs,
+		sat_basis: projectData.poroSatBasis,
+		depths: clean(curves['DEPT'] ?? curves['DEPTH']),
+		phit: clean(curves['PHIT']),
+		phie: clean(curves['PHIE']),
+		m_calc: pp.autoB && pp.useContinuousM ? clean(curves['M_CALC']) : undefined,
+		vclay: clean(curves['VCLAY'] ?? curves['VSHALE']),
+		vshale: clean(curves['VSHALE']),
+		vsilt: clean(curves['VSILT']),
+		phit_sand: useTs ? clean(phitSand) : undefined,
+		vsh_lam: useTs ? clean(curves['VSH_LAM']) : undefined,
+		vsh_dis: useTs ? clean(curves['VSH_DIS']) : undefined,
+		vsh_str: useTs ? clean(curves['VSH_STR']) : undefined,
+		min_depth: workbench.depthFilter?.min ?? null,
+		max_depth: workbench.depthFilter?.max ?? null,
+		zones: workbench.selectedZones.length ? [...workbench.selectedZones] : null,
+		save: options?.save ?? false
+	};
 }
 
 export function comparisonRequest(kind: 'porosity' | 'permeability') {
@@ -64,6 +195,18 @@ export function comparisonRequest(kind: 'porosity' | 'permeability') {
 			coal_rt_min: lp.coalUseRtGuard ? (lp.coalRtMin ?? 5.0) : null,
 			coal_rt_contrast_min: lp.coalUseRtGuard ? (lp.coalRtContrastMin ?? 1.5) : 0.0,
 			coal_dtc_min: lp.coalDtcMin ?? 105,
+			enable_tight_flagging: lp.enableTightFlagging ?? false,
+			tight_mineral: lp.tightMineral ?? 'CALCITE',
+			tight_rhob_min: lp.tightRhobMin ?? 2.66,
+			tight_nphi_max: lp.tightNphiMax ?? 0.1,
+			tight_rhomaa_min: lp.tightRhomaaMin ?? 2.68,
+			tight_exclude_badhole: lp.tightExcludeBadhole ?? true,
+			tight_gr_max: lp.tightUseGrGuard ? (lp.tightGrMax ?? 75) : null,
+			tight_pef_min: lp.tightUsePefGuard ? (lp.tightPefMin ?? 2.6) : null,
+			tight_rt_min: lp.tightUseRtGuard ? (lp.tightRtMin ?? 5.0) : null,
+			tight_dtc_max: lp.tightUseDtcGuard ? (lp.tightDtcMax ?? 65) : null,
+			tight_bridge_gap: Math.round(lp.tightBridgeGap ?? 1),
+			tight_force_zero_phi: lp.tightForceZeroPhi ?? false,
 			badhole_treatment: lp.badholeTreatment,
 			badhole_rhob_method: lp.badholeRhobMethod,
 			badhole_rhob_include_nphi: lp.badholeRhobIncludeNphi,
@@ -78,36 +221,7 @@ export function comparisonRequest(kind: 'porosity' | 'permeability') {
 			...filter
 		};
 	}
-	const pp = workbench.permParams;
-	const curves = wellData.curves;
-	const phitSand = curves['PHIT_SAND'] ?? [];
-	const useTs =
-		thomasStieberAvailable(
-			lp.model,
-			Boolean(workbench.tsParams.enabled || phitSand.some((v) => Number.isFinite(v)))
-		) && workbench.tsParams.useInPerm;
-	const clean = (arr: number[] | undefined) =>
-		arr?.length ? arr.map((v) => (Number.isFinite(v) ? v : null)) : undefined;
-	return {
-		method: pp.method,
-		lithology_model: lp.model,
-		m: pp.m,
-		A: pp.A,
-		B: pp.B,
-		C: pp.C,
-		s: pp.s,
-		swirr: pp.swirr,
-		use_thomas_stieber: useTs,
-		depths: clean(curves['DEPT'] ?? curves['DEPTH']),
-		phit: clean(curves['PHIT']),
-		vclay: clean(curves['VCLAY'] ?? curves['VSHALE']),
-		vsilt: clean(curves['VSILT']),
-		phit_sand: useTs ? clean(phitSand) : undefined,
-		vsh_lam: useTs ? clean(curves['VSH_LAM']) : undefined,
-		vsh_dis: useTs ? clean(curves['VSH_DIS']) : undefined,
-		vsh_str: useTs ? clean(curves['VSH_STR']) : undefined,
-		...filter
-	};
+	return buildPermRequestPayload({ save: false });
 }
 
 export function comparisonKey(kind: 'porosity' | 'permeability') {
@@ -118,6 +232,8 @@ export function comparisonKey(kind: 'porosity' | 'permeability') {
 						([name]) =>
 							name.startsWith('V') ||
 							name.endsWith('_ORI') ||
+							name.endsWith('_IMP') ||
+							name.endsWith('_IMP_FLAG') ||
 							name.endsWith('_ENV_CORR') ||
 							name.endsWith('_QC_CONF') ||
 							name.endsWith('_NORM') ||
@@ -137,7 +253,8 @@ export function comparisonKey(kind: 'porosity' | 'permeability') {
 								'BADHOLE',
 								'BAD_HOLE',
 								'BAD_HOLE_FLAG',
-								'COAL_FLAG'
+								'COAL_FLAG',
+								'TIGHT_FLAG'
 							].includes(name)
 					)
 				)
