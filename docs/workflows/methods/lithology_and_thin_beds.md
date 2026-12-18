@@ -29,7 +29,9 @@ Saved mineral fractions (`VSAND`, `VSILT`, `VCLAY`, `VCALC`, `VDOLO`, etc.) are 
 
 `quick_pp.lithology.multi_mineral` solves constrained weighted least-squares mineral inversion across up to 22 selectable minerals:
 
-$$\min_{\mathbf{v}} \sum_{j=1}^N w_j \left( \frac{\sum_{i=1}^M A_{ji} v_i - b_j}{\sigma_j} \right)^2 \quad \text{s.t.} \quad \sum_{i=1}^{M+1} v_i = 1, \quad 0 \le v_i \le 1$$
+$$
+\min_{\mathbf{v}} \sum_{j=1}^N w_j \left( \frac{\sum_{i=1}^M A_{ji} v_i - b_j}{\sigma_j} \right)^2 \quad \text{s.t.} \quad \sum_{i=1}^{M+1} v_i = 1, \quad 0 \le v_i \le 1
+$$
 
 - **Two-stage vs. single-stage solver:**
   - **`two_stage=True` (default when `RT` is passed):** Stage 1 solves linear lithology + total porosity (`WATER` only) via vectorized primal-dual Active-Set Bounded Least Squares on the simplex; Stage 2 partitions pore space into water and hydrocarbon using non-linear saturation (`waxman_smits`, `sandsiltclay_waxman_smits`, or `dual_water`).

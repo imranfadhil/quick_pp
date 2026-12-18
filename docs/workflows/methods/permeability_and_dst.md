@@ -56,7 +56,9 @@ Timur, Tixier, Coates, Morris-Biggs, and Modified Morris-Biggs accept three `Swi
 2. **`K_X_H`:** Reported average permeability $\times$ test thickness ($k_{\text{reported}} \cdot h_{\text{reported}}$).
 3. **`ESTIMATED` (Oil-Only Pseudo-Steady-State Screening):**
 
-   $$kh\,[\text{mD}\cdot\text{ft}] = \frac{q\,\mu\,B\,\left(\ln(r_e/r_w) - 0.75 + s\right)}{0.00708\,(\bar{p} - p_{wf})}$$
+    $$
+    kh\,[\text{mD}\cdot\text{ft}] = \frac{q\,\mu\,B\,\left(\ln(r_e/r_w) - 0.75 + s\right)}{0.00708\,(\bar{p} - p_{wf})}
+    $$
 
 ### Commingled Grouping, Thickness Basis & Net/Gross Fallback
 

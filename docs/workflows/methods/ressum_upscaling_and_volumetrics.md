@@ -17,7 +17,7 @@
 
 ---
 
-## 4-Level Flagging, PRMS Integration & Sequential Cutoff Sensitivity {#method-ressum-cutoffs}
+## 4-Level Flagging, Zonal Integration & Sequential Cutoff Sensitivity {#method-ressum-cutoffs}
 
 ### Hierarchical Interval Flagging (`flag_interval`)
 
@@ -30,9 +30,9 @@ Locked strictly to the active project basis (`PHIT`/`SWT` default, or `PHIE`/`SW
 
 - **TVT vs. MD integration (`calc_reservoir_summary`, `calc_reservoir_summary_wide`):** Integrates on `TVD` (`TVT`) whenever a valid survey exists (tagged `THICKNESS_BASIS`), falling back to `MD`. Averages `Vsh`, $\phi$, and `BVHC` by thickness, averages `Sw` by **pore volume** ($\sum S_{w,i}\phi_i h_i / \sum \phi_i h_i$) to conserve HCPV, reports all 4 Cardwell-Parsons permeabilities plus $k_v/k_h$, and separates `NTG_RES` from `NTG_PAY` (water-leg `NTG_RES` must never include an $S_w$ cutoff — verified by `GATE-02`).
 
-### 3-Stage Cascaded PRMS Cutoff Sensitivity (`cutoffs_analysis`)
+### 3-Stage Cascaded Cutoff Sensitivity (`cutoffs_analysis`)
 
-Sweeps 50 steps per cutoff against baseline $\text{HCPV} = \sum h\,\phi\,(1 - S_w)$ for selectable target recovery (`90%`, **`95%` PRMS default**, or `98%`) without falling back across porosity-saturation bases:
+Sweeps 50 steps per cutoff against baseline $\text{HCPV} = \sum h\,\phi\,(1 - S_w)$ for selectable target recovery (`90%`, **`95%` default**, or `98%`) without falling back across porosity-saturation bases:
 
 1. **Stage 1 ($V_{\text{sh}}$):** Smallest $V_{\text{sh,cut}} \in [0.05, 0.95]$ retaining $\ge \text{target}\%$ HCPV.
 2. **Stage 2 ($\phi$):** Largest $\phi_{\text{cut}} \in [0.01, 0.35]$ conditioned on optimal $V_{\text{sh,cut}}$ retaining $\ge \text{target}\%$ HCPV.

@@ -8,7 +8,7 @@ For LAS imports through **Review / Commit**, renamed log curves retain a separat
 
 The same log uploader also accepts DLIS and LIS79 (`.lis`) files. LIS Enhanced LIS/LIS84 variants are not supported by the current parser. Full project state—including well curves, headers, hole sections, tops, surveys, core/SCAL/Rel-Perm/FPT/DST tables, project Fluids, per-zone module parameters, and trained models—can be exported and re-imported via `.qpp` Handover Packages with full database persistence. Cutoffs, saturation and parity checks follow the project [porosity–saturation basis](index.md#porosity-saturation-basis-contract) (`PHIT`/`SWT` by default).
 
-The **Depth Unit** selector (`m` or `ft`) applies consistently across single-well log plots (including center-pane well plot PNG/PDF export and industry-standard `1.95–2.95` vs. unconsolidated sandstone `1.85–2.85 g/cc` density scale toggle), right-pane depth crossplots, working interval and top-bar depth filters, core depth shifting, stick plots, FPT pressure plots, volumetrics, ancillary tables, and generated CPI/FDP reports. Table edits, pasted values, and ancillary quick-entry depths are converted back to internal meters for processing. The preference is saved in the browser without modifying stored database records.
+The **Depth Unit** selector (`m` or `ft`) applies consistently across single-well log plots (including center-pane well plot PNG/PDF export and conventional `1.95–2.95` vs. unconsolidated sandstone `1.85–2.85 g/cc` density scale toggle), right-pane depth crossplots, working interval and top-bar depth filters, core depth shifting, stick plots, FPT pressure plots, volumetrics, ancillary tables, and generated CPI/FDP reports. Table edits, pasted values, and ancillary quick-entry depths are converted back to internal meters for processing. The preference is saved in the browser without modifying stored database records.
 
 Zone-filtered workspace calculations require resolved zone labels for the selected well, normally from its zone data or formation tops. If zone labels are unavailable, the calculation reports an error instead of evaluating the entire well. Module parameters are persisted per interval (`well`, `zone:<name>`, or `depth:<min>-<max>`) and restored automatically when switching wells or active filters. Calculated curve groups can be selectively cleared via **Clear Calc** in the top stepper across `Top–Bottom`, `By Formation`, or the `Active Filter`.
 
@@ -93,7 +93,7 @@ flowchart TD
     end
 
     subgraph S6["6. Reservoir Summary & Log Blocking (InspectorResSum)"]
-        PORO_CALC & PERM_ENGINE & FTYPE & TOPS --> CUTOFFS["Rock, Reservoir & Pay Cutoffs\n+ PRMS 95% HCPV Cutoff Sensitivity"]
+        PORO_CALC & PERM_ENGINE & FTYPE & TOPS --> CUTOFFS["Rock, Reservoir & Pay Cutoffs\n+ 95% HCPV Cutoff Sensitivity"]
         CUTOFFS --> SUMMARY["Zonal Summary & Stochastic MC Uncertainty\n(Gross, Net, NTG, Phit, Swt, BVHC, Perm Proxies)"]
         CUTOFFS --> BLOCKING["Cardwell-Parsons Log Blocking\nArithmetic, Geometric, Harmonic, Power-Law ω"]
     end
@@ -149,11 +149,17 @@ flowchart TD
 * **Technical Foundation (Minimum Curvature Directional Survey Inversion):**
   Converts directional survey stations $(\text{MD}_i, I_i, A_i)$ (Measured Depth, Inclination, Azimuth) into continuous spatial coordinates $(\text{TVD}, \text{DX}, \text{DY})$ and dogleg severity using dogleg angle $\beta_i$ and ratio factor $RF_i$:
 
-  $$\beta_i = \arccos\left(\cos I_{i-1} \cos I_i + \sin I_{i-1} \sin I_i \cos(A_i - A_{i-1})\right)$$
+    $$
+    \beta_i = \arccos\left(\cos I_{i-1} \cos I_i + \sin I_{i-1} \sin I_i \cos(A_i - A_{i-1})\right)
+    $$
 
-  $$RF_i = \frac{2}{\beta_i} \tan\left(\frac{\beta_i}{2}\right) \quad (\text{with } RF_i \to 1 \text{ as } \beta_i \to 0)$$
+    $$
+    RF_i = \frac{2}{\beta_i} \tan\left(\frac{\beta_i}{2}\right) \quad (\text{with } RF_i \to 1 \text{ as } \beta_i \to 0)
+    $$
 
-  $$\Delta \text{TVD}_i = \frac{\Delta \text{MD}_i}{2} (\cos I_{i-1} + \cos I_i) \cdot RF_i, \qquad \text{TVDSS} = \text{TVD} - \text{KB}$$
+    $$
+    \Delta \text{TVD}_i = \frac{\Delta \text{MD}_i}{2} (\cos I_{i-1} + \cos I_i) \cdot RF_i, \qquad \text{TVDSS} = \text{TVD} - \text{KB}
+    $$
 
 * **Input Data:** Well Header metadata, Hole Sections table, Stratigraphic Tops & Fluid Contacts, Directional survey (`MD`, `INC`, `AZI`), Routine Core (`CPORE`, `CPERM`, `CGD`), SCAL $P_c$ tables, FPT pressure/mobility points  
 * **Output Data:** Synthesized `BS` & mud program, continuous `TVD`, `TVDSS`, `DX`, `DY`, Dogleg Severity (`DLS`), registered formation `ZONES`
@@ -194,14 +200,18 @@ flowchart TD
 
     * **Raw Log Resolution Enhancement & Nuclear Log Harmonization:**
       Intrinsic sensor vertical resolutions differ (`GR` ≈ 0.76 m, `NPHI` ≈ 0.55 m, `RHOB` ≈ 0.40 m FWHM for legacy strings), creating inter-sensor footprint mismatches that scatter thin-bed laminated points on the Thomas-Stieber crossplot into unphysical boomerang loops. A 1D bounded deconvolution operator harmonizes all three logs onto a common target vertical resolution $\text{FWHM}_{\text{target}}$ subject to the Shannon-Nyquist limit ($2 \cdot \Delta z$). The forward model couples true formation property $\mathbf{x}$ to log response $\mathbf{y}$ through effective Gaussian Vertical Response Function (VRF) kernels:
-      
-      $$\mathbf{y} = \mathbf{H}_{\text{eff}}\mathbf{x} + \mathbf{n}, \qquad \mathbf{H}_{\text{eff}} = \text{VRF}\!\left(\sqrt{\text{FWHM}_{\text{tool}}^2 - \text{FWHM}_{\text{target}}^2}\right)$$
-      
-      The constrained objective solves:
-      
-      $$\min_{\mathbf{x}} \; \tfrac{1}{2}\|\mathbf{W}(\mathbf{H}\mathbf{x} - \mathbf{y})\|_2^2 + \lambda \sum_i \phi_\delta\!\left((\mathbf{D}_1\mathbf{x})_i\right) + \tfrac{\lambda_v}{2}\|\mathbf{H}_v(\mathbf{x} - \mathbf{y})\|_2^2 \quad \text{s.t.} \quad \mathbf{l} \le \mathbf{x} \le \mathbf{u}$$
-      
-      with normalized Huber edge-preserving penalty $\phi_\delta$, edge-replicate boundary padding, rolling bulk-volume conservation tether $\mathbf{H}_v$, and Morozov discrepancy parameter auto-tuning based on second-difference MAD sensor noise $\hat{\sigma}_n = \operatorname{MAD}(\mathbf{D}_2\mathbf{y}) / (0.6745\sqrt{6})$, capped at `noise_cap_mult` (default 3.0×) tool noise floor to protect against dense thin-bed inflation.
+
+        $$
+        \mathbf{y} = \mathbf{H}_{\text{eff}}\mathbf{x} + \mathbf{n}, \qquad \mathbf{H}_{\text{eff}} = \text{VRF}\!\left(\sqrt{\text{FWHM}_{\text{tool}}^2 - \text{FWHM}_{\text{target}}^2}\right)
+        $$
+
+        The constrained objective solves:
+
+        $$
+        \min_{\mathbf{x}} \; \tfrac{1}{2}\|\mathbf{W}(\mathbf{H}\mathbf{x} - \mathbf{y})\|_2^2 + \lambda \sum_i \phi_\delta\!\left((\mathbf{D}_1\mathbf{x})_i\right) + \tfrac{\lambda_v}{2}\|\mathbf{H}_v(\mathbf{x} - \mathbf{y})\|_2^2 \quad \text{s.t.} \quad \mathbf{l} \le \mathbf{x} \le \mathbf{u}
+        $$
+
+        with normalized Huber edge-preserving penalty $\phi_\delta$, edge-replicate boundary padding, rolling bulk-volume conservation tether $\mathbf{H}_v$, and Morozov discrepancy parameter auto-tuning based on second-difference MAD sensor noise $\hat{\sigma}_n = \operatorname{MAD}(\mathbf{D}_2\mathbf{y}) / (0.6745\sqrt{6})$, capped at `noise_cap_mult` (default 3.0×) tool noise floor to protect against dense thin-bed inflation.
 
     * **Missing Data Imputation, Depth-Based Trimming & Curve Provenance (`quick_pp.imputation`, `quick_pp.core.depth_interval`, `quick_pp.core.curve_provenance`):**
       **Missing Data Imputation** saves selected logs as new `_IMP` curves by default, or replaces selected curves while preserving a full-well `_ORI` backup (existing backups are never overwritten). Supports mean, median, most frequent, forward/backward fill, depth-based linear interpolation (interior gaps only), KNN, or iterative multivariate imputation (requiring $\ge 2$ curves), with a dedicated right-pane **Imputation QC** view alongside the **Missing Matrix**. **Depth-Based Data Trimming & Nullification** (`DepthIntervalTrimPanel.svelte`, `/api/v1/wells/projects/{project_id}/wells/{well_name}/depth-interval/*`) previews and applies `trim_well` (cropping the well depth grid) or `nullify_curves` across `below`, `above`, `between`, or `outside` rules with Energistics depth-unit validation, automatic pre-trim Apache Parquet snapshots with 1-click restore, and opt-in ancillary pruning. **Curve Provenance & Targeted Staleness** (`quick_pp.core.lineage_dag`) tracks curve lineage and `CalcRun` IDs, marking only affected downstream steps stale when upstream curves change, and every evaluation step exposes an interactive **Calculation Provenance Drawer** linking parameters and equations directly to SSOT anchors (`/quick_pp/reference/{anchor}`). Corrupted washout intervals can also be reconstructed via multivariate regression or Random Forest models trained on in-gauge intervals ($\text{BADHOLE} = 0$).
@@ -228,38 +238,54 @@ flowchart TD
 * **Technical Foundation:**
 
     * **Gamma Ray Index & Empirical $V_{\text{sh}}$ Models (`vsh_gr`):**
-      
-      $$I_{GR} = \text{clip}\left(\frac{\text{GR} - \text{GR}_{\text{clean}}}{\text{GR}_{\text{shale}} - \text{GR}_{\text{clean}}}, 0, 1\right)$$
-      
-      $$\text{Linear: } V_{\text{sh}} = I_{GR}, \qquad \text{Larionov (Tertiary): } V_{\text{sh}} = 0.083 \left( 2^{3.7 \cdot I_{GR}} - 1 \right)$$
-      
-      $$\text{Larionov (Older / Mesozoic): } V_{\text{sh}} = 0.33 \left( 2^{2 \cdot I_{GR}} - 1 \right)$$
-      
-      $$\text{Clavier (1971): } V_{\text{sh}} = 1.7 - \sqrt{3.38 - (I_{GR} + 0.7)^2}, \qquad \text{Stieber (1970): } V_{\text{sh}} = \frac{I_{GR}}{3 - 2 \cdot I_{GR}}$$
+
+        $$
+        I_{GR} = \text{clip}\left(\frac{\text{GR} - \text{GR}_{\text{clean}}}{\text{GR}_{\text{shale}} - \text{GR}_{\text{clean}}}, 0, 1\right)
+        $$
+
+        $$
+        \text{Linear: } V_{\text{sh}} = I_{GR}, \qquad \text{Larionov (Tertiary): } V_{\text{sh}} = 0.083 \left( 2^{3.7 \cdot I_{GR}} - 1 \right)
+        $$
+
+        $$
+        \text{Larionov (Older / Mesozoic): } V_{\text{sh}} = 0.33 \left( 2^{2 \cdot I_{GR}} - 1 \right)
+        $$
+
+        $$
+        \text{Clavier (1971): } V_{\text{sh}} = 1.7 - \sqrt{3.38 - (I_{GR} + 0.7)^2}, \qquad \text{Stieber (1970): } V_{\text{sh}} = \frac{I_{GR}}{3 - 2 \cdot I_{GR}}
+        $$
 
     * **Sand-Silt-Clay (SSC) Ternary & Sand-Shale Models:**
       Resolves the barycentric triangle of Clean Quartz Sand $(\text{NPHI}_{\text{sd}}, \rho_{\text{sd}})$, Dry Silt $(\text{NPHI}_{\text{slt}}, \rho_{\text{slt}})$, and Dry Clay $(\text{NPHI}_{\text{cl}}, \rho_{\text{cl}})$. Saved lithology fractions (`VSAND`, `VSILT`, `VCLAY`, `VCALC`, `VDOLO`, etc.) are **matrix-relative** ($\sum V_{\text{mineral}} = 1$); the composite log plot scales them by $(1 - \phi_t)$ for bulk-volume visualization.
 
     * **Neutron-Density Crossplot Shale Volume ($V_{\text{sh,ND}}$):**
       Calculated from parametric projection along the matrix line in $(\phi_N, \rho_b)$ crossplot space from clean sand endpoint $\mathbf{A} = (\phi_{N,\text{sd}}, \rho_{\text{sd}})$ to dry clay endpoint $\mathbf{C} = (\phi_{N,\text{cl}}, \rho_{\text{cl}})$:
-      
-      $$V_{\text{sh,ND}} = \text{clip}\left(\frac{(\mathbf{x}_{\text{int}} - \mathbf{A}) \cdot (\mathbf{C} - \mathbf{A})}{\|\mathbf{C} - \mathbf{A}\|^2}, 0, 1\right)$$
-      
-      where $\mathbf{x}_{\text{int}}$ is the intersection of the line from fluid point $\mathbf{D} = (\phi_{N,\text{fl}}, \rho_{\text{fl}})$ through $(\phi_N, \rho_b)$ with line $\mathbf{AC}$.
+
+        $$
+        V_{\text{sh,ND}} = \text{clip}\left(\frac{(\mathbf{x}_{\text{int}} - \mathbf{A}) \cdot (\mathbf{C} - \mathbf{A})}{\|\mathbf{C} - \mathbf{A}\|^2}, 0, 1\right)
+        $$
+
+        where $\mathbf{x}_{\text{int}}$ is the intersection of the line from fluid point $\mathbf{D} = (\phi_{N,\text{fl}}, \rho_{\text{fl}})$ through $(\phi_N, \rho_b)$ with line $\mathbf{AC}$.
 
     * **M-N Lithology Identification Parameters (Burke et al., 1969):**
       Combines sonic, density, and neutron measurements into porosity-independent mineralogical indices:
-      
-      $$M = \frac{\Delta t_{\text{fl}} - \Delta t}{\rho_b - \rho_{\text{fl}}} \times 0.01, \qquad N = \frac{\phi_{N,\text{fl}} - \phi_N}{\rho_b - \rho_{\text{fl}}}$$
-      
-      Standard endpoints (Quartz: $M=0.810, N=0.898$; Calcite: $M=0.827, N=0.585$; Dolomite: $M=0.778, N=0.524$; Anhydrite: $M=0.702, N=0.505$) establish diagnostic ternary triangles and feed the dynamic `M_LITH`/`N_LITH` drivers for core grain-density calibration.
+
+        $$
+        M = \frac{\Delta t_{\text{fl}} - \Delta t}{\rho_b - \rho_{\text{fl}}} \times 0.01, \qquad N = \frac{\phi_{N,\text{fl}} - \phi_N}{\rho_b - \rho_{\text{fl}}}
+        $$
+
+        Standard endpoints (Quartz: $M=0.810, N=0.898$; Calcite: $M=0.827, N=0.585$; Dolomite: $M=0.778, N=0.524$; Anhydrite: $M=0.702, N=0.505$) establish diagnostic ternary triangles and feed the dynamic `M_LITH`/`N_LITH` drivers for core grain-density calibration.
 
     * **Thin-Bed Thomas-Stieber & Hagiwara Tensor Resistivity:**
       Partitions shale into laminated ($V_{\text{lam}}$), dispersed ($V_{\text{disp}}$), and structural ($V_{\text{struct}}$) forms (`VSH_LAM`, `VSH_DIS`, `VSH_STR`, `PHIT_SAND`, `RSAND_TS`). On the $\phi_t$ vs. $V_{\text{sh}}$ crossplot, points below the laminated line $\phi_{\text{lam}} = \phi_{\text{sd}} + (\phi_{\text{sh}} - \phi_{\text{sd}}) V_{\text{sh}}$ fall in the dispersed triangle ($V_{\text{lam}} + V_{\text{disp}}$); points above it fall in the structural triangle bounded by $\phi_{\text{str}} = \phi_{\text{sd}} + \phi_{\text{sh}} V_{\text{sh}}$ ($V_{\text{lam}} + V_{\text{struct}}$):
 
-      $$V_{\text{lam}} = \begin{cases} \dfrac{\phi_t - \phi_{\text{sd}} + V_{\text{sh}}(1-\phi_{\text{sh}})}{1-\phi_{\text{sd}}} & \phi_t \le \phi_{\text{lam}} \\[2ex] \dfrac{\phi_{\text{sd}} + V_{\text{sh}}\,\phi_{\text{sh}} - \phi_t}{\phi_{\text{sd}}} & \phi_t > \phi_{\text{lam}} \end{cases}, \quad V_{\text{disp}} + V_{\text{struct}} = V_{\text{sh}} - V_{\text{lam}}$$
+        $$
+        V_{\text{lam}} = \begin{cases} \dfrac{\phi_t - \phi_{\text{sd}} + V_{\text{sh}}(1-\phi_{\text{sh}})}{1-\phi_{\text{sd}}} & \phi_t \le \phi_{\text{lam}} \\[2ex] \dfrac{\phi_{\text{sd}} + V_{\text{sh}}\,\phi_{\text{sh}} - \phi_t}{\phi_{\text{sd}}} & \phi_t > \phi_{\text{lam}} \end{cases}, \quad V_{\text{disp}} + V_{\text{struct}} = V_{\text{sh}} - V_{\text{lam}}
+        $$
 
-      $$R_h^{-1} = \frac{1 - V_{\text{lam}}}{R_{\text{sand}}} + \frac{V_{\text{lam}}}{R_{h,\text{shale}}}, \qquad R_v = (1 - V_{\text{lam}}) R_{\text{sand}} + V_{\text{lam}} R_{v,\text{shale}}$$
+        $$
+        R_h^{-1} = \frac{1 - V_{\text{lam}}}{R_{\text{sand}}} + \frac{V_{\text{lam}}}{R_{h,\text{shale}}}, \qquad R_v = (1 - V_{\text{lam}}) R_{\text{sand}} + V_{\text{lam}} R_{v,\text{shale}}
+        $$
 
     * **Single- & Double-Mineral Carbonate Models & Separate-Vug Porosity (`quick_pp.lithology.carbonate`):**
       Supports **Single-Mineral Carbonate** (Limestone–Clay or Dolostone–Clay) and **Double-Mineral Carbonate** (Calcite–Dolomite–Clay) via Neutron–Density (`neu_den`) or linearized Photoelectric Absorption Factor (`den_pef`, volumetric $U = \text{PEF} \cdot \rho_b = \sum_i V_i U_i$) with selectable `gamma` or `neu_den` $V_{\text{clay}}$ source. Computes optional **Separate-Vug Porosity** (`PHI_VUG`, Lucia-Conti / Wang-Lucia from total vs. sonic porosity `PHIS`) for carbonate rock fabric characterization.
@@ -269,19 +295,27 @@ flowchart TD
 
     * **Multi-Mineral Constrained Optimization (SLSQP):**
       Given selectable log measurements $\mathbf{b}$ (`input_logs`, minimum 2 curves among `GR`, `NPHI`, `RHOB`, `PEF`, `DTC`, `POTA`, `THOR`, `URAN`) and mineral response matrix $\mathbf{A}$:
-      
-      $$\min_{\mathbf{v}} \sum_{j=1}^N w_j \left( \frac{\sum_{i=1}^M A_{ji} v_i - b_j}{\sigma_j} \right)^2 \quad \text{s.t.} \quad \sum_{i=1}^{M+1} v_i = 1, \quad 0 \le v_i \le 1$$
-      
-      In bad-hole intervals, `bad_hole_channel_weights` strongly down-weights pad tools (`RHOB`, `PEF`, `U` by `bad_hole_weight = 0.05`) and moderately down-weights `NPHI` (`0.30`) and `DTC` (`0.50`), exposing convergence and misfit summaries via `last_diagnostics`.
+
+        $$
+        \min_{\mathbf{v}} \sum_{j=1}^N w_j \left( \frac{\sum_{i=1}^M A_{ji} v_i - b_j}{\sigma_j} \right)^2 \quad \text{s.t.} \quad \sum_{i=1}^{M+1} v_i = 1, \quad 0 \le v_i \le 1
+        $$
+
+        In bad-hole intervals, `bad_hole_channel_weights` strongly down-weights pad tools (`RHOB`, `PEF`, `U` by `bad_hole_weight = 0.05`) and moderately down-weights `NPHI` (`0.30`) and `DTC` (`0.50`), exposing convergence and misfit summaries via `last_diagnostics`.
 
     * **Total Porosity ($\phi_t$) & Effective Porosity ($\phi_e$):**
       With the multi-mineral model, `phit_source` selects the `PHIT` source: `method` (the chosen porosity method, default) or `multi_mineral` (the solver's `PHIT_CONSTRUCTED`, falling back to the method where it is missing).
-      
-      $$\text{Density Porosity: } \phi_{D} = \frac{\rho_{\text{ma}} - \rho_b}{\rho_{\text{ma}} - \rho_{\text{fl}}}, \qquad \text{Sonic (Wyllie): } \phi_S = \frac{\Delta t - \Delta t_{\text{ma}}}{\Delta t_{\text{fl}} - \Delta t_{\text{ma}}}$$
-      
-      $$\text{Hunt-Raymer: } \phi_S = -c - \sqrt{c^2 + \frac{\Delta t_{\text{ma}}}{\Delta t} - 1}, \quad c = \frac{\Delta t_{\text{ma}}}{2\Delta t_{\text{fl}}} - 1$$
-      
-      $$\phi_e = \max\left(0, \;\phi_t - V_{\text{clay}} \cdot \phi_{\text{clay}}\right) \quad \text{or} \quad \phi_e = \phi_t (1 - V_{\text{sh}})$$
+
+        $$
+        \text{Density Porosity: } \phi_{D} = \frac{\rho_{\text{ma}} - \rho_b}{\rho_{\text{ma}} - \rho_{\text{fl}}}, \qquad \text{Sonic (Wyllie): } \phi_S = \frac{\Delta t - \Delta t_{\text{ma}}}{\Delta t_{\text{fl}} - \Delta t_{\text{ma}}}
+        $$
+
+        $$
+        \text{Hunt-Raymer: } \phi_S = -c - \sqrt{c^2 + \frac{\Delta t_{\text{ma}}}{\Delta t} - 1}, \quad c = \frac{\Delta t_{\text{ma}}}{2\Delta t_{\text{fl}}} - 1
+        $$
+
+        $$
+        \phi_e = \max\left(0, \;\phi_t - V_{\text{clay}} \cdot \phi_{\text{clay}}\right) \quad \text{or} \quad \phi_e = \phi_t (1 - V_{\text{sh}})
+        $$
 
 * **Continuous Fluid Density ($\rho_{fl}$), HC Correction & Bad-Hole Treatment Modes:**
   * **Fluid Density Modes** ([full spec](methods/fluid_density.md#method-fluid-density-modes)): `Static` scalar $\rho_{fl}$; `Mud & Zonal Profile` (Batzle & Wang brine for WBM or P-T base oil for OBM/SBM wired to Hole Sections + zonal $S_{hr}$); or `Auto Iterative (Rxo / Sw^0.2)` (coupled fixed-point $\rho_{fl}$–$\phi_D$ solver auto-degrading per sample across Tier 1 `Rxo` $\to$ Tier 2 Poupon $S_w^c$ $\to$ Tier 3 zonal $S_{hr}$, emitting `RHO_FL`, `RHO_MF`, `SXO_EST`, `PHID_RAW_100`, `RHO_FL_TIER`).
@@ -304,59 +338,79 @@ flowchart TD
 * **Technical Foundation:**
 
     * **Geothermal Gradient, Bateman-Konen Salinity & Arps Brine Resistivity ($R_w(T)$):**
-      
-      $$T(z) = T_{\text{surf}} + g_T \cdot \text{TVD}(z), \qquad R_w(T) = R_w(T_{\text{ref}}) \cdot \frac{T_{\text{ref}} + 21.5}{T(z) + 21.5} \quad (^\circ\text{C})$$
+
+        $$
+        T(z) = T_{\text{surf}} + g_T \cdot \text{TVD}(z), \qquad R_w(T) = R_w(T_{\text{ref}}) \cdot \frac{T_{\text{ref}} + 21.5}{T(z) + 21.5} \quad (^\circ\text{C})
+        $$
 
     * **Archie Equation (Clean Sands & Carbonates):**
-      
-      $$S_{wt} = \left( \frac{a \cdot R_w}{\phi_t^m \cdot R_t} \right)^{\frac{1}{n}}$$
+
+        $$
+        S_{wt} = \left( \frac{a \cdot R_w}{\phi_t^m \cdot R_t} \right)^{\frac{1}{n}}
+        $$
 
     * **Waxman-Smits Shaly Sand Model:**
       Solves for excess electrical conduction via Cation Exchange Capacity ($Q_v$, in $\text{meq/mL}$, derived from clay CEC & $\rho_{\text{dry,clay}}$, Juhasz normalized $Q_{vn}$, or crossplot calibration) and counter-ion mobility ($B$, in $\text{mho}\cdot\text{m}^2/\text{meq}$):
-      
-      $$Q_v = \frac{\text{CEC} \cdot (1 - \phi_t) \cdot \rho_{\text{ma,clay}} \cdot V_{\text{clay}}}{\phi_t}, \qquad \frac{1}{R_t} = \frac{\phi_t^{m^*} S_{wt}^{n^*}}{a^*} \left( \frac{1}{R_w} + \frac{B \cdot Q_v}{S_{wt}} \right)$$
-      
-      Solved via Newton-Raphson iteration for $S_{wt}$, followed by clay-bound water stripping:
-      
-      $$S_{we} = \text{clip}\left(\frac{S_{wt} \cdot \phi_t - V_{\text{clay}} \phi_{\text{clay}}}{\phi_e}, 0, 1\right)$$
+
+        $$
+        Q_v = \frac{\text{CEC} \cdot (1 - \phi_t) \cdot \rho_{\text{ma,clay}} \cdot V_{\text{clay}}}{\phi_t}, \qquad \frac{1}{R_t} = \frac{\phi_t^{m^*} S_{wt}^{n^*}}{a^*} \left( \frac{1}{R_w} + \frac{B \cdot Q_v}{S_{wt}} \right)
+        $$
+
+        Solved via Newton-Raphson iteration for $S_{wt}$, followed by clay-bound water stripping:
+
+        $$
+        S_{we} = \text{clip}\left(\frac{S_{wt} \cdot \phi_t - V_{\text{clay}} \phi_{\text{clay}}}{\phi_e}, 0, 1\right)
+        $$
 
     * **Simandoux, Indonesian & Dual Water Shaly Sand Models:**
-      
-      $$\text{Simandoux (1963, default): } \frac{1}{R_t} = \frac{V_{\text{sh}}}{R_{\text{sh}}} + \frac{\phi_e^m}{a \cdot R_w} S_w^n \;\Rightarrow\; S_w = \left[\left(\frac{1}{R_t} - \frac{V_{\text{sh}}}{R_{\text{sh}}}\right)\frac{a R_w}{\phi_e^m}\right]^{1/n}$$
 
-      Where $V_{\text{sh}}/R_{\text{sh}} \ge 1/R_t$ the original form has no positive root and $S_w$ is set to 0 (its known shale over-correction). Set `simandoux_variant` to `bardon_pied` (Bardon & Pied 1969: shale term $\frac{V_{\text{sh}}}{R_{\text{sh}}} S_w$) or `modified` (clean-sand term divided by $1 - V_{\text{sh}}$, shale term $\frac{V_{\text{sh}}}{R_{\text{sh}}} S_w$) to use the Sw-dependent forms.
-      
-      $$\text{Indonesian: } \frac{1}{\sqrt{R_t}} = \left( \sqrt{\frac{V_{\text{sh}}^{2 - V_{\text{sh}}}}{R_{\text{sh}}}} + \sqrt{\frac{\phi_e^m}{a \cdot R_w}} \right) \cdot S_w^{n/2}$$
-      
-      $$\text{Dual Water: } C_t = \frac{\phi_t^m S_{wt}^n}{a} \left( \frac{1}{R_w} + \frac{S_{wb}}{S_{wt}} \left( \frac{1}{R_{wb}} - \frac{1}{R_w} \right) \right)$$
-      
-      `dual_water_saturation` uses the exact closed-form quadratic root for $n=2$ and a guaranteed-monotonic bracketed solver for general $n>0$ (reducing continuously to bound-water Archie when conductivity falls below the clay-bound floor $S_{wt} < S_{wb}$). Bound-water resistivity `estimate_rwb` supports pure-shale calibration ($R_{wb} = \phi_{t,\text{sh}}^m R_{\text{sh}} / a$) or Clavier-Arps temperature scaling ($R_{wb}(T) = 0.146 \cdot \frac{25 + 21.5}{T + 21.5}$), and Dual Water is supported in both water-leg $m_0$ calibration and Monte Carlo log uncertainty (`run_log_uncertainty`).
-      
-      Supports Thomas-Stieber thin-bed evaluation (`use_thomas_stieber=True`) using sand-lamina porosity `PHIT_SAND`, dispersed shale `VSH_DIS`, and Hagiwara horizontal/vertical tensor-inverted sand resistivity `RSAND_TS`.
+        $$
+        \text{Simandoux (1963, default): } \frac{1}{R_t} = \frac{V_{\text{sh}}}{R_{\text{sh}}} + \frac{\phi_e^m}{a \cdot R_w} S_w^n \;\Rightarrow\; S_w = \left[\left(\frac{1}{R_t} - \frac{V_{\text{sh}}}{R_{\text{sh}}}\right)\frac{a R_w}{\phi_e^m}\right]^{1/n}
+        $$
+
+        Where $V_{\text{sh}}/R_{\text{sh}} \ge 1/R_t$ the original form has no positive root and $S_w$ is set to 0 (its known shale over-correction). Set `simandoux_variant` to `bardon_pied` (Bardon & Pied 1969: shale term $\frac{V_{\text{sh}}}{R_{\text{sh}}} S_w$) or `modified` (clean-sand term divided by $1 - V_{\text{sh}}$, shale term $\frac{V_{\text{sh}}}{R_{\text{sh}}} S_w$) to use the Sw-dependent forms.
+
+        $$
+        \text{Indonesian: } \frac{1}{\sqrt{R_t}} = \left( \sqrt{\frac{V_{\text{sh}}^{2 - V_{\text{sh}}}}{R_{\text{sh}}}} + \sqrt{\frac{\phi_e^m}{a \cdot R_w}} \right) \cdot S_w^{n/2}
+        $$
+
+        $$
+        \text{Dual Water: } C_t = \frac{\phi_t^m S_{wt}^n}{a} \left( \frac{1}{R_w} + \frac{S_{wb}}{S_{wt}} \left( \frac{1}{R_{wb}} - \frac{1}{R_w} \right) \right)
+        $$
+
+        `dual_water_saturation` uses the exact closed-form quadratic root for $n=2$ and a guaranteed-monotonic bracketed solver for general $n>0$ (reducing continuously to bound-water Archie when conductivity falls below the clay-bound floor $S_{wt} < S_{wb}$). Bound-water resistivity `estimate_rwb` supports pure-shale calibration ($R_{wb} = \phi_{t,\text{sh}}^m R_{\text{sh}} / a$) or Clavier-Arps temperature scaling ($R_{wb}(T) = 0.146 \cdot \frac{25 + 21.5}{T + 21.5}$), and Dual Water is supported in both water-leg $m_0$ calibration and Monte Carlo log uncertainty (`run_log_uncertainty`).
+
+        Supports Thomas-Stieber thin-bed evaluation (`use_thomas_stieber=True`) using sand-lamina porosity `PHIT_SAND`, dispersed shale `VSH_DIS`, and Hagiwara horizontal/vertical tensor-inverted sand resistivity `RSAND_TS`.
 
     * **Model-Consistent Flushed-Zone Saturation (`SXOT`/`SXOE`) & Mass-Balanced Bulk Fluid Volumes (`estimate_flushed_zone_saturation`, `compute_bulk_volumes`):**
       Evaluates flushed-zone saturation with the active saturation model under a 3-tier guard: **Tier 1 (`SXO_TIER_RXO = 1`)** measured $R_{xo}$ + downhole $R_{mf}$ in good-hole WBM; **Tier 2 (`SXO_TIER_POUPON = 2`)** Poupon fallback ($S_{xoe} = S_{we}^c$, mapped to `SXOT` via HCPV invariance) when $R_{xo}$/$R_{mf}$ is absent or in badhole washouts; and **Tier 0 (`SXO_TIER_OBM = 0`)** in OBM/SBM where oil-based filtrate miscibly displaces mobile hydrocarbon so `SXO` is `NaN` and hydrocarbon collapses to Total `BVHC`. Partitions total porosity with exact volumetric closure:
-      
-      $$\text{CBW} + \text{BVWE} = \text{BVW}, \qquad \text{CBW} + \text{BVWE} + \text{BVHC} = \phi_t, \qquad \text{BVH\_RES} + \text{BVH\_MOV} = \text{BVHC} \;\; (\text{WBM})$$
-      
-      Displayed on the dedicated center-pane **Bulk Fluid Volume Track** (`LogTrackCanvas.svelte`, also rendering capillary-bound vs. free mobile water when `SWIRR` or `SWIRR_BUCKLES` is present) and audited in the right-pane **Bulk Volumes QC** view (`Bulk Vol`: provenance & closure audit strip, Buckles $\phi$ vs. $S_w$ plot with constant-BVW hyperbolas, and flushed-zone $S_{xo}$ vs. $S_w$ mobility QC / OBM zonal stacked breakdown).
+
+        $$
+        \text{CBW} + \text{BVWE} = \text{BVW}, \qquad \text{CBW} + \text{BVWE} + \text{BVHC} = \phi_t, \qquad \text{BVH\_RES} + \text{BVH\_MOV} = \text{BVHC} \;\; (\text{WBM})
+        $$
+
+        Displayed on the dedicated center-pane **Bulk Fluid Volume Track** (`LogTrackCanvas.svelte`, also rendering capillary-bound vs. free mobile water when `SWIRR` or `SWIRR_BUCKLES` is present) and audited in the right-pane **Bulk Volumes QC** view (`Bulk Vol`: provenance & closure audit strip, Buckles $\phi$ vs. $S_w$ plot with constant-BVW hyperbolas, and flushed-zone $S_{xo}$ vs. $S_w$ mobility QC / OBM zonal stacked breakdown).
 
     * **Native Saturation Basis & HCPV-Conserved `SWE` $\leftrightarrow$ `SWT` Conversion (`swe_from_swt`, `swt_from_swe`):**
       Archie, Waxman-Smits, and Dual Water evaluate natively on `PHIT` to produce `SWT`; Simandoux and Indonesian evaluate natively on `PHIE` to produce `SWE`. Both `SWT` and `SWE` are persisted using strict Hydrocarbon Pore Volume (HCPV) conservation:
 
-      $$\phi_t (1 - S_{wt}) = \phi_e (1 - S_{we}), \qquad S_{wb} = 1 - \frac{\phi_e}{\phi_t}, \qquad S_{we} = \operatorname{clip}\!\left(\frac{S_{wt} - S_{wb}}{1 - S_{wb}}, 0, 1\right)$$
+        $$
+        \phi_t (1 - S_{wt}) = \phi_e (1 - S_{we}), \qquad S_{wb} = 1 - \frac{\phi_e}{\phi_t}, \qquad S_{we} = \operatorname{clip}\!\left(\frac{S_{wt} - S_{wb}}{1 - S_{wb}}, 0, 1\right)
+        $$
 
-      The right-pane **Saturation Comparison** plot overlays every model's native curve side-by-side without basis mixing. Downstream Reservoir Summary, Volumetrics and Reports follow the project [basis](index.md#porosity-saturation-basis-contract) (`PHIT`/`SWT` by default).
+        The right-pane **Saturation Comparison** plot overlays every model's native curve side-by-side without basis mixing. Downstream Reservoir Summary, Volumetrics and Reports follow the project [basis](index.md#porosity-saturation-basis-contract) (`PHIT`/`SWT` by default).
 
     * **SP Formation Water Resistivity (`estimate_rw_from_sp`), Pickett & Hingle Diagnostic Plots (`rt_phit_xplot`, `hingle_plot`):**
       Estimates formation water resistivity $R_w$ from static spontaneous potential $\text{SSP} = -K_c(T) \log_{10}(R_{mf,e}/R_{we})$ in conductive WBM intervals. Pairs the classic log-log **Pickett Plot** ($\log R_t$ vs. $\log \phi$) with the linearized **Hingle Plot** ($R_t^{-1/m}$ vs. $\phi$, `RHOB`, or `DTC`) where iso-$S_w$ lines radiate linearly from the matrix intercept ($\phi = 0$) to visually verify matrix density/transit time and $R_o$ slope simultaneously.
 
     * **Zoned Electrical Properties ($a, m, n$), Water-Leg $m$ Calibration & Continuous Empirical $m(\phi)$:**
       Consumes depth/zone-scoped Archie $(a, m, n)$ parameters from Step 1 **Electrical Properties** (`electrical_zones`) when enabled, or inverts Archie or Indonesian assuming $S_w = 1.0$ across depth- or zone-filtered water legs (with optional `SWB` physical floor $S_{wt} \ge S_{wb} = 1 - \phi_e/\phi_t$):
-      
-      $$\text{Archie: } m = \frac{\ln(a \cdot R_w / R_t)}{\ln(\phi)}, \qquad \text{Indonesian: } m = \frac{2}{\ln(\phi_e)} \ln\left(\sqrt{R_w}\left(\frac{1}{\sqrt{R_t}} - \frac{V_{\text{sh}}^{1 - 0.5 V_{\text{sh}}}}{\sqrt{R_{\text{sh}}}}\right)\right)$$
-      
-      Supports continuous $m(z)$ (`compute_continuous_m`, writing `M_CALC`) via calibrated linear trend ($m = a\phi + b$), empirical **Sandstone** correlations—**Sethi (1979)** ($m = 2.05 - \phi$), **Humble / Winsauer (1952)** ($F = 0.62/\phi^{2.15}$), **Tixier**, **Unconsolidated Sandstone**, and **Byrnes & Cluff (2009)** tight-gas sandstone—and **Carbonate** correlations—**Borai (1987)** ($m = 2.2 - \frac{0.035}{\phi + 0.042}$) and **Shell / Lucia (1983)** ($m = 1.87 + \frac{0.019}{\phi}$).
+
+        $$
+        \text{Archie: } m = \frac{\ln(a \cdot R_w / R_t)}{\ln(\phi)}, \qquad \text{Indonesian: } m = \frac{2}{\ln(\phi_e)} \ln\left(\sqrt{R_w}\left(\frac{1}{\sqrt{R_t}} - \frac{V_{\text{sh}}^{1 - 0.5 V_{\text{sh}}}}{\sqrt{R_{\text{sh}}}}\right)\right)
+        $$
+
+        Supports continuous $m(z)$ (`compute_continuous_m`, writing `M_CALC`) via calibrated linear trend ($m = a\phi + b$), empirical **Sandstone** correlations—**Sethi (1979)** ($m = 2.05 - \phi$), **Humble / Winsauer (1952)** ($F = 0.62/\phi^{2.15}$), **Tixier**, **Unconsolidated Sandstone**, and **Byrnes & Cluff (2009)** tight-gas sandstone—and **Carbonate** correlations—**Borai (1987)** ($m = 2.2 - \frac{0.035}{\phi + 0.042}$) and **Shell / Lucia (1983)** ($m = 1.87 + \frac{0.019}{\phi}$).
 
     * **Reservoir Fluid Typing, Revisited Mud-Gas Composition (`gas_composition_analysis`) & Manual Overrides:**
       Differentiates `GAS`, `OIL`, `UNCONFIRMED`, and `WATER` intervals via Neutron-Density crossover ($\Delta\phi = \phi_D - \phi_N$), apparent hydrocarbon density ($\rho_{hc}$), dipole sonic $V_p/V_s$, revisited **Haworth (1985)** mud-gas Wetness ($W_h$), Balance ($B_h$), Character ($C_h$), `TGAS` Gas Quality Ratio (`GAS_GQR`, `GQ_FLAG`), and **Pixler** ($C_1/C_2$, $C_1/C_3$) ratios (with lumped `C4`/`C5` support, `HC_TYPE_FLAG` categories 0–6, and a dedicated center-pane **Mud-Gas Analysis Track**), or `oil_only`/`gas_only` constraints. Enforces gravity segregation (`fix_fluid_segregation`) within continuous compartments and supports well-scoped, compact scrollable interval **Manual Overrides** for both saturation and `FLUID_TYPE`.
@@ -378,34 +432,46 @@ flowchart TD
 
     * **Choo (2010) Sand-Silt-Clay Shaly Clastic Model (`choo_permeability`):**
       Relates total porosity ($\phi_t$) and grain-size tortuosity penalties from clay ($V_{\text{clay}}$) and silt ($V_{\text{silt}}$) fractions:
-      
-      $$k_{\text{Choo}} = \frac{A \cdot \phi_t^B}{10^{\left(6 V_{\text{clay}} + 3 V_{\text{silt}}\right)}}$$
-      
-      where $A$ is the grain-size constant ($A \approx 0.125 \cdot r_{\text{grain}}^2 / 10$, library default $1.65 \times 10^7$, UI default $10^6$), and $B$ is the porosity compaction/cementation exponent. When $B$ is not explicitly specified, it is derived from scalar or continuous depth-varying cementation exponent $m$ (`M_CALC`, default $2.0$) and constant $C$ (default $1.78$) via:
-      
-      $$B = m \left( \frac{2}{C} + 1 \right) + 2$$
+
+        $$
+        k_{\text{Choo}} = \frac{A \cdot \phi_t^B}{10^{\left(6 V_{\text{clay}} + 3 V_{\text{silt}}\right)}}
+        $$
+
+        where $A$ is the grain-size constant ($A \approx 0.125 \cdot r_{\text{grain}}^2 / 10$, library default $1.65 \times 10^7$, UI default $10^6$), and $B$ is the porosity compaction/cementation exponent. When $B$ is not explicitly specified, it is derived from scalar or continuous depth-varying cementation exponent $m$ (`M_CALC`, default $2.0$) and constant $C$ (default $1.78$) via:
+
+        $$
+        B = m \left( \frac{2}{C} + 1 \right) + 2
+        $$
 
     * **Kozeny-Carman Clean / Unconsolidated Sand Model (`kozeny_carman_permeability`):**
-      
-      $$k_{\text{KC}} = \frac{\phi_t^3}{5 S^2 (1 - \phi_t)^2}$$
-      
-      where $S$ is the specific grain surface area factor (default $0.01$).
+
+        $$
+        k_{\text{KC}} = \frac{\phi_t^3}{5 S^2 (1 - \phi_t)^2}
+        $$
+
+        where $S$ is the specific grain surface area factor (default $0.01$).
 
     * **Timur (1968) Empirical Sandstone Model (`timur_permeability`):**
-      
-      $$k_{\text{Timur}} = \frac{0.136 \cdot (100\phi_t)^{4.4}}{(100 S_{\text{wirr}})^2}$$
-      
-      where $\phi_t$ and $S_{\text{wirr}}$ are passed as decimal fractions ($\text{v/v}$) and scaled internally to percentages ($0.136 \cdot 100^{2.4} \cdot \phi_t^{4.4} / S_{\text{wirr}}^2$).
+
+        $$
+        k_{\text{Timur}} = \frac{0.136 \cdot (100\phi_t)^{4.4}}{(100 S_{\text{wirr}})^2}
+        $$
+
+        where $\phi_t$ and $S_{\text{wirr}}$ are passed as decimal fractions ($\text{v/v}$) and scaled internally to percentages ($0.136 \cdot 100^{2.4} \cdot \phi_t^{4.4} / S_{\text{wirr}}^2$).
 
     * **Tixier (1949) Irreducible Saturation Model (`tixier_permeability`):**
-      
-      $$k_{\text{Tixier}} = \left(\frac{250 \cdot \phi_t^3}{S_{\text{wirr}}}\right)^2 = \frac{62{,}500 \cdot \phi_t^6}{S_{\text{wirr}}^2}$$
-      
-      with $\phi_t$ and $S_{\text{wirr}}$ expressed as decimal fractions ($\text{v/v}$).
+
+        $$
+        k_{\text{Tixier}} = \left(\frac{250 \cdot \phi_t^3}{S_{\text{wirr}}}\right)^2 = \frac{62{,}500 \cdot \phi_t^6}{S_{\text{wirr}}^2}
+        $$
+
+        with $\phi_t$ and $S_{\text{wirr}}$ expressed as decimal fractions ($\text{v/v}$).
 
     * **Coates (1974) / Coates-Dumanoir Free-Fluid Model (`coates_permeability`):**
-      
-      $$k_{\text{Coates}} = \left( \frac{100\,\phi_e^2}{a} \cdot \frac{1 - S_{\text{wirr}}}{S_{\text{wirr}}} \right)^2 \quad (a = 1 \text{ default})$$
+
+        $$
+        k_{\text{Coates}} = \left( \frac{100\,\phi_e^2}{a} \cdot \frac{1 - S_{\text{wirr}}}{S_{\text{wirr}}} \right)^2 \quad (a = 1 \text{ default})
+        $$
 
     * **Morris-Biggs (1967) & Modified Morris-Biggs (`morris_biggs_permeability`, `morris_biggs_modified_permeability`):**
       Standard Morris-Biggs ($k = (C \cdot \phi^3 / S_{\text{wirr}})^2$, $C=250$ oil, $C=79$ gas, or `auto` from Step 4 `GAS_FLAG`/`FLUID_TYPE`) and Modified Morris-Biggs for shaly sands ($k = (C \cdot \phi_e^2 \cdot \max(\phi_t - V_{bwi}, 0) / V_{bwi})^2$ where $V_{bwi} = \text{CBW} + \phi_e S_{\text{wirr},e}$). `quick_pp.permeability` also provides Park Jones / Pirson relative-permeability & water-cut screening utilities (`estimate_krw`, `estimate_kro`, `estimate_wor`, `estimate_wc`) for scripting workflows.
@@ -415,17 +481,21 @@ flowchart TD
 
     * **Thomas-Stieber Thin-Bed, Carbonate Vug Guard & Physical Clamping:**
       When Thomas-Stieber curves (`PHIT_SAND`, `VSH_LAM`, `VSH_DIS`) are present, evaluates clean sand-lamina permeability $k_{\text{sand}}(\phi_{t,\text{sand}}, V_{\text{sh,dis}})$ and scales horizontal thin-bed permeability by net sand fraction:
-      
-      $$k_h = (1 - V_{\text{sh,lam}}) \cdot k_{\text{sand}}$$
-      
-      For carbonates with separate-vug porosity (`PHI_VUG`), optionally evaluates matrix permeability on $\max(\phi - \phi_{\text{vug}}, 0)$ with an applicability notice. Configurable physical bounds (`perm_min`, `perm_max`) prevent extreme outliers, and flagged coal beds (`COAL_FLAG` or `VCOAL >= 0.5`) and non-porous intervals ($\phi_t \le 0$) are clamped to $0.001\,\text{mD}$.
+
+        $$
+        k_h = (1 - V_{\text{sh,lam}}) \cdot k_{\text{sand}}
+        $$
+
+        For carbonates with separate-vug porosity (`PHI_VUG`), optionally evaluates matrix permeability on $\max(\phi - \phi_{\text{vug}}, 0)$ with an applicability notice. Configurable physical bounds (`perm_min`, `perm_max`) prevent extreme outliers, and flagged coal beds (`COAL_FLAG` or `VCOAL >= 0.5`) and non-porous intervals ($\phi_t \le 0$) are clamped to $0.001\,\text{mD}$.
 
 * **DST / Perf $kh$ Calibration — Single & Commingled Intervals (`quick_pp.dst_calibration`):**
   Groups selective-perforation rows sharing a non-empty test `name` (`group_perf_tests`, `compare_test_group`, `compare_tests`) and compares each logical DST against log $kh = \sum k\,\Delta z$ (mD·m, arithmetic sum for flow parallel to bedding) across the boolean union of perforated intervals (excluding unperforated interbeds and never double-counting overlaps). Integrates over true vertical depth step $\Delta z_{\text{TVD}}$ when a valid non-horizontal survey `TVD` is available (`thickness_basis = 'TVD'`, reporting `tvd_md_ratio`), falling back to MD otherwise, using basis-aware net samples (`build_net_mask`, including Step 4 `SWT`/`SWE` net-pay cutoff) when cutoffs are set and gross otherwise. The test $kh$ is taken in order of reliability: reported $kh$, then $k \cdot h$, then an oil-only pseudo-steady-state screening estimate:
 
-  $$kh\,[\text{mD·ft}] = \frac{q\,\mu\,B\,\left(\ln(r_e/r_w) - 0.75 + s\right)}{0.00708\,(\bar{p} - p_{wf})}$$
+    $$
+    kh\,[\text{mD·ft}] = \frac{q\,\mu\,B\,\left(\ln(r_e/r_w) - 0.75 + s\right)}{0.00708\,(\bar{p} - p_{wf})}
+    $$
 
-  Each test returns the ratio, $\log_{10}$ residual, multiplier, per-interval `kh_share` for commingled perfs, and QC warnings when test and log $kh$ differ by more than half a log cycle or when repeated group attributes conflict. DST comparison runs live against either active working `PERM` or saved `PERM` without requiring a prior save. Tests marked `EXCLUDED`, `INVALID` or `FAILED`, or with fewer than 3 `PERM` samples, are not used. The multiplier is a calibration aid for dynamic-model $kh$ reconciliation, and `PERM` is not changed.
+    Each test returns the ratio, $\log_{10}$ residual, multiplier, per-interval `kh_share` for commingled perfs, and QC warnings when test and log $kh$ differ by more than half a log cycle or when repeated group attributes conflict. DST comparison runs live against either active working `PERM` or saved `PERM` without requiring a prior save. Tests marked `EXCLUDED`, `INVALID` or `FAILED`, or with fewer than 3 `PERM` samples, are not used. The multiplier is a calibration aid for dynamic-model $kh$ reconciliation, and `PERM` is not changed.
 
 * **Input Curves:** `PHIT`, `PHIE`, `VCLAY`, `VSILT` (or `VSHALE` fallback), Step 4 `SWT`/`SWE` & `GAS_FLAG`/`FLUID_TYPE`, `SWIRR` / Buckles `BVW_irr`, optional `PHI_VUG`, `PHIT_SAND`, `VSH_LAM`, `VSH_DIS`, Core `CPERM`, Perf/DST table  
 * **Output Curves:** `PERM` (mD), optional `SWIRR_BUCKLES`, Core calibration metrics ($\log_{10}\text{RMSE}$, $\log_{10}\text{MAE}$, Factor Error $10^{\text{RMSE}}$, $R^2$), per-test DST $kh$ comparison (`PERM_DST`)
@@ -437,39 +507,51 @@ flowchart TD
 
 ### Step 6: Reservoir Summary & Log Blocking (`InspectorResSum`) {#sw-step-6-ressum}
 
-* **Objective:** Apply petrophysical cutoffs (including optional permeability cutoffs) and empirical cutoff sensitivity analysis to delineate Net Rock, Net Reservoir, and Net Pay, compute PRMS/SEC-compliant zonal averages, quantify stochastic log uncertainty, and upscale fine logs onto cellular simulation grids.
+* **Objective:** Apply petrophysical cutoffs (including optional permeability cutoffs) and empirical cutoff sensitivity analysis to delineate Net Rock, Net Reservoir, and Net Pay, compute thickness- and pore-volume-weighted zonal averages, quantify stochastic log uncertainty, and upscale fine logs onto cellular simulation grids.
 
 * **Technical Foundation (`quick_pp.ressum` & `quick_pp.upscaling`):**
 
     * **Rock, Reservoir & Pay Interval Flagging (`flag_interval`) — Project Basis (`PHIT`/`SWT` Default, or `PHIE`/`SWE`):**
       Evaluates shale volume (`VCLAY` or `VSHALE`), active-basis porosity (`PHIT` default, or `PHIE`), active-basis water saturation (`SWT` default, or `SWE`), and permeability (`PERM_TRANS` when present, otherwise `PERM`) with strict basis pairing (never mixing `PHIE` with `SWT` or `PHIT` with `SWE`):
-      
-      $$F_{\text{rock}} = \mathbb{I}\left(V_{\text{sh}} \le V_{\text{sh,cut}}\right), \qquad F_{\text{res}} = F_{\text{rock}} \;\land\; \mathbb{I}\left(\phi \ge \phi_{\text{cut}}\right) \;\land\; \mathbb{I}\left(k \ge k_{\text{cut}} \text{ if enabled}\right)$$
-      
-      $$F_{\text{pay}} = F_{\text{res}} \;\land\; \mathbb{I}\left(S_w \le S_{w,\text{cut}}\right)$$
+
+        $$
+        F_{\text{rock}} = \mathbb{I}\left(V_{\text{sh}} \le V_{\text{sh,cut}}\right), \qquad F_{\text{res}} = F_{\text{rock}} \;\land\; \mathbb{I}\left(\phi \ge \phi_{\text{cut}}\right) \;\land\; \mathbb{I}\left(k \ge k_{\text{cut}} \text{ if enabled}\right)
+        $$
+
+        $$
+        F_{\text{pay}} = F_{\text{res}} \;\land\; \mathbb{I}\left(S_w \le S_{w,\text{cut}}\right)
+        $$
 
     * **Empirical Cutoff Sensitivity Analysis (`cutoffs_analysis`):**
-      Sweeps candidate $V_{\text{sh}}$, $\phi$, and $S_w$ cutoffs on the active basis (`PHIT`/`SWT` or `PHIE`/`SWE`) against cumulative Hydrocarbon Pore Volume ($\text{HCPV}$) and Net Pay thickness to identify inflection knees at a target PRMS HCPV recovery percentile (default 95%).
+      Sweeps candidate $V_{\text{sh}}$, $\phi$, and $S_w$ cutoffs on the active basis (`PHIT`/`SWT` or `PHIE`/`SWE`) against cumulative Hydrocarbon Pore Volume ($\text{HCPV}$) and Net Pay thickness to identify inflection knees at a target HCPV recovery percentile (default 95%).
 
-    * **PRMS/SEC-Compliant Zonal Integration (`calc_reservoir_summary`):**
-      
-      $$H_{\text{gross}} = \sum_{i \in \text{Zone}} h_i, \qquad H_{\text{net}} = \sum_{i \in \text{Pay}} h_i, \qquad \text{NTG} = \frac{H_{\text{net}}}{H_{\text{gross}}}$$
-      
-      $$\overline{\phi} = \frac{\sum_{i \in \text{Pay}} \phi_i h_i}{H_{\text{net}}}, \qquad \overline{S_w} = \frac{\sum_{i \in \text{Pay}} S_{w,i} \phi_i h_i}{\sum_{i \in \text{Pay}} \phi_i h_i}, \qquad \overline{\text{BVHC}} = \frac{\sum_{i \in \text{Pay}} \phi_i (1 - S_{w,i}) h_i}{H_{\text{net}}}$$
+    * **Thickness- and Pore-Volume-Weighted Zonal Integration (`calc_reservoir_summary`):**
+
+        $$
+        H_{\text{gross}} = \sum_{i \in \text{Zone}} h_i, \qquad H_{\text{net}} = \sum_{i \in \text{Pay}} h_i, \qquad \text{NTG} = \frac{H_{\text{net}}}{H_{\text{gross}}}
+        $$
+
+        $$
+        \overline{\phi} = \frac{\sum_{i \in \text{Pay}} \phi_i h_i}{H_{\text{net}}}, \qquad \overline{S_w} = \frac{\sum_{i \in \text{Pay}} S_{w,i} \phi_i h_i}{\sum_{i \in \text{Pay}} \phi_i h_i}, \qquad \overline{\text{BVHC}} = \frac{\sum_{i \in \text{Pay}} \phi_i (1 - S_{w,i}) h_i}{H_{\text{net}}}
+        $$
 
     * **Cardwell-Parsons Directional Log Blocking & Upscaling (`upscale_logs`):**
       Upscales fine-scale logs onto fixed cell thicknesses or geological zones using thickness-weighted arithmetic averaging ($\phi, V_{\text{sh}}, \text{NTG}$), pore-volume-weighted saturation averaging ($\overline{S_w}$, strictly conserving $\text{BVHC}$), majority-vote discrete rock-type upscaling, and Cardwell-Parsons (1945) permeability laws:
-      
-      $$\bar{k}_{\text{arith}} = \frac{\sum h_i k_i}{\sum h_i} \;(\omega=1), \qquad \bar{k}_{\text{geom}} = \exp\!\left(\frac{\sum h_i \ln k_i}{\sum h_i}\right) \;(\omega \to 0), \qquad \bar{k}_{\text{harm}} = \frac{\sum h_i}{\sum h_i / k_i} \;(\omega=-1)$$
-      
-      $$\bar{k}_{\omega} = \left( \frac{\sum h_i k_i^{\omega}}{\sum h_i} \right)^{1/\omega} \quad (\omega \in [-1, 1]), \qquad \frac{k_v}{k_h} = \frac{\bar{k}_{\text{harm}}}{\bar{k}_{\text{arith}}}$$
+
+        $$
+        \bar{k}_{\text{arith}} = \frac{\sum h_i k_i}{\sum h_i} \;(\omega=1), \qquad \bar{k}_{\text{geom}} = \exp\!\left(\frac{\sum h_i \ln k_i}{\sum h_i}\right) \;(\omega \to 0), \qquad \bar{k}_{\text{harm}} = \frac{\sum h_i}{\sum h_i / k_i} \;(\omega=-1)
+        $$
+
+        $$
+        \bar{k}_{\omega} = \left( \frac{\sum h_i k_i^{\omega}}{\sum h_i} \right)^{1/\omega} \quad (\omega \in [-1, 1]), \qquad \frac{k_v}{k_h} = \frac{\bar{k}_{\text{harm}}}{\bar{k}_{\text{arith}}}
+        $$
 
     * **Base-Anchored Stochastic Single-Well Monte Carlo Uncertainty (`run_cpi_uncertainty`, `calc_stochastic_reservoir_summary`):**
       Perturbs porosity and saturation around the evaluated deterministic base curves using input log uncertainties (including per-sample `*_SIGMA` from Step 2 environmental corrections when present) across $N$ realizations to produce P10/P50/P90 curves (`PHIT_P10..P90`, `SW_P10..P90`, `BVHC_P10..P90`) and probabilistic zonal summaries.
 
 * **Input Data:** `VCLAY`/`VSHALE`, `PHIT`/`SWT` (default) or `PHIE`/`SWE`, `PERM_TRANS`/`PERM`, `FLUID_TYPE`, Stratigraphic `ZONES`  
 * **Output Data:** `RES_FLAG`, `PAY_FLAG`, Zonal rollup table, Cutoff sensitivity curves, Blocked cellular & step-profile logs, Stochastic P10/P50/P90 CPI bands
-* **Method Deep-Dive (Tier 2):** [Reservoir Summary, PRMS Cutoffs, Log Blocking & Stochastic Uncertainty](methods/ressum_upscaling_and_volumetrics.md)
+* **Method Deep-Dive (Tier 2):** [Reservoir Summary, Cutoff Sensitivity, Log Blocking & Stochastic Uncertainty](methods/ressum_upscaling_and_volumetrics.md)
 
 ---
 
@@ -496,40 +578,53 @@ flowchart TD
 
     * **Interactive Core-to-Log Dynamic Depth Shifting:**
       Aligns core plugs ($\phi_{\text{core}}, k_{\text{core}}$) to wireline logs ($\rho_b, \text{GR}$) in one of two modes:
-      * **`affine`:** a constant shift $\delta$ plus an optional stretch about a pivot depth, applied to all plugs or the active zone only.
-      * **`tie-points`:** interactive (core depth, log depth) pairs define a piece-wise linear warp $\Delta z(\text{MD})$. Each segment reports its stretch factor, and inverted or duplicate-core-depth segments are flagged.
 
-      $$\text{MD}_{\text{shifted}} = \text{MD}_{\text{core}} + \Delta z(\text{MD})$$
+        * **`affine`:** a constant shift $\delta$ plus an optional stretch about a pivot depth, applied to all plugs or the active zone only.
+        * **`tie-points`:** interactive (core depth, log depth) pairs define a piece-wise linear warp $\Delta z(\text{MD})$. Each segment reports its stretch factor, and inverted or duplicate-core-depth segments are flagged.
 
-      A lag correlogram (RMSE of porosity and $\log_{10}k$, and CCC against the log) guides the shift. Parity statistics use $\text{RMSE}$, unbiased RMSE, bias, $R^2$ (Nash-Sutcliffe efficiency against the 1:1 line), Lin's concordance (CCC) and Pearson $r$. Permeability is floored at $10^{-3}$ mD before the log, and a narrow core range (porosity std $< 0.02$, $\log_{10}k$ std $< 0.5$) is flagged because $R^2$ is unreliable there.
+        $$
+        \text{MD}_{\text{shifted}} = \text{MD}_{\text{core}} + \Delta z(\text{MD})
+        $$
+
+        A lag correlogram (RMSE of porosity and $\log_{10}k$, and CCC against the log) guides the shift. Parity statistics use $\text{RMSE}$, unbiased RMSE, bias, $R^2$ (Nash-Sutcliffe efficiency against the 1:1 line), Lin's concordance (CCC) and Pearson $r$. Permeability is floored at $10^{-3}$ mD before the log, and a narrow core range (porosity std $< 0.02$, $\log_{10}k$ std $< 0.5$) is flagged because $R^2$ is unreliable there.
 
     * **Overburden Confining Stress Corrections:**
       Converts ambient laboratory porosity ($\phi_{\text{amb}}$) and permeability ($k_{\text{amb}}$) to effective reservoir confining stress $\sigma_{\text{net}}$:
-      
-      $$\phi_{\text{res}} = \phi_{\text{amb}} \cdot (1 - C_\phi \cdot \sigma_{\text{net}}), \qquad k_{\text{res}} = k_{\text{amb}} \cdot \exp(-C_k \cdot \sigma_{\text{net}})$$
-      
-      **Log-derived option:** Integrates bulk density over positive-down TVD to calculate vertical stress (`SV_EST`), estimates pore pressure (`PP_EST`) from a user-selected gradient, computes dynamic Poisson's ratio (`NU_DYN`) from `DTC`/`DTS` when available, and derives mean effective confining stress (`NCS_EST`).
+
+        $$
+        \phi_{\text{res}} = \phi_{\text{amb}} \cdot (1 - C_\phi \cdot \sigma_{\text{net}}), \qquad k_{\text{res}} = k_{\text{amb}} \cdot \exp(-C_k \cdot \sigma_{\text{net}})
+        $$
+
+        **Log-derived option:** Integrates bulk density over positive-down TVD to calculate vertical stress (`SV_EST`), estimates pore pressure (`PP_EST`) from a user-selected gradient, computes dynamic Poisson's ratio (`NU_DYN`) from `DTC`/`DTS` when available, and derives mean effective confining stress (`NCS_EST`).
 
     * **Klinkenberg Gas Slippage Correction:**
       Corrects air permeability ($k_{\text{air}}$) to equivalent liquid permeability ($k_{\infty}$) using either the Jones or Heithaus formulation:
-      
-      $$k_{\infty} = \frac{k_{\text{air}}}{1 + \frac{b_K}{P_{\text{mean}}}}$$
+
+        $$
+        k_{\infty} = \frac{k_{\text{air}}}{1 + \frac{b_K}{P_{\text{mean}}}}
+        $$
 
     * **Lab-to-Reservoir Capillary Pressure ($P_c$) Scaling:**
       Rescales laboratory air-mercury, air-brine, or oil-water capillary pressures ($P_{c,\text{lab}}$) to reservoir fluid conditions ($P_{c,\text{res}}$) using explicit lab fluid-system interfacial tension and contact angle without hardcoded pressure-threshold assumptions:
-      
-      $$P_{c,\text{res}} = P_{c,\text{lab}} \cdot \frac{(\sigma \cos\theta)_{\text{res}}}{(\sigma \cos\theta)_{\text{lab}}}$$
+
+        $$
+        P_{c,\text{res}} = P_{c,\text{lab}} \cdot \frac{(\sigma \cos\theta)_{\text{res}}}{(\sigma \cos\theta)_{\text{lab}}}
+        $$
 
     * **Core-Calibrated Grain / Matrix Density ($\rho_{ma}$) Correlation:**
       Calibrates a project-wide matrix density trend from core grain density (`CGD`) that overrides the mineral-model $\rho_{ma}$ in Step 3 density porosity and persists `RHOM`. Supports a single anchored gamma driver:
-      
-      $$\rho_{ma}(z) = \rho_{ma,\text{clean}} + k \cdot \left(\text{driver}(z) - \text{driver}_{\text{clean}}\right)$$
-      
-      or the default **multi-log ridge / Huber IRLS regression** across `GR`/`CGR`/`SGR`, `RHOB`, `NPHI`, Burke's `M_LITH`/`N_LITH`, and acoustic impedance `AI`:
-      
-      $$\rho_{ma}(z) = b_0 + \sum_j \beta_j \frac{\text{log}_j(z) - c_j}{s_j}$$
-      
-      reporting $R^2$, RMSE, per-driver VIF collinearity, Breusch-Pagan heteroscedasticity, IQR swing weightage, and native-unit slopes.
+
+        $$
+        \rho_{ma}(z) = \rho_{ma,\text{clean}} + k \cdot \left(\text{driver}(z) - \text{driver}_{\text{clean}}\right)
+        $$
+
+        or the default **multi-log ridge / Huber IRLS regression** across `GR`/`CGR`/`SGR`, `RHOB`, `NPHI`, Burke's `M_LITH`/`N_LITH`, and acoustic impedance `AI`:
+
+        $$
+        \rho_{ma}(z) = b_0 + \sum_j \beta_j \frac{\text{log}_j(z) - c_j}{s_j}
+        $$
+
+        reporting $R^2$, RMSE, per-driver VIF collinearity, Breusch-Pagan heteroscedasticity, IQR swing weightage, and native-unit slopes.
 
 * **Input Data:** Core plugs table (`DEPTH`, `CPORE`, `CPERM`, `CGRAIN_DENSITY`), Overburden stress parameters, Lab/Reservoir IFT and contact angles, driver logs (`GR`, `CGR`, `SGR`, `RHOB`, `NPHI`, `M_LITH`, `N_LITH`, `AI`)  
 * **Output Data:** `CPOR_SHIFTED`, `CPERM_SHIFTED`, `SV_EST`, `PP_EST`, `NU_DYN`, `NCS_EST`, Stress/Klinkenberg-corrected core properties, Scaled $P_c$ curves, Project-scoped grain-density correlation (`RHOM`)
@@ -545,16 +640,20 @@ flowchart TD
 
     * **Passey et al. (1990) $\Delta\log R$ Technique:**
       Overlays a scaled porosity log ($\Delta t$, $\rho_b$, or $\phi_N$) on deep resistivity ($R_t$) such that one logarithmic resistivity decade corresponds to $50\,\mu\text{s/ft}$ sonic transit time ($0.02$), $-0.25\,\text{g/cm}^3$ ($-2.5$ scaling) bulk density, or $0.25\,\text{v/v}$ ($+4.0$ scaling) neutron porosity:
-      
-      $$\Delta\log R = \log_{10}(R_t / R_{\text{baseline}}) + \text{coeff} \cdot (\phi_{\text{log}} - \phi_{\text{baseline}})$$
-      
-      where $R_{\text{baseline}}$ and $\phi_{\text{baseline}}$ represent lean, water-saturated non-source shale (selectable manually or via auto-detection).
+
+        $$
+        \Delta\log R = \log_{10}(R_t / R_{\text{baseline}}) + \text{coeff} \cdot (\phi_{\text{log}} - \phi_{\text{baseline}})
+        $$
+
+        where $R_{\text{baseline}}$ and $\phi_{\text{baseline}}$ represent lean, water-saturated non-source shale (selectable manually or via auto-detection).
 
     * **Hood et al. (1975) Level of Organic Metamorphism (LOM) & Continuous TOC:**
-      
-      $$\text{LOM} = 10.59 + 4.54 \cdot \ln(R_o), \qquad \text{TOC} = \Delta\log R \cdot 10^{\left(2.297 - 0.1688 \cdot \text{LOM}\right)} + \text{TOC}_{\text{baseline}}$$
-      
-      Negative $\Delta\log R$ separations in non-source rocks are clamped to $\text{TOC}_{\text{baseline}}$ (default 0.8 wt%) when `clamp_negative=True`.
+
+        $$
+        \text{LOM} = 10.59 + 4.54 \cdot \ln(R_o), \qquad \text{TOC} = \Delta\log R \cdot 10^{\left(2.297 - 0.1688 \cdot \text{LOM}\right)} + \text{TOC}_{\text{baseline}}
+        $$
+
+        Negative $\Delta\log R$ separations in non-source rocks are clamped to $\text{TOC}_{\text{baseline}}$ (default 0.8 wt%) when `clamp_negative=True`.
 
     * **Core Geochemical Calibration (`calibrate_toc_to_core`):**
       Regresses measured core TOC (`CTOC`) against log-derived $\Delta\log R$ ($\text{TOC}_{\text{core}} = a \cdot \Delta\log R + b$), deriving implied maturity $\text{LOM}_{\text{implied}} = (2.297 - \log_{10} a) / 0.1688$.

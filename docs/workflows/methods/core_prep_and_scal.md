@@ -36,9 +36,11 @@
 - **Ambient-baseline lock:** `correct_core_data` always reads from stored ambient baselines (`CPORE_AMB`, `CPERM_AIR`, `*_ORI`) so repeated runs never double-correct core plugs.
 - **Lab-to-Reservoir $P_c$ scaling (`pc_lab_to_reservoir`):**
 
-  $$P_{c,\text{res}} = P_{c,\text{lab}} \cdot \frac{(\sigma |\cos\theta|)_{\text{res}}}{(\sigma |\cos\theta|)_{\text{lab}}} \cdot \sqrt{\frac{k_{\text{amb}}/\phi_{\text{amb}}}{k_{\text{res}}/\phi_{\text{res}}}}$$
+    $$
+    P_{c,\text{res}} = P_{c,\text{lab}} \cdot \frac{(\sigma |\cos\theta|)_{\text{res}}}{(\sigma |\cos\theta|)_{\text{lab}}} \cdot \sqrt{\frac{k_{\text{amb}}/\phi_{\text{amb}}}{k_{\text{res}}/\phi_{\text{res}}}}
+    $$
 
-  Automatically incorporates the overburden Leverett-$J$ pore-throat compaction factor when overburden corrections were applied, preserves `pc_lab`, and never guesses lab fluid systems from pressure thresholds.
+    Automatically incorporates the overburden Leverett-$J$ pore-throat compaction factor when overburden corrections were applied, preserves `pc_lab`, and never guesses lab fluid systems from pressure thresholds.
 
 ---
 
@@ -48,14 +50,18 @@ Overrides mineral-model $\rho_{ma}$ in Step 3 density porosity and persists `RHO
 
 - **Anchored single-driver (`fit_grain_density_correlation`):**
 
-  $$\rho_{ma}(z) = \rho_{ma,\text{clean}} + k \cdot \left(\text{driver}(z) - \text{driver}_{\text{clean}}\right)$$
+    $$
+    \rho_{ma}(z) = \rho_{ma,\text{clean}} + k \cdot \left(\text{driver}(z) - \text{driver}_{\text{clean}}\right)
+    $$
 
-  Anchors clean sand at $\rho_{ma} \approx 2.65\,\text{g/cm}^3$ with column fallback (`driver_col → CGR → SGR → GR → GAMMA`; grain density `CGD → GRDEN → RHOG → RHOMAA`).
+    Anchors clean sand at $\rho_{ma} \approx 2.65\,\text{g/cm}^3$ with column fallback (`driver_col → CGR → SGR → GR → GAMMA`; grain density `CGD → GRDEN → RHOG → RHOMAA`).
 - **Multi-log Ridge / Huber IRLS (`fit_grain_density_correlation_multivariate`, default):**
 
-  $$\rho_{ma}(z) = b_0 + \sum_j \beta_j \frac{\text{log}_j(z) - c_j}{s_j}$$
+    $$
+    \rho_{ma}(z) = b_0 + \sum_j \beta_j \frac{\text{log}_j(z) - c_j}{s_j}
+    $$
 
-  Robustly standardizes selectable drivers (`CGR`, `SGR`, `GR`, `RHOB`, `NPHI`, on-demand Burke `M_LITH`/`N_LITH`, `AI` with Gardner sonic fallback, `DPHI`) by median/IQR and fits Ridge ($\alpha = 1.0$) with Huber IRLS (`huber_delta = 1.345`, `max_iter = 25`, $n \ge 4$). Preferred whenever total `GR` is heteroscedastic (mica, glauconite, heavy minerals).
+    Robustly standardizes selectable drivers (`CGR`, `SGR`, `GR`, `RHOB`, `NPHI`, on-demand Burke `M_LITH`/`N_LITH`, `AI` with Gardner sonic fallback, `DPHI`) by median/IQR and fits Ridge ($\alpha = 1.0$) with Huber IRLS (`huber_delta = 1.345`, `max_iter = 25`, $n \ge 4$). Preferred whenever total `GR` is heteroscedastic (mica, glauconite, heavy minerals).
 - **Diagnostics & provenance:** Returns `r2`/`rmse`/`mae`, outlier-resistant `robust_rmse`/`robust_mae`/`resid_mad`, per-driver `vif` ($>10$ flags collinearity), `breusch_pagan_stat`/`breusch_pagan_p` (heteroscedasticity test), and `native_slopes`. At inference, non-finite drivers default to $z = 0$ (clean-sand intercept) clamped to $[2.55, 3.00]\,\text{g/cm}^3$, and porosity responses include a `grain_density_correlation` provenance block (`points_replaced`, `delta_mean`, `delta_abs_mean`).
 
 ---

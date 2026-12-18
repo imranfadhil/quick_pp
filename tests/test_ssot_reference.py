@@ -463,22 +463,88 @@ def test_reference_api_endpoints():
     assert missing_resp.status_code == 404
 
 
-def test_industry_reference_workflow_anchor_and_asset():
-    """Industry-standard 10-phase reference matrix and visual asset must stay intact in SSOT."""
-    ref = get_reference_by_anchor("industry-reference-workflow")
+def test_petrophysical_workflow_coverage_anchor_and_asset():
+    """Synthesized 10-phase workflow coverage matrix and visual asset must stay intact in SSOT."""
+    ref = get_reference_by_anchor("petrophysical-workflow-coverage")
     assert ref is not None
     assert ref["scope"] == "overview"
     assert ref["source"] == "docs/workflows/index.md"
     for phase_num in range(1, 11):
         assert f"**Phase {phase_num}:" in ref["content"]
     assert "External" in ref["content"] or "external" in ref["content"]
+    assert (
+        "SPWLA / SPE / PRMS petrophysical interpretation standard" not in ref["content"]
+    )
+
+    legacy_ref = get_reference_by_anchor("industry-reference-workflow")
+    assert legacy_ref is not None
+    assert legacy_ref["anchor"] == "petrophysical-workflow-coverage"
 
     index_text = (DOCS_WORKFLOWS / "index.md").read_text(encoding="utf-8")
+    assert "Industry-Standard Reference Workflow" not in index_text
     img_paths = re.findall(r"!\[[^\]]*\]\(([^)]+)\)", index_text)
     assert img_paths, "Expected embedded workflow image in docs/workflows/index.md"
     for rel_path in img_paths:
         resolved = (DOCS_WORKFLOWS / rel_path).resolve()
         assert resolved.is_file(), f"Missing workflow documentation image: {rel_path}"
+
+
+def test_docs_display_math_arithmatex_hygiene():
+    """Display math blocks in MkDocs markdown must use properly indented multi-line $$ fences.
+
+    Python-Markdown uses 4-space list indentation and pymdownx.arithmatex requires block
+    ``$$`` delimiters at column 0 of the detented block with surrounding blank lines;
+    otherwise Arithmatex falls back to inline ``$...$`` matching and renders literal outer
+    dollar signs around equations.
+    """
+    docs_root = REPO_ROOT / "docs"
+    violations: list[str] = []
+    for md_path in sorted(docs_root.rglob("*.md")):
+        lines = md_path.read_text(encoding="utf-8").splitlines()
+        in_code = False
+        in_math = False
+        open_indent = 0
+        rel = md_path.relative_to(REPO_ROOT)
+        for idx, line in enumerate(lines, 1):
+            stripped = line.strip()
+            if stripped.startswith("```"):
+                in_code = not in_code
+                continue
+            if in_code:
+                continue
+            if "$$" not in stripped:
+                continue
+            if stripped != "$$":
+                violations.append(
+                    f"{rel}:{idx}: use multi-line $$ fences, not inline $$"
+                )
+                continue
+            indent = len(line) - len(line.lstrip(" "))
+            if indent % 4 != 0:
+                violations.append(
+                    f"{rel}:{idx}: $$ indent ({indent}) must be a multiple of 4 spaces"
+                )
+            if not in_math:
+                in_math = True
+                open_indent = indent
+                if idx > 1 and lines[idx - 2].strip() != "":
+                    violations.append(
+                        f"{rel}:{idx}: missing blank line before opening $$"
+                    )
+            else:
+                if indent != open_indent:
+                    violations.append(
+                        f"{rel}:{idx}: closing $$ indent ({indent}) != opening ({open_indent})"
+                    )
+                if idx < len(lines) and lines[idx].strip() != "":
+                    violations.append(
+                        f"{rel}:{idx}: missing blank line after closing $$"
+                    )
+                in_math = False
+        if in_math:
+            violations.append(f"{rel}: unclosed $$ display math block")
+
+    assert not violations, "Display math formatting issues:\n" + "\n".join(violations)
 
 
 def test_provenance_drawer_and_step_ssot_anchors_resolve():

@@ -83,7 +83,9 @@ Step 4 Saturation supports depth- and zone-scoped Archie electrical properties (
 
 **Exact volumetric closure** enforced at every sample ($S_{wt} \le S_{xot} \le 1$ in WBM):
 
-$$\text{CBW} + \text{BVWE} = \text{BVW}, \qquad \text{CBW} + \text{BVWE} + \text{BVH\_RES} + \text{BVH\_MOV} = \phi_t$$
+$$
+\text{CBW} + \text{BVWE} = \text{BVW}, \qquad \text{CBW} + \text{BVWE} + \text{BVH\_RES} + \text{BVH\_MOV} = \phi_t
+$$
 
 ---
 

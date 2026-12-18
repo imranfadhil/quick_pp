@@ -100,7 +100,7 @@ flowchart TD
     end
 
     subgraph S6_BOX["Step 6: Volumetrics & Uncertainty (MultiWellVolumetrics)"]
-        CUT_SENS["Multi-Well PRMS 95% HCPV Cutoff Sensitivity"]
+        CUT_SENS["Multi-Well 95% HCPV Cutoff Sensitivity"]
         SAT_MODE["Log-Average vs 1D Hypsometric SHF Integration\n(AREA or GRV · Inherited Contacts)"]
         LHS_SIM["Latin Hypercube Monte Carlo + Iman-Conover\nP90 / P50 / P10 STOIIP, GIIP & Tornado"]
         CUT_SENS & SAT_MODE --> LHS_SIM
@@ -151,16 +151,26 @@ flowchart TD
 
 * **Technical Foundation:**
   Enforces deterministic mapping into `quick_pp` canonical curve families:
-  
-  $$\text{Gamma Ray: } \{\text{GR, CGR, SGR, RGR, GRR}\} \to \text{GR (gAPI)}$$
-  
-  $$\text{Bulk Density: } \{\text{RHOB, RHOZ, ZDEN, DEN, RHO8}\} \to \text{RHOB (g/cm}^3)$$
-  
-  $$\text{Neutron Porosity: } \{\text{NPHI, TNPH, NPOR, CNC, NEU}\} \to \text{NPHI (dec or v/v)}$$
-  
-  $$\text{Deep Resistivity: } \{\text{RT, RD, ILD, RDEP, AT90, HRLD}\} \to \text{RT (ohm}\cdot\text{m)}$$
-  
-  $$\text{Compressional Sonic: } \{\text{DTC, DT, DTCO, AC, ITT}\} \to \text{DTC (}\mu\text{s/ft)}$$
+
+    $$
+    \text{Gamma Ray: } \{\text{GR, CGR, SGR, RGR, GRR}\} \to \text{GR (gAPI)}
+    $$
+
+    $$
+    \text{Bulk Density: } \{\text{RHOB, RHOZ, ZDEN, DEN, RHO8}\} \to \text{RHOB (g/cm}^3)
+    $$
+
+    $$
+    \text{Neutron Porosity: } \{\text{NPHI, TNPH, NPOR, CNC, NEU}\} \to \text{NPHI (dec or v/v)}
+    $$
+
+    $$
+    \text{Deep Resistivity: } \{\text{RT, RD, ILD, RDEP, AT90, HRLD}\} \to \text{RT (ohm}\cdot\text{m)}
+    $$
+
+    $$
+    \text{Compressional Sonic: } \{\text{DTC, DT, DTCO, AC, ITT}\} \to \text{DTC (}\mu\text{s/ft)}
+    $$
 
 * **Input Data:** Bulk LAS 2.0/3.0, DLIS & LIS79 files, Hole Sections, Deviation surveys (`MD`, `INC`, `AZI`), Formation tops, Core/SCAL/FPT CSVs, or `.qpp` Handover Packages.
 * **Output Data:** Canonical multi-well data tree, completeness coverage matrix, `TVD`/`TVDSS` trajectory grids.
@@ -184,8 +194,10 @@ flowchart TD
 
     * **Two-Point Quantile Linear Rescaling:**
       For each subject well $w$ with marker percentiles $(P_{\text{low}}^{(w)}, P_{\text{high}}^{(w)})$:
-      
-      $$X_{w,\text{norm}} = P_{\text{low}}^{\text{ref}} + \left( \frac{X_w - P_{\text{low}}^{(w)}}{P_{\text{high}}^{(w)} - P_{\text{low}}^{(w)}} \right) \cdot \left( P_{\text{high}}^{\text{ref}} - P_{\text{low}}^{\text{ref}} \right)$$
+
+        $$
+        X_{w,\text{norm}} = P_{\text{low}}^{\text{ref}} + \left( \frac{X_w - P_{\text{low}}^{(w)}}{P_{\text{high}}^{(w)} - P_{\text{low}}^{(w)}} \right) \cdot \left( P_{\text{high}}^{\text{ref}} - P_{\text{low}}^{\text{ref}} \right)
+        $$
 
 * **Input Data:** Multi-well raw curves, Hole Sections, Reference key-well selection, Stratigraphic marker zones.
 * **Output Data:** `GR_NORM`, `NPHI_NORM`, `RHOB_NORM`, field-wide `BADHOLE` & `*_ENV_CORR` curves, `*_IMP` imputed logs, multi-well quantile diagnostic distributions.
@@ -200,24 +212,30 @@ flowchart TD
 * **Technical Foundation:**
 
     * **Hydraulic Flow Units — Amaefule FZI / RQI (`fzi`):**
-      
-      $$\text{RQI} = 0.0314 \sqrt{\frac{k}{\phi}}, \qquad \phi_z = \frac{\phi}{1 - \phi}, \qquad \text{FZI} = \frac{\text{RQI}}{\phi_z}$$
-      
-      Rearranging yields the Kozeny-Carman hydraulic unit permeability relation $k = 1014 \cdot \text{FZI}^2 \cdot \frac{\phi^3}{(1 - \phi)^2}$. Distinct flow units manifest as log-normal populations of $\log_{10}(\text{FZI})$.
+
+        $$
+        \text{RQI} = 0.0314 \sqrt{\frac{k}{\phi}}, \qquad \phi_z = \frac{\phi}{1 - \phi}, \qquad \text{FZI} = \frac{\text{RQI}}{\phi_z}
+        $$
+
+        Rearranging yields the Kozeny-Carman hydraulic unit permeability relation $k = 1014 \cdot \text{FZI}^2 \cdot \frac{\phi^3}{(1 - \phi)^2}$. Distinct flow units manifest as log-normal populations of $\log_{10}(\text{FZI})$.
 
     * **Winland $r_{35}$ Pore-Throat Radius (`winland`):**
       Estimates pore-throat radius ($\mu\text{m}$) at 35% mercury saturation from permeability (mD) and porosity percentage ($100\phi$):
-      
-      $$\log_{10}(r_{35}) = 0.732 + 0.588 \log_{10}(k) - 0.864 \log_{10}(100\phi)$$
-      
-      Classifies pore systems into Megaporous ($>10\,\mu\text{m}$), Macroporous ($2\text{–}10\,\mu\text{m}$), Mesoporous ($0.5\text{–}2\,\mu\text{m}$), Microporous ($0.1\text{–}0.5\,\mu\text{m}$), and Nanoporous ($<0.1\,\mu\text{m}$).
+
+        $$
+        \log_{10}(r_{35}) = 0.732 + 0.588 \log_{10}(k) - 0.864 \log_{10}(100\phi)
+        $$
+
+        Classifies pore systems into Megaporous ($>10\,\mu\text{m}$), Macroporous ($2\text{–}10\,\mu\text{m}$), Mesoporous ($0.5\text{–}2\,\mu\text{m}$), Microporous ($0.1\text{–}0.5\,\mu\text{m}$), and Nanoporous ($<0.1\,\mu\text{m}$).
 
     * **Lucia Rock Fabric Number — Carbonates (`lucia`):**
       Links interparticle porosity ($\phi_{ip} = \phi_t - \phi_{\text{sec}}$, stripped via sonic Wyllie porosity when available) and permeability to grain-dominated vs. mud-dominated carbonate fabrics ($\text{RFN} \in [0.5, 4.0]$, where lower $\text{RFN}$ indicates superior rock quality):
-      
-      $$\log_{10}(k) = (9.7982 - 12.0838 \log_{10} \text{RFN}) + (8.6711 - 8.2965 \log_{10} \text{RFN}) \log_{10}(\phi_{ip})$$
-      
-      Supports automatic Lucia RFN override in carbonate-dominated intervals (`VCALC + VDOLO`).
+
+        $$
+        \log_{10}(k) = (9.7982 - 12.0838 \log_{10} \text{RFN}) + (8.6711 - 8.2965 \log_{10} \text{RFN}) \log_{10}(\phi_{ip})
+        $$
+
+        Supports automatic Lucia RFN override in carbonate-dominated intervals (`VCALC + VDOLO`).
 
     * **Vshale Discrete Rock Typing (`vshale`):**
       Bins shale/clay volume (`VSHALE` / `VCLAY` / `VSH_GR`) into ordered reservoir quality classes ($RT_1$ cleanest sand through $RT_K$ shaliest silt/sand), supporting core-limited fields and direct propagation to uncored wells (`ROCK_FLAG`), with grouped vs. global $\phi$–$K$ separation diagnostics (`compute_phi_k_separation_metrics`).
@@ -242,12 +260,16 @@ flowchart TD
 
     * **Global or Rock-Type Partitioned Power-Law, Semi-Log & Multivariate Regressions:**
       Fits either a single shared **Global Fit** or per-DRT (`ROCK_FLAG >= 1`) relationship on **Core Data (`CPORE`, `CPERM`)** or **Calculated Logs (project-basis porosity, `PERM`)**:
-      
-      $$\text{Power-Law: } k = a_k \cdot \phi^{b_k} \quad \Longleftrightarrow \quad \log_{10}(k) = b_k \log_{10}(\phi) + \log_{10}(a_k)$$
-      
-      $$\text{Semi-Log Exponential: } k = a_k \cdot 10^{b_k \phi} \quad \Longleftrightarrow \quad \log_{10}(k) = b_k \phi + \log_{10}(a_k)$$
-      
-      Optional multivariate predictors (`VSHALE`, `SWIRR`, `DT` via `fit_multivariate_poroperm`) extend the transform with physically sign-constrained coefficients, and $(a_k, b_k)$ can be interactively edited per DRT with live $R^2$ recalculation.
+
+        $$
+        \text{Power-Law: } k = a_k \cdot \phi^{b_k} \quad \Longleftrightarrow \quad \log_{10}(k) = b_k \log_{10}(\phi) + \log_{10}(a_k)
+        $$
+
+        $$
+        \text{Semi-Log Exponential: } k = a_k \cdot 10^{b_k \phi} \quad \Longleftrightarrow \quad \log_{10}(k) = b_k \phi + \log_{10}(a_k)
+        $$
+
+        Optional multivariate predictors (`VSHALE`, `SWIRR`, `DT` via `fit_multivariate_poroperm`) extend the transform with physically sign-constrained coefficients, and $(a_k, b_k)$ can be interactively edited per DRT with live $R^2$ recalculation.
 
     * **Geostatistical Cloud Transform ($p$-Field Simulation, Bashore et al.):**
       Preserves realistic permeability variance and Lorenz/Dykstra-Parsons heterogeneity that deterministic regression smooths out (`fit_cloud_transform`, `fit_vertical_variogram`, `simulate_pfield_1d`, `compute_cloud_qc_metrics`). Estimates the conditional cumulative distribution $F(\log_{10} K \mid \phi)$ via kernel-smoothed or binned CCDF, fits a 1D vertical variogram (exponential, spherical, or Gaussian), draws spatially correlated Gaussian $p$-field realizations (optionally conditioned exactly at core plugs and co-variable stratified), and emits `PERM_TRANS` alongside `PERM_CLOUD_P10`, `PERM_CLOUD_P50`, and `PERM_CLOUD_P90` with heterogeneity QC (core vs. simulated $\sigma(\log_{10} K)$, variance ratio, Lorenz $L_c$, KS $p$-value, and P10–P90 calibration coverage).
@@ -255,7 +277,7 @@ flowchart TD
     * **Rock-Flag Propagation & Non-Reservoir Handling:**
       Applies fitted transforms to continuous well porosity (project basis) using the selected rock-flag source (`cutoff_only`, `hybrid` core + ML classifier, or `full_ml` from `ROCK_FLAG_ML`). Intervals flagged as non-reservoir (`ROCK_FLAG = 0`) are masked so tight shales and coals do not receive unphysical permeability extrapolations. Downstream modules (Single-Well Reservoir Summary, Multi-Well SHF, Volumetrics, and Reports) automatically prioritize `PERM_TRANS` when saved.
 
-* **Primary Calibration — Core Parity (`perm-parity`):** The right-pane crossplot defaults to **Core Parity — CPERM vs. PERM_TRANS**, plotting measured core permeability (`CPERM`) against the transformed permeability (`PERM_TRANS`) at the same depth, coloured by `ROCK_FLAG`. The x-axis always uses the **raw measured core** permeability, independent of the chosen fitting data source, so the transform is validated against real core even when it is fitted on calculated logs. This is the industry-standard calibration check for a permeability transform: the 1:1 parity line, ±0.5 and ±1.0 decade envelopes, a log-log regression fit, and a summary strip (log₁₀ RMSE, bias, ±0.5-decade hit rate, $R^2$) quantify how well the transform reproduces the core data. The **Φ–K fit-curve crossplot** remains available as a complementary check of the fitted $a_k \cdot \phi^{b_k}$ curves (or Cloud P10/P50/P90 envelopes) against the porosity–permeability cloud.
+* **Primary Calibration — Core Parity (`perm-parity`):** The right-pane crossplot defaults to **Core Parity — CPERM vs. PERM_TRANS**, plotting measured core permeability (`CPERM`) against the transformed permeability (`PERM_TRANS`) at the same depth, coloured by `ROCK_FLAG`. The x-axis always uses the **raw measured core** permeability, independent of the chosen fitting data source, so the transform is validated against real core even when it is fitted on calculated logs. This is a widely used calibration check for a permeability transform: the 1:1 parity line, ±0.5 and ±1.0 decade envelopes, a log-log regression fit, and a summary strip (log₁₀ RMSE, bias, ±0.5-decade hit rate, $R^2$) quantify how well the transform reproduces the core data. The **Φ–K fit-curve crossplot** remains available as a complementary check of the fitted $a_k \cdot \phi^{b_k}$ curves (or Cloud P10/P50/P90 envelopes) against the porosity–permeability cloud.
 
 * **Input Curves:** `ROCK_FLAG` / `ROCK_FLAG_ML`, Core (`CPORE`, `CPERM`) or Logs (project-basis porosity, `PERM`), optional `VSHALE`, `SWIRR`, `DTC`.
 * **Output Curves:** `PERM_TRANS` (continuous field-calibrated permeability in mD saved across project wells), optional `PERM_CLOUD_P10`/`P50`/`P90`, per-RT/global coefficients $(a_k, b_k, R^2)$ or cloud variogram/QC metrics.
@@ -271,17 +293,23 @@ flowchart TD
 
     * **Height Above FWL & Capillary Pressure:**
       Supports global $z_{\text{FWL}}$ or per-zone `fwlByZone`:
-      
-      $$h = \max\left(0, \;\; z_{\text{FWL}} - \text{TVDSS}\right), \qquad P_{c,\text{res}}(h) = 0.433527 \cdot (\rho_w - \rho_{\text{hc}}) \cdot h \quad (\text{psi})$$
+
+        $$
+        h = \max\left(0, \;\; z_{\text{FWL}} - \text{TVDSS}\right), \qquad P_{c,\text{res}}(h) = 0.433527 \cdot (\rho_w - \rho_{\text{hc}}) \cdot h \quad (\text{psi})
+        $$
 
     * **Reservoir-Rebased Leverett $J$-Function Model (Per-RT or Global Fit):**
       Collapses multi-rock-type capillary pressure curves rebased to reservoir $(\sigma\cos\theta)_{\text{res}}$ (`Config.LEVERETT_J_CONST = 0.2166`) using `PERM_TRANS` (or `PERM`) and project-basis porosity (`PHIT` default / `PHIE`), supporting both per-RT and shared **Global Fit** calibration:
-      
-      $$J(S_w) = \frac{0.2166 \cdot P_{c,\text{res}}}{\sigma_{\text{res}} \cos\theta_{\text{res}}} \sqrt{\frac{k}{\phi}}$$
-      
-      Fitting the power-law $J = A_J \cdot (S_w^*)^{-B_J}$ (where $S_w^* = \frac{S_w - S_{\text{wirr}}}{1 - S_{\text{wirr}}}$) yields continuous saturation at any structural elevation, with fitted $P_c$/$J$ parameters persisted to the project configuration:
-      
-      $$S_{w,\text{SHF}}(h, k, \phi) = S_{\text{wirr}} + (1 - S_{\text{wirr}}) \cdot \left( \frac{J(h, k, \phi)}{A_J} \right)^{-\frac{1}{B_J}}$$
+
+        $$
+        J(S_w) = \frac{0.2166 \cdot P_{c,\text{res}}}{\sigma_{\text{res}} \cos\theta_{\text{res}}} \sqrt{\frac{k}{\phi}}
+        $$
+
+        Fitting the power-law $J = A_J \cdot (S_w^*)^{-B_J}$ (where $S_w^* = \frac{S_w - S_{\text{wirr}}}{1 - S_{\text{wirr}}}$) yields continuous saturation at any structural elevation, with fitted $P_c$/$J$ parameters persisted to the project configuration:
+
+        $$
+        S_{w,\text{SHF}}(h, k, \phi) = S_{\text{wirr}} + (1 - S_{\text{wirr}}) \cdot \left( \frac{J(h, k, \phi)}{A_J} \right)^{-\frac{1}{B_J}}
+        $$
 
     * **Log-Calibrated Pseudo-$J$ Calibration (`calc_pseudo_j`, `sw_shf_pseudo_j`, `fit_pseudo_j_params`):**
       When SCAL capillary pressure plugs are unavailable or sparse, calibrates a saturation-height function directly against wireline logs (the project-basis pair, `PHIT`/`SWT` or `PHIE`/`SWE`, + `PERM_TRANS`; `pseudo_j_pair` follows the basis) using either the **Buoyancy-Scaled Leverett $P_c$ Formulation** or the IFT-free **Height Formulation** ($J_{\text{pseudo}} = h\sqrt{k/\phi}$), with optional quantile binning, per-RT or global scope, and automatic persistence into FDP reports.
@@ -311,16 +339,22 @@ flowchart TD
 * **Technical Foundation:**
 
     * **Multi-Well Empirical Cutoff Sensitivity (`workspace_multi_well_cutoffs_sensitivity`):**
-      Pools evaluated logs across selected project wells and zones to sweep $V_{\text{sh}}$, project-basis porosity ($\phi_t$ default / $\phi_e$), and water saturation ($S_{wt}$ default / $S_{we}$) cutoffs against cumulative $\text{HCPV}$ recovery (default 95% PRMS threshold) before volumetric rollup.
+      Pools evaluated logs across selected project wells and zones to sweep $V_{\text{sh}}$, project-basis porosity ($\phi_t$ default / $\phi_e$), and water saturation ($S_{wt}$ default / $S_{we}$) cutoffs against cumulative $\text{HCPV}$ recovery (default 95% threshold) before volumetric rollup.
 
     * **Governing Volumetric Equations (`AREA` vs. `GRV` Modes):**
       Supports Oil (`STOIIP`, Recoverable Oil via $RF_o$), Free Gas (`GIIP`, Recoverable Gas via $RF_g$), and Associated Solution Gas ($R_s$):
-      
-      $$\text{STOIIP (bbl)} = \frac{7758 \cdot A_{\text{acres}} \cdot H_{\text{gross,ft}} \cdot \text{NTG} \cdot \phi \cdot (1 - S_w)}{B_o}$$
-      
-      $$\text{GIIP (scf)} = \frac{43560 \cdot A_{\text{acres}} \cdot H_{\text{gross,ft}} \cdot \text{NTG} \cdot \phi \cdot (1 - S_w)}{B_g}$$
-      
-      $$\text{GRV Mode (m}^3\text{): } V_{hc} = \frac{10^6 \cdot \text{GRV}_{10^6\text{m}^3} \cdot \text{NTG} \cdot \phi \cdot (1 - S_w)}{B}$$
+
+        $$
+        \text{STOIIP (bbl)} = \frac{7758 \cdot A_{\text{acres}} \cdot H_{\text{gross,ft}} \cdot \text{NTG} \cdot \phi \cdot (1 - S_w)}{B_o}
+        $$
+
+        $$
+        \text{GIIP (scf)} = \frac{43560 \cdot A_{\text{acres}} \cdot H_{\text{gross,ft}} \cdot \text{NTG} \cdot \phi \cdot (1 - S_w)}{B_g}
+        $$
+
+        $$
+        \text{GRV Mode (m}^3\text{): } V_{hc} = \frac{10^6 \cdot \text{GRV}_{10^6\text{m}^3} \cdot \text{NTG} \cdot \phi \cdot (1 - S_w)}{B}
+        $$
 
     * **Dual Saturation Assessment (`log_average` vs. `shf` 1D Hypsometric Integration):**
       * `log_average`: Samples lumped well-log porosity and pore-volume-weighted saturation distributions partitioned by fluid contacts (`inherit` from Step 5 SHF / FPT database contacts, or `custom` global/zonal overrides).
@@ -418,8 +452,10 @@ data changed, preview again. Preview data is held temporarily in the backend pro
       Applies calibrated continuous `SWIRR` curves across project wells (`workspace_swirr_apply`) and persists $J$/$P_c$ fit parameters for seamless Step 5 SHF consumption.
 
     * **Normalized Effective Phase Saturation:**
-      
-      $$S_{wn} = \frac{S_w - S_{\text{wirr}}}{1 - S_{\text{wirr}} - S_{or}}$$
+
+        $$
+        S_{wn} = \frac{S_w - S_{\text{wirr}}}{1 - S_{\text{wirr}} - S_{or}}
+        $$
 
     * **Pore Throat Size Distribution by PRT:** In the right-hand crossplot,
       select **Pore Throat by PRT** to display individual plug curves grouped
@@ -428,11 +464,16 @@ data changed, preview again. Preview data is held temporarily in the backend pro
       axis plots $dS_{wn} / d(\log_{10} R)$. Well, zone, depth, rock-type, and sample-focus filters apply; plugs excluded from fitting remain visible as dotted curves.
 
     * **Dynamic Relative Permeability Models & Fractional Flow ($f_w$):**
-      * **Brooks-Corey & Modified Corey:** $k_{rw} = k_{rw,\max} S_{wn}^{n_w}$, $k_{ro} = k_{ro,\max} (1 - S_{wn})^{n_o}$ (with $n_w = \frac{2+3\lambda}{\lambda}, n_o = 2+\lambda$ for Modified Corey).
-      * **LET Model (Lomeland, Ebeltoft, Thomas):**
-        $$k_{rw}(S_{wn}) = k_{rw,\max} \cdot \frac{S_{wn}^{L_w}}{S_{wn}^{L_w} + E_w (1 - S_{wn})^{T_w}}, \qquad k_{ro}(S_{wn}) = k_{ro,\max} \cdot \frac{(1 - S_{wn})^{L_o}}{(1 - S_{wn})^{L_o} + E_o S_{wn}^{T_o}}$$
-      * **Fractional Flow Curve:** $f_w(S_w) = \left[1 + \frac{k_{ro}(S_w)}{k_{rw}(S_w)} \cdot \frac{\mu_w}{\mu_o}\right]^{-1}$.
-      * **Measured Multi-Fluid Rel-Perm (Step 1 ancillary):** Independent `water_oil`, `gas_oil` (canonical $S_g$ / $S_l = 1 - S_g$), and `gas_water` tests stored in the well's Rel-Perm table are fitted with Corey, Brooks-Corey, or LET (`fit_relperm`) with 3-phase `Stone I`/`Stone II`/`Baker` `SOF3` interpolation. `fit_relperm_by_rock_type` normalizes each test by its own endpoints, pools the shape per `PRT`, and averages the endpoints (`mean` or `median`), with `anchor_endpoints` holding measured endpoint maxima.
+
+        * **Brooks-Corey & Modified Corey:** $k_{rw} = k_{rw,\max} S_{wn}^{n_w}$, $k_{ro} = k_{ro,\max} (1 - S_{wn})^{n_o}$ (with $n_w = \frac{2+3\lambda}{\lambda}, n_o = 2+\lambda$ for Modified Corey).
+        * **LET Model (Lomeland, Ebeltoft, Thomas):**
+
+            $$
+            k_{rw}(S_{wn}) = k_{rw,\max} \cdot \frac{S_{wn}^{L_w}}{S_{wn}^{L_w} + E_w (1 - S_{wn})^{T_w}}, \qquad k_{ro}(S_{wn}) = k_{ro,\max} \cdot \frac{(1 - S_{wn})^{L_o}}{(1 - S_{wn})^{L_o} + E_o S_{wn}^{T_o}}
+            $$
+
+        * **Fractional Flow Curve:** $f_w(S_w) = \left[1 + \frac{k_{ro}(S_w)}{k_{rw}(S_w)} \cdot \frac{\mu_w}{\mu_o}\right]^{-1}$.
+        * **Measured Multi-Fluid Rel-Perm (Step 1 ancillary):** Independent `water_oil`, `gas_oil` (canonical $S_g$ / $S_l = 1 - S_g$), and `gas_water` tests stored in the well's Rel-Perm table are fitted with Corey, Brooks-Corey, or LET (`fit_relperm`) with 3-phase `Stone I`/`Stone II`/`Baker` `SOF3` interpolation. `fit_relperm_by_rock_type` normalizes each test by its own endpoints, pools the shape per `PRT`, and averages the endpoints (`mean` or `median`), with `anchor_endpoints` holding measured endpoint maxima.
 
     * **Reservoir Simulation Export (ECLIPSE `SWOF` / `SGOF` / `SWFN`+`SGFN` Decks):**
       Formats monotonic validated tables of $(S_w, k_{rw}, k_{row}, P_{cow})$ and $(S_g, k_{rg}, k_{rog}, P_{cog})$ per Rock Type (`SATNUM`) conforming to ECLIPSE / CMG black-oil simulator syntax and passing `GATE-11` (`validate_simulator_deck_ascii`).
@@ -451,21 +492,29 @@ data changed, preview again. Preview data is held temporarily in the backend pro
 
     * **Hydrostatic Phase Linear Regression on True `TVDSS` & Zone Grouping / Hydraulic Compartments:**
       Resolves true `TVDSS` from directional surveys and datum elevations (never inflating `TVDSS` with raw `MD` in deviated wells) and honors active stratigraphic zone filters, and groups points into **hydraulic compartments** (`group_mode`). `tops` / `block_system` (the Step 1 formation-tops `fault_block` × `pressure_system` tags, falling back to the raw zone for untagged points) is the primary mode. `pressure_system`, `fault_block`, `zone`, `custom` (user `zone_groups`) and `none` (pool all) are also available. Pooled zones are checked with ANCOVA inter-zone pressure offset detection (`_check_group_zone_offsets`, alert at $>20\,\text{psi}$ breaks). Excess pressure uses a `shared` or `per_group` reference baseline, and per-zone regression settings persist. Fitted gradients are compared with the densities expected from project **Fluids** (salinity, API, GOR, gas SG per pressure system) as a QC only, and do not change the fit. Results also overlay directly on the dedicated center-pane **FPT Analysis Track** in `LogTrackCanvas.svelte`. In each mobile phase $p \in \{\text{gas, oil, water}\}$:
-      
-      $$P_p(z) = m_p \cdot z + c_p, \qquad \rho_p = \frac{m_p}{0.433527} \quad (\text{g/cm}^3 \text{ from psi/ft})$$
+
+        $$
+        P_p(z) = m_p \cdot z + c_p, \qquad \rho_p = \frac{m_p}{0.433527} \quad (\text{g/cm}^3 \text{ from psi/ft})
+        $$
 
     * **Remark-Driven Automatic FPT Quality Classification (`quick_pp.fpt_remarks`):**
       Parses free-text service-company remarks (`classify_fpt_remark`, `resolve_auto_qc`) alongside measured pressures (with negation awareness, e.g. `"not supercharged"`): non-positive/missing pressure or dry/tight/plugged remarks map to `TIGHT`, seal failures/leaks to `LOST_SEAL`, supercharging to `SUPERCHARGED`, invalid/aborted tests to `EXCLUDED`, and low-mobility/unstabilised remarks remain `VALID` with a review flag. Tracks provenance (`qc_source`: `remark`, `rule`, or `manual`) so user overrides are never overwritten, surfacing flag reasons transparently in `FptPlotCanvas.svelte` and the Pressure ancillary grid.
 
     * **Diagnostic Excess Pressure:**
-      
-      $$P_{\text{excess}}(z) = P(z) - \left( 0.433527 \cdot \rho_{\text{water,datum}} \cdot z \right)$$
+
+        $$
+        P_{\text{excess}}(z) = P(z) - \left( 0.433527 \cdot \rho_{\text{water,datum}} \cdot z \right)
+        $$
 
     * **Equilibrium Fluid Contact Intersections, Covariance Error & OWC Offset:**
-      
-      $$z_{\text{FWL}} = \frac{c_w - c_o}{m_o - m_w}, \qquad z_{\text{GOC}} = \frac{c_o - c_g}{m_g - m_o}, \qquad z_{\text{GWC}} = \frac{c_w - c_g}{m_g - m_w}$$
-      
-      $$\sigma_{z_{\text{contact}}}^2 = \mathbf{J} \cdot \boldsymbol{\Sigma}_{(m,c)} \cdot \mathbf{J}^T, \qquad z_{\text{OWC}} = z_{\text{FWL}} - \frac{P_{d,\text{res}}}{0.433527 \cdot (\rho_w - \rho_o)}$$
+
+        $$
+        z_{\text{FWL}} = \frac{c_w - c_o}{m_o - m_w}, \qquad z_{\text{GOC}} = \frac{c_o - c_g}{m_g - m_o}, \qquad z_{\text{GWC}} = \frac{c_w - c_g}{m_g - m_w}
+        $$
+
+        $$
+        \sigma_{z_{\text{contact}}}^2 = \mathbf{J} \cdot \boldsymbol{\Sigma}_{(m,c)} \cdot \mathbf{J}^T, \qquad z_{\text{OWC}} = z_{\text{FWL}} - \frac{P_{d,\text{res}}}{0.433527 \cdot (\rho_w - \rho_o)}
+        $$
 
 * **Input Data:** MDT / RFT / RCI pressure survey table (`MD` / `TVDSS`, $P_{\text{form}}$, Fluid/Quality flags, Zone labels).
 * **Output Data:** Phase gradients ($m_g, m_o, m_w$), In-situ densities ($\rho_g, \rho_o, \rho_w$), Contact depths ($z_{\text{FWL}}, z_{\text{GOC}}, z_{\text{GWC}}, z_{\text{OWC}}$) $\pm 1\sigma$ persisted for SHF & Volumetrics.
@@ -496,13 +545,17 @@ data changed, preview again. Preview data is held temporarily in the backend pro
 
     * **Physics-Informed Machine Learning (PIML) Regularization:**
       Enforces domain monotonicity ($\frac{\partial k}{\partial \phi} \ge 0$, $\frac{\partial k}{\partial V_{\text{clay}}} \le 0$) and physical clamping ($\phi \in [0, \phi_{\max}]$, $S_w \in [S_{\text{wirr}}, 1.0]$):
-      
-      $$\mathcal{L}_{\text{total}} = \mathcal{L}_{\text{MSE}} + \lambda_{\text{phys}} \sum \max\left(0, -\frac{\partial \hat{y}}{\partial x_{\text{phys}}}\right)$$
+
+        $$
+        \mathcal{L}_{\text{total}} = \mathcal{L}_{\text{MSE}} + \lambda_{\text{phys}} \sum \max\left(0, -\frac{\partial \hat{y}}{\partial x_{\text{phys}}}\right)
+        $$
 
     * **Split Conformal Prediction Engine (Finite-Sample Coverage Guarantee):**
       Computes calibration non-conformity residuals $s_i = |y_i - \hat{f}(\mathbf{x}_i)|$ and empirical quantile $\hat{q}_{1-\alpha} = \operatorname{Quantile}\!\left(\{s_i\}_{i=1}^n, \frac{\lceil(n+1)(1-\alpha)\rceil}{n}\right)$:
-      
-      $$\mathcal{C}(\mathbf{x}_{\text{new}}) = \left[ \hat{f}(\mathbf{x}_{\text{new}}) - \hat{q}_{1-\alpha}, \;\; \hat{f}(\mathbf{x}_{\text{new}}) + \hat{q}_{1-\alpha} \right], \qquad \mathbb{P}\!\left(Y_{\text{new}} \in \mathcal{C}(\mathbf{X}_{\text{new}})\right) \ge 1 - \alpha$$
+
+        $$
+        \mathcal{C}(\mathbf{x}_{\text{new}}) = \left[ \hat{f}(\mathbf{x}_{\text{new}}) - \hat{q}_{1-\alpha}, \;\; \hat{f}(\mathbf{x}_{\text{new}}) + \hat{q}_{1-\alpha} \right], \qquad \mathbb{P}\!\left(Y_{\text{new}} \in \mathcal{C}(\mathbf{X}_{\text{new}})\right) \ge 1 - \alpha
+        $$
 
 * **Input Data:** Multi-well normalized logs, Core or key-well calibration targets.
 * **Output Data:** Saved PIML model suites, continuous predicted curves with rigorous $[\text{P10}, \text{P90}]$ conformal uncertainty bands.
