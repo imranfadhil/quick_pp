@@ -20,10 +20,31 @@ os.environ["QPP_DATABASE_URL"] = "sqlite:///:memory:"
 os.environ.setdefault("MPLCONFIGDIR", "/tmp/quick_pp_mpl")
 
 
+def _normalize_binary_file_schemas(node: object) -> None:
+    """Normalize FastAPI UploadFile schema differences across FastAPI/Pydantic versions.
+
+    FastAPI switched ``UploadFile`` JSON schemas between OpenAPI 3.0
+    ``{"type": "string", "format": "binary"}`` and OpenAPI 3.1
+    ``{"type": "string", "contentMediaType": "application/octet-stream"}``.
+    Canonicalizing to the OpenAPI 3.1 form prevents spurious contract drift
+    across local environments and CI.
+    """
+    if isinstance(node, dict):
+        if node.get("type") == "string" and node.get("format") == "binary":
+            node.pop("format", None)
+            node.setdefault("contentMediaType", "application/octet-stream")
+        for value in node.values():
+            _normalize_binary_file_schemas(value)
+    elif isinstance(node, list):
+        for item in node:
+            _normalize_binary_file_schemas(item)
+
+
 def export_openapi(output_path: Path) -> Path:
     from quick_pp.app.backend.main import app
 
     schema = app.openapi()
+    _normalize_binary_file_schemas(schema)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text(
         json.dumps(schema, indent=2, sort_keys=True) + "\n",

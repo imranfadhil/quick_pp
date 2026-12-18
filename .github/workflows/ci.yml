@@ -222,7 +222,7 @@ jobs:
           cache-dependency-path: quick_pp/app/frontend/package-lock.json
 
       - name: Install Python app dependencies
-        run: uv pip install --system -e ".[core,app]"
+        run: uv sync --frozen --extra core --extra app
 
       - name: Install Frontend dependencies
         working-directory: quick_pp/app/frontend
@@ -230,8 +230,8 @@ jobs:
 
       - name: Export FastAPI OpenAPI Schema & Regenerate TS Types
         run: |
-          QPP_DATABASE_URL="sqlite:///:memory:" python scripts/export_openapi.py --output /tmp/quick_pp_openapi.json
-          npx --prefix quick_pp/app/frontend openapi-typescript /tmp/quick_pp_openapi.json -o quick_pp/app/frontend/src/lib/api/openapi.generated.d.ts
+          QPP_DATABASE_URL="sqlite:///:memory:" uv run --no-sync python scripts/export_openapi.py --output /tmp/quick_pp_openapi.json
+          ./quick_pp/app/frontend/node_modules/.bin/openapi-typescript /tmp/quick_pp_openapi.json -o quick_pp/app/frontend/src/lib/api/openapi.generated.d.ts
 
       - name: Fail if OpenAPI TypeScript Contract Drifted
         run: |

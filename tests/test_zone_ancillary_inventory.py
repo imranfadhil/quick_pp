@@ -320,9 +320,15 @@ def test_get_project_summary_populates_zone_ancillary_and_field_rollup(monkeypat
                 ]
             )
             # Add 2 Broom RCA plugs (1 with SCAL Pc) + 1 Etive plug in W-A
-            s1 = db_models.CoreSample(well_id=w_a.well_id, sample_name="P1", depth=3160.0)
-            s2 = db_models.CoreSample(well_id=w_a.well_id, sample_name="P2", depth=3160.3)
-            s3 = db_models.CoreSample(well_id=w_a.well_id, sample_name="P3", depth=3120.0)
+            s1 = db_models.CoreSample(
+                well_id=w_a.well_id, sample_name="P1", depth=3160.0
+            )
+            s2 = db_models.CoreSample(
+                well_id=w_a.well_id, sample_name="P2", depth=3160.3
+            )
+            s3 = db_models.CoreSample(
+                well_id=w_a.well_id, sample_name="P3", depth=3120.0
+            )
             s.add_all([s1, s2, s3])
             s.flush()
             s.add_all(
