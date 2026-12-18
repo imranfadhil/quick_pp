@@ -1509,8 +1509,10 @@ class WorkbenchState {
 
 	// Active curve selected in QAQC for histogram / multi-well distribution inspection
 	selectedQaqcCurve = $state<string>('GR');
-	qaqcEditorMode = $state<'math' | 'splice' | 'manage'>('math');
+	qaqcEditorMode = $state<'math' | 'splice' | 'trim' | 'manage'>('math');
 	qaqcSpliceRuns = $state<string[]>([]);
+	/** Red-hatched deletion preview bands (canonical metres MD) displayed on LogTrackCanvas. */
+	qaqcTrimPreviewBands = $state<Array<{ top: number; bottom: number; label?: string }>>([]);
 	qaqcEditComparison = $state<{
 		projectId: string | null;
 		wellId: string | null;

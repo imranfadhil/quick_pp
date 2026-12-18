@@ -35296,7 +35296,9 @@ def workspace_curve_edit(
             out_df = pd.DataFrame(cols_dict).dropna(subset=["DEPTH"])
             saved_rows = 0
             if req.save:
-                saved_rows = _save_curves_to_well(project_id, well_name, out_df)
+                saved_rows = _save_curves_to_well(
+                    project_id, well_name, out_df, clear_nulls=True
+                )
             else:
                 _update_in_memory_well_cache(project_id, well_name, out_df)
 
@@ -35485,7 +35487,9 @@ def workspace_curve_edit(
                     created_ori = f"{dst}_ORI"
             saved_rows = 0
             if req.save:
-                saved_rows = _save_curves_to_well(project_id, well_name, out_df)
+                saved_rows = _save_curves_to_well(
+                    project_id, well_name, out_df, clear_nulls=True
+                )
             else:
                 _update_in_memory_well_cache(project_id, well_name, out_df)
 
@@ -35544,7 +35548,9 @@ def workspace_curve_edit(
             )
             saved_rows = 0
             if req.save:
-                saved_rows = _save_curves_to_well(project_id, well_name, out_df)
+                saved_rows = _save_curves_to_well(
+                    project_id, well_name, out_df, clear_nulls=True
+                )
             else:
                 _update_in_memory_well_cache(project_id, well_name, out_df)
 
@@ -35609,23 +35615,17 @@ def workspace_curve_edit(
                 s = s.where(s >= float(req.min_val), np.nan)
             if req.max_val is not None:
                 s = s.where(s <= float(req.max_val), np.nan)
+        elif op == "nullify":
+            s = pd.Series(np.nan, index=df.index, dtype=float)
         elif op == "depth_shift":
+            from quick_pp.core.depth_interval import gap_safe_depth_shift
+
             depth_arr = pd.to_numeric(df["DEPTH"], errors="coerce").to_numpy(
                 dtype=float
             )
             val_arr = s.to_numpy(dtype=float)
-            valid = np.isfinite(depth_arr) & np.isfinite(val_arr)
-            if valid.sum() >= 2:
-                shifted_depths = depth_arr[valid] + float(req.value)
-                order = np.argsort(shifted_depths)
-                interp_vals = np.interp(
-                    depth_arr,
-                    shifted_depths[order],
-                    val_arr[valid][order],
-                    left=np.nan,
-                    right=np.nan,
-                )
-                s = pd.Series(interp_vals, index=df.index, dtype=float)
+            interp_vals = gap_safe_depth_shift(depth_arr, val_arr, float(req.value))
+            s = pd.Series(interp_vals, index=df.index, dtype=float)
         elif op == "smooth":
             win = max(3, int(req.window))
             s = s.rolling(window=win, center=True, min_periods=1).mean()
@@ -35642,7 +35642,9 @@ def workspace_curve_edit(
                 created_ori_tx = f"{dst}_ORI"
         saved_rows = 0
         if req.save:
-            saved_rows = _save_curves_to_well(project_id, well_name, out_df)
+            saved_rows = _save_curves_to_well(
+                project_id, well_name, out_df, clear_nulls=True
+            )
         else:
             _update_in_memory_well_cache(project_id, well_name, out_df)
 

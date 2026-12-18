@@ -1,21 +1,93 @@
-"""Modular v1 Wells & Columnar Apache Parquet Curve Router."""
+"""Modular v1 Wells, Columnar Apache Parquet & Depth-Interval Router."""
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from pydantic import BaseModel, Field
 
 from quick_pp.app.backend.api.v1.deps import (
     AuthorizedWellContext,
     require_well_read_access,
     require_well_write_access,
 )
+from quick_pp.app.backend.api.v1.depth_interval_service import (
+    apply_depth_interval,
+    list_depth_snapshots,
+    preview_depth_interval,
+    restore_depth_snapshot,
+)
 from quick_pp.app.backend.services.database import _get_merged_dataframe_sync
 from quick_pp.app.backend.utils.json_sanitize import sanitize_json_value
 from quick_pp.database.parquet_store import get_parquet_curve_store
 
 router = APIRouter(prefix="/wells", tags=["Wells v1"])
+
+
+class DepthIntervalPreviewRequest(BaseModel):
+    """Dry-run impact request for depth-interval nullification or well trimming."""
+
+    mode: Literal["nullify_curves", "trim_well"] = Field(
+        default="trim_well",
+        description="nullify_curves removes samples from selected curves; trim_well crops all curves on the well depth grid",
+    )
+    condition: Literal["below", "above", "between", "outside"] = Field(
+        default="below",
+        description="Interval rule: below (> top_depth), above (< bottom_depth), between [top, bottom], or outside [top, bottom]",
+    )
+    top_depth: Optional[float] = Field(
+        default=None,
+        description="Upper/cutoff depth in depth_unit (required for below, between, outside)",
+    )
+    bottom_depth: Optional[float] = Field(
+        default=None,
+        description="Lower/cutoff depth in depth_unit (required for above, between, outside)",
+    )
+    depth_unit: str = Field(
+        default="m",
+        min_length=1,
+        description="Explicit depth unit validated via Energistics UoM registry (e.g. 'm', 'ft')",
+    )
+    inclusive: bool = Field(
+        default=False,
+        description="Include exact boundary depth for 'below' (>=) / 'above' (<=) rules",
+    )
+    curves: Optional[List[str]] = Field(
+        default=None,
+        description="Target curve mnemonics when mode='nullify_curves'",
+    )
+    include_ori_backups: Optional[bool] = Field(
+        default=None,
+        description="Whether to also remove matching depths from *_ORI backup curves (defaults true for trim_well, false for nullify_curves)",
+    )
+
+
+class DepthIntervalApplyRequest(DepthIntervalPreviewRequest):
+    """Confirmed mutation request for depth-interval nullification or well trimming."""
+
+    snapshot_before_delete: bool = Field(
+        default=True,
+        description="Write a versioned pre-delete Apache Parquet snapshot before mutating curve_data",
+    )
+    prune_ancillary: bool = Field(
+        default=False,
+        description="Opt-in: also delete non-survey ancillary records (tops, core, pressure, contacts, perfs, mud gas) inside the interval",
+    )
+    confirm: bool = Field(
+        default=False,
+        description="Explicit destructive-action confirmation gate (must be true)",
+    )
+
+
+class DepthSnapshotRestoreRequest(BaseModel):
+    """Restore a well's curves from a versioned pre-trim Parquet snapshot."""
+
+    curve_version: Optional[int] = Field(
+        default=None,
+        ge=1,
+        description="Snapshot version to restore (defaults to latest snapshot)",
+    )
 
 
 @router.post(
@@ -75,3 +147,92 @@ def read_well_parquet(
             "curves": columnar,
         }
     )
+
+
+@router.post(
+    "/projects/{project_id}/wells/{well_name}/depth-interval/preview",
+    summary="Preview impact of deleting or nullifying log data over a depth interval",
+    operation_id="preview_well_depth_interval_v1",
+)
+def preview_well_depth_interval(
+    req: DepthIntervalPreviewRequest,
+    ctx: AuthorizedWellContext = Depends(require_well_read_access),
+) -> Dict[str, Any]:
+    result = preview_depth_interval(
+        ctx.project_id,
+        ctx.well_id,
+        ctx.well_name,
+        mode=req.mode,
+        condition=req.condition,
+        top_depth=req.top_depth,
+        bottom_depth=req.bottom_depth,
+        depth_unit=req.depth_unit,
+        inclusive=req.inclusive,
+        curves=req.curves,
+        include_ori_backups=req.include_ori_backups,
+    )
+    return sanitize_json_value(result)
+
+
+@router.post(
+    "/projects/{project_id}/wells/{well_name}/depth-interval/apply",
+    summary="Delete or nullify well curve data over a depth interval with pre-trim Parquet snapshot",
+    operation_id="apply_well_depth_interval_v1",
+)
+def apply_well_depth_interval(
+    req: DepthIntervalApplyRequest,
+    ctx: AuthorizedWellContext = Depends(require_well_write_access),
+) -> Dict[str, Any]:
+    result = apply_depth_interval(
+        ctx.project_id,
+        ctx.well_id,
+        ctx.well_name,
+        mode=req.mode,
+        condition=req.condition,
+        top_depth=req.top_depth,
+        bottom_depth=req.bottom_depth,
+        depth_unit=req.depth_unit,
+        inclusive=req.inclusive,
+        curves=req.curves,
+        include_ori_backups=req.include_ori_backups,
+        snapshot_before_delete=req.snapshot_before_delete,
+        prune_ancillary=req.prune_ancillary,
+        confirm=req.confirm,
+    )
+    return sanitize_json_value(result)
+
+
+@router.get(
+    "/projects/{project_id}/wells/{well_name}/depth-interval/snapshots",
+    summary="List available pre-trim Parquet snapshots for a well",
+    operation_id="list_well_depth_snapshots_v1",
+)
+def list_well_depth_snapshots(
+    ctx: AuthorizedWellContext = Depends(require_well_read_access),
+) -> Dict[str, Any]:
+    return sanitize_json_value(
+        {
+            "project_id": ctx.project_id,
+            "well_id": ctx.well_id,
+            "well_name": ctx.well_name,
+            "snapshots": list_depth_snapshots(ctx.project_id, ctx.well_id),
+        }
+    )
+
+
+@router.post(
+    "/projects/{project_id}/wells/{well_name}/depth-interval/restore",
+    summary="Restore well curves from a versioned pre-trim Parquet snapshot",
+    operation_id="restore_well_depth_snapshot_v1",
+)
+def restore_well_depth_snapshot(
+    req: DepthSnapshotRestoreRequest,
+    ctx: AuthorizedWellContext = Depends(require_well_write_access),
+) -> Dict[str, Any]:
+    result = restore_depth_snapshot(
+        ctx.project_id,
+        ctx.well_id,
+        ctx.well_name,
+        curve_version=req.curve_version,
+    )
+    return sanitize_json_value(result)

@@ -188,6 +188,74 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/wells/projects/{project_id}/wells/{well_name}/depth-interval/apply": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Delete or nullify well curve data over a depth interval with pre-trim Parquet snapshot */
+        post: operations["apply_well_depth_interval_v1"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/wells/projects/{project_id}/wells/{well_name}/depth-interval/preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Preview impact of deleting or nullifying log data over a depth interval */
+        post: operations["preview_well_depth_interval_v1"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/wells/projects/{project_id}/wells/{well_name}/depth-interval/restore": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Restore well curves from a versioned pre-trim Parquet snapshot */
+        post: operations["restore_well_depth_snapshot_v1"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/wells/projects/{project_id}/wells/{well_name}/depth-interval/snapshots": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List available pre-trim Parquet snapshots for a well */
+        get: operations["list_well_depth_snapshots_v1"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/wells/projects/{project_id}/wells/{well_name}/parquet": {
         parameters: {
             query?: never;
@@ -6095,6 +6163,139 @@ export interface components {
              * @description Client tab session identifier (falls back to X-Demo-Session-Id header)
              */
             session_id?: string | null;
+        };
+        /**
+         * DepthIntervalApplyRequest
+         * @description Confirmed mutation request for depth-interval nullification or well trimming.
+         */
+        DepthIntervalApplyRequest: {
+            /**
+             * Bottom Depth
+             * @description Lower/cutoff depth in depth_unit (required for above, between, outside)
+             */
+            bottom_depth?: number | null;
+            /**
+             * Condition
+             * @description Interval rule: below (> top_depth), above (< bottom_depth), between [top, bottom], or outside [top, bottom]
+             * @default below
+             * @enum {string}
+             */
+            condition: "below" | "above" | "between" | "outside";
+            /**
+             * Confirm
+             * @description Explicit destructive-action confirmation gate (must be true)
+             * @default false
+             */
+            confirm: boolean;
+            /**
+             * Curves
+             * @description Target curve mnemonics when mode='nullify_curves'
+             */
+            curves?: string[] | null;
+            /**
+             * Depth Unit
+             * @description Explicit depth unit validated via Energistics UoM registry (e.g. 'm', 'ft')
+             * @default m
+             */
+            depth_unit: string;
+            /**
+             * Include Ori Backups
+             * @description Whether to also remove matching depths from *_ORI backup curves (defaults true for trim_well, false for nullify_curves)
+             */
+            include_ori_backups?: boolean | null;
+            /**
+             * Inclusive
+             * @description Include exact boundary depth for 'below' (>=) / 'above' (<=) rules
+             * @default false
+             */
+            inclusive: boolean;
+            /**
+             * Mode
+             * @description nullify_curves removes samples from selected curves; trim_well crops all curves on the well depth grid
+             * @default trim_well
+             * @enum {string}
+             */
+            mode: "nullify_curves" | "trim_well";
+            /**
+             * Prune Ancillary
+             * @description Opt-in: also delete non-survey ancillary records (tops, core, pressure, contacts, perfs, mud gas) inside the interval
+             * @default false
+             */
+            prune_ancillary: boolean;
+            /**
+             * Snapshot Before Delete
+             * @description Write a versioned pre-delete Apache Parquet snapshot before mutating curve_data
+             * @default true
+             */
+            snapshot_before_delete: boolean;
+            /**
+             * Top Depth
+             * @description Upper/cutoff depth in depth_unit (required for below, between, outside)
+             */
+            top_depth?: number | null;
+        };
+        /**
+         * DepthIntervalPreviewRequest
+         * @description Dry-run impact request for depth-interval nullification or well trimming.
+         */
+        DepthIntervalPreviewRequest: {
+            /**
+             * Bottom Depth
+             * @description Lower/cutoff depth in depth_unit (required for above, between, outside)
+             */
+            bottom_depth?: number | null;
+            /**
+             * Condition
+             * @description Interval rule: below (> top_depth), above (< bottom_depth), between [top, bottom], or outside [top, bottom]
+             * @default below
+             * @enum {string}
+             */
+            condition: "below" | "above" | "between" | "outside";
+            /**
+             * Curves
+             * @description Target curve mnemonics when mode='nullify_curves'
+             */
+            curves?: string[] | null;
+            /**
+             * Depth Unit
+             * @description Explicit depth unit validated via Energistics UoM registry (e.g. 'm', 'ft')
+             * @default m
+             */
+            depth_unit: string;
+            /**
+             * Include Ori Backups
+             * @description Whether to also remove matching depths from *_ORI backup curves (defaults true for trim_well, false for nullify_curves)
+             */
+            include_ori_backups?: boolean | null;
+            /**
+             * Inclusive
+             * @description Include exact boundary depth for 'below' (>=) / 'above' (<=) rules
+             * @default false
+             */
+            inclusive: boolean;
+            /**
+             * Mode
+             * @description nullify_curves removes samples from selected curves; trim_well crops all curves on the well depth grid
+             * @default trim_well
+             * @enum {string}
+             */
+            mode: "nullify_curves" | "trim_well";
+            /**
+             * Top Depth
+             * @description Upper/cutoff depth in depth_unit (required for below, between, outside)
+             */
+            top_depth?: number | null;
+        };
+        /**
+         * DepthSnapshotRestoreRequest
+         * @description Restore a well's curves from a versioned pre-trim Parquet snapshot.
+         */
+        DepthSnapshotRestoreRequest: {
+            /**
+             * Curve Version
+             * @description Snapshot version to restore (defaults to latest snapshot)
+             */
+            curve_version?: number | null;
         };
         /** DirectToolCallRequest */
         DirectToolCallRequest: {
@@ -20231,6 +20432,162 @@ export interface operations {
                 "application/json": components["schemas"]["DeckValidationRequest"];
             };
         };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    apply_well_depth_interval_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Target well name */
+                well_name: string;
+                /** @description Target project ID */
+                project_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DepthIntervalApplyRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    preview_well_depth_interval_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Target well name */
+                well_name: string;
+                /** @description Target project ID */
+                project_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DepthIntervalPreviewRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    restore_well_depth_snapshot_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Target well name */
+                well_name: string;
+                /** @description Target project ID */
+                project_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DepthSnapshotRestoreRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_well_depth_snapshots_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Target well name */
+                well_name: string;
+                /** @description Target project ID */
+                project_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
         responses: {
             /** @description Successful Response */
             200: {

@@ -8437,6 +8437,33 @@
 				{/if}
 			{/each}
 
+			{#if workbench.qaqcTrimPreviewBands.length > 0}
+				{#each workbench.qaqcTrimPreviewBands as tBand, tIdx (tIdx)}
+					{@const plotTop =
+						effectiveDepthIndex === 'TVDSS' && hasTvdss ? mdToTvdss(tBand.top) : tBand.top}
+					{@const plotBot =
+						effectiveDepthIndex === 'TVDSS' && hasTvdss
+							? mdToTvdss(tBand.bottom)
+							: tBand.bottom}
+					{@const tBox = intervalToOverlayBox(
+						Math.min(plotTop, plotBot),
+						Math.max(plotTop, plotBot)
+					)}
+					{#if tBox !== null}
+						<div
+							style="top: {tBox.topPct}%; height: {tBox.heightPct}%; min-height: 4px; background-image: repeating-linear-gradient(-45deg, rgba(220, 38, 38, 0.2), rgba(220, 38, 38, 0.2) 6px, rgba(254, 226, 226, 0.14) 6px, rgba(254, 226, 226, 0.14) 12px);"
+							class="pointer-events-none absolute right-0 left-0 border-y-2 border-l-4 border-red-600/90 border-l-red-600"
+						>
+							<span
+								class="mono-num absolute top-1 right-2 rounded-xs bg-red-600/90 px-1.5 py-0.5 text-[9px] font-bold tracking-wide text-white shadow-xs"
+							>
+								{tBand.label || 'DELETE PREVIEW'}
+							</span>
+						</div>
+					{/if}
+				{/each}
+			{/if}
+
 			<!-- Passive indicator for selected table row (never moves the viewport unless clicked when off-screen) -->
 			{#if focusedTableOverlay}
 				{#if focusedTableOverlay.status === 'in-view'}

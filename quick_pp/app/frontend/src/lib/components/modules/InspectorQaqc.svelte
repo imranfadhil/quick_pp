@@ -38,6 +38,16 @@
 	import { salinityFromRmf } from '$lib/utils/fluidUnits';
 	import { parseHeaderWaterDepthMeters, syncHeaderToEnvParams } from '$lib/utils/envCorrQc';
 	import { computeDepthAlignmentQcSummary } from '$lib/utils/depthAlignmentQc';
+	import DepthIntervalTrimPanel, {
+		type TrimSeedRequest
+	} from '$lib/components/modules/DepthIntervalTrimPanel.svelte';
+	import {
+		computeCurveCoverageSegments,
+		detectStrayDepthIslandsClient,
+		type CurveCoverageSegment,
+		type StrayDepthIsland
+	} from '$lib/utils/depthIntervalUtils';
+	import { toFiniteOrNull } from '$lib/utils/numericGuards';
 
 	const REQUIRED_STANDARD = ['GR', 'RT', 'NPHI', 'RHOB', 'CALI', 'DTC', 'PEF'];
 	const EVALUATED_CURVES = ALL_CALCULATED_CURVE_MNEMONICS;
@@ -91,9 +101,13 @@
 	});
 
 	// --- Curve Editor & Management State ---
-	let editorMode = $state<'math' | 'splice' | 'manage'>('math');
+	let editorMode = $state<'math' | 'splice' | 'trim' | 'manage'>('math');
 	let editOp = $state<CurveEditOperation>('add');
-	let editScope = $state<'full' | 'filtered' | 'brushed'>('full');
+	let editScope = $state<'full' | 'filtered' | 'brushed' | 'interval'>('full');
+	let editIntervalTop = $state<number | string | null>(null);
+	let editIntervalBottom = $state<number | string | null>(null);
+	let enableBatchCurves = $state<boolean>(false);
+	let batchEditCurves = $state<string[]>([]);
 	let editValue = $state<number>(0);
 	let scaleFactor = $state<number>(1.0);
 	let linearOffset = $state<number>(0.0);
@@ -101,6 +115,55 @@
 	let clipMax = $state<number>(150.0);
 	let smoothWindow = $state<number>(5);
 	let outputCurveName = $state<string>('');
+
+	// Disconnected Log Segment QC detection & Trim/Null seeding
+	let curveEditorSectionEl = $state<HTMLDivElement | null>(null);
+	let trimSeedRequest = $state<TrimSeedRequest | null>(null);
+	let trimSeedSeq = $state<number>(0);
+	let dismissedStrayBannerWellGen = $state<number>(-1);
+	let detectedDisconnectedSegments = $derived.by(() =>
+		detectStrayDepthIslandsClient(wellData.deptCurve, wellData.curves)
+	);
+	let curveCoverageByName = $derived.by(() => {
+		const dept = wellData.deptCurve;
+		const dr = wellData.depthRange;
+		const map: Record<string, CurveCoverageSegment[]> = {};
+		if (dept.length === 0 || dr.max <= dr.min) return map;
+		for (const c of curveList) {
+			map[c] = computeCurveCoverageSegments(dept, wellData.curves[c], dr.min, dr.max);
+		}
+		return map;
+	});
+
+	function openTrimForDisconnectedSegment(segment: StrayDepthIsland) {
+		editorMode = 'trim';
+		trimSeedSeq += 1;
+		trimSeedRequest = {
+			mode: 'trim_well',
+			condition: segment.suggestedCondition,
+			topM: segment.suggestedCondition === 'below' ? segment.suggestedCutoffM : null,
+			bottomM: segment.suggestedCondition === 'above' ? segment.suggestedCutoffM : null,
+			curves: segment.curves,
+			seq: trimSeedSeq
+		};
+		// Expand Curve Editor & Management (works in both Show One and Show All modes)
+		workbench.triggerSectionFocus('Curve Editor & Management');
+		// Pan the log track to the disconnected segment so the red-hatched preview is immediately visible
+		workbench.panToDepth(segment.topM, { index: 'MD', label: 'Disconnected segment' });
+		if (typeof requestAnimationFrame === 'function') {
+			requestAnimationFrame(() => {
+				curveEditorSectionEl?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+			});
+		}
+	}
+
+	function toggleBatchCurve(c: string) {
+		if (batchEditCurves.includes(c)) {
+			batchEditCurves = batchEditCurves.filter((x) => x !== c);
+		} else {
+			batchEditCurves = [...batchEditCurves, c];
+		}
+	}
 
 	// Curve Splicing (Merge Multiple Log Runs) state
 	let spliceRuns = $state<string[]>(['', '']);
@@ -723,44 +786,71 @@
 
 	async function applyCurveTransform(persist: boolean = false, overrideValue?: number) {
 		const src = workbench.selectedQaqcCurve;
-		if (!src) return;
+		const batchTargets =
+			enableBatchCurves && batchEditCurves.length > 0 ? [...batchEditCurves] : src ? [src] : [];
+		if (batchTargets.length === 0) return;
 		wellData.lastError = null;
 		editStatusMsg = null;
-		const target = outputCurveName.trim().toUpperCase() || src;
 		const valToUse = overrideValue !== undefined ? overrideValue : editValue;
+		const topNum = toFiniteOrNull(editIntervalTop);
+		const botNum = toFiniteOrNull(editIntervalBottom);
+		const minDepthM =
+			editScope === 'interval' && topNum !== null
+				? depthToMeters(topNum, depthDisplay.unit)
+				: null;
+		const maxDepthM =
+			editScope === 'interval' && botNum !== null
+				? depthToMeters(botNum, depthDisplay.unit)
+				: null;
 
 		try {
-			await wellData.transformCurve({
-				sourceCurve: src,
-				targetCurve: target,
-				operation: editOp,
-				value: valToUse,
-				scale: scaleFactor,
-				offset: linearOffset,
-				minVal: clipMin,
-				maxVal: clipMax,
-				window: smoothWindow,
-				scope: editScope,
-				persist
-			});
+			const isSingle = batchTargets.length === 1;
+			for (const curveName of batchTargets) {
+				const target = isSingle ? outputCurveName.trim().toUpperCase() || curveName : curveName;
+				await wellData.transformCurve({
+					sourceCurve: curveName,
+					targetCurve: target,
+					operation: editOp,
+					value: valToUse,
+					scale: scaleFactor,
+					offset: linearOffset,
+					minVal: clipMin,
+					maxVal: clipMax,
+					window: smoothWindow,
+					scope: editScope,
+					minDepthM,
+					maxDepthM,
+					persist
+				});
+			}
+			const primarySrc = batchTargets[0];
+			const primaryTarget = isSingle
+				? outputCurveName.trim().toUpperCase() || primarySrc
+				: primarySrc;
 			workbench.qaqcEditComparison = {
 				projectId: workbench.projectId,
 				wellId: workbench.wellId,
 				wellLoadGeneration: wellData.wellLoadGeneration,
-				target,
-				sources: [src],
+				target: primaryTarget,
+				sources: [...batchTargets],
 				kind: 'math'
 			};
-			const hasOri = target === src && !src.endsWith('_ORI');
-			editStatusMsg = persist
-				? hasOri
-					? `Saved ${target} (original kept as ${src}_ORI) ✓`
-					: `Saved ${target} to well ✓`
-				: hasOri
-					? `Previewed ${editOp} on ${target} (${src}_ORI preserved)`
-					: `Applied ${editOp} to ${target} (preview)`;
-			if (outputCurveName.trim()) {
-				outputCurveName = '';
+			if (!isSingle) {
+				editStatusMsg = persist
+					? `Saved ${editOp} across ${batchTargets.length} curves (${batchTargets.join(', ')}) ✓`
+					: `Previewed ${editOp} across ${batchTargets.length} curves (${batchTargets.join(', ')})`;
+			} else {
+				const hasOri = primaryTarget === primarySrc && !primarySrc.endsWith('_ORI');
+				editStatusMsg = persist
+					? hasOri
+						? `Saved ${primaryTarget} (original kept as ${primarySrc}_ORI) ✓`
+						: `Saved ${primaryTarget} to well ✓`
+					: hasOri
+						? `Previewed ${editOp} on ${primaryTarget} (${primarySrc}_ORI preserved)`
+						: `Applied ${editOp} to ${primaryTarget} (preview)`;
+				if (outputCurveName.trim()) {
+					outputCurveName = '';
+				}
 			}
 		} catch (e: any) {
 			wellData.lastError = e?.message || 'Curve transform failed';
@@ -1979,6 +2069,60 @@
 	<div class="flex-1 overflow-y-auto">
 		<SavedParamsIndicator modules={['qaqc-badhole', 'qaqc-imputation', 'qaqc-rhob-recon', 'qaqc-env', 'qaqc-enhance']} />
 		<InputConditioningBar />
+		{#if detectedDisconnectedSegments.length > 0 && dismissedStrayBannerWellGen !== wellData.wellLoadGeneration}
+			<div
+				class="mx-2 mt-1.5 space-y-1.5 rounded-sm border border-amber-300 bg-amber-50/90 px-2.5 py-2 text-[10.5px] text-amber-950"
+			>
+				<div class="flex items-start justify-between gap-2">
+					<div class="font-semibold text-amber-950">
+						⚠ Disconnected log segment{detectedDisconnectedSegments.length > 1 ? 's' : ''} detected ({detectedDisconnectedSegments.length})
+					</div>
+					<button
+						type="button"
+						onclick={() => (dismissedStrayBannerWellGen = wellData.wellLoadGeneration)}
+						aria-label="Dismiss disconnected log segment notice"
+						class="shrink-0 px-1 font-bold text-amber-800 hover:text-amber-950"
+					>
+						×
+					</button>
+				</div>
+				{#each detectedDisconnectedSegments.slice(0, 3) as seg, segIdx (segIdx)}
+					<div
+						class="space-y-1 {segIdx > 0 ? 'border-t border-amber-200/80 pt-1.5' : ''}"
+					>
+						<div class="leading-snug text-amber-900">
+							<span class="font-semibold">
+								{seg.position === 'below_main'
+									? 'Below main interval:'
+									: 'Above main interval:'}
+							</span>
+							<span class="mono-num font-semibold">
+								{fmtDepth(depthFromMeters(seg.topM, depthDisplay.unit), depthDisplay.unit)} – {fmtDepth(
+									depthFromMeters(seg.bottomM, depthDisplay.unit),
+									depthDisplay.unit
+								)} MD
+							</span>
+							in <span class="mono-num font-semibold">{seg.curves.slice(0, 6).join(', ')}{seg.curves.length > 6 ? ` +${seg.curves.length - 6}` : ''}</span>
+							({fmtDepth(depthFromMeters(seg.gapM, depthDisplay.unit), depthDisplay.unit)} unlogged gap · {seg.sampleCount.toLocaleString()} pts)
+						</div>
+						<button
+							type="button"
+							onclick={() => openTrimForDisconnectedSegment(seg)}
+							class="h-6 rounded-sm bg-amber-700 px-2 text-[10.5px] font-semibold text-white hover:bg-amber-800"
+						>
+							Inspect &amp; Trim Segment →
+						</button>
+					</div>
+				{/each}
+				{#if detectedDisconnectedSegments.length > 3}
+					<div class="text-[9.5px] text-amber-800">
+						+{detectedDisconnectedSegments.length - 3} additional disconnected segment{detectedDisconnectedSegments.length > 4
+							? 's'
+							: ''}
+					</div>
+				{/if}
+			</div>
+		{/if}
 		<ParameterSection
 			title="Working Depth Interval (Well Focus)"
 			badge={`${wellData.visibleIndices.length} / ${wellData.totalDepthRows} rows`}
@@ -2315,6 +2459,7 @@
 		</ParameterSection>
 
 		<!-- NEW: Curve Data Editing & Curve Management Section -->
+		<div bind:this={curveEditorSectionEl}>
 		<ParameterSection
 			title="Curve Editor & Management"
 			badge={workbench.selectedQaqcCurve || 'Select Curve'}
@@ -2408,14 +2553,14 @@
 				</div>
 			{/if}
 
-			<!-- Mode Switcher: Math / Conditioning vs. Splice Runs vs. Rename / Duplicate / Delete -->
+			<!-- Mode Switcher: Math / Conditioning vs. Splice Runs vs. Trim / Null vs. Manage -->
 			<div
-				class="mt-1.5 grid grid-cols-3 gap-1 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-0.5"
+				class="mt-1.5 grid grid-cols-4 gap-0.5 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-0.5"
 			>
 				<button
 					type="button"
 					onclick={() => (editorMode = 'math')}
-					class="h-6 rounded-xs text-[10.5px] font-medium transition-colors {editorMode ===
+					class="h-6 rounded-xs text-[10px] font-medium transition-colors {editorMode ===
 					'math'
 						? 'bg-[var(--bg-surface)] font-semibold text-[var(--accent-primary)] shadow-2xs'
 						: 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'}"
@@ -2425,7 +2570,7 @@
 				<button
 					type="button"
 					onclick={() => (editorMode = 'splice')}
-					class="h-6 rounded-xs text-[10.5px] font-medium transition-colors {editorMode ===
+					class="h-6 rounded-xs text-[10px] font-medium transition-colors {editorMode ===
 					'splice'
 						? 'bg-[var(--bg-surface)] font-semibold text-[var(--accent-primary)] shadow-2xs'
 						: 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'}"
@@ -2434,8 +2579,18 @@
 				</button>
 				<button
 					type="button"
+					onclick={() => (editorMode = 'trim')}
+					class="h-6 rounded-xs text-[10px] font-medium transition-colors {editorMode ===
+					'trim'
+						? 'bg-[var(--bg-surface)] font-semibold text-red-700 shadow-2xs'
+						: 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'}"
+				>
+					Trim / Null
+				</button>
+				<button
+					type="button"
 					onclick={() => (editorMode = 'manage')}
-					class="h-6 rounded-xs text-[10.5px] font-medium transition-colors {editorMode ===
+					class="h-6 rounded-xs text-[10px] font-medium transition-colors {editorMode ===
 					'manage'
 						? 'bg-[var(--bg-surface)] font-semibold text-[var(--accent-primary)] shadow-2xs'
 						: 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'}"
@@ -2445,10 +2600,10 @@
 			</div>
 
 			{#if editorMode === 'math'}
-				<!-- Scope Selection (Full Well vs Filtered vs Brushed) -->
-				<div class="mt-1.5 flex items-center justify-between text-[11px]">
+				<!-- Scope Selection (Full Well vs Filtered vs Interval vs Brushed) -->
+				<div class="mt-1.5 flex flex-wrap items-center justify-between gap-1 text-[11px]">
 					<span class="text-[var(--text-secondary)]">Target Scope:</span>
-					<div class="flex items-center gap-1">
+					<div class="flex flex-wrap items-center gap-1">
 						<button
 							type="button"
 							onclick={() => (editScope = 'full')}
@@ -2469,6 +2624,16 @@
 						>
 							Filtered ({wellData.visibleIndices.length})
 						</button>
+						<button
+							type="button"
+							onclick={() => (editScope = 'interval')}
+							class="rounded-xs border px-1.5 py-0.5 text-[10px] font-medium {editScope ===
+							'interval'
+								? 'border-blue-600 bg-blue-50 font-semibold text-blue-800'
+								: 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)]'}"
+						>
+							Interval
+						</button>
 						{#if workbench.brushedDepthIndices.size > 0}
 							<button
 								type="button"
@@ -2484,8 +2649,72 @@
 					</div>
 				</div>
 
+				{#if editScope === 'interval'}
+					<div class="mt-1 grid grid-cols-2 gap-1.5 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-app)] p-1.5">
+						<label class="block">
+							<span class="block text-[9.5px] text-[var(--text-muted)]">From ({depthDisplay.unit} MD)</span>
+							<input
+								type="number"
+								step="any"
+								placeholder="Start"
+								bind:value={editIntervalTop}
+								class="mono-num h-6 w-full rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 text-[11px]"
+							/>
+						</label>
+						<label class="block">
+							<span class="block text-[9.5px] text-[var(--text-muted)]">To ({depthDisplay.unit} MD)</span>
+							<input
+								type="number"
+								step="any"
+								placeholder="End"
+								bind:value={editIntervalBottom}
+								class="mono-num h-6 w-full rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 text-[11px]"
+							/>
+						</label>
+					</div>
+				{/if}
+
+				<!-- Optional Multi-Curve Batch Mode -->
+				<div class="mt-1 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-app)] px-1.5 py-1">
+					<label class="flex cursor-pointer items-center justify-between text-[10px] text-[var(--text-secondary)]">
+						<span class="flex items-center gap-1.5">
+							<input
+								type="checkbox"
+								bind:checked={enableBatchCurves}
+								onchange={() => {
+									if (enableBatchCurves && batchEditCurves.length === 0 && workbench.selectedQaqcCurve) {
+										batchEditCurves = [workbench.selectedQaqcCurve];
+									}
+								}}
+								class="h-3 w-3 rounded-xs accent-blue-600"
+							/>
+							<span>Apply to multiple curves (toolstring batch)</span>
+						</span>
+						{#if enableBatchCurves}
+							<span class="mono-num font-semibold text-blue-700">{batchEditCurves.length} selected</span>
+						{/if}
+					</label>
+					{#if enableBatchCurves}
+						<div class="mt-1 flex max-h-16 flex-wrap gap-1 overflow-y-auto">
+							{#each curveList.filter((c) => !c.endsWith('_ORI')) as c (c)}
+								{@const picked = batchEditCurves.includes(c)}
+								<button
+									type="button"
+									onclick={() => toggleBatchCurve(c)}
+									aria-pressed={picked}
+									class="mono-num rounded-xs border px-1.5 py-0.5 text-[9.5px] {picked
+										? 'border-blue-600 bg-blue-600 font-semibold text-white'
+										: 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)]'}"
+								>
+									{c}
+								</button>
+							{/each}
+						</div>
+					{/if}
+				</div>
+
 				<!-- Operation Type Selector -->
-				<div class="mt-1.5 grid grid-cols-[1fr_140px] items-center gap-x-2">
+				<div class="mt-1.5 grid grid-cols-[1fr_145px] items-center gap-x-2">
 					<span class="text-xs font-medium text-[var(--text-primary)]">Operation</span>
 					<select
 						value={editOp}
@@ -2501,6 +2730,7 @@
 						<option value="linear">Linear (a·X + b)</option>
 						<option value="clip">Clamp Range [Min, Max]</option>
 						<option value="null_outside">Nullify Outliers (NaN)</option>
+						<option value="nullify">Nullify Selection (Set NaN)</option>
 						<option value="depth_shift">Depth Shift (ΔDepth {depthDisplay.unit})</option>
 						<option value="smooth">Moving Average Smooth</option>
 					</select>
@@ -2613,6 +2843,14 @@
 						{editOp === 'clip'
 							? 'Values outside [Min, Max] will be clamped to the boundary.'
 							: 'Spikes outside [Min, Max] will be replaced with NaN (null).'}
+					</div>
+				{:else if editOp === 'nullify'}
+					<div class="rounded-xs border border-amber-200 bg-amber-50/70 px-2 py-1 text-[10px] text-amber-900">
+						All samples in the chosen Target Scope ({editScope === 'brushed'
+							? `${workbench.brushedDepthIndices.size} lasso pts`
+							: editScope === 'interval'
+								? 'explicit depth interval'
+								: editScope}) will be set to <strong>NaN</strong> (null). For permanent whole-well depth trimming, use the <strong>Trim / Null</strong> tab.
 					</div>
 				{:else if editOp === 'depth_shift'}
 					<NumericScrubber
@@ -3118,6 +3356,13 @@
 						</button>
 					</div>
 				</div>
+			{:else if editorMode === 'trim'}
+				<DepthIntervalTrimPanel
+					{curveList}
+					activeCurve={workbench.selectedQaqcCurve}
+					seedRequest={trimSeedRequest}
+					onStatusMessage={(msg) => (editStatusMsg = msg)}
+				/>
 			{:else}
 				<!-- Curve Management Mode: Duplicate, Rename, Delete -->
 				<div class="mt-1.5 space-y-2">
@@ -3397,6 +3642,7 @@
 				</label>
 			{/if}
 		</ParameterSection>
+		</div>
 
 		<ParameterSection
 			title="Curve Statistical Distributions (Click to Select)"
@@ -3417,6 +3663,11 @@
 								title="Deepest valid depth ({depthDisplay.unit})"
 								>Bottom ({depthDisplay.unit})</th
 							>
+							<th
+								class="px-1.5 text-center font-semibold"
+								title="Depth coverage sparkbar across full well MD range (gaps highlight stray segments)"
+								>Span</th
+							>
 							<th class="px-1.5 text-right font-semibold">Min</th>
 							<th class="px-1.5 text-right font-semibold">Max</th>
 							<th class="px-1.5 text-right font-semibold">Mean</th>
@@ -3430,7 +3681,7 @@
 							<tbody class="divide-y divide-[var(--border-hairline)]">
 								<tr class="h-5 bg-[var(--bg-subtle)]">
 									<td
-										colspan="7"
+										colspan="8"
 										class="px-1.5 text-[10px] font-bold tracking-wide text-[var(--text-secondary)] uppercase"
 										title={grp.hint}
 									>
@@ -3442,6 +3693,7 @@
 									{@const isSelected = workbench.selectedQaqcCurve === c}
 									{@const inSplice =
 										editorMode === 'splice' && spliceRuns.includes(c)}
+									{@const segs = curveCoverageByName[c] ?? []}
 									<tr
 										onclick={() => (workbench.selectedQaqcCurve = c)}
 										title={`${c}: ${st?.top != null ? fmtNum(depthFromMeters(st.top, depthDisplay.unit), 1) : '—'}–${st?.bottom != null ? fmtNum(depthFromMeters(st.bottom, depthDisplay.unit), 1) : '—'} ${depthDisplay.unit} (${st?.count ?? 0} valid samples)`}
@@ -3529,6 +3781,25 @@
 														1
 													)
 												: '—'}
+										</td>
+										<td class="px-1.5">
+											<div
+												class="relative h-2 w-14 overflow-hidden rounded-full bg-slate-200/80"
+												title={segs.length > 1
+													? `${segs.length} disconnected segments (${segs.map((s) => `${fmtNum(depthFromMeters(s.topM, depthDisplay.unit), 0)}–${fmtNum(depthFromMeters(s.bottomM, depthDisplay.unit), 0)} ${depthDisplay.unit}`).join(', ')})`
+													: segs.length === 1
+														? `Continuous: ${fmtNum(depthFromMeters(segs[0].topM, depthDisplay.unit), 1)}–${fmtNum(depthFromMeters(segs[0].bottomM, depthDisplay.unit), 1)} ${depthDisplay.unit}`
+														: 'No valid samples'}
+											>
+												{#each segs as seg, sIdx (sIdx)}
+													<div
+														style="left: {seg.leftPct}%; width: {seg.widthPct}%;"
+														class="absolute top-0 bottom-0 rounded-xs {segs.length > 1
+															? 'bg-amber-500'
+															: 'bg-blue-500'}"
+													></div>
+												{/each}
+											</div>
 										</td>
 										<td class="mono-num px-1.5 text-right"
 											>{fmtNum(st?.min, 2)}</td

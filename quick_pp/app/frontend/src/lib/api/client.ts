@@ -117,6 +117,37 @@ export function describeApiEndpoint(method: string, rawUrl: string): EndpointSta
 	const wellName = wellMatch ? wellMatch[1] : undefined;
 	const action = wellMatch ? wellMatch[2] : undefined;
 
+	if (path.endsWith('/depth-interval/preview')) {
+		return {
+			active: 'Previewing depth-interval deletion impact…',
+			done: 'Depth-interval impact preview ready',
+			detail: wellName,
+			silent: true
+		};
+	}
+	if (path.endsWith('/depth-interval/apply')) {
+		return {
+			active: 'Deleting / trimming well depth interval…',
+			done: 'Depth interval trimmed & snapshot saved',
+			detail: wellName
+		};
+	}
+	if (path.endsWith('/depth-interval/restore')) {
+		return {
+			active: 'Restoring pre-trim Parquet snapshot…',
+			done: 'Restored well curves from Parquet snapshot',
+			detail: wellName
+		};
+	}
+	if (path.endsWith('/depth-interval/snapshots')) {
+		return {
+			active: 'Loading pre-trim snapshots…',
+			done: 'Snapshots loaded',
+			detail: wellName,
+			silent: true
+		};
+	}
+
 	if (path.endsWith('/auth/me')) {
 		return { active: 'Verifying session identity...', done: 'Session verified', silent: true };
 	}

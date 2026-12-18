@@ -43,6 +43,11 @@ import {
 	VSH_GR_TRANSFORM_OPTIONS
 } from '$lib/utils/lithology';
 import { sanitizeLoadedLithologyCurves } from '$lib/utils/lithologyPlot';
+import {
+	gapSafeDepthShiftClient,
+	type DepthIntervalCondition,
+	type DepthIntervalMode
+} from '$lib/utils/depthIntervalUtils';
 import { syncHeaderToEnvParams } from '$lib/utils/envCorrQc';
 import {
 	selectSpliceInterval,
@@ -256,8 +261,88 @@ export type CurveEditOperation =
 	| 'linear'
 	| 'clip'
 	| 'null_outside'
+	| 'nullify'
 	| 'depth_shift'
 	| 'smooth';
+
+export interface DepthIntervalAffectedCurve {
+	curve: string;
+	samples_removed: number;
+	remaining_samples: number;
+	old_top_m: number | null;
+	old_bottom_m: number | null;
+	new_top_m: number | null;
+	new_bottom_m: number | null;
+}
+
+export interface DepthTrimSnapshotEntry {
+	curve_version: number;
+	created_at?: string | null;
+	mode?: string;
+	condition?: string;
+	top_m?: number | null;
+	bottom_m?: number | null;
+	removed_samples?: number;
+	affected_curves?: string[];
+	affected_curve_count?: number;
+	previous_range_m?: { min: number | null; max: number | null };
+	new_range_m?: { min: number | null; max: number | null };
+	summary?: string;
+}
+
+export interface DepthIntervalPreviewResponse {
+	project_id: number;
+	well_id: number;
+	well_name: string;
+	mode: DepthIntervalMode;
+	condition: DepthIntervalCondition;
+	inclusive: boolean;
+	resolved_bounds_m: { top_m: number | null; bottom_m: number | null };
+	include_ori_backups: boolean;
+	target_curves_count: number;
+	affected_curves: DepthIntervalAffectedCurve[];
+	total_samples_removed: number;
+	rows_removed: number;
+	remaining_rows: number;
+	would_empty_well: boolean;
+	previous_range_m: {
+		min: number | null;
+		max: number | null;
+		all_curves_min: number | null;
+		all_curves_max: number | null;
+	};
+	new_range_m: {
+		min: number | null;
+		max: number | null;
+		all_curves_min: number | null;
+		all_curves_max: number | null;
+	};
+	ancillary_in_interval: {
+		counts: Record<string, number>;
+		total: number;
+		prunable_total: number;
+		examples: Record<string, string[]>;
+	};
+	existing_snapshots: DepthTrimSnapshotEntry[];
+}
+
+export interface DepthIntervalApplyResponse extends DepthIntervalPreviewResponse {
+	applied: boolean;
+	snapshot_version: number | null;
+	ancillary_pruned: Record<string, number>;
+	stale_curves: string[];
+	message: string;
+}
+
+export interface DepthSnapshotRestoreResponse {
+	project_id: number;
+	well_id: number;
+	well_name: string;
+	restored_version: number;
+	row_count: number;
+	restored_curves: string[];
+	message: string;
+}
 
 export type CurveSpliceOverlapMode = 'blend' | 'splice_depth' | 'keep_first' | 'keep_last' | 'mean';
 
@@ -1117,14 +1202,71 @@ class WellDataState {
 
 	depthRange = $derived.by(() => {
 		const dept = this.deptCurve;
-		const valid = dept.filter((d) => typeof d === 'number' && Number.isFinite(d));
-		if (valid.length === 0) return { min: 0, max: 1000 };
-		let min = valid[0];
-		let max = valid[0];
-		for (let i = 1; i < valid.length; i++) {
-			if (valid[i] < min) min = valid[i];
-			if (valid[i] > max) max = valid[i];
+		if (dept.length === 0) return { min: 0, max: 1000 };
+
+		// Prefer active (non-*_ORI, non-survey-trajectory) log bounds so backup curves or
+		// 0.0 m surface survey tie-in stations never stretch the displayed log depth range
+		let activeMin = Infinity;
+		let activeMax = -Infinity;
+		const ignoredRangeCols = new Set([
+			'DEPT',
+			'DEPTH',
+			'MD',
+			'WELL_NAME',
+			'ZONES',
+			'TOP_NAME',
+			'TVD',
+			'TVDSS',
+			'TVD_M',
+			'TVDSS_M',
+			'INC',
+			'INCL',
+			'AZI',
+			'AZIM',
+			'DLS',
+			'NORTH',
+			'EAST',
+			'NS',
+			'EW',
+			'X',
+			'Y'
+		]);
+		const activeCols = Object.keys(this.curves).filter(
+			(k) => !ignoredRangeCols.has(k.toUpperCase()) && !k.endsWith('_ORI')
+		);
+		if (activeCols.length > 0) {
+			for (let i = 0; i < dept.length; i++) {
+				const d = dept[i];
+				if (typeof d !== 'number' || !Number.isFinite(d)) continue;
+				let hasActive = false;
+				for (let c = 0; c < activeCols.length; c++) {
+					const arr = this.curves[activeCols[c]];
+					const v = arr ? arr[i] : Number.NaN;
+					if (typeof v === 'number' && Number.isFinite(v)) {
+						hasActive = true;
+						break;
+					}
+				}
+				if (hasActive) {
+					if (d < activeMin) activeMin = d;
+					if (d > activeMax) activeMax = d;
+				}
+			}
 		}
+		if (Number.isFinite(activeMin) && Number.isFinite(activeMax) && activeMax >= activeMin) {
+			return { min: activeMin, max: activeMax };
+		}
+
+		let min = Infinity;
+		let max = -Infinity;
+		for (let i = 0; i < dept.length; i++) {
+			const d = dept[i];
+			if (typeof d === 'number' && Number.isFinite(d)) {
+				if (d < min) min = d;
+				if (d > max) max = d;
+			}
+		}
+		if (!Number.isFinite(min) || !Number.isFinite(max)) return { min: 0, max: 1000 };
 		return { min, max };
 	});
 
@@ -3712,7 +3854,9 @@ class WellDataState {
 		minVal?: number | null;
 		maxVal?: number | null;
 		window?: number;
-		scope?: 'full' | 'filtered' | 'brushed';
+		scope?: 'full' | 'filtered' | 'brushed' | 'interval';
+		minDepthM?: number | null;
+		maxDepthM?: number | null;
 		persist?: boolean;
 	}) {
 		const src = opts.sourceCurve.trim().toUpperCase();
@@ -3743,6 +3887,22 @@ class WellDataState {
 			targetIdxSet = new Set(workbench.brushedDepthIndices);
 		} else if (scope === 'filtered') {
 			targetIdxSet = new Set(this.visibleIndices);
+		} else if (scope === 'interval') {
+			const lo =
+				opts.minDepthM !== null && opts.minDepthM !== undefined && Number.isFinite(opts.minDepthM)
+					? opts.minDepthM
+					: -Infinity;
+			const hi =
+				opts.maxDepthM !== null && opts.maxDepthM !== undefined && Number.isFinite(opts.maxDepthM)
+					? opts.maxDepthM
+					: Infinity;
+			targetIdxSet = new Set<number>();
+			for (let i = 0; i < deptArr.length; i++) {
+				const d = deptArr[i];
+				if (typeof d === 'number' && Number.isFinite(d) && d >= lo && d <= hi) {
+					targetIdxSet.add(i);
+				}
+			}
 		} else {
 			targetIdxSet = new Set(deptArr.map((_, i) => i));
 		}
@@ -3752,7 +3912,7 @@ class WellDataState {
 			scope !== 'full' && dst !== src && this.curves[dst]
 				? [...this.curves[dst]]
 				: [...srcArr];
-		const result = [...baseTarget];
+		let result = [...baseTarget];
 
 		const op = opts.operation;
 		const val = Number(opts.value ?? 0);
@@ -3765,42 +3925,14 @@ class WellDataState {
 		const win = Math.max(3, Math.round(Number(opts.window ?? 5)));
 
 		if (op === 'depth_shift') {
-			// Interpolate shifted curve onto the original depth grid
-			const validPairs: Array<{ d: number; v: number }> = [];
-			for (let i = 0; i < deptArr.length; i++) {
-				if (Number.isFinite(deptArr[i]) && Number.isFinite(srcArr[i])) {
-					validPairs.push({ d: deptArr[i] + val, v: srcArr[i] });
-				}
+			// Gap-safe linear shift (never interpolates straight lines across unlogged gaps)
+			const shifted = gapSafeDepthShiftClient(deptArr, srcArr, val, targetIdxSet);
+			for (const idx of targetIdxSet) {
+				result[idx] = shifted[idx];
 			}
-			validPairs.sort((a, b) => a.d - b.d);
-
-			if (validPairs.length >= 2) {
-				for (const idx of targetIdxSet) {
-					const targetD = deptArr[idx];
-					if (!Number.isFinite(targetD)) continue;
-					if (
-						targetD < validPairs[0].d ||
-						targetD > validPairs[validPairs.length - 1].d
-					) {
-						result[idx] = Number.NaN;
-						continue;
-					}
-					// Binary search interval
-					let lo = 0;
-					let hi = validPairs.length - 1;
-					while (lo < hi - 1) {
-						const mid = (lo + hi) >> 1;
-						if (validPairs[mid].d <= targetD) lo = mid;
-						else hi = mid;
-					}
-					const p0 = validPairs[lo];
-					const p1 = validPairs[hi];
-					const span = p1.d - p0.d;
-					result[idx] =
-						Math.abs(span) < 1e-9
-							? p0.v
-							: p0.v + ((targetD - p0.d) / span) * (p1.v - p0.v);
-				}
+		} else if (op === 'nullify') {
+			for (const idx of targetIdxSet) {
+				result[idx] = Number.NaN;
 			}
 		} else if (op === 'smooth') {
 			const half = Math.floor(win / 2);
@@ -4200,6 +4332,114 @@ class WellDataState {
 			} finally {
 				this.isCalculating = false;
 			}
+		}
+	}
+
+	async previewDepthInterval(opts: {
+		mode: DepthIntervalMode;
+		condition: DepthIntervalCondition;
+		topDepth?: number | null;
+		bottomDepth?: number | null;
+		depthUnit: string;
+		inclusive?: boolean;
+		curves?: string[];
+		includeOriBackups?: boolean;
+	}): Promise<DepthIntervalPreviewResponse> {
+		const pid = workbench.projectId;
+		const wid = workbench.wellId;
+		if (!pid || !wid) throw new Error('No active project or well selected.');
+		return postJson<DepthIntervalPreviewResponse>(
+			`/api/v1/wells/projects/${encodeURIComponent(pid)}/wells/${encodeURIComponent(wid)}/depth-interval/preview`,
+			{
+				mode: opts.mode,
+				condition: opts.condition,
+				top_depth: opts.topDepth ?? null,
+				bottom_depth: opts.bottomDepth ?? null,
+				depth_unit: opts.depthUnit,
+				inclusive: Boolean(opts.inclusive),
+				curves: opts.curves ?? null,
+				include_ori_backups:
+					opts.includeOriBackups !== undefined ? opts.includeOriBackups : null
+			}
+		);
+	}
+
+	async applyDepthInterval(opts: {
+		mode: DepthIntervalMode;
+		condition: DepthIntervalCondition;
+		topDepth?: number | null;
+		bottomDepth?: number | null;
+		depthUnit: string;
+		inclusive?: boolean;
+		curves?: string[];
+		includeOriBackups?: boolean;
+		snapshotBeforeDelete?: boolean;
+		pruneAncillary?: boolean;
+		confirm: boolean;
+	}): Promise<DepthIntervalApplyResponse> {
+		const pid = workbench.projectId;
+		const wid = workbench.wellId;
+		if (!pid || !wid) throw new Error('No active project or well selected.');
+		this.isCalculating = true;
+		try {
+			const res = await postJson<DepthIntervalApplyResponse>(
+				`/api/v1/wells/projects/${encodeURIComponent(pid)}/wells/${encodeURIComponent(wid)}/depth-interval/apply`,
+				{
+					mode: opts.mode,
+					condition: opts.condition,
+					top_depth: opts.topDepth ?? null,
+					bottom_depth: opts.bottomDepth ?? null,
+					depth_unit: opts.depthUnit,
+					inclusive: Boolean(opts.inclusive),
+					curves: opts.curves ?? null,
+					include_ori_backups:
+						opts.includeOriBackups !== undefined ? opts.includeOriBackups : null,
+					snapshot_before_delete: opts.snapshotBeforeDelete !== false,
+					prune_ancillary: Boolean(opts.pruneAncillary),
+					confirm: opts.confirm
+				}
+			);
+			if (res.applied) {
+				await this.loadWellBundle(pid, wid);
+				this.lastSavedMessage = res.snapshot_version
+					? `${res.message} (backup v${res.snapshot_version}) ✓`
+					: `${res.message} ✓`;
+				appStatus.success(res.message, wid);
+			}
+			return res;
+		} finally {
+			this.isCalculating = false;
+		}
+	}
+
+	async listDepthSnapshots(): Promise<DepthTrimSnapshotEntry[]> {
+		const pid = workbench.projectId;
+		const wid = workbench.wellId;
+		if (!pid || !wid) return [];
+		const res = await getJson<{ snapshots?: DepthTrimSnapshotEntry[] }>(
+			`/api/v1/wells/projects/${encodeURIComponent(pid)}/wells/${encodeURIComponent(wid)}/depth-interval/snapshots`
+		);
+		return Array.isArray(res.snapshots) ? res.snapshots : [];
+	}
+
+	async restoreDepthSnapshot(curveVersion?: number | null): Promise<DepthSnapshotRestoreResponse> {
+		const pid = workbench.projectId;
+		const wid = workbench.wellId;
+		if (!pid || !wid) throw new Error('No active project or well selected.');
+		this.isCalculating = true;
+		try {
+			const res = await postJson<DepthSnapshotRestoreResponse>(
+				`/api/v1/wells/projects/${encodeURIComponent(pid)}/wells/${encodeURIComponent(wid)}/depth-interval/restore`,
+				{
+					curve_version: curveVersion ?? null
+				}
+			);
+			await this.loadWellBundle(pid, wid);
+			this.lastSavedMessage = `Restored Parquet snapshot v${res.restored_version} ✓`;
+			appStatus.success(res.message, wid);
+			return res;
+		} finally {
+			this.isCalculating = false;
 		}
 	}
 
