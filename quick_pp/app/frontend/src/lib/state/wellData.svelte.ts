@@ -2216,6 +2216,7 @@ class WellDataState {
 	async loadWellBundle(projectId: string | number, wellName: string) {
 		if (!projectId || !wellName) return;
 		const gen = ++this.wellLoadGeneration;
+		workbench.qaqcTrimPreviewBands = [];
 		this.porosityComparison = null;
 		this.permeabilityComparison = null;
 		this.porosityComparisonError = null;

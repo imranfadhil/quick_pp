@@ -135,6 +135,25 @@
 		return map;
 	});
 
+	// Reset well-scoped editor draft state & status messages when switching wells
+	// (Option A: preserves current editorMode tab so multi-well cleaning stays seamless)
+	let lastEditorWellKey = $state<string>('');
+	$effect(() => {
+		const key = `${workbench.projectId ?? ''}:${workbench.wellId ?? ''}`;
+		if (key !== lastEditorWellKey) {
+			const hadPrior = lastEditorWellKey !== '';
+			lastEditorWellKey = key;
+			if (hadPrior) {
+				editStatusMsg = null;
+				trimSeedRequest = null;
+				editIntervalTop = null;
+				editIntervalBottom = null;
+				batchEditCurves = [];
+				enableBatchCurves = false;
+			}
+		}
+	});
+
 	function openTrimForDisconnectedSegment(segment: StrayDepthIsland) {
 		editorMode = 'trim';
 		trimSeedSeq += 1;
@@ -144,6 +163,7 @@
 			topM: segment.suggestedCondition === 'below' ? segment.suggestedCutoffM : null,
 			bottomM: segment.suggestedCondition === 'above' ? segment.suggestedCutoffM : null,
 			curves: segment.curves,
+			wellKey: `${workbench.projectId ?? ''}:${workbench.wellId ?? ''}`,
 			seq: trimSeedSeq
 		};
 		// Expand Curve Editor & Management (works in both Show One and Show All modes)

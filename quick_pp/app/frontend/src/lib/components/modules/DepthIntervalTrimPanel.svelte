@@ -21,6 +21,7 @@
 		topM?: number | null;
 		bottomM?: number | null;
 		curves?: string[];
+		wellKey?: string;
 		seq: number;
 	}
 
@@ -98,27 +99,104 @@
 		return v !== null ? depthToMeters(v, depthDisplay.unit) : null;
 	});
 
-	// Sync live red-hatched preview overlay onto LogTrackCanvas
+	let activeWellKey = $derived(`${workbench.projectId ?? ''}:${workbench.wellId ?? ''}`);
+
+	let boundsGuard = $derived.by((): { blocksFullWell: boolean; message: string | null } => {
+		const dr = wellData.depthRange;
+		if (!Number.isFinite(dr.min) || !Number.isFinite(dr.max) || dr.max <= dr.min) {
+			return { blocksFullWell: false, message: null };
+		}
+		const minLabel = fmtDepth(depthFromMeters(dr.min, depthDisplay.unit), depthDisplay.unit);
+		const maxLabel = fmtDepth(depthFromMeters(dr.max, depthDisplay.unit), depthDisplay.unit);
+		if (condition === 'below' && parsedTopM !== null) {
+			if (parsedTopM <= dr.min) {
+				return {
+					blocksFullWell: mode === 'trim_well',
+					message: `Cutoff is shallower than well top (${minLabel} MD) — would cover 100% of well.`
+				};
+			}
+			if (parsedTopM >= dr.max) {
+				return {
+					blocksFullWell: false,
+					message: `Cutoff is at or below well bottom (${maxLabel} MD) — no samples deeper than cutoff.`
+				};
+			}
+		} else if (condition === 'above' && parsedBottomM !== null) {
+			if (parsedBottomM >= dr.max) {
+				return {
+					blocksFullWell: mode === 'trim_well',
+					message: `Cutoff is deeper than well bottom (${maxLabel} MD) — would cover 100% of well.`
+				};
+			}
+			if (parsedBottomM <= dr.min) {
+				return {
+					blocksFullWell: false,
+					message: `Cutoff is at or above well top (${minLabel} MD) — no samples shallower than cutoff.`
+				};
+			}
+		} else if (condition === 'between' && parsedTopM !== null && parsedBottomM !== null) {
+			if (parsedTopM <= dr.min && parsedBottomM >= dr.max) {
+				return {
+					blocksFullWell: mode === 'trim_well',
+					message: `Interval spans full well (${minLabel} – ${maxLabel} MD) — would remove 100% of data.`
+				};
+			}
+		}
+		return { blocksFullWell: false, message: null };
+	});
+
+	function clearBounds() {
+		topDepthDisplay = null;
+		bottomDepthDisplay = null;
+		preview = null;
+		confirmApply = false;
+		localError = null;
+	}
+
+	// Sync live red-hatched preview overlay onto LogTrackCanvas (skip full-well accidental hatch)
 	$effect(() => {
 		const dr = wellData.depthRange;
-		workbench.qaqcTrimPreviewBands = computeTrimPreviewBandsM(
-			condition,
-			parsedTopM,
-			parsedBottomM,
-			dr.min,
-			dr.max
-		);
+		if (boundsGuard.blocksFullWell) {
+			workbench.qaqcTrimPreviewBands = [];
+		} else {
+			workbench.qaqcTrimPreviewBands = computeTrimPreviewBandsM(
+				condition,
+				parsedTopM,
+				parsedBottomM,
+				dr.min,
+				dr.max
+			);
+		}
 		return () => {
 			workbench.qaqcTrimPreviewBands = [];
 		};
 	});
 
-	// Refresh snapshots whenever well changes
+	// Hard-reset well-scoped inputs on well switch (Option A: stay on Trim/Null with clean slate)
+	let lastWellKey = $state<string>('');
 	let lastWellGen = $state<number>(-1);
 	$effect(() => {
 		const gen = wellData.wellLoadGeneration;
 		const pid = workbench.projectId;
 		const wid = workbench.wellId;
+		const key = `${pid ?? ''}:${wid ?? ''}`;
+
+		if (key !== lastWellKey) {
+			const hadPriorWell = lastWellKey !== '';
+			lastWellKey = key;
+			if (hadPriorWell) {
+				topDepthDisplay = null;
+				bottomDepthDisplay = null;
+				selectedCurves = [];
+				preview = null;
+				confirmApply = false;
+				pruneAncillary = false;
+				localError = null;
+				confirmRestoreVersion = null;
+				workbench.qaqcTrimPreviewBands = [];
+			}
+		}
+
 		if (pid && wid && gen !== lastWellGen) {
 			lastWellGen = gen;
 			preview = null;
@@ -128,10 +206,14 @@
 		}
 	});
 
-	// Apply incoming seed requests (e.g. from Stray Depth Island QC banner)
+	// Apply incoming seed requests (e.g. from Disconnected Log Segment QC banner)
 	let lastSeedSeq = $state<number>(-1);
 	$effect(() => {
-		if (seedRequest && seedRequest.seq !== lastSeedSeq) {
+		if (
+			seedRequest &&
+			seedRequest.seq !== lastSeedSeq &&
+			(!seedRequest.wellKey || seedRequest.wellKey === activeWellKey)
+		) {
 			lastSeedSeq = seedRequest.seq;
 			mode = seedRequest.mode;
 			condition = seedRequest.condition;
@@ -252,6 +334,7 @@
 	let canRunPreview = $derived.by(() => {
 		const topNum = parseFiniteOrNull(topDepthDisplay);
 		const botNum = parseFiniteOrNull(bottomDepthDisplay);
+		if (boundsGuard.blocksFullWell) return false;
 		if (mode === 'nullify_curves' && selectedCurves.length === 0) return false;
 		if (condition === 'below') return topNum !== null;
 		if (condition === 'above') return botNum !== null;
@@ -291,6 +374,11 @@
 			confirmApply = false;
 			preview = null;
 			pruneAncillary = false;
+			if (res.applied) {
+				topDepthDisplay = null;
+				bottomDepthDisplay = null;
+				workbench.qaqcTrimPreviewBands = [];
+			}
 			if (res.existing_snapshots) {
 				snapshots = res.existing_snapshots;
 			} else {
@@ -466,16 +554,38 @@
 				</span>
 			{/if}
 
-			{#if workbench.brushedDepthIndices.size > 0}
-				<button
-					type="button"
-					onclick={useLassoBounds}
-					class="rounded-xs border border-blue-200 bg-blue-50 px-1.5 py-0.5 text-[9.5px] font-semibold text-blue-700 hover:bg-blue-100"
-				>
-					Use Lasso Bounds ({workbench.brushedDepthIndices.size})
-				</button>
-			{/if}
+			<div class="flex items-center gap-1">
+				{#if topDepthDisplay !== null || bottomDepthDisplay !== null}
+					<button
+						type="button"
+						onclick={clearBounds}
+						class="rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-[9.5px] font-medium text-[var(--text-secondary)] hover:bg-slate-100"
+						title="Clear depth cutoff inputs and dismiss preview highlight"
+					>
+						Clear
+					</button>
+				{/if}
+				{#if workbench.brushedDepthIndices.size > 0}
+					<button
+						type="button"
+						onclick={useLassoBounds}
+						class="rounded-xs border border-blue-200 bg-blue-50 px-1.5 py-0.5 text-[9.5px] font-semibold text-blue-700 hover:bg-blue-100"
+					>
+						Use Lasso Bounds ({workbench.brushedDepthIndices.size})
+					</button>
+				{/if}
+			</div>
 		</div>
+
+		{#if boundsGuard.message}
+			<div
+				class="rounded-xs border px-1.5 py-1 text-[10px] {boundsGuard.blocksFullWell
+					? 'border-red-300 bg-red-50 font-medium text-red-800'
+					: 'border-amber-300 bg-amber-50 text-amber-900'}"
+			>
+				{boundsGuard.message}
+			</div>
+		{/if}
 	</div>
 
 	<!-- Curve Multi-Picker when mode === 'nullify_curves' -->
