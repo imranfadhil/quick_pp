@@ -23,7 +23,9 @@
 
 `harmonize_nuclear_logs` deconvolves all three curves onto a **common target vertical resolution** before any non-linear transform. Each measurement is modeled as the true formation property convolved with a Gaussian (or double-exponential) Vertical Response Function (VRF) plus noise:
 
-$$\mathbf{y} = \mathbf{H}\mathbf{x} + \mathbf{n}, \qquad \mathbf{H}_{\text{eff}} = \operatorname{VRF}\!\left(\sqrt{\text{FWHM}_{\text{tool}}^2 - \text{FWHM}_{\text{target}}^2}\right)$$
+$$
+\mathbf{y} = \mathbf{H}\mathbf{x} + \mathbf{n}, \qquad \mathbf{H}_{\text{eff}} = \operatorname{VRF}\!\left(\sqrt{\text{FWHM}_{\text{tool}}^2 - \text{FWHM}_{\text{target}}^2}\right)
+$$
 
 Boundary handling uses **edge-replicate padding** so constant and linear-ramp logs are reproduced exactly with zero top/base droop.
 
@@ -33,11 +35,15 @@ Boundary handling uses **edge-replicate padding** so constant and linear-ramp lo
 
 ### Constrained Huber Objective (`constrained_huber`)
 
-$$\min_{\mathbf{x}} \; \tfrac{1}{2}\|\mathbf{W}(\mathbf{H}\mathbf{x} - \mathbf{y})\|_2^2 \;+\; \lambda \sum_i \phi_\delta\!\left((\mathbf{D}_1\mathbf{x})_i\right) \;+\; \tfrac{\lambda_v}{2}\|\mathbf{H}_v(\mathbf{x} - \mathbf{y})\|_2^2 \quad \text{s.t.} \quad \mathbf{l} \le \mathbf{x} \le \mathbf{u}$$
+$$
+\min_{\mathbf{x}} \; \tfrac{1}{2}\|\mathbf{W}(\mathbf{H}\mathbf{x} - \mathbf{y})\|_2^2 \;+\; \lambda \sum_i \phi_\delta\!\left((\mathbf{D}_1\mathbf{x})_i\right) \;+\; \tfrac{\lambda_v}{2}\|\mathbf{H}_v(\mathbf{x} - \mathbf{y})\|_2^2 \quad \text{s.t.} \quad \mathbf{l} \le \mathbf{x} \le \mathbf{u}
+$$
 
 with the normalized Huber edge-preserving penalty ($\delta = c_\delta \hat{\sigma}_n$):
 
-$$\phi_\delta(d) = \begin{cases} \dfrac{d^2}{2\delta}, & |d| \le \delta \\[4pt] |d| - \dfrac{\delta}{2}, & |d| > \delta \end{cases}$$
+$$
+\phi_\delta(d) = \begin{cases} \dfrac{d^2}{2\delta}, & |d| \le \delta \\[4pt] |d| - \dfrac{\delta}{2}, & |d| > \delta \end{cases}
+$$
 
 - $\mathbf{W}$ holds per-sample borehole reliability weights (`DECONV_WEIGHT` $\in [0, 1]$ from caliper excess and `DRHO`) so washouts are downweighted and never mistaken for ultra-porous thin beds.
 - $\mathbf{H}_v$ is a wide rolling **bulk-volume conservation tether** keeping macro-interval integrals unbiased.
@@ -47,7 +53,9 @@ $$\phi_\delta(d) = \begin{cases} \dfrac{d^2}{2\delta}, & |d| \le \delta \\[4pt] 
 
 Sensor noise is estimated from the median absolute deviation of second differences (canceling linear geological trends):
 
-$$\hat{\sigma}_n = \frac{\operatorname{MAD}(\mathbf{D}_2\mathbf{y})}{0.6745\sqrt{6}}$$
+$$
+\hat{\sigma}_n = \frac{\operatorname{MAD}(\mathbf{D}_2\mathbf{y})}{0.6745\sqrt{6}}
+$$
 
 When `lambda_reg` is omitted, $\lambda$ is auto-tuned by 6-step log-space bisection so weighted reconstruction RMSE converges to $\tau \hat{\sigma}_n$ ($\tau = 1.05$).
 

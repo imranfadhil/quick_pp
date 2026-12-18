@@ -60,9 +60,11 @@ Every environmentally conditioned sensor emits per-sample uncertainty and reliab
 - **Perturbation RSS Uncertainty (`*_SIGMA`):** Combines sensor precision, 25% environmental model uncertainty, assumed-parameter perturbations (`_perturbation_sigma`), bed-boundary lag ($\|\nabla f\| \cdot |\Delta z|$), and washout/spike/flatline/cycle-skip penalties.
 - **Confidence & Status (`*_QC_CONF`, `*_QC_STATUS`):**
 
-  $$\text{QC\_CONF} = \frac{1}{1 + (\sigma / \text{tol})^2} \in [0, 1]$$
+    $$
+    \text{QC\_CONF} = \frac{1}{1 + (\sigma / \text{tol})^2} \in [0, 1]
+    $$
 
-  Maps to status codes (`-1` missing, `0` `UNRELIABLE`, `1` `CORRECTED`, `2` `GOOD`) and a 12-bit diagnostic bitmask `ENV_QC_REASON` (`ENV_QC_REASON_BITS`, bits `1..2048` covering washout, high DRHO, barite PEF, KCl GR, spike, flatline, cycle skip, mud mismatch, etc.).
+    Maps to status codes (`-1` missing, `0` `UNRELIABLE`, `1` `CORRECTED`, `2` `GOOD`) and a 12-bit diagnostic bitmask `ENV_QC_REASON` (`ENV_QC_REASON_BITS`, bits `1..2048` covering washout, high DRHO, barite PEF, KCl GR, spike, flatline, cycle skip, mud mismatch, etc.).
 - **Confidence-Weighted Downstream Blending (`confidence_weighted_curve`):** When enabled downstream, blends low-confidence samples toward a GR-guided high-confidence median while explicitly excluding coal seams and coal shoulders (`build_qc_weighting_exclude_mask`). `*_SIGMA` also feeds directly into Step 6 Monte Carlo log uncertainty.
 
 ---

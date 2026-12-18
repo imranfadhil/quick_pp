@@ -45,7 +45,9 @@
 
 `ConformalRegressor` / `ConformalMultiOutputRegressor` normalize calibration residuals by Random Forest ensemble tree dispersion $\hat{\sigma}(\mathbf{x})$:
 
-$$s_i = \frac{|y_i - \hat{f}(\mathbf{x}_i)|}{\max(\hat{\sigma}(\mathbf{x}_i), \sigma_{\min})}, \qquad \mathcal{C}(\mathbf{x}_{\text{new}}) = \left[\hat{f}(\mathbf{x}_{\text{new}}) - \hat{q}_{1-\alpha}\,\hat{\sigma}(\mathbf{x}_{\text{new}}),\;\; \hat{f}(\mathbf{x}_{\text{new}}) + \hat{q}_{1-\alpha}\,\hat{\sigma}(\mathbf{x}_{\text{new}})\right]$$
+$$
+s_i = \frac{|y_i - \hat{f}(\mathbf{x}_i)|}{\max(\hat{\sigma}(\mathbf{x}_i), \sigma_{\min})}, \qquad \mathcal{C}(\mathbf{x}_{\text{new}}) = \left[\hat{f}(\mathbf{x}_{\text{new}}) - \hat{q}_{1-\alpha}\,\hat{\sigma}(\mathbf{x}_{\text{new}}),\;\; \hat{f}(\mathbf{x}_{\text{new}}) + \hat{q}_{1-\alpha}\,\hat{\sigma}(\mathbf{x}_{\text{new}})\right]
+$$
 
 Because intervals scale locally with $\hat{\sigma}(\mathbf{x})$, washed-out or complex lithology intervals automatically receive wider `[P10, P90]` bands than clean calibrated sands while preserving finite-sample coverage $\mathbb{P}(Y \in \mathcal{C}(X)) \ge 1 - \alpha$.
 

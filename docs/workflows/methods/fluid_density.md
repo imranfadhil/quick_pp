@@ -22,9 +22,13 @@ Because the gamma-gamma bulk density tool is a shallow-reading pad device, it se
 
 `estimate_continuous_rho_fluid` and `solve_continuous_rho_fluid_and_phid` implement a vectorized fixed-point iteration coupling apparent fluid density and density porosity:
 
-$$\rho_{fl}(z) = S_{xo}(z)\,\rho_{mf}(z) + \left(1 - S_{xo}(z)\right)\rho_{h,\text{app}}(z)$$
+$$
+\rho_{fl}(z) = S_{xo}(z)\,\rho_{mf}(z) + \left(1 - S_{xo}(z)\right)\rho_{h,\text{app}}(z)
+$$
 
-$$\phi_D(z) = \frac{\rho_{ma}(z) - \rho_b(z)}{\rho_{ma}(z) - \rho_{fl}(z)}$$
+$$
+\phi_D(z) = \frac{\rho_{ma}(z) - \rho_b(z)}{\rho_{ma}(z) - \rho_{fl}(z)}
+$$
 
 Because $S_{xo}$ depends on $\phi_D$, the pair iterates until $\max_z |\phi_D^{(k+1)} - \phi_D^{(k)}| < 10^{-4}$ (default `max_iter = 8`).
 
@@ -44,7 +48,9 @@ The solver auto-degrades **independently at every depth sample**, so a single ru
 - **OBM / SBM filtrate (`obm_filtrate_density`):** Applies thermal expansion and pressure compressibility to surface base-oil density (default $0.82\,\text{g/cm}^3$). Because OBM filtrate miscibly displaces mobile hydrocarbon, the flushed-zone mixture combines capillary-bound formation brine, invading OBM filtrate, and residual gas ($0.5\,S_{hr,\text{gas}}$ in gas zones).
 - **Apparent gamma-gamma hydrocarbon density (Gaymard & Poupon, 1968):** Converts true in-situ oil/gas density from `estimate_fluid_properties` (Standing / Batzle-Wang oil, real-gas EOS) to apparent density-tool response via electron-density correction:
 
-  $$\rho_{o,\text{app}} = 1.07\,\rho_o - 0.07, \qquad \rho_{g,\text{app}} = 1.14\,\rho_g - 0.14$$
+    $$
+    \rho_{o,\text{app}} = 1.07\,\rho_o - 0.07, \qquad \rho_{g,\text{app}} = 1.14\,\rho_g - 0.14
+    $$
 
 ### Implementation Conventions Worth Knowing
 

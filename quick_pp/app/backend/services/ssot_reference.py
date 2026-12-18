@@ -361,6 +361,12 @@ METHOD_ALIASES: Dict[str, str] = {
     "gate-checks": "method-report-gate-checks",
 }
 
+# Backwards-compatible aliases for renamed overview / Tier 1 anchors
+OVERVIEW_ANCHOR_ALIASES: Dict[str, str] = {
+    "industry-reference-workflow": "petrophysical-workflow-coverage",
+    "workflow-coverage": "petrophysical-workflow-coverage",
+}
+
 
 class SSOTReferenceRegistry:
     """In-memory cache and parser for quick_pp Tier 1 workflow & Tier 2 method docs."""
@@ -608,7 +614,12 @@ class SSOTReferenceRegistry:
         if key in self._anchor_index:
             return dict(self._anchor_index[key])
 
-        mapped = METHOD_ALIASES.get(key) or METHOD_ALIASES.get(key.replace("_", "-"))
+        mapped = (
+            OVERVIEW_ANCHOR_ALIASES.get(key)
+            or OVERVIEW_ANCHOR_ALIASES.get(key.replace("_", "-"))
+            or METHOD_ALIASES.get(key)
+            or METHOD_ALIASES.get(key.replace("_", "-"))
+        )
         if mapped and mapped in self._anchor_index:
             return dict(self._anchor_index[mapped])
 
