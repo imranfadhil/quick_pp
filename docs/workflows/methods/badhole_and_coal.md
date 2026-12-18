@@ -2,7 +2,7 @@
 
 > **Workflow Steps:** [Single-Well Step 2](../single_well.md#sw-step-2-qaqc), [Single-Well Step 3](../single_well.md#sw-step-3-litho-poro)  
 > **Code Modules:** `quick_pp.qaqc`  
-> **Key Curves:** `BADHOLE`, `BADHOLE_BASE`, `BS`, `DCALI`, `COAL_FLAG`, `COAL_BASE`, `DTC_CORR`, `RHOB_DEN_CORR`, `RHOB_SYN`, `DEN_CORR_FLAG`, `NPHI_NEU_CORR`, `NEU_CORR_FLAG`, `DTS_CORR`
+> **Key Curves:** `BADHOLE`, `BADHOLE_BASE`, `BS`, `DCALI`, `COAL_FLAG`, `COAL_BASE`, `TIGHT_FLAG`, `TIGHT_BASE`, `DTC_CORR`, `RHOB_DEN_CORR`, `RHOB_SYN`, `DEN_CORR_FLAG`, `NPHI_NEU_CORR`, `NEU_CORR_FLAG`, `DTS_CORR`
 
 ---
 
@@ -26,7 +26,7 @@
 1. **Differential Caliper (`|CALI - BS| >= thold`):** Uses Hole Section `BS` when present; otherwise auto-estimates bit size via `ruptures.BottomUp(model="l2")` guided by KDE peaks (falling back to $P_{05}$ snapped to standard bit sizes `{6.0, 8.5, 12.25, 17.5} in`). Emits `BS` and `DCALI`.
 2. **Density Compensation Standoff (`|DRHO| > drho_threshold`):** Checks `DRHO` (aliases `HDRA`, `DCOR`; default threshold $0.15\,\text{g/cm}^3$).
 3. **Bulk Density / Neutron Bounds:** Flags $\rho_b < \rho_{\min}$, $\rho_b > \rho_{\max}$, or $\phi_N > \phi_{N,\max}$. When `exclude_coal=True`, coal seams (`COAL_FLAG`/`VCOAL` or internal `coal_flagging_from_df`) are explicitly protected from being misflagged as washout.
-4. **Rolling Rugosity & Caliper Spikes:** Flags $\rho_b < \operatorname{median}_w(\rho_b)\cdot(1 - f_{\text{trend}})$, $|\text{CALI} - \operatorname{median}_w(\text{CALI})| > \tau_{\text{spike}}$, and optional $|\partial\text{CALI}/\partial z| > \tau_{\text{deriv}}$.
+4. **Rolling Rugosity, Caliper Spikes & RHOB–DTC Discrepancy:** Flags $\rho_b < \operatorname{median}_w(\rho_b)\cdot(1 - f_{\text{trend}})$, $|\text{CALI} - \operatorname{median}_w(\text{CALI})| > \tau_{\text{spike}}$, optional $|\partial\text{CALI}/\partial z| > \tau_{\text{deriv}}$, and Gardner-anchored `RHOB`–`DTC` density-deficit discrepancies where pad standoff pulls $\rho_b$ below sonic-predicted density.
 
 Post-processing applies morphological gap bridging (`bridge_gap`) and shoulder dilation (`buffer_pts`), both masked so bad-hole flags never dilate into adjacent coal beds. Emits `BADHOLE` and immutable baseline `BADHOLE_BASE`.
 
@@ -42,7 +42,8 @@ Post-processing applies morphological gap bridging (`bridge_gap`) and shoulder d
   - **Resistivity:** `RT < rt_min` (default `5 Ω·m`) or lacking `rt_contrast_min` contrast against surrounding beds.
   - **Sonic / PEF:** `DTC < dtc_min` or `PEF > pef_max`.
   - **Washout guards:** `DCALI > washout_dcali` or `DRHO > drho_max`.
-- **Reversible Manual Overrides:** Well-scoped interval overrides (`keep`, `flag`, `clear`) modify `COAL_FLAG` and `BADHOLE` non-destructively while preserving `COAL_BASE` and `BADHOLE_BASE`.
+- **Tight-Streak Flagging (`TIGHT_FLAG`, `TIGHT_BASE`):** Identifies high-density, low-porosity cemented tight streaks (e.g., calcite/dolomite nodules or hard streaks) in Step 3 Lithology & Porosity with crossplot/log-track overlays and reversible interval manual overrides (`TIGHT_BASE` preserved) so tight intervals are isolated from clean-reservoir calibration and rock-typing statistics.
+- **Reversible Manual Overrides:** Well-scoped interval overrides (`keep`, `flag`, `clear`) modify `COAL_FLAG`, `TIGHT_FLAG`, and `BADHOLE` non-destructively while preserving `COAL_BASE`, `TIGHT_BASE`, and `BADHOLE_BASE`.
 
 ---
 

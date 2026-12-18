@@ -147,7 +147,7 @@ flowchart TD
 
 ### Step 1: Multi-Well Inventory & Mnemonic Standardization (`MultiWellInventory`) {#mw-step-1-inventory}
 
-* **Objective:** Ingest heterogeneous well databases, resolve vendor curve mnemonics into canonical families, harmonize physical units, and perform a field-wide spatial and completeness audit across log suites, Hole Sections, surveys, tops, core, SCAL, and pressure tables.
+* **Objective:** Ingest heterogeneous well databases, resolve vendor curve mnemonics into canonical families, harmonize physical units, and perform a field-wide and **zone-level** completeness audit (`quick_pp.core.zone_inventory`) across log suites, Hole Sections, surveys, tops, core, SCAL, electrical properties, and pressure tables (also surfaced in Report Section 02).
 
 * **Technical Foundation:**
   Enforces deterministic mapping into `quick_pp` canonical curve families:
@@ -175,6 +175,9 @@ flowchart TD
 
     * **Multi-Well Bad-Hole Flagging & Borehole Environmental Conditioning:**
       Executes batch bad-hole detection (`BADHOLE`, `BS`, `DCALI` honoring per-well Hole Sections), generic `WL`/`LWD` borehole environmental and radial invasion corrections (`*_ENV_CORR`, `*_SIGMA`, `*_QC_CONF`), and pooled/per-well missing-data imputation across selected field wells.
+
+    * **Multi-Well Core vs. Porosity Parity & Triage (`quick_pp.core_parity`, `MultiWellCoreParityCanvas.svelte`):**
+      Audits measured core porosity (`CPORE`) against project-basis log porosity (`PHIT` / `PHIE`) across all cored field wells and zones, reporting per-well/zone bias, RMSE, $R^2$, Lin's CCC, triage severity flags, and direct injection into FDP Report Section 04.
 
     * **Key-Well Reference Marker Distribution:**
       A cored, high-integrity reference well ("Key Well") is selected within a regionally extensive, lithologically stable stratigraphic marker zone (e.g., marine condensed shale or regional clean aquifer sand) to establish target percentiles $(P_{\text{low}}^{\text{ref}}, P_{\text{high}}^{\text{ref}})$, typically $(P_{05}, P_{95})$ or $(P_{10}, P_{90})$.
@@ -429,10 +432,10 @@ data changed, preview again. Preview data is held temporarily in the backend pro
       * **LET Model (Lomeland, Ebeltoft, Thomas):**
         $$k_{rw}(S_{wn}) = k_{rw,\max} \cdot \frac{S_{wn}^{L_w}}{S_{wn}^{L_w} + E_w (1 - S_{wn})^{T_w}}, \qquad k_{ro}(S_{wn}) = k_{ro,\max} \cdot \frac{(1 - S_{wn})^{L_o}}{(1 - S_{wn})^{L_o} + E_o S_{wn}^{T_o}}$$
       * **Fractional Flow Curve:** $f_w(S_w) = \left[1 + \frac{k_{ro}(S_w)}{k_{rw}(S_w)} \cdot \frac{\mu_w}{\mu_o}\right]^{-1}$.
-      * **Measured Rel-Perm (Step 1 ancillary):** Tests stored in the well's Rel-Perm table are fitted with Corey, Brooks-Corey or LET (`fit_relperm`). `fit_relperm_by_rock_type` normalizes each test by its own end points, pools the shape per `PRT`, and averages the end points (`mean` or `median`). `anchor_endpoints` holds $k_{rw,\max}$ and $k_{ro,\max}$ at the measured end points.
+      * **Measured Multi-Fluid Rel-Perm (Step 1 ancillary):** Independent `water_oil`, `gas_oil` (canonical $S_g$ / $S_l = 1 - S_g$), and `gas_water` tests stored in the well's Rel-Perm table are fitted with Corey, Brooks-Corey, or LET (`fit_relperm`) with 3-phase `Stone I`/`Stone II`/`Baker` `SOF3` interpolation. `fit_relperm_by_rock_type` normalizes each test by its own endpoints, pools the shape per `PRT`, and averages the endpoints (`mean` or `median`), with `anchor_endpoints` holding measured endpoint maxima.
 
-    * **Reservoir Simulation Export (ECLIPSE `SWOF` Deck):**
-      Formats monotonic validated tables of $(S_w, k_{rw}, k_{row}, P_{cow})$ per Rock Type (`SATNUM`) conforming to ECLIPSE / CMG black-oil simulator syntax.
+    * **Reservoir Simulation Export (ECLIPSE `SWOF` / `SGOF` / `SWFN`+`SGFN` Decks):**
+      Formats monotonic validated tables of $(S_w, k_{rw}, k_{row}, P_{cow})$ and $(S_g, k_{rg}, k_{rog}, P_{cog})$ per Rock Type (`SATNUM`) conforming to ECLIPSE / CMG black-oil simulator syntax and passing `GATE-11` (`validate_simulator_deck_ascii`).
 
 * **Input Data:** SCAL capillary pressure curves, Rock Type (`PRT`) assignments, Endpoints ($S_{\text{wirr}}, S_{or}, k_{rw,\max}, k_{ro,\max}$), Fluid viscosities ($\mu_o, \mu_w$).
 * **Output Data:** Fitted $S_{\text{wirr}}$ & $J$/$P_c$ models, Continuous `SWIRR` well curves, Pore-throat distributions, Relative permeability & fractional flow plots, Formatted `SWOF` decks.
@@ -477,7 +480,7 @@ data changed, preview again. Preview data is held temporarily in the backend pro
 * **Technical Foundation:**
   * **Selectable Inputs & Corrected Logs:** Defaults are `GR`, `NPHI`, `RHOB`, $\log_{10}$`RT` (optional `PEF`, `VDL`). Corrected curves can be chosen explicitly: `NPHI_HC`, `RHOB_HC`, `RHOB_DEN_CORR` and `NPHI_NEU_CORR`. Training can exclude core plugs in `BADHOLE` intervals (`exclude_badhole_core`, default on) and plugs where $|\text{CPORE} - \phi_{\log}| >$ `poro_mismatch_threshold` (`exclude_poro_mismatch`). A core-explainability view (`/rock_typing/explain`) shows feature separability per rock type.
   * **Multi-Scale Feature Engineering:** Normalized logs (`GR_NORM`, `RHOB_NORM`, `NPHI_NORM`, `RT`, `DTC`), acoustic impedance surrogate $\text{AI} = \text{RHOB} \cdot (10^6 / \text{DTC})$, neutron-density separation $\Delta\phi_{ND}$, Burke $M$/$N$ indices, and multi-scale rolling standard deviations/gradients ($\pm 1\,\text{m}, \pm 3\,\text{m}$).
-  * **Classifier Architectures & Registry:** Random Forest (with OOB error) and Gradient Boosting (XGBoost / LightGBM) evaluated via stratified $k$-fold cross-validation, multiclass confusion matrices, and Macro-F1 scores, saved into the project model registry for field-wide inference into Step 4 `PERM_TRANS`.
+  * **Classifier Architectures & Registry:** Random Forest (with OOB error) and Gradient Boosting (XGBoost / LightGBM) evaluated via **blind-well `GroupKFold`** (`build_blind_well_groups`, preventing cross-well row leakage), multiclass confusion matrices, and Macro-F1 scores, saved into the project model registry for field-wide inference into Step 4 `PERM_TRANS`.
 
 * **Input Data:** Normalized logs on cored Key Wells, Core Rock Type labels (`ROCK_FLAG`).
 * **Output Data:** Registered classifier model, feature importances, confusion matrix audit, propagated `ROCK_FLAG_ML` curves.
@@ -517,4 +520,4 @@ Builds profile-specific `.zip` packages from the evaluated project (`quick_pp.de
 * **Resource assessment & uncertainty:** PRMS classification (`RESERVES` / `CONTINGENT` / `PROSPECTIVE`) and a petrophysical uncertainty matrix with scenarios.
 * **Pre-flight (`.../export/preflight`):** gate checks run before export and report the resolved basis. A `wells` scope never overwrites project-level settings on re-import.
 * **Output:** Excel workbooks, simulator include files, LAS (`include_raw_logs`), QC plots and a Petrel import guide.
-* **Method Deep-Dive (Tier 2):** [Deliverables Profiles, `SATNUM` Lumping & Pre-Flight Gates (`GATE-01`–`GATE-10`)](methods/gate_checks_and_deliverables.md#method-deliverables-gate-checks)
+* **Method Deep-Dive (Tier 2):** [Deliverables Profiles, `SATNUM` Lumping & Pre-Flight Gates (`GATE-01`–`GATE-11`)](methods/gate_checks_and_deliverables.md#method-deliverables-gate-checks)

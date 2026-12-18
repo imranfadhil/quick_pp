@@ -25,7 +25,7 @@
   - *Calculated (5):* `PHIT`, `VSAND`, `VSHALE`, `VSILT`, `VCLAY`.
   - *Missingness & sparse-channel guards:* Rows must have at least half of selected features non-NaN; `PEF`/`VDL` are auto-dropped if $<5$ valid points (or $<2$ when explicitly selected).
 - **Training QC Filters:** Supports `exclude_badhole_core` (default on), `exclude_poro_mismatch` ($|\text{CPORE} - \phi_{\log}| > \text{poro\_mismatch\_threshold}$), and manual `/core_exclusions`.
-- **Validation & Persistence:** Stratified holdout (`test_size` $\in [0.10, 0.50]$) reporting confusion matrix, accuracy, balanced accuracy, Cohen's $\kappa$, Macro-F1, per-class metrics, feature importances, and feature separability explainability (`/rock_typing/explain`). Staged models save explicitly to the named project registry (`/rock_typing/models/save`) for Step 3/4 propagation (`fill_missing` or `full_ml`).
+- **Validation & Persistence:** Multi-well evaluation uses **blind-well `GroupKFold`** (`build_blind_well_groups`, preventing cross-well row leakage) alongside stratified holdout (`test_size` $\in [0.10, 0.50]$) reporting confusion matrix, accuracy, balanced accuracy, Cohen's $\kappa$, Macro-F1, per-class metrics, feature importances, and feature separability explainability (`/rock_typing/explain`). Staged models save explicitly to the named project registry (`/rock_typing/models/save`) for Step 3/4 propagation (`fill_missing` or `full_ml`).
 
 ---
 
@@ -51,7 +51,7 @@ Because intervals scale locally with $\hat{\sigma}(\mathbf{x})$, washed-out or c
 
 - **Small-sample & degenerate guards:** `_conformal_quantile_level(alpha, n_cal)` preserves monotonic $\hat{q}$ across $\alpha$ even for $n_{\text{cal}} < 10$; in-sample fits floor residuals at $0.5\hat{\sigma}$; constant score arrays ramp across `[0.85, 1.15]` to avoid collapsed zero-width intervals.
 - **Physics constraints:** Applies `physics_informed_loss`, `compute_physics_sample_weights`, `enforce_physical_constraints` (monotonicity $\partial k/\partial \phi \ge 0$, $\partial k/\partial V_{\text{clay}} \le 0$ and physical bounds), and `EnforceMineralSum` (strict volumetric mineral closure to `1.0`).
-- **Global bundle registry:** Staged evaluation (`POST /ml_models/train`) saves explicitly via `POST /ml_models/save` into the cross-project pretrained model suite (`predict_pipeline.py`).
+- **Blind-well calibration & global bundle registry:** Multi-well training and conformal calibration use blind-well `GroupKFold` (`build_blind_well_groups`) rather than random row splits across wells. Staged evaluation (`POST /ml_models/train`) saves explicitly via `POST /ml_models/save` into the cross-project pretrained model suite (`predict_pipeline.py`), with all MLflow artifact loads validated through `safe_loader.py` allowlists.
 
 ---
 

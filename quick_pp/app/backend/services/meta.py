@@ -39,6 +39,7 @@ v1_router = APIRouter(prefix="/meta", tags=["Metadata"])
     operation_id="get_meta_constants",
 )
 def get_meta_constants() -> Dict[str, Any]:
+    """Return the canonical ``quick_pp.constants`` payload tagged with ``__version__``."""
     return _build_constants_response()
 
 
@@ -52,6 +53,7 @@ def get_meta_constants() -> Dict[str, Any]:
     operation_id="get_meta_units",
 )
 def get_meta_units() -> Dict[str, Any]:
+    """Return the Energistics UoM registry payload tagged with ``__version__``."""
     return _build_units_response()
 
 
@@ -65,6 +67,7 @@ def get_meta_units() -> Dict[str, Any]:
     operation_id="get_meta_constants_v1",
 )
 def get_meta_constants_v1() -> Dict[str, Any]:
+    """Return the v1 canonical ``quick_pp.constants`` payload tagged with ``__version__``."""
     return _build_constants_response()
 
 
@@ -78,4 +81,5 @@ def get_meta_constants_v1() -> Dict[str, Any]:
     operation_id="get_meta_units_v1",
 )
 def get_meta_units_v1() -> Dict[str, Any]:
+    """Return the v1 Energistics UoM registry payload tagged with ``__version__``."""
     return _build_units_response()

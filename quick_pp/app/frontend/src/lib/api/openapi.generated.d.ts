@@ -180,7 +180,10 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Run GATE-11 Post-Formatting ASCII Simulator Deck Compiler Validation */
+        /**
+         * Run GATE-11 Post-Formatting ASCII Simulator Deck Compiler Validation
+         * @description Validate rendered Eclipse/CMG ``SWOF``/``SGOF``/``JFUNC`` ASCII deck syntax and bounds.
+         */
         post: operations["validate_simulator_deck_ascii_v1"];
         delete?: never;
         options?: never;
@@ -197,7 +200,10 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Delete or nullify well curve data over a depth interval with pre-trim Parquet snapshot */
+        /**
+         * Delete or nullify well curve data over a depth interval with pre-trim Parquet snapshot
+         * @description Apply confirmed depth-interval nullification or well trimming with optional pre-trim snapshot.
+         */
         post: operations["apply_well_depth_interval_v1"];
         delete?: never;
         options?: never;
@@ -214,7 +220,10 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Preview impact of deleting or nullifying log data over a depth interval */
+        /**
+         * Preview impact of deleting or nullifying log data over a depth interval
+         * @description Compute a non-destructive dry-run preview for depth-interval nullification or trimming.
+         */
         post: operations["preview_well_depth_interval_v1"];
         delete?: never;
         options?: never;
@@ -231,7 +240,10 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Restore well curves from a versioned pre-trim Parquet snapshot */
+        /**
+         * Restore well curves from a versioned pre-trim Parquet snapshot
+         * @description Restore a well's curves from a previously recorded versioned Parquet snapshot.
+         */
         post: operations["restore_well_depth_snapshot_v1"];
         delete?: never;
         options?: never;
@@ -246,7 +258,10 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** List available pre-trim Parquet snapshots for a well */
+        /**
+         * List available pre-trim Parquet snapshots for a well
+         * @description List stored pre-trim Parquet snapshots available for restoring the well.
+         */
         get: operations["list_well_depth_snapshots_v1"];
         put?: never;
         post?: never;
@@ -263,7 +278,10 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Read well curves from columnar Apache Parquet storage with selective column pushdown */
+        /**
+         * Read well curves from columnar Apache Parquet storage with selective column pushdown
+         * @description Read a well's Parquet curve snapshot with optional column pushdown and version selection.
+         */
         get: operations["read_well_parquet_v1"];
         put?: never;
         post?: never;
@@ -282,7 +300,10 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Snapshot a well's bulk log curves into versioned Apache Parquet storage */
+        /**
+         * Snapshot a well's bulk log curves into versioned Apache Parquet storage
+         * @description Persist the well's merged curve dataframe as a new versioned Parquet snapshot.
+         */
         post: operations["snapshot_well_parquet_v1"];
         delete?: never;
         options?: never;
@@ -6055,7 +6076,10 @@ export interface components {
              */
             replace_ori: boolean;
         };
-        /** CorrelationPair */
+        /**
+         * CorrelationPair
+         * @description Pairwise Spearman rank correlation constraint for Iman-Conover LHS sampling.
+         */
         CorrelationPair: {
             /** Param A */
             param_a: string;
@@ -6142,7 +6166,10 @@ export interface components {
              */
             vsh_gr?: number | null;
         };
-        /** DeckValidationRequest */
+        /**
+         * DeckValidationRequest
+         * @description Request payload for GATE-11 post-formatting Eclipse/CMG ASCII deck validation.
+         */
         DeckValidationRequest: {
             /**
              * Deck Text
@@ -8298,7 +8325,10 @@ export interface components {
              */
             new_password: string;
         };
-        /** OffloadedFigureRequest */
+        /**
+         * OffloadedFigureRequest
+         * @description Request payload for worker-pool offloaded Matplotlib PNG rendering.
+         */
         OffloadedFigureRequest: {
             /**
              * Dpi
@@ -10474,7 +10504,10 @@ export interface components {
              */
             water_saturation_bound?: number[];
         };
-        /** VolumetricUncertaintyRequest */
+        /**
+         * VolumetricUncertaintyRequest
+         * @description Request payload for correlated LHS Monte Carlo STOIIP/GIIP volumetric uncertainty.
+         */
         VolumetricUncertaintyRequest: {
             /** Area Bound */
             area_bound: number | number[] | {

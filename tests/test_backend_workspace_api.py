@@ -640,6 +640,7 @@ def test_permeability_comparison_is_isolated_and_matches_active_method(
         "tixier",
         "coates",
         "morris_biggs",
+        "morris_biggs_modified",
     }
     assert body["curves"]["choo"] == pytest.approx(active.json()["data"]["PERM"])
     assert len(body["vshale"]) == len(body["depth"])
@@ -648,7 +649,14 @@ def test_permeability_comparison_is_isolated_and_matches_active_method(
         before, ws_service._get_filtered_well_df(pid, "Well-A")
     )
     assert before_config == ws_service._ephemeral_well_configs.get((pid, "Well-A"), {})
-    for method in ("kozeny_carman", "timur", "tixier", "coates", "morris_biggs"):
+    for method in (
+        "kozeny_carman",
+        "timur",
+        "tixier",
+        "coates",
+        "morris_biggs",
+        "morris_biggs_modified",
+    ):
         independent = client.post(
             f"{base}/permeability", json={**payload, "method": method}
         )
@@ -690,6 +698,7 @@ def test_permeability_comparison_reports_per_method_errors(
         "tixier",
         "coates",
         "morris_biggs",
+        "morris_biggs_modified",
     }
     assert "VCLAY" in body["errors"]["choo"]
 

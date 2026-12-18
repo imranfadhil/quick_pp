@@ -25,6 +25,8 @@ RoleLevel = Literal["viewer", "editor", "admin"]
 
 @dataclass(frozen=True)
 class AuthorizedProjectContext:
+    """Authorized project-scoped request context returned by :func:`require_project_role`."""
+
     project_id: int
     user: Optional[Dict[str, Any]]
     effective_role: str
@@ -32,6 +34,8 @@ class AuthorizedProjectContext:
 
 @dataclass(frozen=True)
 class AuthorizedWellContext(AuthorizedProjectContext):
+    """Authorized well-scoped request context verifying project ownership and RBAC role."""
+
     well_id: int
     well_name: str
 

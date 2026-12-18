@@ -22,8 +22,6 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 import numpy as np
 import pandas as pd
 
-from quick_pp.qaqc import anchor_and_splice_curve
-
 # ---------------------------------------------------------------------------
 # Industry-standard curve eligibility, physical bounds & QC thresholds
 # ---------------------------------------------------------------------------
@@ -913,6 +911,8 @@ def run_petrophysical_imputation(
                 cv_w = _compute_regression_metrics(raw_w, oof_w)
             if cv_w["n_eval"] == 0:
                 # Fall back to global pooled CV if this well had 100% missing curve
+                from quick_pp.qaqc import anchor_and_splice_curve
+
                 if is_log_target:
                     cv_w = _compute_regression_metrics(work_y_all, oof_work_all)
                 else:
@@ -950,6 +950,8 @@ def run_petrophysical_imputation(
                     if "DTC" in df.columns
                     else None
                 )
+
+                from quick_pp.qaqc import anchor_and_splice_curve
 
                 if is_log_target:
                     # Perform residual tie-in in log10 space for resistivity

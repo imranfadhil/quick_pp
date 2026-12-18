@@ -335,8 +335,8 @@ def test_in_gauge_two_curve_wbm_does_not_inflate_rt_or_invent_invasion():
         salinity_ppm=20000.0,
         formation_salinity_ppm=35000.0,
     )
-    # Auto-detected bit size from CALI P10 (~8.69") snaps to 8.5"
-    assert np.allclose(out["ENV_BS"], 8.5)
+    # Auto-detected bit size from CALI P10 (~8.69") snaps to nearest standard API bit size (8.75")
+    assert np.allclose(out["ENV_BS"], 8.75)
     # In-gauge WBM hole with matching RT/RM must NOT shift RT by 5x or flag invasion
     assert np.allclose(out["RT_ENV_CORR"], 11.0, rtol=0.02)
     assert (out["INVASION_FLAG"] == 0).all()

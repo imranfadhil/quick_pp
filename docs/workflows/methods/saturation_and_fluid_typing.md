@@ -55,9 +55,9 @@ Every model writes **both** `SWT` and `SWE` using exact Hydrocarbon Pore Volume 
 
 ---
 
-## Water-Leg $m$ Calibration & Continuous $m(\phi)$ {#method-continuous-m}
+## Zoned Electrical Properties ($a, m, n$), Water-Leg $m$ Calibration & Continuous $m(\phi)$ {#method-continuous-m}
 
-`compute_continuous_m` writes `M_CALC` using either a calibrated water-leg trend or empirical porosity-dependent correlations:
+Step 4 Saturation supports depth- and zone-scoped Archie electrical properties (`a`, `m`, `n`) persisted in the Step 1 **Electrical Properties** ancillary table (`electrical_zones`, carried across `.qpp` handover archives and stochastic uncertainty runs), alongside continuous $m(\phi)$ (`compute_continuous_m`, writing `M_CALC`) using either a calibrated water-leg trend or empirical porosity-dependent correlations:
 
 | Mode / Correlation | Target Lithology | Formula / Behavior | Guardrail |
 | :--- | :--- | :--- | :--- |

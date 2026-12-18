@@ -18,6 +18,8 @@ router = APIRouter(prefix="/reports", tags=["Plotter"])
 
 
 class OffloadedFigureRequest(BaseModel):
+    """Request payload for worker-pool offloaded Matplotlib PNG rendering."""
+
     title: str = Field(default="quick_pp Figure", max_length=160)
     x_values: List[float] = Field(..., min_length=2, max_length=100000)
     y_values: List[float] = Field(..., min_length=2, max_length=100000)

@@ -248,132 +248,170 @@ def test_is_valid_pressure_quality():
     assert is_valid_pressure_quality("LOST_SEAL") is False
 
 
-def test_get_project_summary_populates_zone_ancillary_and_field_rollup():
+def test_get_project_summary_populates_zone_ancillary_and_field_rollup(monkeypatch):
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from sqlalchemy.pool import StaticPool
+
+    from quick_pp.app.backend.services import database as db_service
     from quick_pp.app.backend.services.database import get_project_summary
-    from quick_pp.app.backend.utils.db import get_db
     from quick_pp.database import models as db_models
     from quick_pp.database import objects as db_objects
 
-    with get_db() as session:
-        proj = db_objects.Project(session, name="ZoneInventoryIntegrationField")
-        proj.save()
-        pid = int(proj.project_id)
+    engine = create_engine(
+        "sqlite:///:memory:",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    db_models.Base.metadata.create_all(engine)
+    SessionLocal = sessionmaker(bind=engine)
+    session = SessionLocal()
 
-        w_a = db_models.Well(project_id=pid, name="W-A", uwi="UWI-A", depth_uom="m")
-        w_b = db_models.Well(project_id=pid, name="W-B", uwi="UWI-B", depth_uom="m")
-        session.add_all([w_a, w_b])
-        session.flush()
+    class _SessionCtx:
+        def __enter__(self):
+            return session
 
-        # Add minimal GR curves so min_depth/max_depth span 3100..3200 m
-        for well_row in (w_a, w_b):
-            c_gr = db_models.Curve(
-                well_id=well_row.well_id, mnemonic="GR", unit="API", data_type="numeric"
-            )
-            session.add(c_gr)
-            session.flush()
-            session.add_all(
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+    monkeypatch.setattr(db_service, "get_db", lambda: _SessionCtx())
+
+    try:
+        with db_service.get_db() as s:
+            proj = db_objects.Project(s, name="ZoneInventoryIntegrationField")
+            proj.save()
+            pid = int(proj.project_id)
+
+            w_a = db_models.Well(project_id=pid, name="W-A", uwi="UWI-A", depth_uom="m")
+            w_b = db_models.Well(project_id=pid, name="W-B", uwi="UWI-B", depth_uom="m")
+            s.add_all([w_a, w_b])
+            s.flush()
+
+            # Add minimal GR curves so min_depth/max_depth span 3100..3200 m
+            for well_row in (w_a, w_b):
+                c_gr = db_models.Curve(
+                    well_id=well_row.well_id,
+                    mnemonic="GR",
+                    unit="API",
+                    data_type="numeric",
+                )
+                s.add(c_gr)
+                s.flush()
+                s.add_all(
+                    [
+                        db_models.CurveData(
+                            curve_id=c_gr.curve_id, depth=d, value_numeric=45.0
+                        )
+                        for d in (3100.0, 3125.0, 3150.0, 3175.0, 3200.0)
+                    ]
+                )
+            # W-A penetrates Etive (3100-3150) & Broom (3150-3200); W-B penetrates Etive only
+            s.add_all(
                 [
-                    db_models.CurveData(
-                        curve_id=c_gr.curve_id, depth=d, value_numeric=45.0
-                    )
-                    for d in (3100.0, 3125.0, 3150.0, 3175.0, 3200.0)
+                    db_models.FormationTop(
+                        well_id=w_a.well_id, name="Etive", depth=3100.0
+                    ),
+                    db_models.FormationTop(
+                        well_id=w_a.well_id, name="Broom", depth=3150.0
+                    ),
+                    db_models.FormationTop(
+                        well_id=w_b.well_id, name="Etive", depth=3100.0
+                    ),
                 ]
             )
-        # W-A penetrates Etive (3100-3150) & Broom (3150-3200); W-B penetrates Etive only
-        session.add_all(
-            [
-                db_models.FormationTop(well_id=w_a.well_id, name="Etive", depth=3100.0),
-                db_models.FormationTop(well_id=w_a.well_id, name="Broom", depth=3150.0),
-                db_models.FormationTop(well_id=w_b.well_id, name="Etive", depth=3100.0),
-            ]
-        )
-        # Add 2 Broom RCA plugs (1 with SCAL Pc) + 1 Etive plug in W-A
-        s1 = db_models.CoreSample(well_id=w_a.well_id, sample_name="P1", depth=3160.0)
-        s2 = db_models.CoreSample(well_id=w_a.well_id, sample_name="P2", depth=3160.3)
-        s3 = db_models.CoreSample(well_id=w_a.well_id, sample_name="P3", depth=3120.0)
-        session.add_all([s1, s2, s3])
-        session.flush()
-        session.add_all(
-            [
-                db_models.CoreMeasurement(
-                    sample_id=s1.sample_id,
-                    property_name="CPORE",
-                    value=0.22,
-                    unit="v/v",
-                ),
-                db_models.CoreMeasurement(
-                    sample_id=s1.sample_id,
-                    property_name="CPERM",
-                    value=120.0,
-                    unit="mD",
-                ),
-                db_models.CoreMeasurement(
-                    sample_id=s1.sample_id, property_name="SHIFT_M", value=1.2, unit="m"
-                ),
-                db_models.CoreMeasurement(
-                    sample_id=s2.sample_id,
-                    property_name="CPORE",
-                    value=0.19,
-                    unit="v/v",
-                ),
-                db_models.CoreMeasurement(
-                    sample_id=s3.sample_id,
-                    property_name="CPORE",
-                    value=0.24,
-                    unit="v/v",
-                ),
-                db_models.CapillaryPressure(
-                    sample_id=s1.sample_id,
-                    saturation=0.5,
-                    pressure=25.0,
-                    experiment_type="micp",
-                    cycle="drainage",
-                ),
-                db_models.PressureTest(
-                    well_id=w_a.well_id,
-                    depth=3165.0,
-                    pressure=4510.0,
-                    test_quality="VALID",
-                ),
-                db_models.PressureTest(
-                    well_id=w_a.well_id,
-                    depth=3168.0,
-                    pressure=4525.0,
-                    test_quality="TIGHT",
-                ),
-                db_models.FluidContact(
-                    well_id=w_a.well_id,
-                    name="OWC",
-                    depth=3172.0,
-                ),
-            ]
-        )
-        session.commit()
+            # Add 2 Broom RCA plugs (1 with SCAL Pc) + 1 Etive plug in W-A
+            s1 = db_models.CoreSample(well_id=w_a.well_id, sample_name="P1", depth=3160.0)
+            s2 = db_models.CoreSample(well_id=w_a.well_id, sample_name="P2", depth=3160.3)
+            s3 = db_models.CoreSample(well_id=w_a.well_id, sample_name="P3", depth=3120.0)
+            s.add_all([s1, s2, s3])
+            s.flush()
+            s.add_all(
+                [
+                    db_models.CoreMeasurement(
+                        sample_id=s1.sample_id,
+                        property_name="CPORE",
+                        value=0.22,
+                        unit="v/v",
+                    ),
+                    db_models.CoreMeasurement(
+                        sample_id=s1.sample_id,
+                        property_name="CPERM",
+                        value=120.0,
+                        unit="mD",
+                    ),
+                    db_models.CoreMeasurement(
+                        sample_id=s1.sample_id,
+                        property_name="SHIFT_M",
+                        value=1.2,
+                        unit="m",
+                    ),
+                    db_models.CoreMeasurement(
+                        sample_id=s2.sample_id,
+                        property_name="CPORE",
+                        value=0.19,
+                        unit="v/v",
+                    ),
+                    db_models.CoreMeasurement(
+                        sample_id=s3.sample_id,
+                        property_name="CPORE",
+                        value=0.24,
+                        unit="v/v",
+                    ),
+                    db_models.CapillaryPressure(
+                        sample_id=s1.sample_id,
+                        saturation=0.5,
+                        pressure=25.0,
+                        experiment_type="micp",
+                        cycle="drainage",
+                    ),
+                    db_models.PressureTest(
+                        well_id=w_a.well_id,
+                        depth=3165.0,
+                        pressure=4510.0,
+                        test_quality="VALID",
+                    ),
+                    db_models.PressureTest(
+                        well_id=w_a.well_id,
+                        depth=3168.0,
+                        pressure=4525.0,
+                        test_quality="TIGHT",
+                    ),
+                    db_models.FluidContact(
+                        well_id=w_a.well_id,
+                        name="OWC",
+                        depth=3172.0,
+                    ),
+                ]
+            )
+            s.commit()
 
-    summary = get_project_summary(pid)
-    wells_by_name = {w["name"]: w for w in summary["wells"]}
+        summary = get_project_summary(pid)
+        wells_by_name = {w["name"]: w for w in summary["wells"]}
 
-    wa_broom = wells_by_name["W-A"]["zone_ancillary"]["Broom"]
-    assert wa_broom["rca_plugs"] == 2
-    assert wa_broom["rca_phi_k_pairs"] == 1
-    assert wa_broom["rca_shifted"] == 1
-    assert wa_broom["scal_pc_points"] == 1
-    assert wa_broom["scal_pc_plugs"] == 1
-    assert wa_broom["pressure_total"] == 2
-    assert wa_broom["pressure_valid"] == 1
-    assert wa_broom["contact_count"] == 1
-    assert wa_broom["contact_types"] == ["OWC"]
+        wa_broom = wells_by_name["W-A"]["zone_ancillary"]["Broom"]
+        assert wa_broom["rca_plugs"] == 2
+        assert wa_broom["rca_phi_k_pairs"] == 1
+        assert wa_broom["rca_shifted"] == 1
+        assert wa_broom["scal_pc_points"] == 1
+        assert wa_broom["scal_pc_plugs"] == 1
+        assert wa_broom["pressure_total"] == 2
+        assert wa_broom["pressure_valid"] == 1
+        assert wa_broom["contact_count"] == 1
+        assert wa_broom["contact_types"] == ["OWC"]
 
-    wa_etive = wells_by_name["W-A"]["zone_ancillary"]["Etive"]
-    assert wa_etive["rca_plugs"] == 1
+        wa_etive = wells_by_name["W-A"]["zone_ancillary"]["Etive"]
+        assert wa_etive["rca_plugs"] == 1
 
-    # W-B did not penetrate Broom -> absent from zone_ancillary
-    assert "Broom" not in wells_by_name["W-B"]["zone_ancillary"]
-    assert wells_by_name["W-B"]["zone_ancillary"]["Etive"]["rca_plugs"] == 0
+        # W-B did not penetrate Broom -> absent from zone_ancillary
+        assert "Broom" not in wells_by_name["W-B"]["zone_ancillary"]
+        assert wells_by_name["W-B"]["zone_ancillary"]["Etive"]["rca_plugs"] == 0
 
-    field_broom = summary["zone_inventory_summary"]["Broom"]
-    assert field_broom["penetrated_wells"] == 1
-    assert field_broom["cored_wells"] == 1
-    assert field_broom["rca_plugs"] == 2
-    assert field_broom["pressure_valid"] == 1
-    assert field_broom["pressure_total"] == 2
+        field_broom = summary["zone_inventory_summary"]["Broom"]
+        assert field_broom["penetrated_wells"] == 1
+        assert field_broom["cored_wells"] == 1
+        assert field_broom["rca_plugs"] == 2
+        assert field_broom["pressure_valid"] == 1
+        assert field_broom["pressure_total"] == 2
+    finally:
+        session.close()
+        engine.dispose()

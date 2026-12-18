@@ -98,6 +98,7 @@ class DepthSnapshotRestoreRequest(BaseModel):
 def snapshot_well_parquet(
     ctx: AuthorizedWellContext = Depends(require_well_write_access),
 ) -> Dict[str, Any]:
+    """Persist the well's merged curve dataframe as a new versioned Parquet snapshot."""
     df = _get_merged_dataframe_sync(ctx.project_id, ctx.well_name)
     if df is None or df.empty:
         raise HTTPException(status_code=404, detail="No log curves found for well.")
@@ -120,6 +121,7 @@ def read_well_parquet(
     ),
     ctx: AuthorizedWellContext = Depends(require_well_read_access),
 ) -> Dict[str, Any]:
+    """Read a well's Parquet curve snapshot with optional column pushdown and version selection."""
     store = get_parquet_curve_store()
     versions = store.list_versions(ctx.project_id, ctx.well_id)
     if not versions:
@@ -158,6 +160,7 @@ def preview_well_depth_interval(
     req: DepthIntervalPreviewRequest,
     ctx: AuthorizedWellContext = Depends(require_well_read_access),
 ) -> Dict[str, Any]:
+    """Compute a non-destructive dry-run preview for depth-interval nullification or trimming."""
     result = preview_depth_interval(
         ctx.project_id,
         ctx.well_id,
@@ -183,6 +186,7 @@ def apply_well_depth_interval(
     req: DepthIntervalApplyRequest,
     ctx: AuthorizedWellContext = Depends(require_well_write_access),
 ) -> Dict[str, Any]:
+    """Apply confirmed depth-interval nullification or well trimming with optional pre-trim snapshot."""
     result = apply_depth_interval(
         ctx.project_id,
         ctx.well_id,
@@ -210,6 +214,7 @@ def apply_well_depth_interval(
 def list_well_depth_snapshots(
     ctx: AuthorizedWellContext = Depends(require_well_read_access),
 ) -> Dict[str, Any]:
+    """List stored pre-trim Parquet snapshots available for restoring the well."""
     return sanitize_json_value(
         {
             "project_id": ctx.project_id,
@@ -229,6 +234,7 @@ def restore_well_depth_snapshot(
     req: DepthSnapshotRestoreRequest,
     ctx: AuthorizedWellContext = Depends(require_well_write_access),
 ) -> Dict[str, Any]:
+    """Restore a well's curves from a previously recorded versioned Parquet snapshot."""
     result = restore_depth_snapshot(
         ctx.project_id,
         ctx.well_id,

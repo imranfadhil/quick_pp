@@ -147,6 +147,7 @@ nav:
           - "01.2 Exploratory Data Analysis": tutorials/01_2_volve_eda.ipynb
   - API Reference:
       - Package Overview: api/overview.md
+      - Core Contracts, Constants & Units (core): api/core.md
       - Environment, Borehole QC, Depth Alignment & Normalization (qaqc): api/qaqc.md
       - Raw Log Resolution Enhancement (conditioning): api/conditioning.md
       - Lithology Inversion (lithology): api/lithology.md

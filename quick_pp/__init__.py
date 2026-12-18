@@ -52,7 +52,7 @@ logging.getLogger("mlflow").setLevel(logging.WARNING)
 
 __author__ = """Imran Fadhil"""
 __email__ = "imranfadhil@gmail.com"
-__version__ = "0.3.10"
+__version__ = "0.3.11"
 
 # Lazy submodule map: top-level attribute -> target submodule path
 _LAZY_SUBMODULES: Tuple[str, ...] = (
@@ -60,10 +60,12 @@ _LAZY_SUBMODULES: Tuple[str, ...] = (
     "conditioning",
     "constants",
     "core",
+    "core_parity",
     "depth_alignment",
     "fluid_type",
     "geostatistics",
     "handover",
+    "imputation",
     "lithology",
     "porosity",
     "qaqc",

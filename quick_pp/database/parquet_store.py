@@ -37,6 +37,7 @@ class ParquetSnapshotMeta:
     sha256: str
 
     def to_dict(self) -> Dict[str, Any]:
+        """Serialize snapshot metadata to a JSON-compatible dictionary."""
         return {
             "project_id": self.project_id,
             "well_id": self.well_id,
@@ -75,11 +76,13 @@ class ParquetCurveStore:
         return self.root_dir / f"project_{int(project_id)}" / f"well_{int(well_id)}"
 
     def snapshot_path(self, project_id: int, well_id: int, curve_version: int) -> Path:
+        """Return the Parquet file path for a specific ``(project_id, well_id, curve_version)``."""
         if int(curve_version) < 1:
             raise ValueError(f"curve_version must be >= 1, got {curve_version}.")
         return self._well_dir(project_id, well_id) / f"v{int(curve_version)}.parquet"
 
     def list_versions(self, project_id: int, well_id: int) -> List[int]:
+        """Return all available snapshot version integers in ascending order."""
         wdir = self._well_dir(project_id, well_id)
         if not wdir.is_dir():
             return []
@@ -92,6 +95,7 @@ class ParquetCurveStore:
         return sorted(versions)
 
     def latest_version(self, project_id: int, well_id: int) -> Optional[int]:
+        """Return the highest stored snapshot version, or ``None`` if none exist."""
         versions = self.list_versions(project_id, well_id)
         return versions[-1] if versions else None
 
@@ -203,6 +207,7 @@ _DEFAULT_STORE: Optional[ParquetCurveStore] = None
 
 
 def get_parquet_curve_store() -> ParquetCurveStore:
+    """Return the process-wide singleton :class:`ParquetCurveStore` instance."""
     global _DEFAULT_STORE
     if _DEFAULT_STORE is None:
         _DEFAULT_STORE = ParquetCurveStore()

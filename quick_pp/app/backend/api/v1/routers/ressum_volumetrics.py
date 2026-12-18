@@ -17,12 +17,16 @@ BoundSpec = Union[float, List[float], Dict[str, Any]]
 
 
 class CorrelationPair(BaseModel):
+    """Pairwise Spearman rank correlation constraint for Iman-Conover LHS sampling."""
+
     param_a: str = Field(..., min_length=1)
     param_b: str = Field(..., min_length=1)
     spearman_rho: float = Field(..., ge=-0.999, le=0.999)
 
 
 class VolumetricUncertaintyRequest(BaseModel):
+    """Request payload for correlated LHS Monte Carlo STOIIP/GIIP volumetric uncertainty."""
+
     fluid_type: Literal["oil", "gas"] = "oil"
     area_bound: BoundSpec
     thickness_bound: BoundSpec

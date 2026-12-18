@@ -863,7 +863,7 @@ def delete_well(project_id: int, well_name: str, request: Request):
                     wid = target_orm_well.well_id
                     try:
                         db_models.HoleSection.__table__.create(
-                            bind=session.get_bind(), checkfirst=True
+                            bind=session.connection(), checkfirst=True
                         )
                     except Exception:
                         pass
@@ -1113,8 +1113,8 @@ def get_project_summary(project_id: int) -> Dict[str, Any]:
                 is_valid_pressure_quality,
             )
 
-            bind = session.get_bind()
-            inspector = sa_inspect(bind)
+            conn = session.connection()
+            inspector = sa_inspect(conn)
 
             core_samples_rows = session.execute(
                 text(
@@ -1362,7 +1362,7 @@ def get_project_summary(project_id: int) -> Dict[str, Any]:
                 wid: [] for wid in well_ids
             }
             if not inspector.has_table("perforations"):
-                db_models.Perforation.__table__.create(bind=bind, checkfirst=True)
+                db_models.Perforation.__table__.create(bind=conn, checkfirst=True)
             perf_cols = (
                 {c["name"] for c in inspector.get_columns("perforations")}
                 if inspector.has_table("perforations")
@@ -1456,12 +1456,12 @@ def get_project_summary(project_id: int) -> Dict[str, Any]:
                 wid: [] for wid in well_ids
             }
             try:
-                bind = session.get_bind()
-                db_models.HoleSection.__table__.create(bind=bind, checkfirst=True)
+                conn = session.connection()
+                db_models.HoleSection.__table__.create(bind=conn, checkfirst=True)
                 from sqlalchemy import inspect as sa_inspect
 
                 hs_existing_cols = {
-                    c["name"] for c in sa_inspect(bind).get_columns("hole_sections")
+                    c["name"] for c in sa_inspect(conn).get_columns("hole_sections")
                 }
                 for cn, cd in (
                     ("bht", "REAL"),

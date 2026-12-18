@@ -14,6 +14,8 @@ router = APIRouter(prefix="/scal", tags=["SCAL & Simulator Deck v1"])
 
 
 class DeckValidationRequest(BaseModel):
+    """Request payload for GATE-11 post-formatting Eclipse/CMG ASCII deck validation."""
+
     deck_text: str = Field(
         ..., min_length=1, description="Rendered Eclipse/CMG ASCII deck text"
     )
@@ -29,6 +31,7 @@ class DeckValidationRequest(BaseModel):
     operation_id="validate_simulator_deck_ascii_v1",
 )
 def validate_deck_ascii_v1(req: DeckValidationRequest) -> Dict[str, Any]:
+    """Validate rendered Eclipse/CMG ``SWOF``/``SGOF``/``JFUNC`` ASCII deck syntax and bounds."""
     gate = validate_simulator_deck_ascii(req.deck_text)
     if req.strict and gate.status == "FAIL":
         raise DeckValidationError(

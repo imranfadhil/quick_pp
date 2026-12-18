@@ -10,7 +10,7 @@
 
 | Model | Porosity Basis | Governing Relation | Inputs | Best Used When | Key Caveat |
 | :--- | :---: | :--- | :--- | :--- | :--- |
-| **Choo (2010)** (`choo`) | **Always `PHIT`** *(clay-explicit)* | $k = \dfrac{A\,\phi_t^B}{10^{c_{\text{clay}} V_{\text{clay}} + c_{\text{silt}} V_{\text{silt}}}}$ | `PHIT`, `VCLAY`, `VSILT` (default $c_{\text{clay}}=6, c_{\text{silt}}=3$) | Shaly clastics evaluated with Sand-Silt-Clay ternary | `autoB` computes $B = m((2/C)+1)+2$; do not pass `PHIE` (clay is already in the denominator) |
+| **Choo (2010)** (`choo`) | **Always `PHIT`** *(clay-explicit)* | $k = \dfrac{A\,\phi_t^B}{10^{c_{\text{clay}} V_{\text{clay}} + c_{\text{silt}} V_{\text{silt}}}}$ | `PHIT`, `VCLAY`, `VSILT`, scalar or continuous `M_CALC` (default $c_{\text{clay}}=6, c_{\text{silt}}=3$) | Shaly clastics evaluated with Sand-Silt-Clay ternary | `autoB` computes $B = m((2/C)+1)+2$ (accepting continuous `M_CALC`); do not pass `PHIE` (clay is already in the denominator) |
 | **Kozeny-Carman** (`kozeny_carman`) | Project basis (`PHIT`/`PHIE`) | $k = \dfrac{\phi^3}{5 S^2 (1 - \phi)^2}$ | $\phi$, grain surface area $S$ | Clean, well-sorted unconsolidated sands | No clay or $S_{\text{wirr}}$ penalty |
 | **Timur (1968)** (`timur`) | Project basis | $k = \dfrac{0.136\,(100\phi)^{4.4}}{(100\,S_{\text{wirr}})^2}$ | $\phi$, $S_{\text{wirr}}$ | Consolidated sandstones at irreducible water saturation | Sensitive to $S_{\text{wirr}}$ basis & accuracy |
 | **Tixier (1949)** (`tixier`) | Project basis | $k = \left(\dfrac{250\,\phi^3}{S_{\text{wirr}}}\right)^2$ | $\phi$, $S_{\text{wirr}}$ | Classic oil-bearing sandstones | Very steep $\phi^6$ sensitivity |
@@ -63,7 +63,7 @@ Timur, Tixier, Coates, Morris-Biggs, and Modified Morris-Biggs accept three `Swi
 - **Commingled selective perforations (`group_perf_tests`):** Rows sharing a non-empty test `name` are grouped into one logical DST. Log $kh = \sum k\,\Delta z$ (arithmetic sum for parallel flow) is integrated over the **boolean union** of perforated intervals so unperforated gaps are excluded and overlapping perf entries are never double-counted. Each sub-interval reports its fractional `kh_share`.
 - **TVD vs. MD integration:** Integrates along $\Delta z_{\text{TVD}}$ ($\cos\theta$) whenever a valid directional survey exists (`thickness_basis = 'TVD'`, reporting `tvd_md_ratio`). Automatically falls back to MD in horizontal wells ($\text{TVT}/\text{MD} \le 0.05$) or when no survey is loaded.
 - **Net vs. Gross:** Uses basis-aware net mask (`build_net_mask`) when cutoffs are enabled, falling back automatically to `GROSS` if zero net samples fall inside the perforations.
-- **QC exclusions & alerts:** Tests marked `EXCLUDED`, `INVALID`, or `FAILED`, or having $< 3$ valid `PERM` samples, are marked unusable. Emits QC warnings when $|\log_{10}(kh_{\text{DST}}/kh_{\text{log}})| > 0.5$ (more than half a log cycle) or when repeated rows in a commingled group have conflicting test attributes.
+- **QC exclusions & alerts:** Live DST $kh$ comparison runs against either active working `PERM` or saved `PERM` without requiring a prior save. Tests marked `EXCLUDED`, `INVALID`, or `FAILED`, or having $< 3$ valid `PERM` samples, are marked unusable. Emits QC warnings when $|\log_{10}(kh_{\text{DST}}/kh_{\text{log}})| > 0.5$ (more than half a log cycle) or when repeated rows in a commingled group have conflicting test attributes.
 
 ---
 

@@ -13670,7 +13670,11 @@ def workspace_resolution_enhancement(
                     "origin": "calibrated",
                 },
                 "noise_cap_mult": {
-                    "value": float(req.noise_cap_mult),
+                    "value": (
+                        float(req.noise_cap_mult)
+                        if req.noise_cap_mult is not None
+                        else None
+                    ),
                     "origin": "user",
                 },
             },

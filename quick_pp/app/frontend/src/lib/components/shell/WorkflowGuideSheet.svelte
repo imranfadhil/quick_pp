@@ -504,7 +504,7 @@
 			</div>
 
 			<!-- SW STEP 1: WELL & ANCILLARY -->
-			{#if matchesSearch('well header hole sections mud weight bit size rmf salinity bht ancillary tops fault block pressure system fluids contacts core facies auto-facies description scal relperm perf dst commingled fpt remarks mobility trajectory minimum curvature tvd tvdss')}
+			{#if matchesSearch('well header hole sections mud weight bit size rmf salinity bht ancillary tops fault block pressure system fluids electrical properties a m n contacts core facies auto-facies description scal relperm gas oil perf dst commingled fpt remarks mobility trajectory minimum curvature tvd tvdss')}
 				<section
 					id="sw-step-1-ancillary"
 					class="space-y-2.5 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-3.5 shadow-2xs"
@@ -534,10 +534,11 @@
 						Hole Sections (primary mud-program source: Bit Size, Mud Type/Weight/Salinity,
 						Rm/Rmf/Rmc, BHT, KCl%, Barite, with bidirectional Rmf &harr; salinity sync),
 						formation tops (with fault_block / pressure_system tags), project Fluids per
-						pressure system, fluid contacts, RCA core (+ rule-based auto-facies from core
-						descriptions, m/n &amp; drying method), mud-gas peaks, SCAL Pc, measured Rel-Perm,
-						single/commingled Perf/DST intervals, FPT pressure/mobility points (with
-						remark-driven auto-QC), depth-linked grid editing, and SPE Minimum Curvature
+						pressure system, zoned Electrical Properties (a, m, n), fluid contacts, harmonized
+						LAS/ancillary RCA core (+ rule-based auto-facies from core descriptions, m/n &amp;
+						drying method), mud-gas peaks, SCAL Pc, multi-fluid Rel-Perm (water-oil, gas-oil,
+						gas-water), single/commingled Perf/DST intervals, FPT pressure/mobility points
+						(with remark-driven auto-QC), depth-linked grid editing, and SPE Minimum Curvature
 						TVD / TVDSS trajectories.
 					</p>
 
@@ -570,7 +571,7 @@
 			{/if}
 
 			<!-- SW STEP 2: QAQC -->
-			{#if matchesSearch('qaqc bad hole caliper drho bit size rugosity environmental correction invasion rxo di sigma confidence p&t temperature pressure deconvolution imputation splice depth alignment tie in sp baseline')}
+			{#if matchesSearch('qaqc bad hole caliper drho rhob dtc bit size rugosity environmental correction invasion rxo di sigma confidence p&t temperature pressure deconvolution imputation depth trim nullify parquet snapshot provenance staleness splice depth alignment tie in sp baseline')}
 				<section
 					id="sw-step-2-qaqc"
 					class="space-y-2.5 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-3.5 shadow-2xs"
@@ -596,12 +597,14 @@
 					</div>
 
 					<p>
-						Executes 4-criterion bad-hole flagging using Hole Section bit sizes (or change-point
-						auto-BS), applies WL/LWD borehole environmental and 2–4 curve radial invasion
-						corrections with perturbation-propagated uncertainty (σ) and sensor confidence
-						(Borehole Env QC, Invasion Profile &amp; P&amp;T Profile), audits Inter-Log Depth
-						Alignment (|∂f/∂z| NCC &amp; sliding drift) and SP baseline drift, harmonizes
-						vertical resolution via 1D Huber deconvolution, and performs imputation, curve
+						Executes 4-criterion &amp; RHOB–DTC bad-hole flagging using Hole Section bit sizes
+						(or change-point auto-BS), applies WL/LWD borehole environmental and 2–4 curve
+						radial invasion corrections with perturbation-propagated uncertainty (σ) and sensor
+						confidence (Borehole Env QC, Invasion Profile &amp; P&amp;T Profile), audits
+						Inter-Log Depth Alignment (|∂f/∂z| NCC &amp; sliding drift) and SP baseline drift,
+						harmonizes vertical resolution via 1D Huber deconvolution, and performs imputation
+						(with Imputation QC), depth-based curve trimming/nullification (with pre-trim
+						Parquet snapshots &amp; restore), curve provenance &amp; targeted staleness, curve
 						editing, and multi-run splicing.
 					</p>
 
@@ -636,7 +639,7 @@
 			{/if}
 
 			<!-- SW STEP 3: LITHO-PORO -->
-			{#if matchesSearch('lithology porosity vsh vclay ssc carbonate limestone dolomite pef vug sp thomas stieber slsqp mineral phie phit rho_fl fluid density coal badhole rhob reconstruct hc correction manual override')}
+			{#if matchesSearch('lithology porosity vsh vclay ssc carbonate limestone dolomite pef vug sp thomas stieber slsqp mineral phie phit rho_fl fluid density coal tight streak kerogen vkero badhole rhob reconstruct hc correction manual override')}
 				<section
 					id="sw-step-3-litho-poro"
 					class="space-y-2.5 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-3.5 shadow-2xs"
@@ -664,10 +667,11 @@
 						Calculates shale volume (GR/CGR/SGR/CGR_SYN, SP, or min(GR, SP)), solves
 						matrix-relative mineral endmembers (Sand-Silt-Clay, Single/Double-Mineral Carbonate
 						via N-D or linearized PEF U = PEF·ρ_b + separate-vug porosity PHI_VUG, Thomas-Stieber
-						thin beds, or selectable-log SLSQP multi-mineral inversion), repairs washouts via
-						Bad-Hole DTC / RHOB / NPHI / DTS Reconstruction, applies coal/badhole-safe NPHI–RHOB HC correction,
-						and derives PHIT &amp; PHIE (CPORE parity on the project-basis curve) with continuous RHO_FL and
-						reversible manual overrides.
+						thin beds, or selectable-log SLSQP multi-mineral inversion), flags coal seams and
+						tight streaks (COAL_FLAG, TIGHT_FLAG), repairs washouts via Bad-Hole DTC / RHOB /
+						NPHI / DTS Reconstruction, applies source-rock kerogen ρ_ma stripping (VKERO) and
+						coal/badhole-safe NPHI–RHOB HC correction, and derives PHIT &amp; PHIE (CPORE parity
+						on the project-basis curve) with continuous RHO_FL and reversible manual overrides.
 					</p>
 
 					<div
@@ -1186,7 +1190,7 @@
 			</div>
 
 			<!-- MW STEP 1: INVENTORY -->
-			{#if matchesSearch('inventory mnemonic aliasing units')}
+			{#if matchesSearch('inventory zone level ancillary mnemonic aliasing units')}
 				<section
 					id="mw-step-1-inventory"
 					class="space-y-2.5 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-3.5 shadow-2xs"
@@ -1198,7 +1202,7 @@
 								>1</span
 							>
 							<h4 class="text-xs font-bold text-[var(--text-primary)]">
-								Step 1: Multi-Well Inventory & Mnemonic Aliasing
+								Step 1: Multi-Well &amp; Zone-Level Inventory &amp; Mnemonic Aliasing
 								(MultiWellInventory)
 							</h4>
 						</div>
@@ -1212,15 +1216,16 @@
 					</div>
 
 					<p>
-						Audits curve completeness across all wells, harmonizes vendor-specific
-						mnemonics (e.g. RHOZ, ZDEN → RHOB) into canonical families, and converts
-						units to standard petrophysical conventions.
+						Audits log and ancillary completeness across all field wells at both well and
+						zone granularity (core, SCAL, FPT, perforations, tops, contacts), harmonizes
+						vendor-specific mnemonics (e.g. RHOZ, ZDEN → RHOB) into canonical families, and
+						enforces Energistics UoM validation.
 					</p>
 				</section>
 			{/if}
 
 			<!-- MW STEP 2: FIELD QA/QC & NORMALIZATION -->
-			{#if matchesSearch('normalization quantile marker key well drift badhole environmental conditioning imputation missing matrix')}
+			{#if matchesSearch('normalization quantile marker key well drift badhole environmental conditioning imputation missing matrix core parity cpore phit triage')}
 				<section
 					id="mw-step-2-qaqc"
 					class="space-y-2.5 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-3.5 shadow-2xs"
@@ -1232,7 +1237,7 @@
 								>2</span
 							>
 							<h4 class="text-xs font-bold text-[var(--text-primary)]">
-								Step 2: Field QA/QC, Conditioning &amp; Stratigraphic Normalization (MultiWellQaqc)
+								Step 2: Field QA/QC, Conditioning, Core Parity &amp; Stratigraphic Normalization (MultiWellQaqc)
 							</h4>
 						</div>
 						<button
@@ -1246,9 +1251,10 @@
 
 					<p>
 						Executes batch multi-well bad-hole flagging and WL/LWD borehole environmental
-						conditioning, pooled/per-well missing-data imputation (*_IMP / *_ORI), and
-						eliminates tool vintage calibration drift across drilling campaigns using a
-						cored Key Well within a regionally extensive marker formation.
+						conditioning, pooled/per-well missing-data imputation (*_IMP / *_ORI), field-wide
+						Core vs. Porosity parity triage (CPORE vs. PHIT/PHIE), and eliminates tool vintage
+						calibration drift across drilling campaigns using a cored Key Well within a
+						regionally extensive marker formation.
 					</p>
 
 					<div
@@ -1575,7 +1581,7 @@
 			{/if}
 
 			<!-- MW STANDALONE 1: SCAL & RELPERM -->
-			{#if matchesSearch('scal swirr swr j vs sw ptsd pore throat prt relative permeability corey let swof relperm fractional flow eclipse')}
+			{#if matchesSearch('scal swirr swr j vs sw ptsd pore throat prt relative permeability corey let swof sgof gas oil sof3 relperm fractional flow eclipse')}
 				<section
 					id="mw-standalone-scal-relperm"
 					class="space-y-2.5 rounded-sm border border-amber-200 bg-amber-50/30 p-3.5 shadow-2xs"
@@ -1604,9 +1610,10 @@
 						Converts MICP, porous-plate, and centrifuge Pc curves using explicit lab/reservoir
 						IFT &amp; contact angles, fits PRT-synchronized Swirr and Leverett J vs. Swn or
 						raw Sw (profile-likelihood Swr estimation with 95% uncertainty interval), plots
-						Washburn Pore-Throat Size Distributions by PRT, models dynamic relative
-						permeability (Brooks-Corey, Modified Corey, LET, or pooled measured ancillary
-						Rel-Perm) and fractional flow, and exports ECLIPSE SWOF decks.
+						Washburn Pore-Throat Size Distributions by PRT, models multi-fluid dynamic
+						relative permeability (water-oil, gas-oil, gas-water &amp; 3-phase Stone/Baker
+						SOF3 via Brooks-Corey, Modified Corey, LET, or pooled measured ancillary Rel-Perm)
+						and fractional flow, and exports GATE-11 validated ECLIPSE SWOF / SGOF decks.
 					</p>
 
 					<div class="space-y-1.5 rounded-xs border border-amber-200 bg-white/70 p-2.5">
@@ -1803,7 +1810,7 @@
 	<div
 		class="flex h-9 shrink-0 items-center justify-between border-t border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-4 text-[10px] text-[var(--text-muted)]"
 	>
-		<span>quick_pp SSOT Technical Reference v0.3.10</span>
+		<span>quick_pp SSOT Technical Reference v0.3.11</span>
 		<div class="flex items-center gap-2">
 			<span>Press <strong>Esc</strong> to close</span>
 		</div>

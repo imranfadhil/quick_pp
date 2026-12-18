@@ -1,7 +1,7 @@
 # Logging Environment, Borehole QC, Depth Alignment & Normalization
 
 > **Workflow Steps:** [Single-Well Step 1](../single_well.md#sw-step-1-ancillary), [Single-Well Step 2](../single_well.md#sw-step-2-qaqc), [Multi-Well Step 2](../multi_well.md#mw-step-2-qaqc)  
-> **Code Modules:** `quick_pp.environment`, `quick_pp.borehole_corrections`, `quick_pp.depth_alignment`, `quick_pp.qaqc`  
+> **Code Modules:** `quick_pp.environment`, `quick_pp.borehole_corrections`, `quick_pp.depth_alignment`, `quick_pp.qaqc`, `quick_pp.imputation`, `quick_pp.core.depth_interval`, `quick_pp.core.curve_provenance`  
 > **Key Curves:** `BS`, `DCALI`, `*_ENV_CORR`, `*_CORR_DELTA`, `*_SIGMA`, `*_QC_CONF`, `*_QC_STATUS`, `ENV_QC_REASON`, `HOLE_SEVERITY`, `ENV_TEMP_C`, `RXO_INV`, `DI_IN`, `INVASION_FLAG`, `INVASION_PROFILE`, `SP_NORM`, `*_NORM`, `*_IMP`, `*_ORI`
 
 ---
@@ -103,12 +103,17 @@ Every environmentally conditioned sensor emits per-sample uncertainty and reliab
 
 ---
 
-## Missing Data Imputation & Multi-Run Splicing {#method-imputation-modes}
+## Missing Data Imputation, Depth Trimming, Provenance & Multi-Run Splicing {#method-imputation-modes}
 
-- **8 Imputation Methods (`workspace_impute`):**
+- **8 Imputation Methods (`quick_pp.imputation`, `workspace_impute`):**
   - *Within-well depth-ordered:* `ffill`, `bfill`, `linear` (interpolates strictly between first and last observed depths—end gaps remain `NaN`; rejects duplicate depths).
   - *Pooled multi-well (fitted across selected wells inside active zone/depth filters):* `mean`, `median`, `most_frequent` (`SimpleImputer`), `knn` (`StandardScaler` $\to$ `KNNImputer(n_neighbors)` $\to$ `inverse_transform`), and `iterative` (`IterativeImputer(random_state=0)`).
-  - *Guards:* `knn` and `iterative` require $\ge 2$ curves. Output mode `new` writes `*_IMP` (refusing to overwrite existing `*_IMP`); mode `replace` creates a full-well `*_ORI` backup **once** (never overwriting an existing `*_ORI`, and never replacing `*_ORI` curves) while modifying only filtered depths.
+  - *Guards:* `knn` and `iterative` require $\ge 2$ curves. Output mode `new` writes `*_IMP` (refusing to overwrite existing `*_IMP`); mode `replace` creates a full-well `*_ORI` backup **once** (never overwriting an existing `*_ORI`, and never replacing `*_ORI` curves) while modifying only filtered depths. Paired with a right-pane **Imputation QC** view.
+- **Depth-Based Data Trimming & Nullification (`quick_pp.core.depth_interval`, `depth_interval_service.py`):**
+  - Supports dry-run impact preview (`/depth-interval/preview`) and confirmed mutation (`/depth-interval/apply`) in `trim_well` (cropping all curves on the well grid) or `nullify_curves` (nulling selected curves) modes across `below`, `above`, `between`, and `outside` depth rules with Energistics depth-unit validation (`quick_pp.core.units`).
+  - Automatically writes an immutable versioned pre-trim Apache Parquet snapshot (`ParquetCurveStore`) before mutating `curve_data`, supporting 1-click restore (`/depth-interval/restore`) and optional non-survey ancillary pruning (`prune_ancillary`).
+- **Curve Provenance & Targeted Staleness (`quick_pp.core.curve_provenance`, `quick_pp.core.lineage_dag`):**
+  - Records curve origin, `CalcRun` IDs, and explicit input-to-output lineage so modifying an upstream curve marks only affected downstream evaluation steps stale rather than invalidating unrelated modules.
 - **Multi-Run Splicing:** Supports 5 overlap modes (`blend` linear feather, `splice_depth` hard cutoff, `keep_first`, `keep_last`, `mean`), per-run depth trims, `autoLevelOverlap`, and optional bounded `interpolateGaps` (`maxGapMeters`).
 
 ---

@@ -528,3 +528,28 @@ def test_provenance_drawer_and_step_ssot_anchors_resolve():
         if get_reference_by_anchor(anchor) is None
     }
     assert not missing, f"Unresolvable provenance SSOT anchors: {missing}"
+
+
+def test_depth_trim_tight_streak_electrical_and_zone_inventory_ssot_routing():
+    """Depth trimming, tight streaks, electrical zones, zone inventory, core parity & SGOF must resolve cleanly."""
+    trim_ref = get_step_reference("single-well", "depth-trim")
+    assert "{#sw-step-2-qaqc}" in trim_ref
+    assert "DepthIntervalTrimPanel" in trim_ref
+
+    tight_ref = get_step_reference("single-well", "tight-streak")
+    assert "{#sw-step-3-litho-poro}" in tight_ref
+    assert "TIGHT_FLAG" in tight_ref
+
+    elec_ref = get_method_reference("electrical-zones")
+    assert "electrical_zones" in elec_ref
+
+    zinv_ref = get_step_reference("multi-well", "zone-inventory")
+    assert "{#mw-step-1-inventory}" in zinv_ref
+    assert "zone_inventory" in zinv_ref
+
+    parity_ref = get_step_reference("multi-well", "core-parity")
+    assert "{#mw-step-2-qaqc}" in parity_ref
+    assert "core_parity" in parity_ref
+
+    sgof_ref = get_method_reference("sgof")
+    assert "gas_oil" in sgof_ref and "SGOF" in sgof_ref
