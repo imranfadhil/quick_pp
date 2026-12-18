@@ -428,3 +428,107 @@ export function detectStrayDepthIslandsClient(
 	islands.sort((a, b) => b.gapM - a.gapM);
 	return islands;
 }
+
+export interface BrushedOverlayBand {
+	top: number;
+	bottom: number;
+	count: number;
+}
+
+/**
+ * Group brushed row indices into contiguous depth bands for well-plot highlight overlays.
+ *
+ * Uses the median consecutive depth step (preferring visible indices when supplied, falling back
+ * to the full depth curve) so coarse survey tie-in stations or sparse top-of-well gaps never
+ * inflate band padding (`±0.5 * step`) or merge unrelated selections.
+ */
+export function computeBrushedDepthBands(
+	brushedIndices: Iterable<number>,
+	plotDepths: readonly (number | null | undefined)[],
+	visibleIndices?: readonly number[] | null
+): BrushedOverlayBand[] {
+	if (plotDepths.length === 0) return [];
+
+	const unique = new Set<number>();
+	for (const idx of brushedIndices) {
+		if (
+			Number.isInteger(idx) &&
+			idx >= 0 &&
+			idx < plotDepths.length &&
+			typeof plotDepths[idx] === 'number' &&
+			Number.isFinite(plotDepths[idx] as number)
+		) {
+			unique.add(idx);
+		}
+	}
+	if (unique.size === 0) return [];
+	const sorted = Array.from(unique).sort((a, b) => a - b);
+
+	const collectConsecutiveDiffs = (indices?: readonly number[] | null): number[] => {
+		const diffs: number[] = [];
+		if (indices && indices.length >= 2) {
+			for (let k = 1; k < indices.length; k++) {
+				const prevIdx = indices[k - 1];
+				const idx = indices[k];
+				if (idx !== prevIdx + 1) continue;
+				const dPrev = plotDepths[prevIdx];
+				const dCur = plotDepths[idx];
+				if (typeof dPrev !== 'number' || typeof dCur !== 'number') continue;
+				const diff = Math.abs(dCur - dPrev);
+				if (Number.isFinite(diff) && diff > 1e-4 && diff < 10) {
+					diffs.push(diff);
+				}
+			}
+			return diffs;
+		}
+		for (let i = 1; i < plotDepths.length; i++) {
+			const dPrev = plotDepths[i - 1];
+			const dCur = plotDepths[i];
+			if (typeof dPrev !== 'number' || typeof dCur !== 'number') continue;
+			const diff = Math.abs(dCur - dPrev);
+			if (Number.isFinite(diff) && diff > 1e-4 && diff < 10) {
+				diffs.push(diff);
+			}
+		}
+		return diffs;
+	};
+
+	let stepDiffs = collectConsecutiveDiffs(visibleIndices);
+	if (stepDiffs.length === 0 && visibleIndices && visibleIndices.length > 0) {
+		stepDiffs = collectConsecutiveDiffs(null);
+	}
+	let step = 0.1524;
+	if (stepDiffs.length > 0) {
+		stepDiffs.sort((a, b) => a - b);
+		const mid = Math.floor(stepDiffs.length / 2);
+		step =
+			stepDiffs.length % 2 === 1
+				? stepDiffs[mid]
+				: 0.5 * (stepDiffs[mid - 1] + stepDiffs[mid]);
+	}
+
+	const bands: BrushedOverlayBand[] = [];
+	const firstD = plotDepths[sorted[0]] as number;
+	let curTop = firstD - step * 0.5;
+	let curBot = firstD + step * 0.5;
+	let curCount = 1;
+
+	for (let k = 1; k < sorted.length; k++) {
+		const idx = sorted[k];
+		const prevIdx = sorted[k - 1];
+		const d = plotDepths[idx] as number;
+		const prevD = plotDepths[prevIdx] as number;
+		if (idx <= prevIdx + 2 && Math.abs(d - prevD) <= step * 3.5) {
+			curTop = Math.min(curTop, d - step * 0.5);
+			curBot = Math.max(curBot, d + step * 0.5);
+			curCount++;
+		} else {
+			bands.push({ top: curTop, bottom: curBot, count: curCount });
+			curTop = d - step * 0.5;
+			curBot = d + step * 0.5;
+			curCount = 1;
+		}
+	}
+	bands.push({ top: curTop, bottom: curBot, count: curCount });
+	return bands;
+}

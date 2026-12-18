@@ -1246,6 +1246,7 @@
 						rhoHc: lp.rhoHc,
 						hiHc: effectiveHcHydrogenIndex(lp),
 						hcShaleCutoff: lp.hcShaleCutoff ?? 0.5,
+						hcMaxShc: lp.hcMaxShc ?? 0.85,
 						enableCoalFlagging: lp.enableCoalFlagging,
 						coalRhobMax: lp.coalRhobMax,
 						coalNphiMin: lp.coalNphiMin,

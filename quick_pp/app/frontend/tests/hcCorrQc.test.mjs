@@ -479,3 +479,78 @@ test('resolveBaselineCurve follows canonical precedence: *_NORM > *_ENV_CORR > *
 	assert.equal(resConf?.name, 'RHOB_NORM (conf-wt)');
 	assert.deepEqual(resConf?.values, [2.5, 2.41, 2.32, 2.53]);
 });
+
+test('HC Correction QC detects and highlights crossplot samples capped at max S_hi', () => {
+	// Oil zone (WBM apparent filtrate 1.07 g/cc, oil apparent 0.77 g/cc -> Δρ_fl = 0.30 g/cc).
+	// For clean sand (VSH_GR = 0, rho_ma = 2.65) at RHOB = 2.25, max_shc = 0.85:
+	// rho_fl_min = 0.15*1.07 + 0.85*0.77 = 0.815; phi_est = (2.65 - 2.25) / (2.65 - 0.815) = 0.21798;
+	// max_drhob = 0.21798 * 0.85 * 0.30 = 0.05559 g/cc -> capped RHOB_HC = 2.3056 g/cc.
+	const depths = [3570.0, 3570.15, 3570.3, 3570.45];
+	const indices = [0, 1, 2, 3];
+	const curves = {
+		NPHI: [0.16, 0.17, 0.19, 0.22],
+		RHOB: [2.25, 2.25, 2.30, 2.35],
+		NPHI_HC: [0.165, 0.175, 0.192, 0.22],
+		RHOB_HC: [2.3056, 2.3056, 2.315, 2.35],
+		HC_FLAG: [1, 1, 1, 0],
+		VSH_GR: [0.0, 0.0, 0.0, 0.2],
+		RHO_MF_APP: [1.07, 1.07, 1.07, 1.07],
+		HI_MF: [0.95, 0.95, 0.95, 0.95],
+		RHO_H_APP: [0.77, 0.77, 0.77, 0.77],
+		HI_H: [0.93, 0.93, 0.93, 0.93]
+	};
+	const params = {
+		logCorrectionMode: 'hc',
+		hcCorrectionMethod: 'crossplot',
+		hcFluidMode: 'dynamic',
+		model: 'ssc',
+		drySandNphi: -0.02,
+		drySandRhob: 2.65,
+		drySiltNphi: 0.07,
+		drySiltRhob: 2.68,
+		dryClayNphi: 0.33,
+		dryClayRhob: 2.7,
+		fluidNphi: 1.0,
+		fluidRhob: 1.0,
+		rhoWater: 1.0,
+		rhoHc: 0.72,
+		hiHc: 0.93,
+		hcShaleCutoff: 0.5,
+		hcMaxShc: 0.85,
+		enableCoalFlagging: false,
+		coalRhobMax: 1.9,
+		coalNphiMin: 0.35,
+		useApparentElecDensity: true,
+		useFiltrateInCrossplot: true
+	};
+
+	const summary = computeHcCorrQcSummary(curves, depths, indices, params);
+	assert.equal(summary.flaggedCount, 3);
+	assert.equal(summary.shcCappedCount, 2);
+	assert.equal(summary.maxShc, 0.85);
+
+	const condCheck = summary.assertions.find((a) => a.id === 'hc_ray_conditioning');
+	assert.ok(condCheck, 'Expected hc_ray_conditioning assertion');
+	assert.equal(condCheck.status, 'warn');
+	assert.match(condCheck.detail, /2\/3 .*S_hi ≤ 0\.85/);
+
+	const plot = buildHcCorrQcPlot({
+		curves,
+		depthsMeters: depths,
+		indices,
+		depthUnit: 'ft',
+		viewMode: 'vectors',
+		impactTrack: 'phit',
+		showFluidProps: false,
+		params
+	});
+	const capTrace = plot.traces.find((t) => String(t.name ?? '').startsWith('Capped · S_hi ≤ 0.85'));
+	assert.ok(capTrace, 'Expected amber capped overlay trace on vectors crossplot');
+	assert.equal(capTrace.x.length, 2);
+	assert.equal(capTrace.customdata, undefined);
+
+	const corrTrace = plot.traces.find((t) => t.name === 'HC-Corrected');
+	assert.ok(corrTrace);
+	assert.match(corrTrace.text[0], /Capped: S_hi ≤ 0\.85/);
+	assert.doesNotMatch(corrTrace.text[2], /Capped:/);
+});

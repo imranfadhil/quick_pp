@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+	computeBrushedDepthBands,
 	computeCurveCoverageSegments,
 	computeTrimPreviewBandsM,
 	detectStrayDepthIslandsClient,
@@ -118,4 +119,32 @@ test('detectStrayDepthIslandsClient detects deep SP/RT/RS fragment and ignores *
 	assert.deepEqual(islands[0].curves, ['RT', 'SP']);
 	assert.ok(islands[0].suggestedCutoffM > 11919 * M_PER_FT);
 	assert.ok(islands[0].suggestedCutoffM < 14500 * M_PER_FT);
+});
+
+test('computeBrushedDepthBands uses median step so coarse top gaps do not inflate selected intervals', () => {
+	// Coarse 7 m survey stations at the top of the well (< 10 m) followed by 0.5 ft (0.1524 m) log grid
+	const depths = [0, 7.0, 14.0, 21.0];
+	const visibleIndices = [];
+	for (let k = 0; k < 200; k++) {
+		visibleIndices.push(depths.length);
+		depths.push(3565.0 + k * 0.1524);
+	}
+
+	// Select 5 contiguous samples (0.6096 m = 2.0 ft span) inside the dense log interval
+	const startIdx = 4 + 36;
+	const brushed = [startIdx, startIdx + 1, startIdx + 2, startIdx + 3, startIdx + 4];
+	const bands = computeBrushedDepthBands(brushed, depths, visibleIndices);
+
+	assert.equal(bands.length, 1);
+	assert.equal(bands[0].count, 5);
+	const spanM = bands[0].bottom - bands[0].top;
+	// 4 steps + 2 * 0.5 step padding = 5 * 0.1524 m = 0.762 m (2.5 ft), NOT ~7.6 m (~25 ft)
+	assert.ok(Math.abs(spanM - 5 * 0.1524) < 1e-6, `Expected ~0.762 m band span, got ${spanM}`);
+	assert.ok(Math.abs(bands[0].top - (depths[startIdx] - 0.0762)) < 1e-6);
+	assert.ok(Math.abs(bands[0].bottom - (depths[startIdx + 4] + 0.0762)) < 1e-6);
+
+	// Even without visibleIndices, median across full depth curve must ignore the top 7 m spacing
+	const bandsFull = computeBrushedDepthBands([startIdx, startIdx + 10], depths);
+	assert.equal(bandsFull.length, 2);
+	assert.ok(Math.abs(bandsFull[0].bottom - bandsFull[0].top - 0.1524) < 1e-6);
 });
