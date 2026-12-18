@@ -8,7 +8,7 @@
 - [ ] Tests / Documentation / CI
 
 ## Engineering & Petrophysics Guardrails Checklist
-<!-- Check all items that apply; see AGENTS.md and CONTRIBUTING.md for details. -->
+<!-- Check only the sections that apply to your PR (CI automatically skips unrelated jobs based on changed paths). Quick local check: `make check` (or `python scripts/qpp_dev.py check`). -->
 
 ### Scientific & Numerical Integrity
 - [ ] Physical constants come from `quick_pp/constants.py` and units are normalized via `quick_pp/core/units.py` (no silent unit assumptions)
@@ -28,6 +28,5 @@
 
 ### Verification
 - [ ] Test files and test functions are domain-named (no milestone `test_sprint*` / `test_phase<N>*` / `test_step<N>*` names)
-- [ ] `ruff check quick_pp tests` and `ruff check --select S` (core/v1/MLflow/storage) pass
-- [ ] `QPP_DATABASE_URL=sqlite:///:memory: pytest -q tests/test_repository_guardrails.py tests/test_mutation_audit_middleware.py` and affected unit/regression tests pass
-- [ ] Frontend `npm test`, `npm run check` (`--fail-on-warnings`), and `npm run build` pass (if frontend or API contract touched)
+- [ ] `make check` (or `python scripts/qpp_dev.py check`) passes cleanly
+- [ ] Affected unit/regression tests pass (and `make sync-api` was run if backend routes/schemas changed)

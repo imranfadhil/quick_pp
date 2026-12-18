@@ -82,6 +82,20 @@ This runs Ruff, YAML/JSON hygiene, and `tests/test_repository_guardrails.py` aut
 
 ## Standards & Quality Checks
 
+### Quick One-Command Shortcuts (Recommended)
+Run everything with one command (works on Linux/macOS/WSL via `make` or on any OS including Windows via `python scripts/qpp_dev.py`):
+
+```bash
+make check          # Fast pre-PR check: Ruff + security + guardrails + Svelte/a11y check
+make fix            # Auto-fix Ruff lint issues
+make sync-api       # Regenerate frontend OpenAPI TypeScript contract (when routes/schemas change)
+make test-fast      # Guardrails + golden parity + frontend unit tests
+make test           # Full CI parity (lint + full pytest + sync-api + frontend test/check/build)
+```
+
+> **Windows / without `make`:** replace `make <target>` with `python scripts/qpp_dev.py <target>` (e.g., `python scripts/qpp_dev.py check`).
+> **Path-filtered CI:** Pull requests automatically skip unrelated heavy jobs (for example, pure petrophysics or docs PRs skip the frontend build).
+
 ### 1. Backend Testing (`pytest`)
 - **Use domain-named test files only** (e.g., `tests/test_units_and_las_hygiene.py`). Never name test files `test_sprint*` or `test_phase*`.
 - Tests must run offline with synthetic/mock well data (never commit proprietary logs).
@@ -107,8 +121,7 @@ npm run build     # Production SSR + client build
 Required whenever FastAPI routes or Pydantic models change (enforced by CI):
 
 ```bash
-QPP_DATABASE_URL=sqlite:///:memory: python scripts/export_openapi.py --output /tmp/quick_pp_openapi.json
-npx --prefix quick_pp/app/frontend openapi-typescript /tmp/quick_pp_openapi.json -o quick_pp/app/frontend/src/lib/api/openapi.generated.d.ts
+make sync-api   # cross-platform: python scripts/qpp_dev.py sync-api
 ```
 
 ### 4. Code Formatting & Linting (`ruff` & `black`)
@@ -129,13 +142,13 @@ black --check quick_pp tests
 ## Submitting a Pull Request
 
 1. Create a descriptive branch (`feat/...`, `fix/...`, `docs/...`).
-2. Run all checks locally:
+2. Run local checks (fast check or full CI parity):
    ```bash
-   ruff check quick_pp tests
-   QPP_DATABASE_URL=sqlite:///:memory: QPP_HYPOTHESIS_PROFILE=ci pytest -q tests/
-   (cd quick_pp/app/frontend && npm test && npm run check && npm run build)
+   make check          # fast pre-PR check (~30s)
+   make test-fast      # guardrails + golden parity + frontend unit tests
+   # Or full CI parity: make test
    ```
-3. If you touched backend routes/schemas, confirm `openapi.generated.d.ts` is regenerated and committed.
+3. If you touched backend routes/schemas, run `make sync-api` and commit the updated `openapi.generated.d.ts`.
 4. Open a PR against `main`, complete the PR checklist, reference related issues (`Closes #123`), and attach screenshots for UI/plot changes.
 
 ---

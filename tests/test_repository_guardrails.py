@@ -120,7 +120,7 @@ def test_test_filenames_are_domain_named():
     ]
     assert not offenders, (
         "Rename milestone-numbered test files to domain-specific names "
-        f"(see AGENTS.md Section 5): {offenders}"
+        f"(see AGENTS.md Section 6; e.g., test_units_and_las_hygiene.py): {offenders}"
     )
 
 
@@ -289,6 +289,8 @@ def test_governance_docs_present_and_non_empty():
     required = [
         REPO_ROOT / "AGENTS.md",
         REPO_ROOT / "CONTRIBUTING.md",
+        REPO_ROOT / "Makefile",
+        REPO_ROOT / "scripts" / "qpp_dev.py",
         REPO_ROOT / ".github" / "copilot-instructions.md",
         REPO_ROOT / ".github" / "PULL_REQUEST_TEMPLATE.md",
         REPO_ROOT / ".pre-commit-config.yaml",
@@ -313,7 +315,7 @@ def test_test_functions_are_domain_named():
                     offenders.append(f"{path.name}:{node.lineno} {node.name}")
     assert not offenders, (
         "Rename milestone-numbered test functions to domain-specific names "
-        "(see AGENTS.md Section 5):\n" + "\n".join(offenders)
+        "(see AGENTS.md Section 6):\n" + "\n".join(offenders)
     )
 
 
@@ -369,8 +371,10 @@ def test_legacy_services_route_count_does_not_grow():
                     route_count += 1
     assert route_count <= LEGACY_SERVICE_ROUTE_CEILING, (
         f"Legacy services/ route count grew to {route_count} "
-        f"(ratchet ceiling {LEGACY_SERVICE_ROUTE_CEILING}). "
-        "Add new routes under quick_pp/app/backend/api/v1/routers/ with Depends(require_*) RBAC."
+        f"(ratchet ceiling {LEGACY_SERVICE_ROUTE_CEILING}).\n"
+        "Fix: place net-new endpoints in quick_pp/app/backend/api/v1/routers/ "
+        "(registered in api/v1/routers/__init__.py) with Depends(require_*) RBAC "
+        "(editing existing legacy routes does not trip this check)."
     )
 
 
@@ -388,8 +392,9 @@ def test_legacy_services_silent_exception_swallows_do_not_grow():
                 swallow_count += 1
     assert swallow_count <= LEGACY_SERVICE_SILENT_SWALLOW_CEILING, (
         f"Silent exception swallows in services/ grew to {swallow_count} "
-        f"(ratchet ceiling {LEGACY_SERVICE_SILENT_SWALLOW_CEILING}). "
-        "Raise a typed PetrophysicsDomainError or log explicitly."
+        f"(ratchet ceiling {LEGACY_SERVICE_SILENT_SWALLOW_CEILING}).\n"
+        "Fix: raise a typed PetrophysicsDomainError subclass (quick_pp/core/errors.py) "
+        "or log the failure explicitly instead of `except ...: pass`."
     )
 
 
@@ -400,7 +405,8 @@ def test_openapi_generated_contract_is_wired_into_frontend_api():
     generated_path = FRONTEND_LIB_DIR / "api" / "openapi.generated.d.ts"
 
     assert generated_path.is_file() and generated_path.stat().st_size > 0, (
-        "Expected generated OpenAPI TypeScript contract at src/lib/api/openapi.generated.d.ts"
+        "Missing generated OpenAPI TypeScript contract at src/lib/api/openapi.generated.d.ts.\n"
+        "Fix: run `make sync-api` (or `python scripts/qpp_dev.py sync-api`)."
     )
     assert "./openapi.generated" in schema_src, (
         "src/lib/api/schema.d.ts must import and anchor to ./openapi.generated"
@@ -434,8 +440,9 @@ def test_frontend_utils_have_no_petrophysical_zero_null_coercion():
                     f"{ts_file.relative_to(REPO_ROOT)}:{lineno}: {stripped}"
                 )
     assert not violations, (
-        "Null-to-zero coercion (`|| 0`) detected in frontend utils; use numericGuards.ts "
-        "(toFiniteNumber / toFiniteOrNull) instead (see AGENTS.md Section 1):\n"
+        "Null-to-zero coercion (`|| 0`) detected in frontend utils (see AGENTS.md Section 1).\n"
+        "Fix: use toFiniteNumber / toFiniteOrNull from src/lib/utils/numericGuards.ts "
+        "(for genuine non-petrophysical UI pixel dimensions, annotate with `// qpp-allow-zero-fallback`):\n"
         + "\n".join(violations)
     )
 

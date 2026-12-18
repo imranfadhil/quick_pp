@@ -12,6 +12,75 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  changes:
+    name: Detect Changed Areas
+    runs-on: ubuntu-latest
+    outputs:
+      python: ${{ steps.filter.outputs.python }}
+      backend_api: ${{ steps.filter.outputs.backend_api }}
+      frontend: ${{ steps.filter.outputs.frontend }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Classify changed paths
+        id: filter
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" != "pull_request" ]; then
+            echo "python=true" >> "$GITHUB_OUTPUT"
+            echo "backend_api=true" >> "$GITHUB_OUTPUT"
+            echo "frontend=true" >> "$GITHUB_OUTPUT"
+            echo "Full CI triggered on ${{ github.event_name }}."
+            exit 0
+          fi
+
+          BASE_SHA="${{ github.event.pull_request.base.sha }}"
+          CHANGED=$(git diff --name-only "$BASE_SHA" HEAD)
+          echo "Changed files:"
+          echo "$CHANGED"
+
+          PYTHON_CHANGED=false
+          BACKEND_API_CHANGED=false
+          FRONTEND_CHANGED=false
+
+          while IFS= read -r file; do
+            [ -z "$file" ] && continue
+            case "$file" in
+              quick_pp/app/frontend/src/lib/api/openapi.generated.d.ts)
+                BACKEND_API_CHANGED=true
+                FRONTEND_CHANGED=true
+                ;;
+              quick_pp/app/frontend/*)
+                FRONTEND_CHANGED=true
+                ;;
+              quick_pp/app/backend/*|quick_pp/core/*|quick_pp/constants.py|quick_pp/database/*|scripts/export_openapi.py)
+                PYTHON_CHANGED=true
+                BACKEND_API_CHANGED=true
+                FRONTEND_CHANGED=true
+                ;;
+              tests/golden/*)
+                PYTHON_CHANGED=true
+                FRONTEND_CHANGED=true
+                ;;
+              quick_pp/*|tests/*|scripts/*|pyproject.toml|Makefile|docs/workflows/*|mkdocs.yml)
+                PYTHON_CHANGED=true
+                ;;
+              .github/workflows/ci.yml)
+                PYTHON_CHANGED=true
+                BACKEND_API_CHANGED=true
+                FRONTEND_CHANGED=true
+                ;;
+            esac
+          done <<< "$CHANGED"
+
+          echo "python=$PYTHON_CHANGED" >> "$GITHUB_OUTPUT"
+          echo "backend_api=$BACKEND_API_CHANGED" >> "$GITHUB_OUTPUT"
+          echo "frontend=$FRONTEND_CHANGED" >> "$GITHUB_OUTPUT"
+          echo "Plan -> python=$PYTHON_CHANGED backend_api=$BACKEND_API_CHANGED frontend=$FRONTEND_CHANGED"
+
   lint:
     name: Code Quality & Lint
     runs-on: ubuntu-latest
@@ -31,23 +100,32 @@ jobs:
           python-version: "3.11"
 
       - name: Run Ruff Linter & Imports Check
-        run: uvx ruff check quick_pp tests
+        run: |
+          if ! uvx ruff check quick_pp tests; then
+            echo "::error::Ruff lint failed. Auto-fix locally with: make fix (or: python scripts/qpp_dev.py fix)"
+            exit 1
+          fi
 
       - name: Run Ruff Security Checks (Core, v1 API, MLflow Loader, Storage)
-        run: >-
-          uvx ruff check --select S
-          quick_pp/core
-          quick_pp/constants.py
-          quick_pp/app/backend/api/v1
-          quick_pp/app/backend/fastapi_mlflow
-          quick_pp/app/backend/utils/json_sanitize.py
-          quick_pp/database/parquet_store.py
+        run: |
+          if ! uvx ruff check --select S \
+            quick_pp/core \
+            quick_pp/constants.py \
+            quick_pp/app/backend/api/v1 \
+            quick_pp/app/backend/fastapi_mlflow \
+            quick_pp/app/backend/utils/json_sanitize.py \
+            quick_pp/database/parquet_store.py; then
+            echo "::error::Ruff security lint (--select S) failed. Run locally with: make lint (or: python scripts/qpp_dev.py lint)"
+            exit 1
+          fi
 
       - name: Run Static Architecture & Governance Guardrails
         run: uvx pytest -q tests/test_repository_guardrails.py
 
   test:
     name: Test (Python ${{ matrix.python-version }})
+    needs: changes
+    if: needs.changes.outputs.python == 'true'
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -82,6 +160,8 @@ jobs:
 
   frontend:
     name: Frontend Check & Build
+    needs: changes
+    if: needs.changes.outputs.frontend == 'true'
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -105,13 +185,19 @@ jobs:
         run: npm test
 
       - name: SvelteKit Type, A11y & Zero-Warning Check
-        run: npm run check
+        run: |
+          if ! npm run check; then
+            echo "::error::Frontend type/a11y check failed. Run locally with: make check-frontend (or: cd quick_pp/app/frontend && npm run check)"
+            exit 1
+          fi
 
       - name: Frontend Production Build
         run: npm run build
 
   openapi-contract:
     name: OpenAPI TypeScript Contract Check
+    needs: changes
+    if: needs.changes.outputs.backend_api == 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
@@ -144,9 +230,12 @@ jobs:
 
       - name: Export FastAPI OpenAPI Schema & Regenerate TS Types
         run: |
-          python scripts/export_openapi.py --output /tmp/quick_pp_openapi.json
+          QPP_DATABASE_URL="sqlite:///:memory:" python scripts/export_openapi.py --output /tmp/quick_pp_openapi.json
           npx --prefix quick_pp/app/frontend openapi-typescript /tmp/quick_pp_openapi.json -o quick_pp/app/frontend/src/lib/api/openapi.generated.d.ts
 
       - name: Fail if OpenAPI TypeScript Contract Drifted
-        run: git diff --exit-code quick_pp/app/frontend/src/lib/api/openapi.generated.d.ts
-
+        run: |
+          if ! git diff --exit-code quick_pp/app/frontend/src/lib/api/openapi.generated.d.ts; then
+            echo "::error::OpenAPI TypeScript contract drifted! Regenerate locally with: make sync-api (or: python scripts/qpp_dev.py sync-api)"
+            exit 1
+          fi

@@ -40,14 +40,13 @@ This file is the authoritative instruction contract for AI coding agents, vibe c
 ---
 
 ## 4. OpenAPI Contract Lock
-`quick_pp/app/frontend/src/lib/api/openapi.generated.d.ts` is live-wired into `src/lib/api/schema.d.ts` (including a compile-time `VerifiedLegacyPaths` subset assertion) and `src/lib/api/client.ts`. Whenever you add, rename, or modify any FastAPI route or Pydantic request/response schema, regenerate the frontend TypeScript contract and commit the update:
+`quick_pp/app/frontend/src/lib/api/openapi.generated.d.ts` is live-wired into `src/lib/api/schema.d.ts` (including a compile-time `VerifiedLegacyPaths` subset assertion) and `src/lib/api/client.ts`. Whenever you add, rename, or modify any FastAPI route or Pydantic request/response schema, regenerate the frontend TypeScript contract and commit the update with one command:
 
 ```bash
-QPP_DATABASE_URL=sqlite:///:memory: .venv/bin/python scripts/export_openapi.py --output /tmp/quick_pp_openapi.json
-npx --prefix quick_pp/app/frontend openapi-typescript /tmp/quick_pp_openapi.json -o quick_pp/app/frontend/src/lib/api/openapi.generated.d.ts
+make sync-api   # cross-platform: python scripts/qpp_dev.py sync-api
 ```
 
-CI (`openapi-contract` and `frontend` jobs) fails if `openapi.generated.d.ts` drifts or breaks frontend type-checking.
+CI (`openapi-contract` and `frontend` jobs, path-filtered to backend/API PRs) fails if `openapi.generated.d.ts` drifts or breaks frontend type-checking.
 
 ---
 
@@ -65,14 +64,15 @@ CI (`openapi-contract` and `frontend` jobs) fails if `openapi.generated.d.ts` dr
 - **Ruff & Security Lint Clean:** Zero unused imports (`F401`), unused locals (`F841`), redundant `sorted(list(...))` (`C414`), or Bandit/security findings (`--select S`) in `quick_pp/core/`, `quick_pp/constants.py`, `quick_pp/app/backend/api/v1/`, `quick_pp/app/backend/fastapi_mlflow/`, `json_sanitize.py`, and `parquet_store.py`.
 - **Required verification before finishing any task:**
   ```bash
-  # 1. Python lint, security checks & guardrails (with in-memory DB + CI Hypothesis profile)
-  uvx ruff check quick_pp tests
-  uvx ruff check --select S quick_pp/core quick_pp/constants.py quick_pp/app/backend/api/v1 quick_pp/app/backend/fastapi_mlflow quick_pp/app/backend/utils/json_sanitize.py quick_pp/database/parquet_store.py
-  QPP_DATABASE_URL=sqlite:///:memory: QPP_HYPOTHESIS_PROFILE=ci pytest -q tests/test_repository_guardrails.py tests/test_mutation_audit_middleware.py
+  # Fast one-command guardrail check (Ruff + security + guardrails + Svelte zero-warning/a11y)
+  make check          # Windows / no-make: python scripts/qpp_dev.py check
 
-  # 2. Frontend unit/golden tests, zero-warning Svelte/a11y check, and production build (Node 22)
-  cd quick_pp/app/frontend
-  npm test
-  npm run check
-  npm run build
+  # Auto-fix Ruff lint issues (add --sync-api when backend routes/schemas changed)
+  make fix            # Windows / no-make: python scripts/qpp_dev.py fix
+
+  # Fast parity suite (guardrails + golden vectors + frontend unit tests)
+  make test-fast      # Windows / no-make: python scripts/qpp_dev.py test-fast
+
+  # Full CI parity suite (all backend pytest + OpenAPI sync + frontend test/check/build)
+  make test           # Windows / no-make: python scripts/qpp_dev.py test
   ```
