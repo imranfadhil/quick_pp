@@ -11462,6 +11462,11 @@ export interface components {
              */
             operation?: string | null;
             /**
+             * Operation Summary
+             * @description Optional human-readable operation summary recorded in curve provenance
+             */
+            operation_summary?: string | null;
+            /**
              * Ori Curve
              * @description Optional backup original curve mnemonic (e.g. GR_ORI)
              */
@@ -11478,10 +11483,21 @@ export interface components {
              */
             overlap_mode: string | null;
             /**
+             * Preserve Ori
+             * @description When overwriting an existing target curve via duplicate or rename, preserve the overwritten curve as <TARGET>_ORI if not already backed up
+             * @default false
+             */
+            preserve_ori: boolean;
+            /**
              * Pressure Systems
              * @description Optional pressure system filter
              */
             pressure_systems?: string[] | null;
+            /**
+             * Provenance Origin
+             * @description Optional provenance origin override when action='save_values' (e.g. 'transform', 'splice', 'manual_override')
+             */
+            provenance_origin?: string | null;
             /**
              * Save
              * @description Persist computed curves to the database immediately
@@ -14349,6 +14365,12 @@ export interface components {
              * @default 0
              */
             offset: number;
+            /**
+             * Overwrite Existing
+             * @description For explicit 'harmonize_aliases' (source_curve -> target_curve): overwrite existing target curve while preserving <TARGET>_ORI backup
+             * @default false
+             */
+            overwrite_existing: boolean;
             /**
              * Save
              * @default false
@@ -17663,6 +17685,15 @@ export interface components {
          * @description Persist already-computed in-memory curves for a single-well module without re-running calculations.
          */
         WorkspaceSaveComputedRequest: {
+            /**
+             * Curve Provenance
+             * @description Optional per-curve provenance metadata updates to persist alongside saved curves
+             */
+            curve_provenance?: {
+                [key: string]: {
+                    [key: string]: unknown;
+                };
+            } | null;
             /**
              * Curves
              * @description Map of curve mnemonic -> values array aligned with depths

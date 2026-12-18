@@ -182,6 +182,7 @@
 	let condTab = $state<'anomalies' | 'aliases' | 'limits' | 'scale'>('anomalies');
 	let aliasSourceCurve = $state<string>('');
 	let aliasTargetCurve = $state<string>('RT');
+	let aliasOverwriteExisting = $state<boolean>(false);
 	let batchTargetWells = $state<string>(''); // empty = all selected wells
 
 	// --- Batch Environmental Corrections State ---
@@ -387,6 +388,11 @@
 							: workbench.selectedQaqcCurve),
 					scale: overrides.scale ?? qp.batchScaleFactor,
 					offset: overrides.offset ?? qp.batchOffset,
+					overwrite_existing:
+						overrides.overwrite_existing ??
+						(action === 'harmonize_aliases' && Boolean(aliasSourceCurve.trim())
+							? aliasOverwriteExisting
+							: false),
 					save: persist
 				}
 			);
@@ -1524,6 +1530,22 @@
 							</select>
 						</label>
 					</div>
+					{#if aliasSourceCurve.trim()}
+						<label
+							class="flex cursor-pointer items-center gap-1.5 rounded-xs border border-amber-200 bg-amber-50/70 px-1.5 py-1 text-[10px] text-amber-950"
+						>
+							<input
+								type="checkbox"
+								bind:checked={aliasOverwriteExisting}
+								class="h-3 w-3 accent-amber-600"
+							/>
+							<span>
+								Overwrite existing <span class="mono-num font-semibold">{aliasTargetCurve}</span>
+								with <span class="mono-num font-semibold">{aliasSourceCurve.trim().toUpperCase()}</span>
+								(preserves <span class="mono-num">{aliasTargetCurve}_ORI</span>)
+							</span>
+						</label>
+					{/if}
 					<div class="flex gap-1.5">
 						<button
 							type="button"
@@ -1573,6 +1595,22 @@
 							Clamp to [Min, Max]
 						</button>
 					</div>
+					{#if aliasSourceCurve.trim()}
+						<label
+							class="flex cursor-pointer items-center gap-1.5 rounded-xs border border-amber-200 bg-amber-50/70 px-1.5 py-1 text-[10px] text-amber-950"
+						>
+							<input
+								type="checkbox"
+								bind:checked={aliasOverwriteExisting}
+								class="h-3 w-3 accent-amber-600"
+							/>
+							<span>
+								Overwrite existing <span class="mono-num font-semibold">{aliasTargetCurve}</span>
+								with <span class="mono-num font-semibold">{aliasSourceCurve.trim().toUpperCase()}</span>
+								(preserves <span class="mono-num">{aliasTargetCurve}_ORI</span>)
+							</span>
+						</label>
+					{/if}
 					<div class="flex gap-1.5">
 						<button
 							type="button"
@@ -1639,6 +1677,22 @@
 							</button>
 						{/each}
 					</div>
+					{#if aliasSourceCurve.trim()}
+						<label
+							class="flex cursor-pointer items-center gap-1.5 rounded-xs border border-amber-200 bg-amber-50/70 px-1.5 py-1 text-[10px] text-amber-950"
+						>
+							<input
+								type="checkbox"
+								bind:checked={aliasOverwriteExisting}
+								class="h-3 w-3 accent-amber-600"
+							/>
+							<span>
+								Overwrite existing <span class="mono-num font-semibold">{aliasTargetCurve}</span>
+								with <span class="mono-num font-semibold">{aliasSourceCurve.trim().toUpperCase()}</span>
+								(preserves <span class="mono-num">{aliasTargetCurve}_ORI</span>)
+							</span>
+						</label>
+					{/if}
 					<div class="flex gap-1.5">
 						<button
 							type="button"

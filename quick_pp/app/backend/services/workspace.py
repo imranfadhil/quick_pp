@@ -6687,6 +6687,7 @@ def workspace_well_bundle(
 
         # Map standard aliases onto canonical display mnemonics if canonical key is absent
         alias_groups = Config.CANONICAL_CURVE_ALIASES
+        runtime_alias_sources: Dict[str, str] = {}
         for canonical, aliases in alias_groups.items():
             if canonical not in curves_map or not any(
                 v is not None for v in curves_map.get(canonical, [])
@@ -6696,6 +6697,7 @@ def workspace_well_bundle(
                         v is not None for v in curves_map[alias]
                     ):
                         curves_map[canonical] = curves_map[alias]
+                        runtime_alias_sources[canonical.upper()] = alias.upper()
                         break
 
         depth_s = (
@@ -6782,6 +6784,10 @@ def workspace_well_bundle(
         )
         if isinstance(base_hdr_source.get("curve_lineage"), list):
             well_header["curve_lineage"] = base_hdr_source["curve_lineage"]
+        if isinstance(base_hdr_source.get("curve_provenance"), dict):
+            well_header["curve_provenance"] = dict(base_hdr_source["curve_provenance"])
+        if isinstance(base_hdr_source.get("curve_units"), dict):
+            well_header["curve_units"] = dict(base_hdr_source["curve_units"])
         well_header["well_name"] = well_name
         if db_uwi and (
             not well_header.get("uwi") or well_header.get("uwi") == "UNKNOWN_WELL"
@@ -6805,6 +6811,40 @@ def workspace_well_bundle(
                         "raw_parameters",
                     ):
                         well_header[hk] = hv
+
+        from quick_pp.core.curve_provenance import public_provenance_view
+
+        resolved_prov = public_provenance_view(
+            well_header.get("curve_provenance")
+            if isinstance(well_header.get("curve_provenance"), dict)
+            else None,
+            curve_lineage=well_header.get("curve_lineage")
+            if isinstance(well_header.get("curve_lineage"), list)
+            else None,
+            present_curves=curves_map.keys(),
+        )
+        for canon_k, alias_src in runtime_alias_sources.items():
+            if canon_k not in resolved_prov and alias_src != canon_k:
+                resolved_prov[canon_k] = {
+                    "origin": "alias_map",
+                    "sources": [alias_src],
+                    "root_source": alias_src,
+                    "operation": "Auto-aliased on load",
+                    "source_unit": None,
+                    "stored_unit": None,
+                    "filename": None,
+                    "backup_curve": None,
+                    "backup_source": None,
+                    "unit_warning": None,
+                    "history": [
+                        {
+                            "origin": "alias_map",
+                            "sources": [alias_src],
+                            "operation": "Auto-aliased on load",
+                        }
+                    ],
+                }
+        well_header["curve_provenance"] = resolved_prov
 
         if depth_s is not None:
             d_valid_all = depth_s.dropna()
@@ -27517,6 +27557,10 @@ class WorkspaceMultiWellConditioningRequest(BaseModel):
     )
     scale: float = Field(1.0, description="Multiplier for 'unit_scale'")
     offset: float = Field(0.0, description="Additive offset for 'unit_scale'")
+    overwrite_existing: bool = Field(
+        False,
+        description="For explicit 'harmonize_aliases' (source_curve -> target_curve): overwrite existing target curve while preserving <TARGET>_ORI backup",
+    )
     save: bool = Field(False)
 
 
@@ -32162,11 +32206,17 @@ def workspace_multi_well_conditioning(
                     req.target_curve.strip().upper(): [req.source_curve.strip().upper()]
                 }
 
+            explicit_pair = bool(req.source_curve and req.target_curve)
             for wdf in dfs:
                 wn = str(wdf["WELL_NAME"].iloc[0])
                 mapped_cols: Dict[str, pd.Series] = {}
+                mapped_sources: Dict[str, str] = {}
+                overwrite_targets: List[str] = []
                 for target_col, aliases in alias_dict.items():
-                    if target_col in wdf.columns and wdf[target_col].notna().any():
+                    has_existing = (
+                        target_col in wdf.columns and wdf[target_col].notna().any()
+                    )
+                    if has_existing and not (explicit_pair and req.overwrite_existing):
                         continue
                     found = next(
                         (
@@ -32176,25 +32226,59 @@ def workspace_multi_well_conditioning(
                         ),
                         None,
                     )
-                    if found:
+                    if found and found != target_col:
+                        if has_existing:
+                            overwrite_targets.append(target_col)
                         mapped_cols[target_col] = pd.to_numeric(
                             wdf[found], errors="coerce"
                         )
+                        mapped_sources[target_col] = found
                         changes.append(
                             {
                                 "WELL_NAME": wn,
-                                "ACTION": "ALIAS_MAP",
+                                "ACTION": "ALIAS_OVERWRITE"
+                                if has_existing
+                                else "ALIAS_MAP",
                                 "SOURCE": found,
                                 "TARGET": target_col,
                                 "COUNT": int(mapped_cols[target_col].notna().sum()),
                             }
                         )
                 if mapped_cols and "DEPTH" in wdf.columns:
+                    created_oris: List[str] = []
+                    if overwrite_targets:
+                        created_oris = _preserve_ori_backups_for_well(
+                            project_id, wn, overwrite_targets, save=req.save
+                        )
                     sub_df = pd.DataFrame({"DEPTH": wdf["DEPTH"], **mapped_cols})
                     if req.save:
                         _save_curves_to_well(project_id, wn, sub_df)
                     else:
                         _update_in_memory_well_cache(project_id, wn, sub_df)
+                    ori_set = set(created_oris)
+                    prov_updates = [
+                        {
+                            "target_curve": tgt,
+                            "origin": "alias_map",
+                            "sources": [src_col],
+                            "operation": (
+                                f"Alias remap from {src_col}"
+                                if tgt in overwrite_targets
+                                else f"Alias map from {src_col}"
+                            ),
+                            "backup_curve": (
+                                f"{tgt}_ORI" if f"{tgt}_ORI" in ori_set else None
+                            ),
+                        }
+                        for tgt, src_col in mapped_sources.items()
+                    ]
+                    _sync_well_curve_provenance_and_staleness(
+                        project_id,
+                        wn,
+                        updates=prov_updates,
+                        changed_curves=list(mapped_sources.keys()),
+                        persist=req.save,
+                    )
                     updated_wells += 1
 
         elif act == "outer_limits":
@@ -32251,6 +32335,24 @@ def workspace_multi_well_conditioning(
                         _save_curves_to_well(project_id, wn, sub_df)
                     else:
                         _update_in_memory_well_cache(project_id, wn, sub_df)
+                    _sync_well_curve_provenance_and_staleness(
+                        project_id,
+                        wn,
+                        updates=[
+                            {
+                                "target_curve": col,
+                                "origin": "outer_limits",
+                                "sources": [col],
+                                "operation": "Clamp outer limits"
+                                if req.fill
+                                else "Nullify outer limits",
+                                "backup_curve": f"{col}_ORI",
+                            }
+                            for col in modified_cols
+                        ],
+                        changed_curves=modified_cols,
+                        persist=req.save,
+                    )
                     updated_wells += 1
 
         elif act == "unit_scale":
@@ -32270,6 +32372,24 @@ def workspace_multi_well_conditioning(
                     _save_curves_to_well(project_id, wn, sub_df)
                 else:
                     _update_in_memory_well_cache(project_id, wn, sub_df)
+                _sync_well_curve_provenance_and_staleness(
+                    project_id,
+                    wn,
+                    updates=[
+                        {
+                            "target_curve": dst,
+                            "origin": "unit_scale",
+                            "sources": [src],
+                            "operation": (
+                                f"Scale ×{req.scale:g}"
+                                + (f" +{req.offset:g}" if req.offset else "")
+                            ),
+                            "backup_curve": f"{dst}_ORI" if dst == src else None,
+                        }
+                    ],
+                    changed_curves=[dst],
+                    persist=req.save,
+                )
                 updated_wells += 1
                 changes.append(
                     {
@@ -32975,13 +33095,26 @@ def workspace_qaqc_reset(
                         dropped_ori = _drop_columns_from_well(
                             project_id, wn, ori_cols_used, save=req.save
                         )
+                    restored_keys = sorted(restored_map.keys())
+                    prov_view, stale_names, _warnings = (
+                        _sync_well_curve_provenance_and_staleness(
+                            project_id,
+                            wn,
+                            restores=restored_keys,
+                            drop_ori=req.drop_ori,
+                            changed_curves=restored_keys,
+                            persist=req.save,
+                        )
+                    )
                     affected_wells += 1
                     all_restored.update(restored_map.keys())
                     well_summaries.append(
                         {
                             "well_name": wn,
-                            "restored_curves": sorted(restored_map.keys()),
+                            "restored_curves": restored_keys,
                             "dropped_ori": dropped_ori,
+                            "curve_provenance": prov_view,
+                            "stale_curves": stale_names,
                         }
                     )
             return {
@@ -34735,6 +34868,250 @@ class WorkspaceCurveEditRequest(WorkspaceFilterBase):
     ori_values: Optional[List[Optional[float]]] = Field(
         None, description="Optional backup original curve values array"
     )
+    preserve_ori: bool = Field(
+        False,
+        description="When overwriting an existing target curve via duplicate or rename, preserve the overwritten curve as <TARGET>_ORI if not already backed up",
+    )
+    provenance_origin: Optional[str] = Field(
+        None,
+        description="Optional provenance origin override when action='save_values' (e.g. 'transform', 'splice', 'manual_override')",
+    )
+    operation_summary: Optional[str] = Field(
+        None,
+        description="Optional human-readable operation summary recorded in curve provenance",
+    )
+
+
+def _sync_well_curve_provenance_and_staleness(
+    project_id: int,
+    well_name: str,
+    *,
+    updates: Optional[List[Dict[str, Any]]] = None,
+    deletes: Optional[List[str]] = None,
+    restores: Optional[List[str]] = None,
+    drop_ori: bool = True,
+    changed_curves: Optional[List[str]] = None,
+    persist: bool = True,
+) -> Tuple[Dict[str, Dict[str, Any]], List[str], List[str]]:
+    """Atomically update well ``curve_provenance``, propagate units, and flag relevant downstream curves stale.
+
+    Keeps ``header_data["curve_lineage"]`` strictly immutable as the raw LAS/DLIS
+    ingest ledger, syncs both DB ``header_data`` and ``_ephemeral_well_headers``
+    in lockstep, and marks only physically dependent downstream curves stale via
+    :func:`quick_pp.core.lineage_dag.get_downstream_curves`.
+    """
+    from quick_pp.core.curve_provenance import (
+        build_unit_update_tuple,
+        public_provenance_view,
+        record_curve_deletion,
+        record_curve_provenance,
+        record_curve_restore,
+    )
+    from quick_pp.core.lineage_dag import get_downstream_curves
+
+    updates = list(updates or [])
+    deletes = [str(c).strip().upper() for c in (deletes or []) if str(c).strip()]
+    restores = [str(c).strip().upper() for c in (restores or []) if str(c).strip()]
+    changed = sorted(
+        {str(c).strip().upper() for c in (changed_curves or []) if str(c).strip()}
+    )
+
+    db_well_name = resolve_db_well_name(project_id, well_name)
+    eph_hdr = dict(
+        _ephemeral_well_headers.get((project_id, well_name))
+        or _ephemeral_well_headers.get((project_id, db_well_name))
+        or {}
+    )
+    stale_downstream_names: List[str] = []
+    unit_warnings: List[str] = []
+
+    def _apply_mutations_to_header(
+        base_hdr: Dict[str, Any],
+        db_curve_units: Dict[str, Optional[str]],
+    ) -> Tuple[Dict[str, Any], Dict[str, str]]:
+        hdr_copy = dict(base_hdr or {})
+        lineage = hdr_copy.get("curve_lineage")
+        prov_map = (
+            dict(hdr_copy.get("curve_provenance") or {})
+            if isinstance(hdr_copy.get("curve_provenance"), dict)
+            else {}
+        )
+        curve_units_map = (
+            dict(hdr_copy.get("curve_units") or {})
+            if isinstance(hdr_copy.get("curve_units"), dict)
+            else {}
+        )
+        units_to_apply_db: Dict[str, str] = {}
+
+        for del_mnem in deletes:
+            prov_map = record_curve_deletion(prov_map, del_mnem, curve_lineage=lineage)
+            curve_units_map.pop(del_mnem, None)
+
+        for res_mnem in restores:
+            prov_map = record_curve_restore(
+                prov_map, res_mnem, drop_ori=drop_ori, curve_lineage=lineage
+            )
+
+        for upd in updates:
+            dst = str(upd.get("target_curve") or "").strip().upper()
+            if not dst:
+                continue
+            srcs = [
+                str(s).strip().upper()
+                for s in (upd.get("sources") or [])
+                if str(s).strip()
+            ]
+            origin = str(upd.get("origin") or "transform").strip().lower()
+            operation = upd.get("operation")
+            backup_curve = upd.get("backup_curve")
+            backup_source = upd.get("backup_source")
+            drop_source_keys = upd.get("drop_source_keys") or ()
+
+            primary_src = srcs[0] if srcs else dst
+            db_src_u = db_curve_units.get(primary_src) or curve_units_map.get(
+                primary_src
+            )
+            src_u, compat = build_unit_update_tuple(
+                hdr_copy, primary_src, dst, db_source_unit=db_src_u
+            )
+            warn_msg = upd.get("unit_warning") or compat.get("warning")
+            if warn_msg:
+                unit_warnings.append(str(warn_msg))
+
+            propagated_unit = str(upd.get("stored_unit") or "").strip() or (
+                str(src_u).strip() if src_u else None
+            )
+            if propagated_unit and (dst != primary_src or dst not in curve_units_map):
+                curve_units_map[dst] = propagated_unit
+                units_to_apply_db[dst] = propagated_unit
+
+            prov_map = record_curve_provenance(
+                prov_map,
+                target_curve=dst,
+                origin=origin,
+                sources=srcs or [dst],
+                operation=operation,
+                source_unit=src_u,
+                stored_unit=propagated_unit,
+                backup_curve=backup_curve,
+                backup_source=backup_source,
+                unit_warning=warn_msg,
+                drop_source_keys=drop_source_keys,
+                curve_lineage=lineage,
+            )
+
+        hdr_copy["curve_provenance"] = prov_map
+        if curve_units_map:
+            hdr_copy["curve_units"] = curve_units_map
+        return hdr_copy, units_to_apply_db
+
+    final_hdr: Dict[str, Any] = eph_hdr
+    present_cols: Optional[List[str]] = None
+
+    if persist and not is_demo_mode():
+        with get_db() as session:
+            well_orm = session.scalar(
+                select(db_models.Well).filter_by(
+                    project_id=project_id, name=db_well_name
+                )
+            )
+            if well_orm is not None:
+                well_curves = (
+                    session.query(db_models.Curve)
+                    .filter(db_models.Curve.well_id == well_orm.well_id)
+                    .all()
+                )
+                by_mnem = {
+                    str(c.mnemonic).strip().upper(): c
+                    for c in well_curves
+                    if c.mnemonic
+                }
+                present_cols = list(by_mnem.keys())
+                db_units = {m: c.unit for m, c in by_mnem.items()}
+                base_db_hdr = dict(well_orm.header_data or {})
+                # Keep any ephemeral provenance seeded in-session if DB didn't have it yet
+                if "curve_provenance" not in base_db_hdr and isinstance(
+                    eph_hdr.get("curve_provenance"), dict
+                ):
+                    base_db_hdr["curve_provenance"] = dict(eph_hdr["curve_provenance"])
+
+                updated_hdr, units_to_apply = _apply_mutations_to_header(
+                    base_db_hdr, db_units
+                )
+                # Clean legacy renamed_curves keys for deleted/renamed curves
+                if isinstance(updated_hdr.get("renamed_curves"), dict):
+                    legacy_ren = dict(updated_hdr["renamed_curves"])
+                    for d_col in deletes:
+                        legacy_ren.pop(d_col, None)
+                    for upd in updates:
+                        for dk in upd.get("drop_source_keys") or ():
+                            legacy_ren.pop(str(dk).strip().upper(), None)
+                    updated_hdr["renamed_curves"] = legacy_ren
+
+                well_orm.header_data = updated_hdr
+                final_hdr = updated_hdr
+
+                for target_m, target_u in units_to_apply.items():
+                    c_obj = by_mnem.get(target_m)
+                    if c_obj is not None and target_u:
+                        c_obj.unit = target_u
+
+                # Clear stale flag on directly updated target curves, then flag
+                # physically dependent downstream curves via refined lineage DAG
+                updated_targets = {
+                    str(u.get("target_curve") or "").strip().upper()
+                    for u in updates
+                    if u.get("target_curve")
+                } | set(restores)
+                for tm in updated_targets:
+                    c_obj = by_mnem.get(tm)
+                    if c_obj is not None:
+                        c_obj.is_stale = False
+
+                if changed and by_mnem:
+                    downstream_map = get_downstream_curves(changed, by_mnem.keys())
+                    for d_mnem in sorted(downstream_map.keys()):
+                        c_down = by_mnem.get(d_mnem)
+                        if c_down is not None:
+                            c_down.is_stale = True
+                            stale_downstream_names.append(d_mnem)
+                session.flush()
+    else:
+        final_hdr, _ = _apply_mutations_to_header(eph_hdr, {})
+        eph_df = _ephemeral_wells.get(project_id, {}).get(well_name)
+        if eph_df is not None and not eph_df.empty:
+            present_cols = [str(c).strip().upper() for c in eph_df.columns]
+            if changed:
+                stale_downstream_names = sorted(
+                    get_downstream_curves(changed, present_cols).keys()
+                )
+
+    # Always keep _ephemeral_well_headers synced so get_well never overlays stale provenance
+    eph_sync = dict(_ephemeral_well_headers.get((project_id, well_name)) or {})
+    eph_sync["curve_provenance"] = dict(final_hdr.get("curve_provenance") or {})
+    if isinstance(final_hdr.get("curve_units"), dict):
+        eph_sync["curve_units"] = dict(final_hdr["curve_units"])
+    _ephemeral_well_headers[(project_id, well_name)] = eph_sync
+
+    # Also clean legacy _ephemeral_well_configs["renamed_curves"] on delete
+    if deletes:
+        eph_cfg = _ephemeral_well_configs.get((project_id, well_name))
+        if isinstance(eph_cfg, dict) and isinstance(
+            eph_cfg.get("renamed_curves"), dict
+        ):
+            ren_copy = dict(eph_cfg["renamed_curves"])
+            for d_col in deletes:
+                ren_copy.pop(d_col, None)
+            eph_cfg["renamed_curves"] = ren_copy
+
+    pub_prov = public_provenance_view(
+        final_hdr.get("curve_provenance"),
+        curve_lineage=final_hdr.get("curve_lineage")
+        if isinstance(final_hdr.get("curve_lineage"), list)
+        else None,
+        present_curves=present_cols,
+    )
+    return pub_prov, stale_downstream_names, unit_warnings
 
 
 def _update_cached_well_column(
@@ -34818,11 +35195,22 @@ def workspace_curve_edit(
             if src in protected:
                 raise ValueError(f"Cannot delete protected index column '{src}'")
             _update_cached_well_column(project_id, well_name, "delete", src)
+            prov_view, stale_names, _warnings = (
+                _sync_well_curve_provenance_and_staleness(
+                    project_id,
+                    well_name,
+                    deletes=[src],
+                    changed_curves=[src],
+                    persist=req.save,
+                )
+            )
             return {
                 "well_name": well_name,
                 "action": "delete",
                 "deleted_curve": src,
                 "saved": True,
+                "curve_provenance": prov_view,
+                "stale_curves": stale_names,
             }
 
         if act == "rename":
@@ -34830,58 +35218,34 @@ def workspace_curve_edit(
                 raise ValueError("Cannot rename to or from a protected index column")
             if not dst:
                 raise ValueError("Target curve name is required for rename")
+            created_ori: Optional[str] = None
+            if req.preserve_ori and dst != src:
+                backed = _preserve_ori_backups_for_well(
+                    project_id, well_name, [dst], save=req.save
+                )
+                if f"{dst}_ORI" in backed:
+                    created_ori = f"{dst}_ORI"
             _update_cached_well_column(project_id, well_name, "rename", src, dst)
 
-            # Persist rename lineage and mapping
-            eph_hdr = _ephemeral_well_headers.setdefault((project_id, well_name), {})
-            lineage = list(eph_hdr.get("curve_lineage") or [])
-            lineage = [
-                e for e in lineage if str(e.get("stored_curve", "")).upper() != dst
-            ]
-            lineage.append(
-                {
-                    "filename": "Curve Editor",
-                    "source_mnemonic": src,
-                    "stored_curve": dst,
-                    "raw_curve": src,
-                }
+            # Update canonical curve_provenance without mutating immutable curve_lineage
+            prov_view, stale_names, unit_warnings = (
+                _sync_well_curve_provenance_and_staleness(
+                    project_id,
+                    well_name,
+                    updates=[
+                        {
+                            "target_curve": dst,
+                            "origin": "rename",
+                            "sources": [src],
+                            "operation": req.operation_summary or f"Renamed from {src}",
+                            "backup_curve": created_ori,
+                            "drop_source_keys": [src],
+                        }
+                    ],
+                    changed_curves=[src, dst],
+                    persist=req.save,
+                )
             )
-            eph_hdr["curve_lineage"] = lineage
-
-            eph_cfg = _ephemeral_well_configs.setdefault((project_id, well_name), {})
-            renames = dict(eph_cfg.get("renamed_curves") or {})
-            renames[dst] = src
-            eph_cfg["renamed_curves"] = renames
-
-            if not is_demo_mode():
-                with get_db() as session:
-                    well_orm = session.scalar(
-                        select(db_models.Well).filter_by(
-                            project_id=project_id, name=well_name
-                        )
-                    )
-                    if well_orm:
-                        hdr_data = dict(well_orm.header_data or {})
-                        db_lineage = list(hdr_data.get("curve_lineage") or [])
-                        db_lineage = [
-                            e
-                            for e in db_lineage
-                            if str(e.get("stored_curve", "")).upper() != dst
-                        ]
-                        db_lineage.append(
-                            {
-                                "filename": "Curve Editor",
-                                "source_mnemonic": src,
-                                "stored_curve": dst,
-                                "raw_curve": src,
-                            }
-                        )
-                        hdr_data["curve_lineage"] = db_lineage
-                        db_renames = dict(hdr_data.get("renamed_curves") or {})
-                        db_renames[dst] = src
-                        hdr_data["renamed_curves"] = db_renames
-                        well_orm.header_data = hdr_data
-                        session.flush()
 
             full_df = _get_merged_dataframe_sync(project_id, well_name)
             stats = (
@@ -34899,8 +35263,12 @@ def workspace_curve_edit(
                 "action": "rename",
                 "curve": src,
                 "target_curve": dst,
+                "ori_curve": created_ori,
                 "saved": True,
                 "stats": stats,
+                "curve_provenance": prov_view,
+                "unit_warning": unit_warnings[0] if unit_warnings else None,
+                "stale_curves": stale_names,
             }
 
         if act == "save_values" and req.depths is not None and req.values is not None:
@@ -34931,6 +35299,41 @@ def workspace_curve_edit(
                 saved_rows = _save_curves_to_well(project_id, well_name, out_df)
             else:
                 _update_in_memory_well_cache(project_id, well_name, out_df)
+
+            prov_sources = (
+                [c.strip().upper() for c in req.source_curves if c and c.strip()]
+                if req.source_curves
+                else [src]
+            )
+            prov_origin = (
+                req.provenance_origin.strip().lower()
+                if req.provenance_origin and req.provenance_origin.strip()
+                else ("splice" if len(prov_sources) > 1 else "transform")
+            )
+            prov_view, stale_names, unit_warnings = (
+                _sync_well_curve_provenance_and_staleness(
+                    project_id,
+                    well_name,
+                    updates=[
+                        {
+                            "target_curve": dst,
+                            "origin": prov_origin,
+                            "sources": prov_sources,
+                            "operation": req.operation_summary
+                            or (
+                                f"Splice ({req.overlap_mode or 'blend'})"
+                                if prov_origin == "splice"
+                                else (req.operation or "Curve edit")
+                            ),
+                            "backup_curve": ori_name
+                            if (ori_name and ori_name in out_df.columns)
+                            else None,
+                        }
+                    ],
+                    changed_curves=[dst],
+                    persist=req.save,
+                )
+            )
             stats_out = {dst: _curve_summary_stats(out_df[dst], out_df["DEPTH"])}
             if ori_name and ori_name in out_df.columns:
                 stats_out[ori_name] = _curve_summary_stats(
@@ -34946,6 +35349,9 @@ def workspace_curve_edit(
                 "saved": req.save,
                 "saved_rows": saved_rows,
                 "stats": stats_out,
+                "curve_provenance": prov_view,
+                "unit_warning": unit_warnings[0] if unit_warnings else None,
+                "stale_curves": stale_names,
                 **dataframe_to_columnar(out_df),
             }
 
@@ -35070,20 +35476,48 @@ def workspace_curve_edit(
                 )
 
             out_df = pd.DataFrame({"DEPTH": full_df["DEPTH"], dst: s_spliced})
+            created_ori: Optional[str] = None
+            if dst in full_df.columns and not dst.endswith("_ORI"):
+                backed = _preserve_ori_backups_for_well(
+                    project_id, well_name, [dst], save=req.save
+                )
+                if f"{dst}_ORI" in backed:
+                    created_ori = f"{dst}_ORI"
             saved_rows = 0
             if req.save:
                 saved_rows = _save_curves_to_well(project_id, well_name, out_df)
             else:
                 _update_in_memory_well_cache(project_id, well_name, out_df)
 
+            prov_view, stale_names, unit_warnings = (
+                _sync_well_curve_provenance_and_staleness(
+                    project_id,
+                    well_name,
+                    updates=[
+                        {
+                            "target_curve": dst,
+                            "origin": "splice",
+                            "sources": valid_srcs,
+                            "operation": req.operation_summary or f"Splice ({ov_mode})",
+                            "backup_curve": created_ori,
+                        }
+                    ],
+                    changed_curves=[dst],
+                    persist=req.save,
+                )
+            )
             return {
                 "well_name": well_name,
                 "action": "splice",
                 "source_curves": valid_srcs,
                 "target_curve": dst,
+                "ori_curve": created_ori,
                 "saved": req.save,
                 "saved_rows": saved_rows,
                 "stats": {dst: _curve_summary_stats(out_df[dst], out_df["DEPTH"])},
+                "curve_provenance": prov_view,
+                "unit_warning": unit_warnings[0] if unit_warnings else None,
+                "stale_curves": stale_names,
                 **dataframe_to_columnar(out_df),
             }
 
@@ -35095,6 +35529,13 @@ def workspace_curve_edit(
                 raise ValueError(
                     "Valid target curve mnemonic is required for duplicate"
                 )
+            created_ori_dup: Optional[str] = None
+            if req.preserve_ori and dst != src and dst in full_df.columns:
+                backed = _preserve_ori_backups_for_well(
+                    project_id, well_name, [dst], save=req.save
+                )
+                if f"{dst}_ORI" in backed:
+                    created_ori_dup = f"{dst}_ORI"
             out_df = pd.DataFrame(
                 {
                     "DEPTH": full_df["DEPTH"],
@@ -35104,14 +35545,39 @@ def workspace_curve_edit(
             saved_rows = 0
             if req.save:
                 saved_rows = _save_curves_to_well(project_id, well_name, out_df)
+            else:
+                _update_in_memory_well_cache(project_id, well_name, out_df)
+
+            prov_view, stale_names, unit_warnings = (
+                _sync_well_curve_provenance_and_staleness(
+                    project_id,
+                    well_name,
+                    updates=[
+                        {
+                            "target_curve": dst,
+                            "origin": "duplicate",
+                            "sources": [src],
+                            "operation": req.operation_summary
+                            or f"Duplicated from {src}",
+                            "backup_curve": created_ori_dup,
+                        }
+                    ],
+                    changed_curves=[dst],
+                    persist=req.save,
+                )
+            )
             return {
                 "well_name": well_name,
                 "action": "duplicate",
                 "curve": src,
                 "target_curve": dst,
+                "ori_curve": created_ori_dup,
                 "saved": req.save,
                 "saved_rows": saved_rows,
                 "stats": {dst: _curve_summary_stats(out_df[dst], out_df["DEPTH"])},
+                "curve_provenance": prov_view,
+                "unit_warning": unit_warnings[0] if unit_warnings else None,
+                "stale_curves": stale_names,
                 **dataframe_to_columnar(out_df),
             }
 
@@ -35167,9 +35633,36 @@ def workspace_curve_edit(
             raise ValueError(f"Unsupported curve transform operation: {op}")
 
         out_df = pd.DataFrame({"DEPTH": df["DEPTH"], dst: s})
+        created_ori_tx: Optional[str] = None
+        if dst == src and not dst.endswith("_ORI"):
+            backed = _preserve_ori_backups_for_well(
+                project_id, well_name, [dst], save=req.save
+            )
+            if f"{dst}_ORI" in backed:
+                created_ori_tx = f"{dst}_ORI"
         saved_rows = 0
         if req.save:
             saved_rows = _save_curves_to_well(project_id, well_name, out_df)
+        else:
+            _update_in_memory_well_cache(project_id, well_name, out_df)
+
+        prov_view, stale_names, unit_warnings = (
+            _sync_well_curve_provenance_and_staleness(
+                project_id,
+                well_name,
+                updates=[
+                    {
+                        "target_curve": dst,
+                        "origin": "transform",
+                        "sources": [src],
+                        "operation": req.operation_summary or op,
+                        "backup_curve": created_ori_tx,
+                    }
+                ],
+                changed_curves=[dst],
+                persist=req.save,
+            )
+        )
 
         return {
             "well_name": well_name,
@@ -35177,9 +35670,13 @@ def workspace_curve_edit(
             "operation": op,
             "curve": src,
             "target_curve": dst,
+            "ori_curve": created_ori_tx,
             "saved": req.save,
             "saved_rows": saved_rows,
             "stats": {dst: _curve_summary_stats(s, df["DEPTH"])},
+            "curve_provenance": prov_view,
+            "unit_warning": unit_warnings[0] if unit_warnings else None,
+            "stale_curves": stale_names,
             **dataframe_to_columnar(out_df),
         }
     except ValueError as e:
@@ -35202,6 +35699,10 @@ class WorkspaceSaveComputedRequest(BaseModel):
     curves: Dict[str, List[Any]] = Field(
         default_factory=dict,
         description="Map of curve mnemonic -> values array aligned with depths",
+    )
+    curve_provenance: Optional[Dict[str, Dict[str, Any]]] = Field(
+        default=None,
+        description="Optional per-curve provenance metadata updates to persist alongside saved curves",
     )
 
 
@@ -35250,12 +35751,47 @@ def workspace_save_computed_curves(
             project_id, well_name, out_df, clear_nulls=True
         )
 
+        prov_updates: List[Dict[str, Any]] = []
+        if isinstance(req.curve_provenance, dict):
+            for p_col, p_meta in req.curve_provenance.items():
+                pc = str(p_col or "").strip().upper()
+                if (
+                    not pc
+                    or pc not in saved_curve_names
+                    or not isinstance(p_meta, dict)
+                ):
+                    continue
+                prov_updates.append(
+                    {
+                        "target_curve": pc,
+                        "origin": p_meta.get("origin") or "transform",
+                        "sources": p_meta.get("sources") or [pc],
+                        "operation": p_meta.get("operation"),
+                        "backup_curve": p_meta.get("backup_curve"),
+                        "backup_source": p_meta.get("backup_source"),
+                        "stored_unit": p_meta.get("stored_unit"),
+                    }
+                )
+        non_ori_saved = [c for c in saved_curve_names if not c.endswith("_ORI")]
+        prov_view, stale_names, unit_warnings = (
+            _sync_well_curve_provenance_and_staleness(
+                project_id,
+                well_name,
+                updates=prov_updates,
+                changed_curves=non_ori_saved,
+                persist=True,
+            )
+        )
+
         return {
             "well_name": well_name,
             "module": req.module,
             "saved": True,
             "saved_rows": saved_rows,
             "saved_curves": saved_curve_names,
+            "curve_provenance": prov_view,
+            "unit_warnings": unit_warnings,
+            "stale_curves": stale_names,
         }
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e

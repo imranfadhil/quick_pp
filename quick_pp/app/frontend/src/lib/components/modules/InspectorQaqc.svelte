@@ -124,9 +124,46 @@
 
 	// Curve Management (Duplicate / Rename / Delete) state
 	let duplicateTargetName = $state<string>('');
+	let duplicatePreserveOri = $state<boolean>(true);
+	let confirmDuplicateOverwrite = $state<boolean>(false);
 	let renameTargetName = $state<string>('');
+	let renamePreserveOri = $state<boolean>(true);
+	let confirmRenameOverwrite = $state<boolean>(false);
 	let confirmDeleteCurve = $state<boolean>(false);
 	let editStatusMsg = $state<string | null>(null);
+
+	let activeCurveEditInfo = $derived(wellData.isCurveEdited(workbench.selectedQaqcCurve));
+	let duplicateTargetUp = $derived(duplicateTargetName.trim().toUpperCase().replace(/\s+/g, '_'));
+	let duplicateWillOverwrite = $derived(
+		Boolean(
+			duplicateTargetUp &&
+				duplicateTargetUp !== workbench.selectedQaqcCurve &&
+				wellData.curves[duplicateTargetUp]
+		)
+	);
+	let duplicateTargetHasOri = $derived(
+		Boolean(duplicateTargetUp && wellData.curves[`${duplicateTargetUp}_ORI`])
+	);
+	let renameTargetUp = $derived(renameTargetName.trim().toUpperCase().replace(/\s+/g, '_'));
+	let renameWillOverwrite = $derived(
+		Boolean(
+			renameTargetUp &&
+				renameTargetUp !== workbench.selectedQaqcCurve &&
+				wellData.curves[renameTargetUp]
+		)
+	);
+	let renameTargetHasOri = $derived(
+		Boolean(renameTargetUp && wellData.curves[`${renameTargetUp}_ORI`])
+	);
+
+	$effect(() => {
+		duplicateTargetUp;
+		confirmDuplicateOverwrite = false;
+	});
+	$effect(() => {
+		renameTargetUp;
+		confirmRenameOverwrite = false;
+	});
 
 	// --- Resolution Enhancement (1D constrained deconvolution) State ---
 	let enhSummary = $state<{
@@ -632,6 +669,8 @@
 		}
 		duplicateTargetName = active ? `${active}_COPY` : '';
 		renameTargetName = active || '';
+		confirmDuplicateOverwrite = false;
+		confirmRenameOverwrite = false;
 		confirmDeleteCurve = false;
 	});
 
@@ -753,29 +792,45 @@
 		await applyCurveTransform(persist, editValue);
 	}
 
-	async function handleDuplicateCurve() {
+	async function handleDuplicateCurve(forceOverwrite: boolean = false) {
 		const src = workbench.selectedQaqcCurve;
-		if (!src || !duplicateTargetName.trim()) return;
+		if (!src || !duplicateTargetUp) return;
+		if (duplicateWillOverwrite && !forceOverwrite && !confirmDuplicateOverwrite) {
+			confirmDuplicateOverwrite = true;
+			return;
+		}
 		wellData.lastError = null;
 		editStatusMsg = null;
 		try {
-			const dst = duplicateTargetName.trim().toUpperCase();
-			await wellData.duplicateCurve(src, dst, true);
-			editStatusMsg = `Duplicated ${src} → ${dst} ✓`;
+			const dst = duplicateTargetUp;
+			const shouldBackup = duplicateWillOverwrite && duplicatePreserveOri && !duplicateTargetHasOri;
+			await wellData.duplicateCurve(src, dst, true, shouldBackup);
+			confirmDuplicateOverwrite = false;
+			editStatusMsg = shouldBackup
+				? `Duplicated ${src} → ${dst} (kept ${dst}_ORI) ✓`
+				: `Duplicated ${src} → ${dst} ✓`;
 		} catch (e: any) {
 			wellData.lastError = e?.message || 'Failed to duplicate curve';
 		}
 	}
 
-	async function handleRenameCurve() {
+	async function handleRenameCurve(forceOverwrite: boolean = false) {
 		const src = workbench.selectedQaqcCurve;
-		if (!src || !renameTargetName.trim()) return;
+		if (!src || !renameTargetUp) return;
+		if (renameWillOverwrite && !forceOverwrite && !confirmRenameOverwrite) {
+			confirmRenameOverwrite = true;
+			return;
+		}
 		wellData.lastError = null;
 		editStatusMsg = null;
 		try {
-			const dst = renameTargetName.trim().toUpperCase();
-			await wellData.renameCurve(src, dst, true);
-			editStatusMsg = `Renamed ${src} → ${dst} ✓`;
+			const dst = renameTargetUp;
+			const shouldBackup = renameWillOverwrite && renamePreserveOri && !renameTargetHasOri;
+			await wellData.renameCurve(src, dst, true, shouldBackup);
+			confirmRenameOverwrite = false;
+			editStatusMsg = shouldBackup
+				? `Renamed ${src} → ${dst} (kept ${dst}_ORI) ✓`
+				: `Renamed ${src} → ${dst} ✓`;
 		} catch (e: any) {
 			wellData.lastError = e?.message || 'Failed to rename curve';
 		}
@@ -2294,8 +2349,9 @@
 					<button
 						type="button"
 						onclick={handleRestoreCurve}
-						title="Restore curve from original backup ({activeOriCurveName ||
-							'original'})"
+						title={activeOriCurveName
+							? `Restore ${workbench.selectedQaqcCurve} from ${activeOriCurveName}${activeCurveEditInfo.backupSource && activeCurveEditInfo.backupSource !== workbench.selectedQaqcCurve ? ` (originally from ${activeCurveEditInfo.backupSource})` : ''}`
+							: 'Restore curve to original baseline'}
 						class="h-7 shrink-0 rounded-sm border border-amber-300 bg-amber-50 px-2 text-[10px] font-semibold text-amber-800 hover:bg-amber-100"
 					>
 						↺ Revert
@@ -2316,11 +2372,14 @@
 				<div
 					class="mt-1 flex items-center justify-between rounded-xs border border-slate-200 bg-slate-50 px-2 py-0.5 text-[10px] text-slate-600"
 				>
-					<span
-						>Original backup preserved as <strong class="mono-num text-slate-800"
-							>{activeOriCurveName}</strong
-						></span
-					>
+					<span>
+						Backup: <strong class="mono-num text-slate-800">{activeOriCurveName}</strong>
+						{#if activeCurveEditInfo.backupSource && activeCurveEditInfo.backupSource !== workbench.selectedQaqcCurve}
+							<span class="text-slate-500">
+								(from <span class="mono-num">{activeCurveEditInfo.backupSource}</span>)
+							</span>
+						{/if}
+					</span>
 					<button
 						type="button"
 						onclick={() => {
@@ -2330,6 +2389,21 @@
 						class="font-semibold text-blue-700 hover:underline"
 					>
 						View {activeOriCurveName}
+					</button>
+				</div>
+			{/if}
+			{#if wellData.lastUnitWarning}
+				<div
+					class="mt-1 flex items-start justify-between gap-1.5 rounded-xs border border-amber-300 bg-amber-50 px-2 py-1 text-[10px] leading-snug text-amber-900"
+				>
+					<span>⚠ {wellData.lastUnitWarning}</span>
+					<button
+						type="button"
+						onclick={() => (wellData.lastUnitWarning = null)}
+						aria-label="Dismiss unit warning"
+						class="shrink-0 font-bold text-amber-800 hover:text-amber-950"
+					>
+						×
 					</button>
 				</div>
 			{/if}
@@ -3047,33 +3121,99 @@
 			{:else}
 				<!-- Curve Management Mode: Duplicate, Rename, Delete -->
 				<div class="mt-1.5 space-y-2">
-					<!-- Duplicate Curve -->
+					<!-- Duplicate Curve (Non-Destructive Copy / Standard Remap) -->
 					<div
 						class="rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-app)] p-2"
 					>
 						<div
 							class="mb-1 text-[10px] font-semibold text-[var(--text-muted)] uppercase"
 						>
-							Duplicate <span class="mono-num text-[var(--text-primary)]"
+							Duplicate / Assign <span class="mono-num text-[var(--text-primary)]"
 								>{workbench.selectedQaqcCurve}</span
 							> As
 						</div>
 						<div class="flex items-center gap-1.5">
 							<input
 								type="text"
-								placeholder="New curve name (e.g. GR_RAW)"
+								placeholder="New or standard mnemonic (e.g. RT)"
 								bind:value={duplicateTargetName}
 								class="mono-num h-6 min-w-0 flex-1 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 text-xs uppercase"
 							/>
 							<button
 								type="button"
-								disabled={wellData.isCalculating || !duplicateTargetName.trim()}
-								onclick={handleDuplicateCurve}
+								disabled={wellData.isCalculating || !duplicateTargetUp}
+								onclick={() => handleDuplicateCurve(false)}
 								class="h-6 shrink-0 rounded-sm bg-[var(--accent-primary)] px-2.5 text-[11px] font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
 							>
-								Duplicate
+								{duplicateWillOverwrite ? 'Replace...' : 'Duplicate'}
 							</button>
 						</div>
+						<div class="mt-1.5 flex flex-wrap items-center gap-1">
+							<span class="text-[9.5px] text-[var(--text-muted)]">Standard Target:</span>
+							{#each REQUIRED_STANDARD as stdMnem}
+								<button
+									type="button"
+									onclick={() => (duplicateTargetName = stdMnem)}
+									class="mono-num py-0.2 rounded-xs border px-1.5 text-[9.5px] font-semibold {duplicateTargetUp ===
+									stdMnem
+										? 'border-blue-600 bg-blue-600 text-white'
+										: 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:border-blue-300 hover:bg-blue-50 hover:text-blue-700'}"
+								>
+									{stdMnem}
+								</button>
+							{/each}
+						</div>
+						{#if duplicateWillOverwrite}
+							<div
+								class="mt-1.5 space-y-1 rounded-xs border border-amber-300 bg-amber-50/90 p-1.5 text-[10px] text-amber-950"
+							>
+								<div>
+									Target <strong class="mono-num">{duplicateTargetUp}</strong> already exists
+									{#if wellData.isCurveEdited(duplicateTargetUp).label}
+										<span class="text-amber-800">
+											({wellData.isCurveEdited(duplicateTargetUp).label})
+										</span>
+									{/if}
+									and will be replaced with <strong class="mono-num">{workbench.selectedQaqcCurve}</strong>.
+								</div>
+								{#if duplicateTargetHasOri}
+									<div class="text-[9.5px] text-amber-800">
+										Existing <span class="mono-num font-semibold">{duplicateTargetUp}_ORI</span> backup will be kept untouched.
+									</div>
+								{:else}
+									<label class="flex cursor-pointer items-center gap-1.5 text-[10px]">
+										<input
+											type="checkbox"
+											bind:checked={duplicatePreserveOri}
+											class="h-3 w-3 accent-amber-600"
+										/>
+										<span>
+											Backup overwritten <span class="mono-num font-semibold">{duplicateTargetUp}</span> as
+											<span class="mono-num font-semibold">{duplicateTargetUp}_ORI</span>
+										</span>
+									</label>
+								{/if}
+								{#if confirmDuplicateOverwrite}
+									<div class="flex items-center justify-end gap-1.5 pt-0.5">
+										<button
+											type="button"
+											onclick={() => (confirmDuplicateOverwrite = false)}
+											class="h-5 rounded-xs border border-amber-300 bg-white px-2 text-[10px] text-amber-900 hover:bg-amber-100"
+										>
+											Cancel
+										</button>
+										<button
+											type="button"
+											disabled={wellData.isCalculating}
+											onclick={() => handleDuplicateCurve(true)}
+											class="h-5 rounded-xs bg-amber-700 px-2 text-[10px] font-semibold text-white hover:bg-amber-800 disabled:opacity-50"
+										>
+											Confirm Replace {duplicateTargetUp}
+										</button>
+									</div>
+								{/if}
+							</div>
+						{/if}
 					</div>
 
 					<!-- Rename Curve -->
@@ -3097,15 +3237,59 @@
 							<button
 								type="button"
 								disabled={wellData.isCalculating ||
-									!renameTargetName.trim() ||
-									renameTargetName.trim().toUpperCase() ===
-										workbench.selectedQaqcCurve}
-								onclick={handleRenameCurve}
+									!renameTargetUp ||
+									renameTargetUp === workbench.selectedQaqcCurve}
+								onclick={() => handleRenameCurve(false)}
 								class="h-6 shrink-0 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 text-[11px] font-semibold text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] disabled:opacity-50"
 							>
-								Rename
+								{renameWillOverwrite ? 'Replace...' : 'Rename'}
 							</button>
 						</div>
+						{#if renameWillOverwrite}
+							<div
+								class="mt-1.5 space-y-1 rounded-xs border border-amber-300 bg-amber-50/90 p-1.5 text-[10px] text-amber-950"
+							>
+								<div>
+									Target <strong class="mono-num">{renameTargetUp}</strong> already exists and will be overwritten (and <strong class="mono-num">{workbench.selectedQaqcCurve}</strong> removed).
+								</div>
+								{#if renameTargetHasOri}
+									<div class="text-[9.5px] text-amber-800">
+										Existing <span class="mono-num font-semibold">{renameTargetUp}_ORI</span> backup will be kept untouched.
+									</div>
+								{:else}
+									<label class="flex cursor-pointer items-center gap-1.5 text-[10px]">
+										<input
+											type="checkbox"
+											bind:checked={renamePreserveOri}
+											class="h-3 w-3 accent-amber-600"
+										/>
+										<span>
+											Backup overwritten <span class="mono-num font-semibold">{renameTargetUp}</span> as
+											<span class="mono-num font-semibold">{renameTargetUp}_ORI</span>
+										</span>
+									</label>
+								{/if}
+								{#if confirmRenameOverwrite}
+									<div class="flex items-center justify-end gap-1.5 pt-0.5">
+										<button
+											type="button"
+											onclick={() => (confirmRenameOverwrite = false)}
+											class="h-5 rounded-xs border border-amber-300 bg-white px-2 text-[10px] text-amber-900 hover:bg-amber-100"
+										>
+											Cancel
+										</button>
+										<button
+											type="button"
+											disabled={wellData.isCalculating}
+											onclick={() => handleRenameCurve(true)}
+											class="h-5 rounded-xs bg-amber-700 px-2 text-[10px] font-semibold text-white hover:bg-amber-800 disabled:opacity-50"
+										>
+											Confirm Rename → {renameTargetUp}
+										</button>
+									</div>
+								{/if}
+							</div>
+						{/if}
 						{#if missingStandardCurves.length > 0}
 							<div class="mt-1.5 flex flex-wrap items-center gap-1">
 								<span class="text-[9.5px] text-[var(--text-muted)]"
@@ -3283,19 +3467,19 @@
 													{#if grp.key === 'edited'}
 														{@const editInfo =
 															wellData.isCurveEdited(c)}
-														{#if editInfo.source}
+														{#if editInfo.label}
 															<span
-																class="py-0.2 ml-1 rounded-xs border border-amber-300 bg-amber-50 px-1 text-[8.5px] font-medium text-amber-800"
-																title="Renamed from {editInfo.source}"
+																class="py-0.2 ml-1 rounded-xs border px-1 text-[8.5px] font-medium {editInfo.tone ===
+																'import'
+																	? 'border-sky-300 bg-sky-50 text-sky-800'
+																	: editInfo.tone === 'pending'
+																		? 'border-dashed border-amber-400 bg-amber-50/80 text-amber-900'
+																		: 'border-amber-300 bg-amber-50 text-amber-800'}"
+																title={editInfo.tooltip || editInfo.reason || editInfo.label}
 															>
-																from {editInfo.source}
-															</span>
-														{:else if editInfo.reason}
-															<span
-																class="py-0.2 ml-1 rounded-xs border border-amber-300 bg-amber-50 px-1 text-[8.5px] font-medium text-amber-800"
-																title={editInfo.reason}
-															>
-																{editInfo.reason}
+																{editInfo.label}{editInfo.tone === 'pending'
+																	? '*'
+																	: ''}{editInfo.unitWarning ? ' ⚠' : ''}
 															</span>
 														{/if}
 													{/if}

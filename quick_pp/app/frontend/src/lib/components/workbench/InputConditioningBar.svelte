@@ -19,6 +19,7 @@
 		'RT_ENV_CORR',
 		'DT_ENV_CORR'
 	];
+	const CANONICAL_PROVENANCE_INPUTS = ['GR', 'RT', 'NPHI', 'RHOB', 'DTC', 'CALI', 'PEF'];
 	const QC_CONF_CURVES = [
 		'GR_QC_CONF',
 		'NPHI_QC_CONF',
@@ -62,7 +63,44 @@
 	let hasEnh = $derived(ENH_CURVES.some((c) => curvePool.has(c)));
 	let hasCoreRhoMa = $derived(showCoreRhoMa && workbench.scalParams.gd_calibrated);
 
+	let mappedInputSources = $derived.by(() => {
+		if (scope !== 'single-well') return [];
+		const out: Array<{
+			curve: string;
+			label: string;
+			tooltip: string;
+			tone: 'import' | 'analyst' | 'pending';
+			hasWarning: boolean;
+		}> = [];
+		for (const c of CANONICAL_PROVENANCE_INPUTS) {
+			if (!wellData.curves[c]) continue;
+			const info = wellData.isCurveEdited(c);
+			if (info.edited && info.label) {
+				out.push({
+					curve: c,
+					label: info.label,
+					tooltip: info.tooltip || info.reason || info.label,
+					tone: info.tone ?? 'analyst',
+					hasWarning: Boolean(info.unitWarning)
+				});
+			}
+		}
+		return out;
+	});
+
 	let hasAnyLayer = $derived(
+		oriCount > 0 ||
+			hasImp ||
+			hasBhRecon ||
+			hasEnvCorr ||
+			hasQcConf ||
+			hasNorm ||
+			hasEnh ||
+			hasCoreRhoMa ||
+			mappedInputSources.length > 0
+	);
+
+	let hasToggleableLayer = $derived(
 		oriCount > 0 ||
 			hasImp ||
 			hasBhRecon ||
@@ -118,24 +156,26 @@
 			<span class="font-semibold tracking-wide text-[var(--text-secondary)] uppercase">
 				Upstream Log Inputs
 			</span>
-			{#if anyActive}
-				<button
-					type="button"
-					onclick={bypassAll}
-					title="Non-destructively turn off all upstream edits & corrections to evaluate on raw logs"
-					class="font-semibold text-amber-700 hover:underline"
-				>
-					All Raw (Bypass)
-				</button>
-			{:else}
-				<button
-					type="button"
-					onclick={enableDefaults}
-					title="Re-enable active curve edits and environmental corrections"
-					class="font-semibold text-blue-700 hover:underline"
-				>
-					Restore Active
-				</button>
+			{#if hasToggleableLayer}
+				{#if anyActive}
+					<button
+						type="button"
+						onclick={bypassAll}
+						title="Non-destructively turn off all upstream edits & corrections to evaluate on raw logs"
+						class="font-semibold text-amber-700 hover:underline"
+					>
+						All Raw (Bypass)
+					</button>
+				{:else}
+					<button
+						type="button"
+						onclick={enableDefaults}
+						title="Re-enable active curve edits and environmental corrections"
+						class="font-semibold text-blue-700 hover:underline"
+					>
+						Restore Active
+					</button>
+				{/if}
 			{/if}
 		</div>
 
@@ -300,5 +340,26 @@
 				</button>
 			{/if}
 		</div>
+
+		{#if mappedInputSources.length > 0}
+			<div
+				class="mt-1 flex flex-wrap items-center gap-1 border-t border-[var(--border-hairline)]/70 pt-1"
+			>
+				<span class="text-[9px] font-medium text-[var(--text-muted)]">Sources:</span>
+				{#each mappedInputSources as src (src.curve)}
+					<span
+						title={src.tooltip}
+						class="mono-num rounded-xs border px-1 py-0.2 text-[8.5px] font-medium {src.tone ===
+						'import'
+							? 'border-sky-200 bg-sky-50 text-sky-800'
+							: src.tone === 'pending'
+								? 'border-dashed border-amber-400 bg-amber-50/80 text-amber-900'
+								: 'border-amber-300 bg-amber-50 text-amber-800'}"
+					>
+						<strong>{src.curve}</strong> · {src.label}{src.hasWarning ? ' ⚠' : ''}
+					</span>
+				{/each}
+			</div>
+		{/if}
 	</div>
 {/if}

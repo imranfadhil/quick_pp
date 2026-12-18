@@ -1197,8 +1197,16 @@ async def commit_log_files(request: Request) -> Dict[str, Any]:
                     for mk, mv in primary_meta.items():
                         if mv is not None or mk not in merged_demo_hdr:
                             merged_demo_hdr[mk] = mv
+                    from quick_pp.core.curve_provenance import (
+                        seed_provenance_from_lineage,
+                    )
+
                     merged_demo_hdr["curve_lineage"] = (
                         list(merged_demo_hdr.get("curve_lineage") or []) + lineage
+                    )
+                    merged_demo_hdr["curve_provenance"] = seed_provenance_from_lineage(
+                        merged_demo_hdr["curve_lineage"],
+                        merged_demo_hdr.get("curve_provenance"),
                     )
                     _ephemeral_well_headers[(project_id, well_name)] = merged_demo_hdr
                     from quick_pp.app.backend.services.workspace import (
@@ -1266,9 +1274,17 @@ async def commit_log_files(request: Request) -> Dict[str, Any]:
                                 if curve.mnemonic == entry["stored_curve"]:
                                     curve.unit = entry["stored_unit"]
                                     break
+                        from quick_pp.core.curve_provenance import (
+                            seed_provenance_from_lineage,
+                        )
+
                         header = dict(well_obj.header_data or {})
                         header["curve_lineage"] = (
                             list(header.get("curve_lineage") or []) + lineage
+                        )
+                        header["curve_provenance"] = seed_provenance_from_lineage(
+                            header["curve_lineage"],
+                            header.get("curve_provenance"),
                         )
                         well_obj.header_data = header
                         if is_existing_well and isinstance(db_merge_summary, dict):

@@ -11,6 +11,11 @@ import {
 	normalizeProvenanceModuleKey,
 	type CalculationProvenanceEnvelope
 } from '$lib/utils/provenanceHelpers';
+import {
+	resolveCurveEditInfo,
+	type CurveEditBadgeInfo,
+	type CurveProvenanceEntry
+} from '$lib/utils/curveProvenance';
 import type { CoreComparisonMetrics, CurveSummaryStats } from '$lib/api/schema';
 import { appStatus } from './status.svelte';
 import {
@@ -745,6 +750,57 @@ class WellDataState {
 	header = $state<Record<string, any>>({});
 	config = $state<Record<string, any>>({});
 	renamedCurves = $state<Record<string, string>>({});
+	curveProvenance = $state<Record<string, CurveProvenanceEntry>>({});
+	pendingCurveProvenance = $state<Record<string, CurveProvenanceEntry>>({});
+	lastUnitWarning = $state<string | null>(null);
+
+	private syncProvenanceFromServer(
+		res:
+			| {
+					curve_provenance?: Record<string, CurveProvenanceEntry>;
+					stale_curves?: string[];
+					unit_warning?: string | null;
+					unit_warnings?: string[];
+			  }
+			| null
+			| undefined,
+		clearedPendingCols: string[] = []
+	) {
+		if (res?.curve_provenance && typeof res.curve_provenance === 'object') {
+			this.curveProvenance = { ...res.curve_provenance };
+			this.header = { ...this.header, curve_provenance: { ...res.curve_provenance } };
+			const nextRenames: Record<string, string> = {};
+			for (const [k, entry] of Object.entries(res.curve_provenance)) {
+				const primary = entry?.sources?.[0] || entry?.root_source;
+				if (primary && primary !== k) nextRenames[k] = primary;
+			}
+			this.renamedCurves = nextRenames;
+		}
+		if (clearedPendingCols.length > 0) {
+			const nextPending = { ...this.pendingCurveProvenance };
+			for (const col of clearedPendingCols) {
+				delete nextPending[col.trim().toUpperCase()];
+			}
+			this.pendingCurveProvenance = nextPending;
+		}
+		const warning =
+			res?.unit_warning ??
+			(Array.isArray(res?.unit_warnings) && res.unit_warnings.length > 0
+				? res.unit_warnings[0]
+				: null);
+		this.lastUnitWarning = warning || null;
+		if (warning) {
+			appStatus.warn(warning, workbench.wellId ?? undefined);
+		}
+		if (
+			Array.isArray(res?.stale_curves) &&
+			res.stale_curves.length > 0 &&
+			workbench.projectId &&
+			workbench.wellId
+		) {
+			void this.refreshStaleCurves(workbench.projectId, workbench.wellId);
+		}
+	}
 
 	get datumElevationInfo() {
 		const h = (this.header || {}) as Record<string, any>;
@@ -1096,122 +1152,22 @@ class WellDataState {
 	});
 
 	/**
-	 * Determines whether a curve has been edited (renamed, in-place edited, core shifted, etc.)
-	 * and returns provenance information such as the source mnemonic it was renamed from.
+	 * Determines whether a curve has been edited or mapped (LAS alias, duplicate,
+	 * rename, math edit, splice, core depth shift, etc.) from canonical
+	 * `curveProvenance` + `pendingCurveProvenance` (with read-only legacy fallback
+	 * to `header.curve_lineage`, never heuristic guessing).
 	 */
-	isCurveEdited(c: string): { edited: boolean; reason?: string; source?: string } {
-		if (!c) return { edited: false };
-		const up = c.trim().toUpperCase();
-
-		// 1. In-place edit with _ORI backup (e.g. GR modified while GR_ORI exists)
-		if (!up.endsWith('_ORI') && this.curves[`${up}_ORI`]) {
-			return { edited: true, reason: 'in-place edit', source: `${up}_ORI` };
-		}
-
-		// 2. Tracked runtime renames (e.g. RT renamed from RDEEP)
-		if (this.renamedCurves[up]) {
-			return { edited: true, reason: 'renamed', source: this.renamedCurves[up] };
-		}
-
-		// 3. Saved renames in well config
-		const cfgRenames = (this.config as any)?.renamed_curves;
-		if (cfgRenames && typeof cfgRenames === 'object' && cfgRenames[up]) {
-			return { edited: true, reason: 'renamed', source: cfgRenames[up] };
-		}
-
-		// 4. Imported LAS curve lineage (stored_curve !== source_mnemonic)
-		const lineage = this.header?.curve_lineage;
-		if (Array.isArray(lineage)) {
-			for (const entry of lineage) {
-				const stored = String(entry.stored_curve || '').trim().toUpperCase();
-				const src = String(entry.source_mnemonic || entry.raw_curve || '').trim().toUpperCase();
-				if (stored === up && src && src !== up) {
-					return { edited: true, reason: 'renamed', source: src };
-				}
-			}
-		}
-
-		// 5. Mnemonic aliasing when the raw source curve is also present in the well
-		// (e.g. RT renamed from RDEEP; RDEEP is kept as raw curve in data)
-		if (up === 'RT') {
-			const rawCandidate = ['RDEEP', 'RTRUE', 'RD', 'LLD', 'ILD', 'HRLD', 'AT90', 'RLA5'].find(
-				(r) => r !== up && Boolean(this.curves[r])
-			);
-			if (rawCandidate) {
-				return { edited: true, reason: 'renamed', source: rawCandidate };
-			}
-		}
-		if (up === 'RM') {
-			const rawCandidate = ['RMED', 'ILM', 'RILM', 'LLM', 'RLA3', 'AT30', 'AT60'].find(
-				(r) => r !== up && Boolean(this.curves[r])
-			);
-			if (rawCandidate) {
-				return { edited: true, reason: 'renamed', source: rawCandidate };
-			}
-		}
-		if (up === 'RS') {
-			const rawCandidate = ['RSHAL', 'RSHA', 'LLS', 'SFL', 'RLA1', 'AT10'].find(
-				(r) => r !== up && Boolean(this.curves[r])
-			);
-			if (rawCandidate) {
-				return { edited: true, reason: 'renamed', source: rawCandidate };
-			}
-		}
-		if (up === 'RXO') {
-			const rawCandidate = ['MSFL', 'RXOZ', 'RMLL', 'MLL', 'MCFL', 'RFOC'].find(
-				(r) => r !== up && Boolean(this.curves[r])
-			);
-			if (rawCandidate) {
-				return { edited: true, reason: 'renamed', source: rawCandidate };
-			}
-		}
-		if (up === 'GR') {
-			const rawCandidate = ['GRD', 'CGR', 'SGR', 'GAM', 'GMAX'].find(
-				(r) => r !== up && Boolean(this.curves[r])
-			);
-			if (rawCandidate) {
-				return { edited: true, reason: 'renamed', source: rawCandidate };
-			}
-		}
-		if (up === 'RHOB') {
-			const rawCandidate = ['DEN', 'RHOZ', 'RHO8', 'BD', 'RHOB_RAW'].find(
-				(r) => r !== up && Boolean(this.curves[r])
-			);
-			if (rawCandidate) {
-				return { edited: true, reason: 'renamed', source: rawCandidate };
-			}
-		}
-		if (up === 'NPHI') {
-			const rawCandidate = ['CNL', 'TNPH', 'NPHZ', 'NPHI_RAW'].find(
-				(r) => r !== up && Boolean(this.curves[r])
-			);
-			if (rawCandidate) {
-				return { edited: true, reason: 'renamed', source: rawCandidate };
-			}
-		}
-		if (up === 'DT' || up === 'DTC') {
-			const rawCandidate = ['AC', 'DT24', 'DTP', 'DTCO'].find(
-				(r) => r !== up && Boolean(this.curves[r])
-			);
-			if (rawCandidate) {
-				return { edited: true, reason: 'renamed', source: rawCandidate };
-			}
-		}
-
-		// 6. Modified in qaqc-edit module
-		if (this.pendingModuleCurves['qaqc-edit']?.includes(up)) {
-			return { edited: true, reason: 'edited in QAQC' };
-		}
-
-		// 7. Core depth shift applied to core log curves
-		if (
-			this.coreShiftApplied &&
-			(up === 'CPORE' || up === 'CPERM' || up === 'CPOR' || up === 'CKHA' || up === 'CKVA')
-		) {
-			return { edited: true, reason: 'core depth shifted' };
-		}
-
-		return { edited: false };
+	isCurveEdited(c: string): CurveEditBadgeInfo {
+		return resolveCurveEditInfo(c, {
+			curveProvenance: this.curveProvenance,
+			pendingCurveProvenance: this.pendingCurveProvenance,
+			curveLineage: Array.isArray(this.header?.curve_lineage)
+				? this.header.curve_lineage
+				: null,
+			curves: this.curves,
+			pendingQaqcEditCurves: this.pendingModuleCurves['qaqc-edit'] ?? null,
+			coreShiftApplied: this.coreShiftApplied
+		});
 	}
 
 	availableZones = $derived.by(() => {
@@ -2546,20 +2502,19 @@ class WellDataState {
 				...(data.config || {})
 			};
 
-			// Initialize renamed curves mapping from config, header, and curve lineage
-			const initRenames: Record<string, string> = {
-				...((data.config as any)?.renamed_curves || {}),
-				...((this.header as any)?.renamed_curves || {})
-			};
-			const lineage = (this.header as any)?.curve_lineage || (data as any).header?.curve_lineage;
-			if (Array.isArray(lineage)) {
-				for (const entry of lineage) {
-					const stored = String(entry.stored_curve || '').trim().toUpperCase();
-					const src = String(entry.source_mnemonic || entry.raw_curve || '').trim().toUpperCase();
-					if (stored && src && stored !== src) {
-						initRenames[stored] = src;
-					}
-				}
+			// Initialize canonical curve provenance from backend SSOT (never overwritten by legacy lineage)
+			const loadedProv =
+				((this.header as any)?.curve_provenance as Record<string, CurveProvenanceEntry>) ||
+				((data as any).header?.curve_provenance as Record<string, CurveProvenanceEntry>) ||
+				{};
+			this.curveProvenance = { ...loadedProv };
+			this.pendingCurveProvenance = {};
+			this.lastUnitWarning = null;
+
+			const initRenames: Record<string, string> = {};
+			for (const [k, entry] of Object.entries(loadedProv)) {
+				const primary = entry?.sources?.[0] || entry?.root_source;
+				if (primary && primary !== k) initRenames[k] = primary;
 			}
 			this.renamedCurves = initRenames;
 			this.pendingModuleCurves = {};
@@ -3296,14 +3251,26 @@ class WellDataState {
 				const depthsToSend = scopedRowIndices
 					? scopedRowIndices.map((idx) => (Number.isFinite(deptArr[idx]) ? deptArr[idx] : null))
 					: deptArr.map((d) => (Number.isFinite(d) ? d : null));
-				await postJson(
+				const pendingProvPayload: Record<string, CurveProvenanceEntry> = {};
+				for (const col of Object.keys(curvesPayload)) {
+					const pEntry = this.pendingCurveProvenance[col];
+					if (pEntry) pendingProvPayload[col] = pEntry;
+				}
+				const saveRes = await postJson<{
+					curve_provenance?: Record<string, CurveProvenanceEntry>;
+					stale_curves?: string[];
+					unit_warnings?: string[];
+				}>(
 					`/quick_pp/workspace/projects/${encodeURIComponent(pid)}/wells/${encodeURIComponent(wid)}/save_computed`,
 					{
 						module: moduleKey,
 						depths: depthsToSend,
-						curves: curvesPayload
+						curves: curvesPayload,
+						curve_provenance:
+							Object.keys(pendingProvPayload).length > 0 ? pendingProvPayload : undefined
 					}
 				);
+				this.syncProvenanceFromServer(saveRes, Object.keys(curvesPayload));
 
 				const nextCommitted = { ...this.committedBaseCurves };
 				for (const col of Object.keys(curvesPayload)) {
@@ -3899,11 +3866,49 @@ class WellDataState {
 		this.stats = nextStats;
 		workbench.selectedQaqcCurve = dst;
 
+		const opSummary =
+			op === 'add'
+				? `shift ${val >= 0 ? '+' : ''}${val}`
+				: op === 'subtract'
+					? `shift -${val}`
+					: op === 'multiply'
+						? `×${val}`
+						: op === 'divide'
+							? `÷${val}`
+							: op === 'linear'
+								? `${scale}·X${offset >= 0 ? '+' : ''}${offset}`
+								: op === 'depth_shift'
+									? `depth shift ${val >= 0 ? '+' : ''}${val}m`
+									: op === 'smooth'
+										? `smooth (${win}pts)`
+										: op;
+		const priorDstProv = this.pendingCurveProvenance[dst] ?? this.curveProvenance[dst];
+		const priorSrcProv = this.pendingCurveProvenance[src] ?? this.curveProvenance[src];
+		const resolvedRoot =
+			dst === src
+				? (priorDstProv?.root_source ?? priorDstProv?.sources?.[0] ?? src)
+				: (priorSrcProv?.root_source ?? src);
+		const localProvEntry: CurveProvenanceEntry = {
+			origin: 'transform',
+			sources: [src],
+			root_source: resolvedRoot,
+			operation: opSummary,
+			backup_curve: dst === src && oriName && nextCurves[oriName] ? oriName : priorDstProv?.backup_curve ?? null,
+			backup_source:
+				dst === src && oriName && nextCurves[oriName]
+					? (priorDstProv?.backup_source ?? resolvedRoot)
+					: priorDstProv?.backup_source ?? null
+		};
+
 		if (opts.persist && workbench.projectId && workbench.wellId) {
 			this.isCalculating = true;
 			try {
 				const oriToSave = dst === src && oriName ? nextCurves[oriName] : null;
-				await postJson(
+				const res = await postJson<{
+					curve_provenance?: Record<string, CurveProvenanceEntry>;
+					stale_curves?: string[];
+					unit_warning?: string | null;
+				}>(
 					`/quick_pp/workspace/projects/${encodeURIComponent(workbench.projectId)}/wells/${encodeURIComponent(workbench.wellId)}/curve_edit`,
 					{
 						action: 'save_values',
@@ -3915,9 +3920,12 @@ class WellDataState {
 						ori_values: oriToSave
 							? oriToSave.map((v) => (Number.isFinite(v) ? v : null))
 							: null,
+						provenance_origin: 'transform',
+						operation_summary: opSummary,
 						save: true
 					}
 				);
+				this.syncProvenanceFromServer(res, [dst]);
 				const nextPending = { ...this.pendingModuleCurves };
 				delete nextPending['qaqc-edit'];
 				this.pendingModuleCurves = nextPending;
@@ -3933,6 +3941,10 @@ class WellDataState {
 				this.isCalculating = false;
 			}
 		} else {
+			this.pendingCurveProvenance = {
+				...this.pendingCurveProvenance,
+				[dst]: localProvEntry
+			};
 			const editedCols = [dst];
 			if (dst === src && oriName && nextCurves[oriName]) {
 				editedCols.push(oriName);
@@ -3947,7 +3959,12 @@ class WellDataState {
 		}
 	}
 
-	async duplicateCurve(sourceCurve: string, targetCurve: string, persist: boolean = true) {
+	async duplicateCurve(
+		sourceCurve: string,
+		targetCurve: string,
+		persist: boolean = true,
+		preserveOri: boolean = false
+	) {
 		const src = sourceCurve.trim().toUpperCase();
 		const dst = targetCurve.trim().toUpperCase().replace(/\s+/g, '_');
 		if (!dst) throw new Error('Please enter a new curve mnemonic.');
@@ -3959,24 +3976,67 @@ class WellDataState {
 
 		const deptArr = this.curves['DEPT'] ?? this.curves['DEPTH'] ?? [];
 		const copyArr = [...srcArr];
-		this.curves = { ...this.curves, [dst]: copyArr };
+		const existingDst = this.curves[dst];
+		const oriName =
+			preserveOri && existingDst && dst !== src && !dst.endsWith('_ORI')
+				? `${dst}_ORI`
+				: null;
+
+		const nextCurves: Record<string, number[]> = { ...this.curves, [dst]: copyArr };
+		const nextStats: Record<string, CurveSummaryStats> = {
+			...this.stats,
+			[dst]: computeSummaryStats(copyArr, deptArr)
+		};
+		if (oriName && existingDst && !nextCurves[oriName]) {
+			const oriCopy = [...existingDst];
+			nextCurves[oriName] = oriCopy;
+			nextStats[oriName] = computeSummaryStats(oriCopy, deptArr);
+		}
+		this.curves = nextCurves;
 		this.originalCurves = { ...this.originalCurves, [dst]: [...copyArr] };
-		this.stats = { ...this.stats, [dst]: computeSummaryStats(copyArr, deptArr) };
+		this.stats = nextStats;
+
+		// Optimistically update canonical curve provenance (never mutates immutable curve_lineage)
+		const srcProv = this.pendingCurveProvenance[src] ?? this.curveProvenance[src];
+		const priorDstProv = this.curveProvenance[dst];
+		const rootSrc = srcProv?.root_source ?? src;
+		const optimisticEntry: CurveProvenanceEntry = {
+			origin: 'duplicate',
+			sources: [src],
+			root_source: rootSrc,
+			operation: `Duplicated from ${src}`,
+			backup_curve: oriName && nextCurves[oriName] ? oriName : priorDstProv?.backup_curve ?? null,
+			backup_source:
+				oriName && nextCurves[oriName]
+					? (priorDstProv?.backup_source ?? priorDstProv?.root_source ?? priorDstProv?.sources?.[0] ?? dst)
+					: priorDstProv?.backup_source ?? null
+		};
+		this.curveProvenance = { ...this.curveProvenance, [dst]: optimisticEntry };
+		this.renamedCurves = { ...this.renamedCurves, [dst]: src };
 		workbench.selectedQaqcCurve = dst;
 
 		if (persist && workbench.projectId && workbench.wellId) {
 			this.isCalculating = true;
 			try {
-				await postJson(
+				const res = await postJson<{
+					curve_provenance?: Record<string, CurveProvenanceEntry>;
+					stale_curves?: string[];
+					unit_warning?: string | null;
+					ori_curve?: string | null;
+				}>(
 					`/quick_pp/workspace/projects/${encodeURIComponent(workbench.projectId)}/wells/${encodeURIComponent(workbench.wellId)}/curve_edit`,
 					{
 						action: 'duplicate',
 						curve: src,
 						target_curve: dst,
+						preserve_ori: preserveOri,
 						save: true
 					}
 				);
-				this.lastSavedMessage = `Duplicated ${src} → ${dst} ✓`;
+				this.syncProvenanceFromServer(res, [dst]);
+				this.lastSavedMessage = res?.ori_curve
+					? `Duplicated ${src} → ${dst} (kept ${res.ori_curve}) ✓`
+					: `Duplicated ${src} → ${dst} ✓`;
 				appStatus.success(`Duplicated curve ${src} → ${dst}`, workbench.wellId);
 			} finally {
 				this.isCalculating = false;
@@ -3984,7 +4044,12 @@ class WellDataState {
 		}
 	}
 
-	async renameCurve(sourceCurve: string, targetCurve: string, persist: boolean = true) {
+	async renameCurve(
+		sourceCurve: string,
+		targetCurve: string,
+		persist: boolean = true,
+		preserveOri: boolean = false
+	) {
 		const src = sourceCurve.trim().toUpperCase();
 		const dst = targetCurve.trim().toUpperCase().replace(/\s+/g, '_');
 		if (!dst || dst === src) throw new Error('Please enter a different target curve mnemonic.');
@@ -3998,15 +4063,23 @@ class WellDataState {
 		if (!srcArr) throw new Error(`Curve ${src} not found.`);
 
 		const deptArr = this.curves['DEPT'] ?? this.curves['DEPTH'] ?? [];
-		const nextCurves = { ...this.curves, [dst]: [...srcArr] };
-		delete nextCurves[src];
-		this.curves = nextCurves;
+		const existingDst = this.curves[dst];
+		const oriName =
+			preserveOri && existingDst && !dst.endsWith('_ORI') ? `${dst}_ORI` : null;
 
-		const nextStats = {
+		const nextCurves: Record<string, number[]> = { ...this.curves, [dst]: [...srcArr] };
+		delete nextCurves[src];
+		const nextStats: Record<string, CurveSummaryStats> = {
 			...this.stats,
 			[dst]: this.stats[src] ?? computeSummaryStats(srcArr, deptArr)
 		};
 		delete nextStats[src];
+		if (oriName && existingDst && !nextCurves[oriName]) {
+			const oriCopy = [...existingDst];
+			nextCurves[oriName] = oriCopy;
+			nextStats[oriName] = computeSummaryStats(oriCopy, deptArr);
+		}
+		this.curves = nextCurves;
 		this.stats = nextStats;
 
 		if (this.originalCurves[src]) {
@@ -4015,43 +4088,57 @@ class WellDataState {
 			this.originalCurves = nextOrig;
 		}
 
-		// Record the rename mapping
-		const originalSource = this.renamedCurves[src] || src;
-		this.renamedCurves = { ...this.renamedCurves, [dst]: originalSource };
-		const currentLineage = Array.isArray(this.header?.curve_lineage)
-			? [...this.header.curve_lineage]
-			: [];
-		const nextLineage = currentLineage.filter(
-			(entry: any) => String(entry.stored_curve || '').toUpperCase() !== src
-		);
-		nextLineage.push({
-			filename: 'Curve Editor',
-			source_mnemonic: originalSource,
-			stored_curve: dst,
-			raw_curve: src
-		});
-		this.header = { ...this.header, curve_lineage: nextLineage };
-		const nextConfigRenames = {
-			...((this.config?.renamed_curves as Record<string, string>) || {}),
-			[dst]: originalSource
+		// Update canonical curve provenance without mutating immutable header.curve_lineage
+		const srcProv = this.pendingCurveProvenance[src] ?? this.curveProvenance[src];
+		const priorDstProv = this.curveProvenance[dst];
+		const rootSrc = srcProv?.root_source ?? src;
+		const nextProv = { ...this.curveProvenance };
+		delete nextProv[src];
+		nextProv[dst] = {
+			origin: 'rename',
+			sources: [src],
+			root_source: rootSrc,
+			operation: `Renamed from ${src}`,
+			backup_curve: oriName && nextCurves[oriName] ? oriName : priorDstProv?.backup_curve ?? null,
+			backup_source:
+				oriName && nextCurves[oriName]
+					? (priorDstProv?.backup_source ?? priorDstProv?.root_source ?? priorDstProv?.sources?.[0] ?? dst)
+					: priorDstProv?.backup_source ?? null
 		};
-		this.config = { ...this.config, renamed_curves: nextConfigRenames };
+		this.curveProvenance = nextProv;
+		const nextPendingProv = { ...this.pendingCurveProvenance };
+		delete nextPendingProv[src];
+		this.pendingCurveProvenance = nextPendingProv;
+
+		const nextRenames = { ...this.renamedCurves };
+		delete nextRenames[src];
+		nextRenames[dst] = src;
+		this.renamedCurves = nextRenames;
 
 		workbench.selectedQaqcCurve = dst;
 
 		if (persist && workbench.projectId && workbench.wellId) {
 			this.isCalculating = true;
 			try {
-				await postJson(
+				const res = await postJson<{
+					curve_provenance?: Record<string, CurveProvenanceEntry>;
+					stale_curves?: string[];
+					unit_warning?: string | null;
+					ori_curve?: string | null;
+				}>(
 					`/quick_pp/workspace/projects/${encodeURIComponent(workbench.projectId)}/wells/${encodeURIComponent(workbench.wellId)}/curve_edit`,
 					{
 						action: 'rename',
 						curve: src,
 						target_curve: dst,
+						preserve_ori: preserveOri,
 						save: true
 					}
 				);
-				this.lastSavedMessage = `Renamed ${src} → ${dst} ✓`;
+				this.syncProvenanceFromServer(res, [src, dst]);
+				this.lastSavedMessage = res?.ori_curve
+					? `Renamed ${src} → ${dst} (kept ${res.ori_curve}) ✓`
+					: `Renamed ${src} → ${dst} ✓`;
 				appStatus.success(`Renamed curve ${src} → ${dst}`, workbench.wellId);
 			} finally {
 				this.isCalculating = false;
@@ -4074,6 +4161,18 @@ class WellDataState {
 		delete nextStats[src];
 		this.stats = nextStats;
 
+		const nextProv = { ...this.curveProvenance };
+		delete nextProv[src];
+		this.curveProvenance = nextProv;
+
+		const nextPendingProv = { ...this.pendingCurveProvenance };
+		delete nextPendingProv[src];
+		this.pendingCurveProvenance = nextPendingProv;
+
+		const nextRenames = { ...this.renamedCurves };
+		delete nextRenames[src];
+		this.renamedCurves = nextRenames;
+
 		if (workbench.selectedQaqcCurve === src) {
 			const remaining = Object.keys(nextCurves).filter(
 				(k) => k !== 'DEPT' && k !== 'DEPTH' && k !== 'WELL_NAME' && k !== 'ZONES'
@@ -4084,7 +4183,10 @@ class WellDataState {
 		if (persist && workbench.projectId && workbench.wellId) {
 			this.isCalculating = true;
 			try {
-				await postJson(
+				const res = await postJson<{
+					curve_provenance?: Record<string, CurveProvenanceEntry>;
+					stale_curves?: string[];
+				}>(
 					`/quick_pp/workspace/projects/${encodeURIComponent(workbench.projectId)}/wells/${encodeURIComponent(workbench.wellId)}/curve_edit`,
 					{
 						action: 'delete',
@@ -4092,6 +4194,7 @@ class WellDataState {
 						save: true
 					}
 				);
+				this.syncProvenanceFromServer(res, [src]);
 				this.lastSavedMessage = `Deleted ${src} ✓`;
 				appStatus.success(`Deleted curve ${src}`, workbench.wellId);
 			} finally {
@@ -4398,10 +4501,19 @@ class WellDataState {
 			if (rem.length > 0) nextPending[mKey] = rem;
 		}
 		this.pendingModuleCurves = nextPending;
+		const nextPendingProv = { ...this.pendingCurveProvenance };
+		delete nextPendingProv[src];
+		this.pendingCurveProvenance = nextPendingProv;
 
 		if (persist && workbench.projectId && workbench.wellId) {
 			if (oriName) {
-				await postJson(
+				const res = await postJson<{
+					well_summaries?: Array<{
+						well_name: string;
+						curve_provenance?: Record<string, CurveProvenanceEntry>;
+						stale_curves?: string[];
+					}>;
+				}>(
 					`/quick_pp/workspace/projects/${encodeURIComponent(workbench.projectId)}/qaqc/reset`,
 					{
 						action: 'restore_ori',
@@ -4411,8 +4523,13 @@ class WellDataState {
 						save: true
 					}
 				);
+				const summary = res?.well_summaries?.[0];
+				if (summary) this.syncProvenanceFromServer(summary, [src]);
 			} else {
-				await postJson(
+				const res = await postJson<{
+					curve_provenance?: Record<string, CurveProvenanceEntry>;
+					stale_curves?: string[];
+				}>(
 					`/quick_pp/workspace/projects/${encodeURIComponent(workbench.projectId)}/wells/${encodeURIComponent(workbench.wellId)}/curve_edit`,
 					{
 						action: 'save_values',
@@ -4420,9 +4537,11 @@ class WellDataState {
 						target_curve: src,
 						depths: deptArr,
 						values: orig.map((v) => (Number.isFinite(v) ? v : null)),
+						operation_summary: 'Restored original values',
 						save: true
 					}
 				);
+				this.syncProvenanceFromServer(res, [src]);
 			}
 			this.lastSavedMessage = `Restored ${src} ✓`;
 		}
@@ -4471,11 +4590,20 @@ class WellDataState {
 			if (rem.length > 0) nextPending[mKey] = rem;
 		}
 		this.pendingModuleCurves = nextPending;
+		const nextPendingProv = { ...this.pendingCurveProvenance };
+		for (const b of restored) delete nextPendingProv[b];
+		this.pendingCurveProvenance = nextPendingProv;
 
 		if (persist && workbench.projectId && workbench.wellId) {
 			this.isCalculating = true;
 			try {
-				await postJson(
+				const res = await postJson<{
+					well_summaries?: Array<{
+						well_name: string;
+						curve_provenance?: Record<string, CurveProvenanceEntry>;
+						stale_curves?: string[];
+					}>;
+				}>(
 					`/quick_pp/workspace/projects/${encodeURIComponent(workbench.projectId)}/qaqc/reset`,
 					{
 						action: 'restore_ori',
@@ -4485,6 +4613,8 @@ class WellDataState {
 						save: true
 					}
 				);
+				const summary = res?.well_summaries?.[0];
+				if (summary) this.syncProvenanceFromServer(summary, restored);
 			} finally {
 				this.isCalculating = false;
 			}
@@ -4704,15 +4834,35 @@ class WellDataState {
 		this.stats = nextStats;
 		workbench.selectedQaqcCurve = dst;
 
+		const spliceOpLabel = `Splice (${ovMode})`;
+		const priorDstProv = this.curveProvenance[dst];
+		const localSpliceProv: CurveProvenanceEntry = {
+			origin: 'splice',
+			sources: [...validSources],
+			root_source: null,
+			operation: spliceOpLabel,
+			backup_curve: existingDst && oriName && nextCurves[oriName] ? oriName : priorDstProv?.backup_curve ?? null,
+			backup_source:
+				existingDst && oriName && nextCurves[oriName]
+					? (priorDstProv?.backup_source ?? priorDstProv?.root_source ?? priorDstProv?.sources?.[0] ?? dst)
+					: priorDstProv?.backup_source ?? null
+		};
+
 		if (opts.persist && workbench.projectId && workbench.wellId) {
 			this.isCalculating = true;
 			try {
 				const oriToSave = existingDst && oriName ? nextCurves[oriName] : null;
-				await postJson(
+				const res = await postJson<{
+					curve_provenance?: Record<string, CurveProvenanceEntry>;
+					stale_curves?: string[];
+					unit_warning?: string | null;
+				}>(
 					`/quick_pp/workspace/projects/${encodeURIComponent(workbench.projectId)}/wells/${encodeURIComponent(workbench.wellId)}/curve_edit`,
 					{
 						action: 'save_values',
 						curve: validSources[0],
+						source_curves: validSources,
+						overlap_mode: ovMode,
 						target_curve: dst,
 						depths: deptArr,
 						values: acc.map((v) => (Number.isFinite(v) ? v : null)),
@@ -4720,9 +4870,12 @@ class WellDataState {
 						ori_values: oriToSave
 							? oriToSave.map((v) => (Number.isFinite(v) ? v : null))
 							: null,
+						provenance_origin: 'splice',
+						operation_summary: spliceOpLabel,
 						save: true
 					}
 				);
+				this.syncProvenanceFromServer(res, [dst]);
 				const nextPending = { ...this.pendingModuleCurves };
 				delete nextPending['qaqc-edit'];
 				this.pendingModuleCurves = nextPending;
@@ -4744,6 +4897,10 @@ class WellDataState {
 				this.isCalculating = false;
 			}
 		} else {
+			this.pendingCurveProvenance = {
+				...this.pendingCurveProvenance,
+				[dst]: localSpliceProv
+			};
 			const editedCols = [dst];
 			if (existingDst && oriName && nextCurves[oriName]) {
 				editedCols.push(oriName);
@@ -6584,6 +6741,9 @@ class WellDataState {
 		this.header = {};
 		this.config = {};
 		this.renamedCurves = {};
+		this.curveProvenance = {};
+		this.pendingCurveProvenance = {};
+		this.lastUnitWarning = null;
 		this.porosityComparison = null;
 		this.permeabilityComparison = null;
 		this.porosityComparisonKey = '';

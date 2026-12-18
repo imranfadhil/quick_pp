@@ -274,15 +274,177 @@ def get_downstream_stages(changed_stages: Iterable[str]) -> List[str]:
     return ordered
 
 
+# Targeted downstream routing for RAW / ENV_CORR / RECON curves so editing a
+# specific physical measurement (e.g. RT) only flags curves that physically
+# depend on it, rather than invalidating unrelated stages (e.g. VSH/PHIT).
+#
+# Each entry maps a canonical upstream curve -> (direct_downstream_stages,
+# extra_specific_downstream_curves). Transitive downstream stages of each
+# listed stage are automatically expanded via STAGE_EDGES.
+_RESISTIVITY_DOWNSTREAM_STAGES: Tuple[str, ...] = ("SATURATION",)
+_RESISTIVITY_EXTRA_CURVES: Tuple[str, ...] = (
+    "RT_ENV_CORR",
+    "RT_ENH",
+    "RHOB_HC",
+    "NPHI_HC",
+    "RHO_FL",
+    "TOC",
+    "TOC_PASSEY",
+    "DELTA_LOG_R",
+    "SOURCE_ROCK_FLAG",
+    "VKERO",
+)
+
+_GR_DOWNSTREAM_STAGES: Tuple[str, ...] = ("VSH", "LITHO", "POROSITY", "SATURATION")
+_GR_EXTRA_CURVES: Tuple[str, ...] = (
+    "GR_ENV_CORR",
+    "GR_NORM",
+    "COAL_FLAG",
+    "TIGHT_FLAG",
+    "RHOB_RECON",
+    "NPHI_RECON",
+    "DTC_RECON",
+)
+
+_NUCLEAR_DOWNSTREAM_STAGES: Tuple[str, ...] = ("VSH", "LITHO", "POROSITY", "SATURATION")
+_NUCLEAR_EXTRA_CURVES: Tuple[str, ...] = (
+    "RHOB_ENV_CORR",
+    "NPHI_ENV_CORR",
+    "RHOB_NORM",
+    "NPHI_NORM",
+    "RHOB_DEN_CORR",
+    "BADHOLE",
+    "COAL_FLAG",
+    "TIGHT_FLAG",
+    "RHOB_RECON",
+    "NPHI_RECON",
+    "RHOB_HC",
+    "NPHI_HC",
+    "RHOB_ENH",
+    "NPHI_ENH",
+)
+
+_SONIC_DOWNSTREAM_STAGES: Tuple[str, ...] = ("POROSITY", "SATURATION")
+_SONIC_EXTRA_CURVES: Tuple[str, ...] = (
+    "DTC_RECON",
+    "TIGHT_FLAG",
+    "TOC",
+    "TOC_PASSEY",
+    "DELTA_LOG_R",
+    "SOURCE_ROCK_FLAG",
+    "VKERO",
+)
+
+_CALIPER_DOWNSTREAM_STAGES: Tuple[str, ...] = ()
+_CALIPER_EXTRA_CURVES: Tuple[str, ...] = (
+    "BADHOLE",
+    "GR_ENV_CORR",
+    "RHOB_ENV_CORR",
+    "NPHI_ENV_CORR",
+    "RT_ENV_CORR",
+    "RHOB_DEN_CORR",
+    "RHOB_RECON",
+    "NPHI_RECON",
+    "DTC_RECON",
+)
+
+_CORE_RAW_DOWNSTREAM_STAGES: Tuple[str, ...] = (
+    "ROCK_TYPING",
+    "PERMEABILITY",
+    "SATURATION",
+)
+
+RAW_CURVE_DEPENDENCY_RULES: Dict[str, Tuple[Tuple[str, ...], Tuple[str, ...]]] = {
+    # Resistivity
+    "RT": (_RESISTIVITY_DOWNSTREAM_STAGES, _RESISTIVITY_EXTRA_CURVES),
+    "RM": (_RESISTIVITY_DOWNSTREAM_STAGES, _RESISTIVITY_EXTRA_CURVES),
+    "RS": (_RESISTIVITY_DOWNSTREAM_STAGES, _RESISTIVITY_EXTRA_CURVES),
+    "RXO": (_RESISTIVITY_DOWNSTREAM_STAGES, _RESISTIVITY_EXTRA_CURVES),
+    "RT_ENV_CORR": (_RESISTIVITY_DOWNSTREAM_STAGES, _RESISTIVITY_EXTRA_CURVES),
+    "RT_ENH": (_RESISTIVITY_DOWNSTREAM_STAGES, _RESISTIVITY_EXTRA_CURVES),
+    # Gamma Ray / SP
+    "GR": (_GR_DOWNSTREAM_STAGES, _GR_EXTRA_CURVES),
+    "CGR": (_GR_DOWNSTREAM_STAGES, _GR_EXTRA_CURVES),
+    "SGR": (_GR_DOWNSTREAM_STAGES, _GR_EXTRA_CURVES),
+    "SP": (_GR_DOWNSTREAM_STAGES, ("GR_ENV_CORR", "RW", "ENV_RW")),
+    "GR_ENV_CORR": (_GR_DOWNSTREAM_STAGES, _GR_EXTRA_CURVES),
+    "GR_NORM": (_GR_DOWNSTREAM_STAGES, _GR_EXTRA_CURVES),
+    # Nuclear / Density / Neutron / PEF
+    "RHOB": (_NUCLEAR_DOWNSTREAM_STAGES, _NUCLEAR_EXTRA_CURVES),
+    "NPHI": (_NUCLEAR_DOWNSTREAM_STAGES, _NUCLEAR_EXTRA_CURVES),
+    "PEF": (("LITHO", "POROSITY"), ("COAL_FLAG", "TIGHT_FLAG")),
+    "DRHO": ((), ("BADHOLE", "RHOB_DEN_CORR", "RHOB_RECON")),
+    "RHOB_ENV_CORR": (_NUCLEAR_DOWNSTREAM_STAGES, _NUCLEAR_EXTRA_CURVES),
+    "NPHI_ENV_CORR": (_NUCLEAR_DOWNSTREAM_STAGES, _NUCLEAR_EXTRA_CURVES),
+    "RHOB_NORM": (_NUCLEAR_DOWNSTREAM_STAGES, _NUCLEAR_EXTRA_CURVES),
+    "NPHI_NORM": (_NUCLEAR_DOWNSTREAM_STAGES, _NUCLEAR_EXTRA_CURVES),
+    "RHOB_RECON": (_NUCLEAR_DOWNSTREAM_STAGES, ("RHOB_HC", "RHOB_ENH")),
+    "NPHI_RECON": (_NUCLEAR_DOWNSTREAM_STAGES, ("NPHI_HC", "NPHI_ENH")),
+    "RHOB_DEN_CORR": (_NUCLEAR_DOWNSTREAM_STAGES, ("RHOB_HC", "RHOB_ENH")),
+    "RHOB_HC": (("POROSITY", "SATURATION"), ()),
+    "NPHI_HC": (("POROSITY", "SATURATION"), ()),
+    "RHOB_ENH": (_NUCLEAR_DOWNSTREAM_STAGES, ()),
+    "NPHI_ENH": (_NUCLEAR_DOWNSTREAM_STAGES, ()),
+    # Sonic
+    "DTC": (_SONIC_DOWNSTREAM_STAGES, _SONIC_EXTRA_CURVES),
+    "DT": (_SONIC_DOWNSTREAM_STAGES, _SONIC_EXTRA_CURVES),
+    "DTS": (("POROSITY",), ("TIGHT_FLAG",)),
+    "DTC_RECON": (_SONIC_DOWNSTREAM_STAGES, ("TIGHT_FLAG",)),
+    # Borehole geometry / Caliper
+    "CALI": (_CALIPER_DOWNSTREAM_STAGES, _CALIPER_EXTRA_CURVES),
+    "BS": (_CALIPER_DOWNSTREAM_STAGES, _CALIPER_EXTRA_CURVES),
+    # Core curves
+    "CPORE": (_CORE_RAW_DOWNSTREAM_STAGES, ()),
+    "CPERM": (_CORE_RAW_DOWNSTREAM_STAGES, ()),
+    "CPOR": (_CORE_RAW_DOWNSTREAM_STAGES, ()),
+    "CKHA": (_CORE_RAW_DOWNSTREAM_STAGES, ()),
+    "CKVA": (_CORE_RAW_DOWNSTREAM_STAGES, ()),
+}
+
+
 def get_downstream_curves(
     changed_curves: Iterable[str],
     available_curves: Iterable[str],
 ) -> Dict[str, Dict[str, Any]]:
-    """Return all curves in ``available_curves`` invalidated by changes to ``changed_curves``."""
+    """Return all curves in ``available_curves`` invalidated by changes to ``changed_curves``.
+
+    Uses targeted physical dependency routing for canonical raw/conditioned curves
+    (so editing ``RT`` invalidates saturation/HC/TOC/ressum curves rather than
+    unrelated lithology/porosity curves), and ignores unmapped vendor/scratch
+    raw curves that no standard downstream stage consumes directly.
+    """
     changed_list = [str(c).strip().upper() for c in changed_curves if str(c).strip()]
     changed_set = set(changed_list)
-    seed_stages = {get_stage_for_curve(c) for c in changed_list}
-    downstream_stages = set(get_downstream_stages(seed_stages))
+    if not changed_set:
+        return {}
+
+    downstream_stages: Set[str] = set()
+    extra_curves: Set[str] = set()
+    triggers_by_stage: Dict[str, Set[str]] = {}
+    triggers_by_curve: Dict[str, Set[str]] = {}
+
+    for c in changed_list:
+        c_stage = get_stage_for_curve(c)
+        if c in RAW_CURVE_DEPENDENCY_RULES:
+            direct_stages, direct_curves = RAW_CURVE_DEPENDENCY_RULES[c]
+            expanded = set(direct_stages) | set(get_downstream_stages(direct_stages))
+            for st in expanded:
+                downstream_stages.add(st)
+                triggers_by_stage.setdefault(st, set()).add(c)
+            for dc in direct_curves:
+                if dc not in changed_set:
+                    extra_curves.add(dc)
+                    triggers_by_curve.setdefault(dc, set()).add(c)
+        elif c_stage == "RAW":
+            # Non-canonical raw/vendor/scratch curves (e.g. LLD, ILD, GR_COPY,
+            # RT_ORI) are not directly consumed by downstream stages until mapped
+            # to a canonical mnemonic, so editing them should not falsely stale
+            # computed curves.
+            continue
+        else:
+            for st in get_downstream_stages([c_stage]):
+                downstream_stages.add(st)
+                triggers_by_stage.setdefault(st, set()).add(c)
 
     stale: Dict[str, Dict[str, Any]] = {}
     for curve in available_curves:
@@ -290,13 +452,23 @@ def get_downstream_curves(
         if not c_up or c_up in changed_set:
             continue
         c_stage = get_stage_for_curve(c_up)
+        # Never mark raw/backup curves stale when another curve changes
+        if c_stage == "RAW" or c_up.endswith("_ORI"):
+            continue
+        matched_triggers: Set[str] = set()
         if c_stage in downstream_stages:
+            matched_triggers.update(triggers_by_stage.get(c_stage, set()))
+        if c_up in extra_curves:
+            matched_triggers.update(triggers_by_curve.get(c_up, set()))
+        if matched_triggers:
             stale[c_up] = {
                 "curve": c_up,
                 "stage": c_stage,
                 "is_stale": True,
-                "upstream_triggers": sorted(changed_set),
-                "upstream_stages": sorted(seed_stages),
+                "upstream_triggers": sorted(matched_triggers),
+                "upstream_stages": sorted(
+                    {get_stage_for_curve(t) for t in matched_triggers}
+                ),
             }
     return stale
 
@@ -392,6 +564,7 @@ __all__ = [
     "STAGE_EDGES",
     "CURVE_TO_STAGE",
     "MODULE_TO_STAGE",
+    "RAW_CURVE_DEPENDENCY_RULES",
     "get_stage_for_curve",
     "get_stage_for_module",
     "get_downstream_stages",
