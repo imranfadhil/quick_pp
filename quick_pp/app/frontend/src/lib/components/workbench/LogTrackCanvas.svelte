@@ -21,6 +21,7 @@
 	import { fmtNum, fmtPerm } from '$lib/utils/formatters';
 	import { classifyIntervalOverlay } from '$lib/utils/dataGrid';
 	import { depthAxisTicks, depthFromMeters, depthToMeters } from '$lib/utils/depthUnits';
+	import { computeBrushedDepthBands } from '$lib/utils/depthIntervalUtils';
 	import {
 		analyzeTiePointSegments,
 		clampTieLogDepthForMonotonicDrag,
@@ -1514,57 +1515,25 @@
 		}
 	}
 
-	// Compute brushed depth intervals for translucent cobalt highlight bands
-	let brushedIntervals = $derived.by(() => {
-		const brushed = workbench.brushedDepthIndices;
+	function resolvePlotDepthsArray(): number[] {
 		const deptAll = wellData.curves['DEPT'] ?? wellData.curves['DEPTH'] ?? [];
+		if (effectiveDepthIndex !== 'TVDSS' || !hasTvdss) return deptAll;
 		const tvdssAll = getWellTvdssArray();
-		const plotDepths: number[] =
-			effectiveDepthIndex === 'TVDSS' && hasTvdss
-				? deptAll.map((d, i) => {
-						const tv = tvdssAll && i < tvdssAll.length ? tvdssAll[i] : null;
-						if (typeof tv === 'number' && Number.isFinite(tv)) return tv;
-						return mdToTvdss(d);
-					})
-				: deptAll;
-		if (brushed.size === 0 || plotDepths.length === 0) return [];
-		const sorted = Array.from(brushed)
-			.filter((i) => i >= 0 && i < plotDepths.length && Number.isFinite(plotDepths[i]))
-			.sort((a, b) => a - b);
-		if (sorted.length === 0) return [];
+		return deptAll.map((d, i) => {
+			const tv = tvdssAll && i < tvdssAll.length ? tvdssAll[i] : null;
+			if (typeof tv === 'number' && Number.isFinite(tv)) return tv;
+			return mdToTvdss(d);
+		});
+	}
 
-		let step = 0.5;
-		for (let i = 1; i < plotDepths.length; i++) {
-			const diff = Math.abs(plotDepths[i] - plotDepths[i - 1]);
-			if (Number.isFinite(diff) && diff > 1e-4 && diff < 10) {
-				step = diff;
-				break;
-			}
-		}
-		const intervals: Array<{ top: number; bottom: number; count: number }> = [];
-		let curTop = plotDepths[sorted[0]] - step * 0.5;
-		let curBot = plotDepths[sorted[0]] + step * 0.5;
-		let curCount = 1;
-
-		for (let k = 1; k < sorted.length; k++) {
-			const idx = sorted[k];
-			const prevIdx = sorted[k - 1];
-			if (
-				idx <= prevIdx + 2 &&
-				Math.abs(plotDepths[idx] - plotDepths[prevIdx]) <= step * 3.5
-			) {
-				curBot = plotDepths[idx] + step * 0.5;
-				curCount++;
-			} else {
-				intervals.push({ top: curTop, bottom: curBot, count: curCount });
-				curTop = plotDepths[idx] - step * 0.5;
-				curBot = plotDepths[idx] + step * 0.5;
-				curCount = 1;
-			}
-		}
-		intervals.push({ top: curTop, bottom: curBot, count: curCount });
-		return intervals;
-	});
+	// Compute brushed depth intervals for translucent cobalt highlight bands
+	let brushedIntervals = $derived.by(() =>
+		computeBrushedDepthBands(
+			workbench.brushedDepthIndices,
+			resolvePlotDepthsArray(),
+			wellData.visibleIndices
+		)
+	);
 
 	function resolveActiveLithoSpecs(indices: number[]): Array<{
 		spec: LithologyTrackSpec;
@@ -6230,10 +6199,7 @@
 	function selectDepthIntervalIndices(d0: number, d1: number, append: boolean = false) {
 		const minD = Math.min(d0, d1);
 		const maxD = Math.max(d0, d1);
-		const dept = wellData.curves['DEPT'] ?? wellData.curves['DEPTH'] ?? [];
-		const tvdss = getWellTvdssArray();
-		const plotDepths =
-			effectiveDepthIndex === 'TVDSS' && tvdss && tvdss.length === dept.length ? tvdss : dept;
+		const plotDepths = resolvePlotDepthsArray();
 		const next: number[] = append ? Array.from(workbench.brushedDepthIndices) : [];
 		for (const idx of wellData.visibleIndices) {
 			const d = plotDepths[idx];

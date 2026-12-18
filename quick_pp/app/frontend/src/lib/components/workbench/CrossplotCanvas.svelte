@@ -13666,6 +13666,8 @@
 			void workbench.lithoParams.hcHiAuto;
 			void workbench.lithoParams.hcFluidType;
 			void workbench.lithoParams.hcShaleCutoff;
+			void workbench.lithoParams.hcMaxShc;
+			void workbench.lithoParams.hcUseFiltrateInCrossplot;
 			void workbench.lithoParams.enableCoalFlagging;
 			void workbench.lithoParams.coalRhobMax;
 			void workbench.lithoParams.coalNphiMin;
@@ -14559,6 +14561,7 @@
 			rhoHc: lp.rhoHc,
 			hiHc: effectiveHcHydrogenIndex(lp),
 			hcShaleCutoff: lp.hcShaleCutoff ?? 0.5,
+			hcMaxShc: lp.hcMaxShc ?? 0.85,
 			enableCoalFlagging: lp.enableCoalFlagging,
 			coalRhobMax: lp.coalRhobMax,
 			coalNphiMin: lp.coalNphiMin,
@@ -16700,6 +16703,14 @@
 					{#if hcQcSummary.meanShcInv !== null}
 						<span class="text-emerald-800">
 							S<sub>hi</sub>: <strong>{hcQcSummary.meanShcInv.toFixed(2)}</strong>
+						</span>
+					{/if}
+					{#if hcQcSummary.activeMode === 'hc' && hcQcSummary.shcCappedCount > 0}
+						<span
+							title={`${hcQcSummary.shcCappedCount} of ${hcQcSummary.flaggedCount} HC-flagged samples hit the physical flushed-zone saturation cap (S_hi ≤ ${hcQcSummary.maxShc.toFixed(2)}) and stopped before reaching the target line. Check HC phase (oil vs. gas), matrix endpoints, or switch to Flushed (Sxo).`}
+							class="rounded-xs border border-amber-300 bg-amber-50 px-1.5 py-0 font-sans text-[9.5px] font-semibold text-amber-900"
+						>
+							Capped (S<sub>hi</sub> ≤ {hcQcSummary.maxShc.toFixed(2)}): <strong>{hcQcSummary.shcCappedCount}</strong>
 						</span>
 					{/if}
 				{/if}

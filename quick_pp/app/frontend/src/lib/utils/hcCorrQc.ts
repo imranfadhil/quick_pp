@@ -42,6 +42,7 @@ export interface HcQcParamsInput {
 	rhoHc: number;
 	hiHc: number;
 	hcShaleCutoff: number;
+	hcMaxShc?: number;
 	enableCoalFlagging: boolean;
 	coalRhobMax: number;
 	coalNphiMin: number;
@@ -109,6 +110,8 @@ export interface HcQcSummary {
 	totalSamples: number;
 	flaggedCount: number;
 	shiftedCount: number;
+	shcCappedCount: number;
+	maxShc: number;
 	flaggedPct: number;
 	coalSkippedCount: number;
 	badholeSkippedCount: number;
@@ -788,6 +791,87 @@ function resolveEffectiveFluidEndpoints(
 	return { rhoMf: rhoMfEff, hiMf, rhoHcEff, hiHc, angleDeg };
 }
 
+interface CapDensityArrays {
+	rhoFlArr: Array<number | null> | null;
+	rhoHcArr: Array<number | null> | null;
+	fallbackRhoFl: number;
+	fallbackRhoHc: number;
+}
+
+function resolveCrossplotCapDensityArrays(
+	curves: Record<string, Array<number | null> | undefined>,
+	params: HcQcParamsInput,
+	effFluid: { rhoMf: number | null; rhoHcEff: number | null }
+): CapDensityArrays {
+	if (params.hcFluidMode !== 'dynamic') {
+		return {
+			rhoFlArr: null,
+			rhoHcArr: null,
+			fallbackRhoFl: params.rhoWater,
+			fallbackRhoHc: params.rhoHc
+		};
+	}
+	const useApp = Boolean(params.useApparentElecDensity);
+	const preferFiltrate = params.useFiltrateInCrossplot !== false;
+	const mfArr = preferFiltrate
+		? (useApp ? curves['RHO_MF_APP'] ?? curves['RHO_MF'] : curves['RHO_MF']) ?? null
+		: null;
+	const wArr = (useApp ? curves['RHO_W_APP'] ?? curves['RHO_W'] : curves['RHO_W']) ?? null;
+	const hArr = (useApp ? curves['RHO_H_APP'] ?? curves['RHO_H'] : curves['RHO_H']) ?? null;
+	return {
+		rhoFlArr: mfArr ?? wArr,
+		rhoHcArr: hArr,
+		fallbackRhoFl: effFluid.rhoMf ?? params.rhoWater,
+		fallbackRhoHc: effFluid.rhoHcEff ?? params.rhoHc
+	};
+}
+
+/**
+ * Detect whether an HC-flagged sample hit the physical flushed-zone saturation cap (`S_hi <= maxShc`),
+ * mirroring `quick_pp.qaqc.neu_den_xplot_hc_correction` and `workspace_hc_correction`.
+ */
+function checkHcSampleSaturationCap(opts: {
+	activeMode: 'hc' | 'den';
+	method: HcQcParamsInput['hcCorrectionMethod'];
+	maxShc: number;
+	rawNphi: number;
+	rawRhob: number;
+	corrNphi: number;
+	corrRhob: number;
+	vshGr: number | null | undefined;
+	shcInv: number | null | undefined;
+	drySandRhob: number;
+	dryClayRhob: number;
+	capDens: CapDensityArrays;
+	idx: number;
+}): { capped: boolean; maxDrhob: number | null } {
+	if (opts.activeMode !== 'hc') return { capped: false, maxDrhob: null };
+	const dn = opts.corrNphi - opts.rawNphi;
+	const dr = opts.corrRhob - opts.rawRhob;
+	const shifted = Math.abs(dn) > 1e-4 || Math.abs(dr) > 1e-4;
+	if (!shifted) return { capped: false, maxDrhob: null };
+
+	if (opts.method === 'invaded_zone_standard') {
+		const capped = isFiniteNum(opts.shcInv) && opts.shcInv >= opts.maxShc - 1e-3;
+		return { capped, maxDrhob: null };
+	}
+	if (opts.method !== 'crossplot') return { capped: false, maxDrhob: null };
+
+	const rFlSample = opts.capDens.rhoFlArr?.[opts.idx];
+	const rHcSample = opts.capDens.rhoHcArr?.[opts.idx];
+	const rFl = isFiniteNum(rFlSample) ? rFlSample : opts.capDens.fallbackRhoFl;
+	const rHc = isFiniteNum(rHcSample) ? rHcSample : opts.capDens.fallbackRhoHc;
+	if (!isFiniteNum(rFl) || !isFiniteNum(rHc)) return { capped: false, maxDrhob: null };
+
+	const vsh = isFiniteNum(opts.vshGr) ? Math.min(1, Math.max(0, opts.vshGr)) : 0;
+	const rhoMa = (1 - vsh) * opts.drySandRhob + vsh * opts.dryClayRhob;
+	const rhoFlMin = (1 - opts.maxShc) * rFl + opts.maxShc * rHc;
+	const phiEst = Math.min(0.6, Math.max(0, (rhoMa - opts.rawRhob) / Math.max(rhoMa - rhoFlMin, 0.1)));
+	const maxDrhob = phiEst * opts.maxShc * Math.max(rFl - rHc, 0);
+	const capped = maxDrhob > 1e-4 && dr >= maxDrhob - 2.5e-4;
+	return { capped, maxDrhob };
+}
+
 function resolveVshGrCurve(
 	curves: Record<string, Array<number | null> | undefined>
 ): Array<number | null> | null {
@@ -1015,10 +1099,17 @@ export function computeHcCorrQcSummary(
 	const clay: [number, number] = [params.dryClayNphi, params.dryClayRhob];
 	const fluid: [number, number] = [params.fluidNphi, params.fluidRhob];
 	const effClay = resolveEffectiveShaleVertex(sand, silt, clay, fluid, params.model);
+	const effFluid = resolveEffectiveFluidEndpoints(curves, indices, params);
+	const maxShc =
+		isFiniteNum(params.hcMaxShc) && params.hcMaxShc > 0 && params.hcMaxShc <= 1
+			? params.hcMaxShc
+			: 0.85;
+	const capDens = resolveCrossplotCapDensityArrays(curves, params, effFluid);
 
 	let totalSamples = 0;
 	let flaggedCount = 0;
 	let shiftedCount = 0;
+	let shcCappedCount = 0;
 	let coalCount = 0;
 	let badholeCount = 0;
 	let nonCoalCount = 0;
@@ -1140,6 +1231,28 @@ export function computeHcCorrQcSummary(
 		if (isFlagged) {
 			flaggedCount++;
 			if (Math.abs(dn) > 1e-4 || Math.abs(dr) > 1e-4) shiftedCount++;
+			if (
+				hasCorrected &&
+				!isCoal &&
+				!isBadhole &&
+				checkHcSampleSaturationCap({
+					activeMode,
+					method: params.hcCorrectionMethod,
+					maxShc,
+					rawNphi: nr,
+					rawRhob: rr,
+					corrNphi: nh,
+					corrRhob: rh,
+					vshGr: vg,
+					shcInv: shi,
+					drySandRhob: sand[1],
+					dryClayRhob: clay[1],
+					capDens,
+					idx
+				}).capped
+			) {
+				shcCappedCount++;
+			}
 			hcDnphi.push(dn);
 			hcDrhob.push(dr);
 			if (dPhi !== null) hcDphit.push(dPhi);
@@ -1391,7 +1504,7 @@ export function computeHcCorrQcSummary(
 				flaggedCount > 0
 					? activeMode !== 'den' && shiftedCount === 0
 						? `0/${flaggedCount} flagged samples shifted — check TVD coverage, correction angle, or fluid phase`
-						: `Mean shift restores density (${meanDrHc !== null && meanDrHc >= 0 ? '+' : ''}${(meanDrHc ?? 0).toFixed(3)} g/cc) across ${shiftedCount}/${flaggedCount} shifted samples`
+						: `Mean shift restores density (${meanDrHc !== null && meanDrHc >= 0 ? '+' : ''}${(meanDrHc ?? 0).toFixed(3)} g/cc) across ${shiftedCount}/${flaggedCount} shifted samples${shcCappedCount > 0 ? ` · ${shcCappedCount} capped at S_hi ≤ ${maxShc.toFixed(2)}` : ''}`
 					: 'No samples flagged for correction in interval'
 		});
 
@@ -1473,7 +1586,6 @@ export function computeHcCorrQcSummary(
 		}
 	}
 
-	const effFluid = resolveEffectiveFluidEndpoints(curves, indices, params);
 	const meanEffAngleVal = meanOf(hcAngles);
 	const refAngleForCond = meanEffAngleVal ?? effFluid.angleDeg;
 	let angleToSandLineDeg: number | null = null;
@@ -1483,18 +1595,37 @@ export function computeHcCorrQcSummary(
 		angleToSandLineDeg = roundTo(Math.min(diffMod, 180 - diffMod), 1);
 	}
 	if (activeMode === 'hc' && params.hcCorrectionMethod === 'crossplot' && angleToSandLineDeg !== null) {
+		const cappedPct = flaggedCount > 0 ? (shcCappedCount / flaggedCount) * 100 : 0;
 		const condStatus: 'pass' | 'warn' | 'fail' =
-			angleToSandLineDeg < 15 ? 'fail' : angleToSandLineDeg < 25 ? 'warn' : 'pass';
+			angleToSandLineDeg < 15
+				? 'fail'
+				: angleToSandLineDeg < 25 || (flaggedCount > 0 && cappedPct > 5.0)
+					? 'warn'
+					: 'pass';
+		const detailParts: string[] = [];
+		if (angleToSandLineDeg < 15) {
+			detailParts.push(
+				`Correction ray is within ${angleToSandLineDeg.toFixed(1)}° of the clean-sand line — ill-conditioned in oil zones; switch to Flushed (Sxo).`
+			);
+		} else if (angleToSandLineDeg < 25) {
+			detailParts.push(
+				`Ray-to-sand-line separation is ${angleToSandLineDeg.toFixed(1)}° (marginal; Flushed (Sxo) is more stable for oil/radioactive sands).`
+			);
+		} else {
+			detailParts.push(
+				`Ray-to-sand-line separation is ${angleToSandLineDeg.toFixed(1)}° (well-conditioned).`
+			);
+		}
+		if (shcCappedCount > 0) {
+			detailParts.push(
+				`${shcCappedCount}/${flaggedCount} (${cappedPct.toFixed(1)}%) samples hit the S_hi ≤ ${maxShc.toFixed(2)} physical saturation cap (leaving points short of the triangle) — check fluid phase/endpoints or use Flushed (Sxo).`
+			);
+		}
 		assertions.push({
 			id: 'hc_ray_conditioning',
-			label: 'Crossplot ray conditioning (vs. clean-sand line)',
+			label: 'Crossplot ray conditioning & saturation cap',
 			status: condStatus,
-			detail:
-				condStatus === 'fail'
-					? `Correction ray is within ${angleToSandLineDeg.toFixed(1)}° of the clean-sand line — ill-conditioned in oil zones; switch to Flushed (Sxo).`
-					: condStatus === 'warn'
-						? `Ray-to-sand-line separation is ${angleToSandLineDeg.toFixed(1)}° (marginal; Flushed (Sxo) is more stable for oil/radioactive sands).`
-						: `Ray-to-sand-line separation is ${angleToSandLineDeg.toFixed(1)}° (well-conditioned).`
+			detail: detailParts.join(' ')
 		});
 	}
 
@@ -1511,6 +1642,8 @@ export function computeHcCorrQcSummary(
 		totalSamples,
 		flaggedCount,
 		shiftedCount,
+		shcCappedCount,
+		maxShc,
 		flaggedPct,
 		coalSkippedCount: coalCount,
 		badholeSkippedCount: badholeCount,
@@ -1683,6 +1816,15 @@ export function buildHcCorrQcPlot(opts: BuildHcCorrQcPlotOptions): {
 		const endIdx: number[] = [];
 		const endColor: number[] = [];
 		const endText: string[] = [];
+		const cappedX: number[] = [];
+		const cappedY: number[] = [];
+
+		const effFluidGuide = resolveEffectiveFluidEndpoints(curves, indices, params);
+		const maxShc =
+			isFiniteNum(params.hcMaxShc) && params.hcMaxShc > 0 && params.hcMaxShc <= 1
+				? params.hcMaxShc
+				: 0.85;
+		const capDens = resolveCrossplotCapDensityArrays(curves, params, effFluidGuide);
 
 		let minRhob = 1.85;
 		const useShiColor =
@@ -1766,10 +1908,34 @@ export function buildHcCorrQcPlot(opts: BuildHcCorrQcPlotOptions): {
 					`NPHI: ${nr.toFixed(3)} → ${nh.toFixed(3)} (${dn >= 0 ? '+' : ''}${dn.toFixed(3)})`,
 					`RHOB: ${rr.toFixed(3)} → ${rh.toFixed(3)} (${dr >= 0 ? '+' : ''}${dr.toFixed(3)})`
 				];
+				const capCheck = checkHcSampleSaturationCap({
+					activeMode,
+					method: params.hcCorrectionMethod,
+					maxShc,
+					rawNphi: nr,
+					rawRhob: rr,
+					corrNphi: nh,
+					corrRhob: rh,
+					vshGr: vg,
+					shcInv: shi,
+					drySandRhob: sand[1],
+					dryClayRhob: clay[1],
+					capDens,
+					idx
+				});
+				if (capCheck.capped) {
+					cappedX.push(nh);
+					cappedY.push(rh);
+				}
 				if (dPhi !== null) parts.push(`ΔPHIT: ${dPhi >= 0 ? '+' : ''}${dPhi.toFixed(3)} v/v`);
 				if (ang !== null) parts.push(`Eff. Angle: ${ang.toFixed(1)}°`);
 				if (isFiniteNum(vg)) parts.push(`VSH_GR: ${vg.toFixed(2)}`);
 				if (isFiniteNum(shi)) parts.push(`S_hi: ${shi.toFixed(2)}`);
+				if (capCheck.capped) {
+					parts.push(
+						`Capped: S_hi ≤ ${maxShc.toFixed(2)}${capCheck.maxDrhob !== null ? ` (ΔRHOB_max +${capCheck.maxDrhob.toFixed(3)} g/cc)` : ''}`
+					);
+				}
 				endText.push(parts.join('<br>'));
 			} else if (isFlagged) {
 				unshiftedX.push(nr);
@@ -1852,7 +2018,6 @@ export function buildHcCorrQcPlot(opts: BuildHcCorrQcPlotOptions): {
 		}
 
 		// Theoretical HC correction angle guide rays (synced with active Constant/Dynamic P-T + filtrate)
-		const effFluidGuide = resolveEffectiveFluidEndpoints(curves, indices, params);
 		const theoAng = activeMode === 'hc' ? effFluidGuide.angleDeg : null;
 		if (theoAng !== null && Number.isFinite(theoAng)) {
 			const rad = (theoAng * Math.PI) / 180;
@@ -1942,6 +2107,24 @@ export function buildHcCorrQcPlot(opts: BuildHcCorrQcPlotOptions): {
 					}
 				},
 				hovertemplate: '%{text}<extra></extra>'
+			});
+		}
+
+		// Amber ring overlay highlighting HC-corrected points capped at S_hi <= maxShc
+		if (cappedX.length > 0) {
+			traces.push({
+				type: 'scatter',
+				mode: 'markers',
+				name: `Capped · S_hi ≤ ${maxShc.toFixed(2)} (${cappedX.length})`,
+				x: cappedX,
+				y: cappedY,
+				marker: {
+					size: 10,
+					color: 'rgba(217, 119, 6, 0)',
+					symbol: 'circle-open',
+					line: { color: '#D97706', width: 1.7 }
+				},
+				hoverinfo: 'skip'
 			});
 		}
 
