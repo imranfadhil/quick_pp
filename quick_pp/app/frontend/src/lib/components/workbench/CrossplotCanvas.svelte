@@ -71,6 +71,7 @@
 		spectralYAxisRange
 	} from '$lib/utils/spectralCrossplot';
 	import {
+		detectTriaxialCurves,
 		listWellZonesForTs,
 		resolveRowZoneNames
 	} from '$lib/utils/thomasStieberZones';
@@ -309,7 +310,7 @@
 	let effectiveMode = $derived(workbench.effectiveCrossplot);
 
 	let tsXplotZones = $derived(
-		effectiveMode === 'thomas-stieber'
+		effectiveMode === 'thomas-stieber' || effectiveMode === 'klein-anisotropy'
 			? listWellZonesForTs(wellData.curves, wellData.tops, wellData.visibleIndices)
 			: []
 	);
@@ -523,9 +524,25 @@
 					? null
 					: 'No paired NPHI and RHOB values in the current selection. M-N auto-calculates from RHOB, NPHI and sonic (DTC); load the curves or adjust the filters.';
 			case 'thomas-stieber':
-				return hasTrace((name) => name.startsWith('Log Data') || isFlaggedTraceName(name))
+				return hasTrace(
+					(name) =>
+						name.startsWith('Log Data') ||
+						name.includes('(GR)') ||
+						name.includes('(log10 Rt)') ||
+						isFlaggedTraceName(name) ||
+						workbench.tsParams.xplotColorBy === 'zone'
+				)
 					? null
 					: 'No paired porosity and shale-volume values in the current selection. Calculate them or adjust the filters.';
+			case 'klein-anisotropy':
+				return hasTrace(
+					(name) =>
+						name.includes('Measured') ||
+						name.includes('Modeled') ||
+						isFlaggedTraceName(name)
+				)
+					? null
+					: 'No triaxial RV/RH curves or Thomas-Stieber laminated outputs available in the current selection. Run Thomas-Stieber or load triaxial RV/RH logs.';
 			case 'pickett':
 				return hasTrace(
 					(name) =>
@@ -3500,6 +3517,276 @@
 			baseLayout.uirevision = `thomas-stieber-${workbench.projectId}-${workbench.wellId}-${workbench.tsParams.mode}-${focusZone ?? 'all'}-${workbench.selectedZones.join(',')}-${workbench.depthFilter?.min ?? ''}_${workbench.depthFilter?.max ?? ''}`;
 			baseLayout.shapes = shapes;
 			baseLayout.annotations = tsAnnotations;
+			return { traces, layout: baseLayout };
+		}
+
+		if (effectiveMode === 'klein-anisotropy') {
+			const triax = detectTriaxialCurves(wellData.curves);
+			const rowZones = resolveRowZoneNames(wellData.curves, wellData.tops);
+			const focusZone = tsXplotActiveZone;
+			const zoneEntry = focusZone ? workbench.tsParams.zoneParams[focusZone] : null;
+			const rhSh = Math.max(0.2, zoneEntry?.rhShale ?? workbench.tsParams.rhShale);
+			const rvSh = Math.max(rhSh, zoneEntry?.rvShale ?? workbench.tsParams.rvShale);
+			const rsandPrior = Math.max(0.5, zoneEntry?.rsand ?? workbench.tsParams.rsand);
+			const sampleFlags = resolveSampleFlags(wellData.curves, workbench.lithoParams);
+
+			const rvArr = triax.rvCurve ? (wellData.curves[triax.rvCurve] ?? []) : [];
+			const rhArr = triax.rhCurve ? (wellData.curves[triax.rhCurve] ?? []) : [];
+			const vshLamArr = wellData.curves['VSH_LAM'] ?? [];
+			const rsandTsArr = wellData.curves['RSAND_TS'] ?? [];
+			const grArr = wellData.curves['GR'] ?? [];
+
+			const xs: number[] = [];
+			const ys: number[] = [];
+			const colors: number[] = [];
+			const customIdx: number[] = [];
+			const hoverTexts: string[] = [];
+			const coalXs: number[] = [];
+			const coalYs: number[] = [];
+			const coalIdx: number[] = [];
+			const badholeXs: number[] = [];
+			const badholeYs: number[] = [];
+			const badholeIdx: number[] = [];
+
+			const isMeasured = triax.hasPair;
+			for (const idx of indices) {
+				const zName = rowZones[idx] || 'Unassigned';
+				if (focusZone && zName !== focusZone) continue;
+
+				let rhVal = Number.NaN;
+				let rvVal = Number.NaN;
+				const vlam = vshLamArr[idx];
+				const rsandEff =
+					typeof rsandTsArr[idx] === 'number' && Number.isFinite(rsandTsArr[idx]) && rsandTsArr[idx] > 0.05
+						? rsandTsArr[idx]
+						: rsandPrior;
+
+				if (isMeasured) {
+					rhVal = rhArr[idx];
+					rvVal = rvArr[idx];
+				} else if (typeof vlam === 'number' && Number.isFinite(vlam)) {
+					const vl = Math.max(0, Math.min(0.99, vlam));
+					const ch = vl / rhSh + (1 - vl) / rsandEff;
+					rhVal = 1 / Math.max(ch, 1e-6);
+					rvVal = vl * rvSh + (1 - vl) * rsandEff;
+				}
+				if (!Number.isFinite(rhVal) || !Number.isFinite(rvVal) || rhVal <= 0.05 || rvVal <= 0.05) {
+					continue;
+				}
+				const flag = classifySampleFlag(sampleFlags, idx);
+				if (flag === 'coal') {
+					coalXs.push(rhVal);
+					coalYs.push(rvVal);
+					coalIdx.push(idx);
+				} else if (flag === 'badhole') {
+					badholeXs.push(rhVal);
+					badholeYs.push(rvVal);
+					badholeIdx.push(idx);
+				} else {
+					xs.push(rhVal);
+					ys.push(rvVal);
+					colors.push(
+						typeof vlam === 'number' && Number.isFinite(vlam)
+							? vlam
+							: Number.isFinite(grArr[idx])
+								? grArr[idx] / 150
+								: 0.5
+					);
+					customIdx.push(idx);
+					const aniso = Math.sqrt(Math.max(rvVal / rhVal, 1e-4));
+					hoverTexts.push(
+						`${zName !== 'Unassigned' ? `Zone: ${zName}<br>` : ''}Rh: ${rhVal.toFixed(2)} Ω·m<br>Rv: ${rvVal.toFixed(2)} Ω·m<br>λ = √(Rv/Rh): ${aniso.toFixed(2)}${typeof vlam === 'number' && Number.isFinite(vlam) ? `<br>Vlam: ${vlam.toFixed(3)} v/v` : ''}`
+					);
+				}
+			}
+
+			// Klein–Martin–Allen (1997) / Hagiwara (1995) anisotropic butterfly grid
+			const kleinAnnotations: Array<Record<string, unknown>> = [];
+			const rsandCurves = [2, 5, 10, 20, 50, 100];
+			for (const rSd of rsandCurves) {
+				if (rSd <= rhSh * 1.1) continue;
+				const gx: number[] = [];
+				const gy: number[] = [];
+				for (let k = 0; k <= 30; k++) {
+					const vl = k / 30;
+					const rh = 1 / (vl / rhSh + (1 - vl) / rSd);
+					const rv = vl * rvSh + (1 - vl) * rSd;
+					gx.push(rh);
+					gy.push(rv);
+				}
+				traces.push({
+					type: 'scatter',
+					mode: 'lines',
+					name: rSd === 20 ? 'Const Rsand (Klein)' : `Rsand=${rSd}`,
+					showlegend: rSd === 20,
+					x: gx,
+					y: gy,
+					line: { color: 'rgba(13, 148, 136, 0.45)', width: 1.15, dash: 'dot' },
+					hoverinfo: 'skip'
+				});
+				kleinAnnotations.push({
+					x: Math.log10(rSd),
+					y: Math.log10(rSd),
+					xref: 'x',
+					yref: 'y',
+					text: `${rSd} Ω·m`,
+					showarrow: false,
+					xanchor: 'left',
+					yanchor: 'top',
+					xshift: 4,
+					yshift: -2,
+					bgcolor: 'rgba(240, 253, 250, 0.9)',
+					bordercolor: 'rgba(13, 148, 136, 0.4)',
+					borderwidth: 0.8,
+					borderpad: 1,
+					font: { family: 'JetBrains Mono', size: 8, color: '#0F766E' }
+				});
+			}
+
+			// Constant Vsh,lam curves across Rsand in [0.5, 200] ohm.m
+			for (const vl of [0.2, 0.4, 0.6, 0.8]) {
+				const lx: number[] = [];
+				const ly: number[] = [];
+				for (let k = 0; k <= 28; k++) {
+					const rSd = Math.pow(10, -0.2 + (k / 28) * 2.5);
+					const rh = 1 / (vl / rhSh + (1 - vl) / rSd);
+					const rv = vl * rvSh + (1 - vl) * rSd;
+					lx.push(rh);
+					ly.push(rv);
+				}
+				traces.push({
+					type: 'scatter',
+					mode: 'lines',
+					name: vl === 0.4 ? 'Const Vlam (20–80%)' : `Vlam=${Math.round(vl * 100)}%`,
+					showlegend: vl === 0.4,
+					x: lx,
+					y: ly,
+					line: { color: 'rgba(37, 99, 235, 0.42)', width: 1.1, dash: 'dash' },
+					hoverinfo: 'skip'
+				});
+				const rLabel = 80;
+				const rhLbl = 1 / (vl / rhSh + (1 - vl) / rLabel);
+				const rvLbl = vl * rvSh + (1 - vl) * rLabel;
+				kleinAnnotations.push({
+					x: Math.log10(rhLbl),
+					y: Math.log10(rvLbl),
+					xref: 'x',
+					yref: 'y',
+					text: `${Math.round(vl * 100)}%`,
+					showarrow: false,
+					bgcolor: 'rgba(239, 246, 255, 0.92)',
+					bordercolor: 'rgba(37, 99, 235, 0.45)',
+					borderwidth: 0.8,
+					borderpad: 1,
+					font: { family: 'JetBrains Mono', size: 8, color: '#1E40AF' }
+				});
+			}
+
+			// Isotropic 1:1 line (Rv = Rh)
+			traces.push({
+				type: 'scatter',
+				mode: 'lines',
+				name: 'Isotropic (Rv = Rh)',
+				x: [0.2, 500],
+				y: [0.2, 500],
+				line: { color: '#475569', width: 1.5, dash: 'dash' },
+				hoverinfo: 'skip'
+			});
+
+			// Pure shale anchor (Rh,sh, Rv,sh)
+			traces.push({
+				type: 'scatter',
+				mode: 'markers',
+				name: `Shale (${rhSh.toFixed(2)}, ${rvSh.toFixed(2)} Ω·m)`,
+				x: [rhSh],
+				y: [rvSh],
+				marker: {
+					size: 10,
+					color: '#475569',
+					symbol: 'diamond',
+					line: { color: '#FFFFFF', width: 1.5 }
+				},
+				hovertemplate: `Pure Shale Anchor<br>Rh,sh: ${rhSh.toFixed(2)} Ω·m<br>Rv,sh: ${rvSh.toFixed(2)} Ω·m<extra></extra>`
+			});
+
+			// Data scatter
+			traces.push({
+				type: 'scatter',
+				mode: 'markers',
+				name: isMeasured
+					? `Measured ${triax.rvCurve}/${triax.rhCurve}${focusZone ? ` (${focusZone})` : ''}`
+					: `Modeled (Rv, Rh)${focusZone ? ` (${focusZone})` : ''}`,
+				x: xs,
+				y: ys,
+				customdata: customIdx,
+				text: hoverTexts,
+				marker: {
+					size: 5.5,
+					color: colors,
+					colorscale: 'Viridis',
+					cmin: 0,
+					cmax: 1,
+					opacity: 0.84,
+					colorbar: {
+						title: { text: 'Vlam', font: { size: 9 } },
+						thickness: 10,
+						len: 0.75,
+						tickfont: { family: 'JetBrains Mono', size: 8 }
+					}
+				},
+				hovertemplate: '%{text}<extra></extra>'
+			});
+
+			if (coalXs.length > 0) {
+				traces.push(
+					buildCoalFlagTrace({
+						x: coalXs,
+						y: coalYs,
+						customdata: coalIdx,
+						hovertemplate:
+							'COAL<br>Rh: %{x:.2f} Ω·m<br>Rv: %{y:.2f} Ω·m<extra></extra>'
+					})
+				);
+			}
+			if (badholeXs.length > 0) {
+				traces.push(
+					buildBadholeFlagTrace({
+						x: badholeXs,
+						y: badholeYs,
+						customdata: badholeIdx,
+						hovertemplate:
+							'BADHOLE<br>Rh: %{x:.2f} Ω·m<br>Rv: %{y:.2f} Ω·m<extra></extra>'
+					})
+				);
+			}
+
+			if (!isMeasured) {
+				kleinAnnotations.push({
+					x: 0.5,
+					y: 0.98,
+					xref: 'paper',
+					yref: 'paper',
+					text: 'Modeled (Rv, Rh) from TS · Load triaxial RV/RH for measured tensor inversion',
+					showarrow: false,
+					xanchor: 'center',
+					yanchor: 'top',
+					bgcolor: 'rgba(241, 245, 249, 0.94)',
+					bordercolor: '#94A3B8',
+					borderwidth: 1,
+					borderpad: 2.5,
+					font: { family: 'Inter', size: 9, color: '#334155' }
+				});
+			}
+
+			baseLayout.xaxis.type = 'log';
+			baseLayout.yaxis.type = 'log';
+			baseLayout.xaxis.title = { text: 'Horizontal Resistivity Rh (Ω·m)' };
+			baseLayout.yaxis.title = { text: 'Vertical Resistivity Rv (Ω·m)' };
+			baseLayout.xaxis.range = [-0.5, 2.5];
+			baseLayout.yaxis.range = [-0.5, 2.6];
+			baseLayout.margin = { ...baseLayout.margin, t: 56 };
+			baseLayout.annotations = kleinAnnotations;
+			baseLayout.uirevision = `klein-anisotropy-${workbench.projectId}-${workbench.wellId}-${focusZone ?? 'all'}`;
 			return { traces, layout: baseLayout };
 		}
 
@@ -14078,7 +14365,7 @@
 			void workbench.lithoParams.pefDolo;
 			void workbench.lithoParams.pefClay;
 			void workbench.lithoParams.pefFluid;
-		} else if (mode === 'thomas-stieber') {
+		} else if (mode === 'thomas-stieber' || mode === 'klein-anisotropy') {
 			touchSampleFlagDeps();
 			void plotResizeTick;
 			void wellData.curves['PHIT'];
@@ -14091,10 +14378,13 @@
 			void wellData.curves['RDEP'];
 			void wellData.curves['RDEEP'];
 			void wellData.curves['LLD'];
+			void wellData.curves['RV'];
+			void wellData.curves['RH'];
 			void wellData.curves['VSH_LAM'];
 			void wellData.curves['VSH_DIS'];
 			void wellData.curves['VSH_STR'];
 			void wellData.curves['PHIT_SAND'];
+			void wellData.curves['RSAND_TS'];
 			void wellData.curves['TS_OOB_FLAG'];
 			void wellData.tops;
 			void workbench.tsParams.mode;
@@ -14104,6 +14394,9 @@
 			void workbench.tsParams.xplotColorBy;
 			void workbench.tsParams.drySandPoro;
 			void workbench.tsParams.dryShalePoro;
+			void workbench.tsParams.rsand;
+			void workbench.tsParams.rvShale;
+			void workbench.tsParams.rhShale;
 			void showTsStructuralGrid;
 		} else if (mode === 'histogram') {
 			touchSampleFlagDeps();
@@ -16598,6 +16891,43 @@
 							: `${tsXplotLiveQc.total} pts · OOB ${tsXplotLiveQc.oobPct}%`}
 					</span>
 				{/if}
+			</div>
+		{:else if effectiveMode === 'klein-anisotropy'}
+			<div class="flex flex-wrap items-center gap-1">
+				{#if workbench.tsParams.mode === 'by_zone' && tsXplotZones.length > 0}
+					<div class="flex items-center gap-0.5 rounded-xs border border-teal-300 bg-teal-50/70 px-1 py-0.5">
+						<button
+							type="button"
+							aria-label="Previous zone"
+							onclick={() => stepTsXplotZone(-1)}
+							class="h-4 w-4 rounded-xs text-[10px] font-bold text-teal-800 hover:bg-teal-100"
+						>
+							◀
+						</button>
+						<select
+							aria-label="Active Klein anisotropy zone"
+							value={tsXplotActiveZone ?? ''}
+							onchange={(e) =>
+								(workbench.tsParams.activeZone = (e.currentTarget as HTMLSelectElement).value)}
+							class="h-4 rounded-xs border-0 bg-transparent px-0.5 text-[10px] font-semibold text-teal-950 focus:outline-hidden"
+						>
+							{#each tsXplotZones as zName (zName)}
+								<option value={zName}>{zName}</option>
+							{/each}
+						</select>
+						<button
+							type="button"
+							aria-label="Next zone"
+							onclick={() => stepTsXplotZone(1)}
+							class="h-4 w-4 rounded-xs text-[10px] font-bold text-teal-800 hover:bg-teal-100"
+						>
+							▶
+						</button>
+					</div>
+				{/if}
+				<span class="text-[10px] text-[var(--text-muted)]">
+					Klein–Hagiwara (1995/1997) Anisotropy Grid · Shale Rh/Rv anchor
+				</span>
 			</div>
 		{:else if effectiveMode === 'pickett'}
 			{@const hasRhobCurve = (wellData.curves['RHOB']?.length ?? 0) > 0}

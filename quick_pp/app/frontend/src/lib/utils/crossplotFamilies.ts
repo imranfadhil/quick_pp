@@ -85,7 +85,7 @@ export const FAMILIES: readonly FamilyDefinition[] = [
 		label: 'Shale & Clay',
 		scope: 'single-well',
 		group: 'Step 3 · Lithology & Porosity',
-		views: ['vsh-qc', 'thomas-stieber']
+		views: ['vsh-qc', 'thomas-stieber', 'klein-anisotropy']
 	},
 	{
 		id: 'correction-qc',
@@ -240,6 +240,12 @@ export const VIEW_META: Readonly<Record<CrossplotId, ViewMeta>> = {
 	'thomas-stieber': {
 		shortLabel: 'T-Stieber',
 		description: 'Thomas-Stieber porosity vs shale volume for thin-bed analysis.',
+		requires: [needsData('tsEnabled', 'Thomas-Stieber enabled')],
+		brush: 'lasso'
+	},
+	'klein-anisotropy': {
+		shortLabel: 'Klein Rv–Rh',
+		description: 'Klein / Hagiwara vertical vs horizontal resistivity anisotropy crossplot.',
 		requires: [needsData('tsEnabled', 'Thomas-Stieber enabled')],
 		brush: 'lasso'
 	},

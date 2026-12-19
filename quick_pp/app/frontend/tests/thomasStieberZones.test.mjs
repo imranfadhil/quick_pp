@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
 	autoPickAllZonesThomasStieber,
 	coupleShaleVerticalResistivity,
+	detectTriaxialCurves,
 	listWellZonesForTs,
 	resolveRowZoneNames
 } from '../src/lib/utils/thomasStieberZones.ts';
@@ -101,4 +102,17 @@ test('autoPickAllZonesThomasStieber picks distinct zonal endpoints, excludes coa
 	assert.equal(picked.Etive.shaleInherited, true);
 	assert.equal(picked.Etive.rhInherited, true);
 	assert.ok(picked.Etive.rvShale >= picked.Etive.rhShale);
+});
+
+test('detectTriaxialCurves identifies RV/RH pairs across standard mnemonics', () => {
+	assert.deepEqual(detectTriaxialCurves({ RT: [10, 20] }), {
+		rvCurve: null,
+		rhCurve: null,
+		hasPair: false
+	});
+	assert.deepEqual(detectTriaxialCurves({ RV_INV: [12, 18], RH_INV: [4, 6] }), {
+		rvCurve: 'RV_INV',
+		rhCurve: 'RH_INV',
+		hasPair: true
+	});
 });

@@ -423,6 +423,7 @@ export interface ThomasStieberParams {
 	xplotColorBy: TsXplotColorBy;
 	showOverlay: boolean;
 	excludeCoalBadhole: boolean;
+	useTriaxialRt: boolean;
 	useInPerm: boolean;
 	useInSaturation: boolean;
 	drySandPoro: number;
@@ -1860,6 +1861,7 @@ class WorkbenchState {
 		xplotColorBy: 'gr',
 		showOverlay: true,
 		excludeCoalBadhole: true,
+		useTriaxialRt: true,
 		useInPerm: true,
 		useInSaturation: true,
 		drySandPoro: 0.32,

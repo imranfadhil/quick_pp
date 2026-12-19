@@ -19027,6 +19027,11 @@ export interface components {
              */
             qc_min_conf: number;
             /**
+             * Rh Curve
+             * @description Optional explicit horizontal resistivity mnemonic (auto-detects RH, RH_1D, RH_2D, RH_INV, RT_H, RTH, RH90, RH60)
+             */
+            rh_curve?: string | null;
+            /**
              * Rh Shale
              * @description Hagiwara horizontal shale resistivity Rh_shale (ohm.m)
              * @default 1.5
@@ -19038,6 +19043,11 @@ export interface components {
              * @default 20
              */
             rsand: number;
+            /**
+             * Rv Curve
+             * @description Optional explicit vertical resistivity mnemonic (auto-detects RV, RV_1D, RV_2D, RV_INV, RT_V, RTV, RV90, RV60)
+             */
+            rv_curve?: string | null;
             /**
              * Rv Shale
              * @description Hagiwara vertical shale resistivity Rv_shale (ohm.m)
@@ -19103,6 +19113,12 @@ export interface components {
              * @default false
              */
             use_raw_ori_logs: boolean;
+            /**
+             * Use Triaxial Rt
+             * @description Use triaxial RV/RH inversion (Hagiwara 1997) for RSAND_TS when both vertical and horizontal resistivity curves are present
+             * @default true
+             */
+            use_triaxial_rt: boolean;
             /**
              * Vclay
              * @description Optional client-side VCLAY/VSHALE array override aligned to client_depths

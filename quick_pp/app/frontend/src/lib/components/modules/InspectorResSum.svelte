@@ -37,6 +37,34 @@
 	} | null>(null);
 	let activeThicknessBasis = $state<'TVT' | 'MD' | null>(null);
 	let activeVshCurve = $state<string | null>(null);
+	let thinBedSummary = $state<{
+		available: boolean;
+		thickness_basis: string;
+		zones: Array<{
+			zone: string;
+			gross_h: number;
+			ts_rows: number;
+			bulk_net_pay: number;
+			ts_net_sand: number;
+			ts_net_pay: number;
+			ts_ntg: number;
+			bulk_hcpv: number;
+			ts_hcpv: number;
+			hcpv_uplift_pct: number;
+		}>;
+		totals: {
+			zone: string;
+			gross_h: number;
+			ts_rows: number;
+			bulk_net_pay: number;
+			ts_net_sand: number;
+			ts_net_pay: number;
+			ts_ntg: number;
+			bulk_hcpv: number;
+			ts_hcpv: number;
+			hcpv_uplift_pct: number;
+		};
+	} | null>(null);
 
 	// Log-level & Zonal Monte Carlo Uncertainty state
 	let zoneUncertaintySummary = $state<Record<string, any>[]>([]);
@@ -473,6 +501,7 @@
 			upscaledCellCount = data.upscaling?.n_cells ?? null;
 			blockedCells = data.upscaling?.blocked_cells ?? [];
 			permBounds = data.perm_bounds ?? null;
+			thinBedSummary = data.thin_bed_summary?.available ? data.thin_bed_summary : null;
 			const rawUncRows: Record<string, any>[] =
 				data.uncertainty?.zone_summary ?? data.uncertainty?.summary ?? [];
 			// Keep one row per zone (preferring 'pay' flag rows)
@@ -1697,6 +1726,70 @@
 				</p>
 			{/if}
 		</ParameterSection>
+
+		{#if thinBedSummary?.available}
+			<ParameterSection
+				title="Thin-Bed Laminated vs. Bulk (TS)"
+				badge={thinBedSummary.totals.hcpv_uplift_pct >= 0
+					? `+${fmtNum(thinBedSummary.totals.hcpv_uplift_pct, 1)}% HCPV`
+					: `${fmtNum(thinBedSummary.totals.hcpv_uplift_pct, 1)}% HCPV`}
+			>
+				<p class="mb-1.5 text-[10px] text-[var(--text-secondary)]">
+					Sand-lamina net thickness (<span class="mono-num font-semibold">∫(1−VSH_LAM)·d{thinBedSummary.thickness_basis === 'TVT' ? 'TVT' : 'MD'}</span>) &amp; HCPV ({depthDisplay.unit}) vs. conventional bulk cutoffs:
+				</p>
+				<div class="overflow-hidden rounded-xs border border-teal-200 bg-white">
+					<table class="w-full table-fixed border-collapse text-[9.5px]">
+						<thead>
+							<tr class="border-b border-teal-200 bg-teal-50/70 text-[8.5px] font-semibold text-teal-950 uppercase">
+								<th class="py-1 pl-1 text-left">Zone</th>
+								<th class="w-[50px] py-1 text-right">Bulk Pay</th>
+								<th class="w-[50px] py-1 text-right">TS Pay</th>
+								<th class="w-[46px] py-1 text-right">Bulk HC</th>
+								<th class="w-[48px] py-1 pr-1 text-right">TS HC</th>
+							</tr>
+						</thead>
+						<tbody class="divide-y divide-slate-100">
+							{#each thinBedSummary.zones as zRow (zRow.zone)}
+								<tr class="hover:bg-teal-50/40">
+									<td class="truncate py-0.5 pl-1 font-medium text-slate-800">{zRow.zone}</td>
+									<td class="mono-num py-0.5 text-right text-slate-600">
+										{fmtNum(depthFromMeters(zRow.bulk_net_pay, depthDisplay.unit), 1)}
+									</td>
+									<td class="mono-num py-0.5 text-right font-semibold text-teal-800">
+										{fmtNum(depthFromMeters(zRow.ts_net_pay, depthDisplay.unit), 1)}
+									</td>
+									<td class="mono-num py-0.5 text-right text-slate-600">
+										{fmtNum(depthFromMeters(zRow.bulk_hcpv, depthDisplay.unit), 2)}
+									</td>
+									<td class="mono-num py-0.5 pr-1 text-right font-semibold text-teal-900">
+										{fmtNum(depthFromMeters(zRow.ts_hcpv, depthDisplay.unit), 2)}
+									</td>
+								</tr>
+							{/each}
+							<tr class="border-t border-teal-300 bg-teal-50/60 font-bold">
+								<td class="py-1 pl-1 text-teal-950">Total ({depthDisplay.unit})</td>
+								<td class="mono-num py-1 text-right text-slate-700">
+									{fmtNum(depthFromMeters(thinBedSummary.totals.bulk_net_pay, depthDisplay.unit), 1)}
+								</td>
+								<td class="mono-num py-1 text-right text-teal-900">
+									{fmtNum(depthFromMeters(thinBedSummary.totals.ts_net_pay, depthDisplay.unit), 1)}
+								</td>
+								<td class="mono-num py-1 text-right text-slate-700">
+									{fmtNum(depthFromMeters(thinBedSummary.totals.bulk_hcpv, depthDisplay.unit), 2)}
+								</td>
+								<td class="mono-num py-1 pr-1 text-right text-teal-950">
+									{fmtNum(depthFromMeters(thinBedSummary.totals.ts_hcpv, depthDisplay.unit), 2)}
+								</td>
+							</tr>
+						</tbody>
+					</table>
+				</div>
+				<div class="mt-1 flex items-center justify-between text-[9.5px] text-slate-600">
+					<span>TS Laminated Net Sand: <strong class="mono-num text-teal-900">{fmtNum(depthFromMeters(thinBedSummary.totals.ts_net_sand, depthDisplay.unit), 1)} {depthDisplay.unit}</strong></span>
+					<span>NTG_TS: <strong class="mono-num text-teal-900">{fmtNum(thinBedSummary.totals.ts_ntg, 3)}</strong></span>
+				</div>
+			</ParameterSection>
+		{/if}
 
 		<ParameterSection
 			title="Zonal Summary Export"

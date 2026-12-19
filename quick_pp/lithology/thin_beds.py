@@ -593,7 +593,14 @@ class ThinBeds:
     def sand_resistivity_micro(self, rv, rh, rv_shale, rh_shale):
         """Calculate the microscopic anisotropy resistivity of the sand based on Hagiwara (1997).
 
-        Accounts for intrinsic shale microscopic anisotropy (Rv_shale != Rh_shale).
+        Accounts for intrinsic shale microscopic anisotropy (Rv_shale != Rh_shale) by
+        solving the coupled laminated sand-shale tensor equations exactly:
+            1 / Rh = Vlam / Rh_shale + (1 - Vlam) / Rsand
+            Rv     = Vlam * Rv_shale + (1 - Vlam) * Rsand
+
+        Eliminating Vlam yields:
+            (1 - Rh_shale / Rh) * Rsand^2 - (Rv - (Rh_shale / Rh) * Rv_shale) * Rsand
+            + Rh_shale * (Rv - Rv_shale) = 0
 
         Args:
             rv (np.ndarray or float): Vertical resistivity of the formation [Ohm.m].
@@ -605,16 +612,24 @@ class ThinBeds:
             np.ndarray or float: The microscopic resistivity of the sand layers [Ohm.m].
         """
         logger.debug("Calculating microscopic sand resistivity")
-        alpha = self.sand_resistivity_macro(rv, rh, rh_shale)
-        alpha_arr = np.asarray(alpha, dtype=float)
-        is_scalar = alpha_arr.ndim == 0
-        alpha_arr = np.atleast_1d(alpha_arr)
+        rv_arr = np.asarray(rv, dtype=float)
+        rh_arr = np.asarray(rh, dtype=float)
+        is_scalar = rv_arr.ndim == 0 and rh_arr.ndim == 0
+        rv_arr = np.atleast_1d(rv_arr)
+        rh_arr = np.atleast_1d(rh_arr)
 
-        beta = alpha_arr / max(rh_shale, 1e-4)
-        aniso_sh = rh_shale / max(rv_shale, 1e-4) - 1.0
-        disc = np.maximum((beta - 1.0) ** 2 + 4.0 * beta * aniso_sh, 0.0)
-        denom = 1.0 + 0.5 * (beta - 1.0 - np.sqrt(disc))
-        r_micro = np.where(np.abs(denom) > 1e-4, alpha_arr / denom, alpha_arr)
+        rh_sh = max(float(rh_shale), 1e-4)
+        rv_sh = max(float(rv_shale), 1e-4)
+        ratio_h = rh_sh / np.maximum(rh_arr, 1e-4)
+        a_coef = 1.0 - ratio_h
+        b_coef = rv_arr - ratio_h * rv_sh
+        c_coef = rh_sh * (rv_arr - rv_sh)
+
+        disc = np.maximum(b_coef * b_coef - 4.0 * a_coef * c_coef, 0.0)
+        valid_a = np.abs(a_coef) > 1e-4
+        safe_a = np.where(valid_a, a_coef, 1.0)
+        r_quad = (b_coef + np.sqrt(disc)) / (2.0 * safe_a)
+        r_micro = np.where(valid_a & (r_quad > 0.0), r_quad, rh_arr)
         r_micro = np.clip(r_micro, 0.05, 5000.0)
 
         if is_scalar:

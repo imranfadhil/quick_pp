@@ -412,3 +412,31 @@ export function autoPickAllZonesThomasStieber(
 
 	return result;
 }
+
+const RV_ALIASES = ['RV', 'RV_1D', 'RV_2D', 'RV_INV', 'RT_V', 'RTV', 'RV90', 'RV60', 'RV30'] as const;
+const RH_ALIASES = ['RH', 'RH_1D', 'RH_2D', 'RH_INV', 'RT_H', 'RTH', 'RH90', 'RH60', 'RH30'] as const;
+
+/**
+ * Detect available triaxial vertical (Rv) and horizontal (Rh) resistivity curves on a well.
+ */
+export function detectTriaxialCurves(curves: Record<string, any[]>): {
+	rvCurve: string | null;
+	rhCurve: string | null;
+	hasPair: boolean;
+} {
+	const findFirst = (aliases: readonly string[]): string | null => {
+		for (const name of aliases) {
+			const arr = curves[name];
+			if (
+				Array.isArray(arr) &&
+				arr.some((v) => typeof v === 'number' && Number.isFinite(v) && v > 0.05)
+			) {
+				return name;
+			}
+		}
+		return null;
+	};
+	const rvCurve = findFirst(RV_ALIASES);
+	const rhCurve = findFirst(RH_ALIASES);
+	return { rvCurve, rhCurve, hasPair: Boolean(rvCurve && rhCurve) };
+}

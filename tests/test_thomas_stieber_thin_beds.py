@@ -569,3 +569,110 @@ def test_workspace_thomas_stieber_by_zone_params_and_disabled_zone_nullification
     )
     assert both_summary["by_zone"]["Zone-B"]["valid_count"] == 10
     assert both_summary["valid_count"] == 18
+
+
+def test_workspace_thomas_stieber_triaxial_rv_rh_inversion(ts_workspace_client):
+    """When triaxial RV/RH curves are present, RSAND_TS must use Hagiwara (1997) tensor inversion."""
+    client, pid, depths = ts_workspace_client
+    base = f"/quick_pp/workspace/projects/{pid}/wells/Well-TS"
+
+    r0 = client.post(
+        f"{base}/thomas_stieber",
+        json={
+            "use_existing_phit_vsh": True,
+            "dry_sand_poro": 0.30,
+            "dry_shale_poro": 0.10,
+            "save": False,
+        },
+    )
+    assert r0.status_code == 200, r0.text
+    vlam_arr = np.array(
+        [np.nan if v is None else v for v in r0.json()["data"]["VSH_LAM"]], dtype=float
+    )
+    rsand_true = 30.0
+    rh_sh, rv_sh = 1.5, 4.0
+    rh_syn = np.where(
+        np.isfinite(vlam_arr),
+        1.0 / (vlam_arr / rh_sh + (1.0 - vlam_arr) / rsand_true),
+        np.nan,
+    )
+    rv_syn = np.where(
+        np.isfinite(vlam_arr), vlam_arr * rv_sh + (1.0 - vlam_arr) * rsand_true, np.nan
+    )
+    ws_service._update_in_memory_well_cache(
+        pid, "Well-TS", pd.DataFrame({"DEPTH": depths, "RV": rv_syn, "RH": rh_syn})
+    )
+
+    r1 = client.post(
+        f"{base}/thomas_stieber",
+        json={
+            "use_existing_phit_vsh": True,
+            "dry_sand_poro": 0.30,
+            "dry_shale_poro": 0.10,
+            "rsand": 10.0,
+            "rv_shale": rv_sh,
+            "rh_shale": rh_sh,
+            "use_triaxial_rt": True,
+            "save": False,
+        },
+    )
+    assert r1.status_code == 200, r1.text
+    body = r1.json()
+    assert body["summary"]["triaxial_used"] is True
+    assert body["summary"]["triaxial_rv_curve"] == "RV"
+    assert body["summary"]["triaxial_rh_curve"] == "RH"
+    rsand_out = np.array(
+        [np.nan if v is None else v for v in body["data"]["RSAND_TS"]], dtype=float
+    )
+    aniso_laminated = np.isfinite(vlam_arr) & (vlam_arr > 0.10) & (vlam_arr < 0.85)
+    assert aniso_laminated.any()
+    assert np.allclose(rsand_out[aniso_laminated], rsand_true, rtol=1e-2)
+
+
+def test_workspace_reservoir_summary_thin_bed_laminated_pay_and_hcpv(
+    ts_workspace_client,
+):
+    """Reservoir summary must emit thin_bed_summary comparing laminated net pay & HCPV vs bulk cutoffs."""
+    client, pid, _ = ts_workspace_client
+    base = f"/quick_pp/workspace/projects/{pid}/wells/Well-TS"
+
+    r_ts = client.post(
+        f"{base}/thomas_stieber",
+        json={
+            "use_existing_phit_vsh": True,
+            "dry_sand_poro": 0.30,
+            "dry_shale_poro": 0.10,
+            "save": False,
+        },
+    )
+    assert r_ts.status_code == 200, r_ts.text
+
+    r_sat = client.post(
+        f"{base}/saturation",
+        json={
+            "method": "waxman_smits",
+            "lithology_model": "ssc",
+            "use_thomas_stieber": True,
+            "rw_mode": "pickett",
+            "rw": 0.05,
+            "save": False,
+        },
+    )
+    assert r_sat.status_code == 200, r_sat.text
+
+    r_rs = client.post(
+        f"{base}/reservoir_summary",
+        json={
+            "cut_offs": {"VSHALE": 0.35, "PHIT": 0.10, "SWT": 0.85},
+            "include_upscaling": False,
+            "include_uncertainty": False,
+            "save": False,
+        },
+    )
+    assert r_rs.status_code == 200, r_rs.text
+    tb = r_rs.json().get("thin_bed_summary")
+    assert tb is not None and tb["available"] is True
+    assert len(tb["zones"]) >= 2
+    assert tb["totals"]["ts_net_sand"] > 0.0
+    assert tb["totals"]["ts_net_pay"] >= tb["totals"]["bulk_net_pay"] - 1e-6
+    assert tb["totals"]["ts_hcpv"] >= tb["totals"]["bulk_hcpv"] - 1e-6

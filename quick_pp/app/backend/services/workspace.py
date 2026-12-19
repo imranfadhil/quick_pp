@@ -5198,6 +5198,18 @@ class WorkspaceThomasStieberRequest(WorkspaceFilterBase, QcWeightedInputsMixin):
         None,
         description="Optional zone-specific Thomas-Stieber and Hagiwara parameters keyed by zone name; disabled zones are nullified",
     )
+    use_triaxial_rt: bool = Field(
+        True,
+        description="Use triaxial RV/RH inversion (Hagiwara 1997) for RSAND_TS when both vertical and horizontal resistivity curves are present",
+    )
+    rv_curve: Optional[str] = Field(
+        None,
+        description="Optional explicit vertical resistivity mnemonic (auto-detects RV, RV_1D, RV_2D, RV_INV, RT_V, RTV, RV90, RV60)",
+    )
+    rh_curve: Optional[str] = Field(
+        None,
+        description="Optional explicit horizontal resistivity mnemonic (auto-detects RH, RH_1D, RH_2D, RH_INV, RT_H, RTH, RH90, RH60)",
+    )
     auto_pick_zonal: bool = Field(
         False,
         description="Auto-pick Thomas-Stieber and Hagiwara endpoints per zone with hierarchical well-level fallback",
@@ -14015,12 +14027,56 @@ def workspace_thomas_stieber(
                 )
             valid_mask = non_flagged_valid
 
-        # Resolve measured deep resistivity once for Hagiwara inversion & fit RMSE
+        # Resolve measured deep resistivity + optional triaxial RV/RH curves once
         rt_meas_full = pd.Series(np.nan, index=df.index, dtype=float)
         for rt_alias in ("RT", "RD", "RDEP", "RDEEP", "LLD", "RILD"):
             if rt_alias in df.columns:
                 rt_meas_full = pd.to_numeric(df[rt_alias], errors="coerce")
                 break
+
+        rv_col_resolved: Optional[str] = None
+        rh_col_resolved: Optional[str] = None
+        rv_meas_full = pd.Series(np.nan, index=df.index, dtype=float)
+        rh_meas_full = pd.Series(np.nan, index=df.index, dtype=float)
+        if req.use_triaxial_rt:
+            rv_candidates = ([req.rv_curve] if req.rv_curve else []) + [
+                "RV",
+                "RV_1D",
+                "RV_2D",
+                "RV_INV",
+                "RT_V",
+                "RTV",
+                "RV90",
+                "RV60",
+                "RV30",
+            ]
+            rh_candidates = ([req.rh_curve] if req.rh_curve else []) + [
+                "RH",
+                "RH_1D",
+                "RH_2D",
+                "RH_INV",
+                "RT_H",
+                "RTH",
+                "RH90",
+                "RH60",
+                "RH30",
+            ]
+            for cand in rv_candidates:
+                if cand in df.columns:
+                    s_cand = pd.to_numeric(df[cand], errors="coerce")
+                    if (s_cand.notna() & (s_cand > 0.05)).any():
+                        rv_col_resolved = cand
+                        rv_meas_full = s_cand
+                        break
+            for cand in rh_candidates:
+                if cand in df.columns:
+                    s_cand = pd.to_numeric(df[cand], errors="coerce")
+                    if (s_cand.notna() & (s_cand > 0.05)).any():
+                        rh_col_resolved = cand
+                        rh_meas_full = s_cand
+                        break
+        has_triaxial_pair = bool(rv_col_resolved and rh_col_resolved)
+        triaxial_applied_mask = pd.Series(False, index=df.index, dtype=bool)
 
         save_cols = [
             "VSH_LAM",
@@ -14175,6 +14231,44 @@ def workspace_thomas_stieber(
                 ts_singularity_v = np.maximum(
                     ts_singularity_v, np.asarray(sing_rt, dtype=float)
                 )
+
+            # When triaxial RV/RH curves are present, apply Hagiwara (1997) microscopic+macroscopic
+            # anisotropy inversion directly without requiring an assumed scalar Rsand prior.
+            if has_triaxial_pair:
+                rv_m = rv_meas_full.loc[seg_mask].to_numpy(dtype=float)
+                rh_m = rh_meas_full.loc[seg_mask].to_numpy(dtype=float)
+                valid_triax = (
+                    np.isfinite(rv_m)
+                    & np.isfinite(rh_m)
+                    & (rv_m > 0.05)
+                    & (rh_m > 0.05)
+                    & ((1.0 - vsh_lam_norm) >= 0.02)
+                )
+                aniso_triax = (
+                    valid_triax
+                    & (rv_m > rh_m * 1.005)
+                    & (np.abs(rh_m - rh_sh_v) > 0.05)
+                )
+                if aniso_triax.any():
+                    r_micro = np.asarray(
+                        seg_tb.sand_resistivity_micro(
+                            rv_m[aniso_triax],
+                            rh_m[aniso_triax],
+                            rv_shale=rv_sh_v,
+                            rh_shale=rh_sh_v,
+                        ),
+                        dtype=float,
+                    )
+                    r_micro_ok = np.isfinite(r_micro) & (r_micro > 0.05)
+                    if r_micro_ok.any():
+                        aniso_idx = np.where(aniso_triax)[0]
+                        ok_idx = aniso_idx[r_micro_ok]
+                        rsand_ts_v[ok_idx] = np.clip(
+                            r_micro[r_micro_ok], 0.05, max(rsand_v * 5.0, 5000.0)
+                        )
+                        ts_singularity_v[ok_idx] = 0.0
+                        seg_positions = df.index[seg_mask]
+                        triaxial_applied_mask.loc[seg_positions[ok_idx]] = True
 
             ts_oob_v = (
                 np.asarray(seg_tb.last_lrlc_oob_flag, dtype=float)
@@ -14478,6 +14572,12 @@ def workspace_thomas_stieber(
                 "oob_above_pct": _pct(oob_above_count, n_valid),
                 "singularity_count": singularity_count,
                 "singularity_pct": _pct(singularity_count, n_valid),
+                "triaxial_used": bool(
+                    has_triaxial_pair and triaxial_applied_mask.any()
+                ),
+                "triaxial_rv_curve": rv_col_resolved,
+                "triaxial_rh_curve": rh_col_resolved,
+                "triaxial_valid_count": int(triaxial_applied_mask.sum()),
                 "lower_vertex_vsh": round(dry_sand_poro, 4),
                 "lower_vertex_phit": round(dry_sand_poro * dry_shale_poro, 4),
                 "upper_vertex_vsh": round(1.0 - dry_sand_poro, 4),
@@ -20749,6 +20849,143 @@ def workspace_reservoir_summary(
                 except Exception as exc:
                     logger.warning(f"Could not persist ressum_cutoffs to DB: {exc}")
 
+        # Optional Thomas-Stieber thin-bed laminated Net Sand & HCPV side-by-side summary
+        # (evaluates cutoffs at the sand-lamina scale with gap-capped thickness integration)
+        thin_bed_summary: Optional[Dict[str, Any]] = None
+        if (
+            "VSH_LAM" in df.columns
+            and "PHIT_SAND" in df.columns
+            and pd.to_numeric(df["VSH_LAM"], errors="coerce").notna().any()
+            and pd.to_numeric(df["PHIT_SAND"], errors="coerce").notna().any()
+        ):
+            vsh_lam_rs = pd.to_numeric(df["VSH_LAM"], errors="coerce")
+            phit_sand_rs = pd.to_numeric(df["PHIT_SAND"], errors="coerce")
+            z_axis_s = tvd_series if tvd_series is not None else depth
+            z_vals = z_axis_s.to_numpy(dtype=float)
+            dz_raw = np.zeros(len(z_vals), dtype=float)
+            if len(z_vals) >= 2:
+                diffs = np.diff(z_vals)
+                pos_diffs = diffs[np.isfinite(diffs) & (diffs > 0)]
+                med_dz = float(np.median(pos_diffs)) if pos_diffs.size > 0 else 0.1524
+                cap_dz = 1.5 * med_dz
+                step_fwd = np.append(diffs, med_dz)
+                step_bwd = np.insert(diffs, 0, med_dz)
+                step_mid = 0.5 * (
+                    np.where(
+                        np.isfinite(step_fwd) & (step_fwd > 0),
+                        np.minimum(step_fwd, cap_dz),
+                        0.0,
+                    )
+                    + np.where(
+                        np.isfinite(step_bwd) & (step_bwd > 0),
+                        np.minimum(step_bwd, cap_dz),
+                        0.0,
+                    )
+                )
+                dz_raw = np.where(np.isfinite(z_vals), step_mid, 0.0)
+
+            phi_cut = float(lib_cutoffs.get(phi_name, 0.05))
+            sw_cut = float(lib_cutoffs.get(sw_name, 0.80))
+            vsh_cut = float(lib_cutoffs.get("VSHALE", 0.40))
+            non_coal_tight = (~non_res_flag_mask_s).to_numpy(dtype=bool)
+            phit_arr_rs = phit.to_numpy(dtype=float)
+            swt_arr_rs = swt.to_numpy(dtype=float)
+            vclay_arr_rs = vclay.to_numpy(dtype=float)
+            vlam_arr_rs = vsh_lam_rs.to_numpy(dtype=float)
+            psand_arr_rs = phit_sand_rs.to_numpy(dtype=float)
+            has_ts_row = np.isfinite(vlam_arr_rs) & np.isfinite(psand_arr_rs)
+            sand_frac_arr = np.where(
+                has_ts_row, np.clip(1.0 - vlam_arr_rs, 0.0, 1.0), 1.0
+            )
+            bvhc_row = np.where(
+                np.isfinite(phit_arr_rs) & np.isfinite(swt_arr_rs),
+                np.clip(phit_arr_rs, 0.0, 1.0) * np.clip(1.0 - swt_arr_rs, 0.0, 1.0),
+                0.0,
+            )
+
+            bulk_pay_mask = (
+                non_coal_tight
+                & np.isfinite(vclay_arr_rs)
+                & (vclay_arr_rs <= vsh_cut)
+                & np.isfinite(phit_arr_rs)
+                & (phit_arr_rs >= phi_cut)
+                & np.isfinite(swt_arr_rs)
+                & (swt_arr_rs <= sw_cut)
+            )
+            ts_sand_mask = non_coal_tight & (
+                (has_ts_row & (sand_frac_arr > 0.05) & (psand_arr_rs >= phi_cut))
+                | (
+                    (~has_ts_row)
+                    & np.isfinite(vclay_arr_rs)
+                    & (vclay_arr_rs <= vsh_cut)
+                    & np.isfinite(phit_arr_rs)
+                    & (phit_arr_rs >= phi_cut)
+                )
+            )
+            ts_pay_mask = (
+                ts_sand_mask & np.isfinite(swt_arr_rs) & (swt_arr_rs <= sw_cut)
+            )
+
+            def _agg_tb(mask_zone: np.ndarray, label: str) -> Dict[str, Any]:
+                gross_h = float(np.sum(dz_raw[mask_zone]))
+                bulk_pay_h = float(np.sum(dz_raw[mask_zone & bulk_pay_mask]))
+                bulk_hcpv = float(
+                    np.sum(
+                        bvhc_row[mask_zone & bulk_pay_mask]
+                        * dz_raw[mask_zone & bulk_pay_mask]
+                    )
+                )
+                ts_sand_h = float(
+                    np.sum(
+                        sand_frac_arr[mask_zone & ts_sand_mask]
+                        * dz_raw[mask_zone & ts_sand_mask]
+                    )
+                )
+                ts_pay_h = float(
+                    np.sum(
+                        sand_frac_arr[mask_zone & ts_pay_mask]
+                        * dz_raw[mask_zone & ts_pay_mask]
+                    )
+                )
+                ts_hcpv = float(
+                    np.sum(
+                        bvhc_row[mask_zone & ts_pay_mask]
+                        * dz_raw[mask_zone & ts_pay_mask]
+                    )
+                )
+                ts_rows = int(np.sum(mask_zone & has_ts_row))
+                uplift_pct = (
+                    round(100.0 * (ts_hcpv - bulk_hcpv) / bulk_hcpv, 1)
+                    if bulk_hcpv > 1e-6
+                    else (100.0 if ts_hcpv > 1e-6 else 0.0)
+                )
+                return {
+                    "zone": label,
+                    "gross_h": round(gross_h, 3),
+                    "ts_rows": ts_rows,
+                    "bulk_net_pay": round(bulk_pay_h, 3),
+                    "ts_net_sand": round(ts_sand_h, 3),
+                    "ts_net_pay": round(ts_pay_h, 3),
+                    "ts_ntg": round(ts_sand_h / gross_h, 4) if gross_h > 1e-6 else 0.0,
+                    "bulk_hcpv": round(bulk_hcpv, 4),
+                    "ts_hcpv": round(ts_hcpv, 4),
+                    "hcpv_uplift_pct": uplift_pct,
+                }
+
+            tb_zone_rows: List[Dict[str, Any]] = []
+            zone_vals_arr = zones.to_numpy(dtype=str)
+            for z_label in list(dict.fromkeys(zone_vals_arr.tolist())):
+                z_m = zone_vals_arr == z_label
+                if z_m.any():
+                    tb_zone_rows.append(_agg_tb(z_m, z_label))
+            tb_totals = _agg_tb(np.ones(len(z_vals), dtype=bool), "ALL")
+            thin_bed_summary = {
+                "available": True,
+                "thickness_basis": thickness_basis,
+                "zones": tb_zone_rows,
+                "totals": tb_totals,
+            }
+
         response: Dict[str, Any] = {
             "well_name": well_name,
             "cut_offs": req_cut_offs,
@@ -20760,6 +20997,7 @@ def workspace_reservoir_summary(
             "saturation_curve": sw_name,
             "perm_curve": perm_col,
             "perm_bounds": perm_bounds_payload,
+            "thin_bed_summary": thin_bed_summary,
             "summary": dataframe_to_records(ressum_df),
             "flags": dataframe_to_columnar(flags_df),
         }

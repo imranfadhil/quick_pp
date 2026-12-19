@@ -21,6 +21,7 @@
 	import {
 		autoPickAllZonesThomasStieber,
 		autoPickThomasStieberForIndices,
+		detectTriaxialCurves,
 		listWellZonesForTs,
 		resolveRowZoneNames,
 		type ThomasStieberZoneEntry
@@ -235,6 +236,10 @@
 		oob_above_pct?: number;
 		singularity_count?: number;
 		singularity_pct?: number;
+		triaxial_used?: boolean;
+		triaxial_rv_curve?: string | null;
+		triaxial_rh_curve?: string | null;
+		triaxial_valid_count?: number;
 	} | null>(null);
 
 	let hcSummary = $state<{
@@ -1589,6 +1594,7 @@
 						rh_shale: ts.rhShale,
 						theta: ts.theta,
 						exclude_coal_badhole: ts.excludeCoalBadhole,
+						use_triaxial_rt: ts.useTriaxialRt,
 						depths: selectedTsDepths,
 						zone_params: zonePayload,
 						...clientOverrides,
@@ -1662,6 +1668,7 @@
 	}
 
 	let tsBrushedIndices = $derived(wellData.getBrushedCalculationIndices());
+	let tsTriaxialInfo = $derived(detectTriaxialCurves(wellData.curves));
 	let tsAvailableZones = $derived(
 		listWellZonesForTs(wellData.curves, wellData.tops, wellData.visibleIndices)
 	);
@@ -2025,6 +2032,7 @@
 					rh_shale: ts.rhShale,
 					theta: ts.theta,
 					exclude_coal_badhole: ts.excludeCoalBadhole,
+					use_triaxial_rt: ts.useTriaxialRt,
 					depths: selectedDepths,
 					zone_params: zonePayload,
 					...clientOverrides,
@@ -6008,6 +6016,34 @@
 					</span>
 				{/if}
 			</div>
+
+			{#if tsTriaxialInfo.hasPair}
+				<div class="mt-1 flex items-center justify-between gap-1 rounded-xs border border-indigo-200 bg-indigo-50/60 px-1.5 py-1 text-[10px] text-indigo-950">
+					<label for="ts-use-triaxial" class="flex cursor-pointer items-center gap-1.5 select-none">
+						<input
+							id="ts-use-triaxial"
+							type="checkbox"
+							bind:checked={workbench.tsParams.useTriaxialRt}
+							onchange={() => {
+								if (workbench.tsParams.enabled) executeThomasStieber(false);
+							}}
+							class="h-3.5 w-3.5 rounded-xs border-indigo-300 text-indigo-700 focus:ring-indigo-600"
+						/>
+						<span>
+							Triaxial <span class="mono-num font-semibold">{tsTriaxialInfo.rvCurve}/{tsTriaxialInfo.rhCurve}</span> (Hagiwara 1997)
+						</span>
+					</label>
+					<button
+						type="button"
+						onclick={() => {
+							workbench.crossplotTemplateOverride = 'klein-anisotropy';
+						}}
+						class="shrink-0 rounded-xs border border-indigo-300 bg-white px-1.5 py-0.5 text-[9px] font-semibold text-indigo-800 hover:bg-indigo-100"
+					>
+						Klein Rv–Rh →
+					</button>
+				</div>
+			{/if}
 
 			<div class="mt-1.5 flex flex-wrap items-center gap-1.5">
 				<button

@@ -5,6 +5,7 @@ export type CrossplotId =
 	| 'rhob-pef'
 	| 'mn-plot'
 	| 'thomas-stieber'
+	| 'klein-anisotropy'
 	| 'phi-k'
 	| 'perm-parity'
 	| 'pickett'
@@ -163,6 +164,11 @@ export const CROSSPLOTS: readonly CrossplotDefinition[] = [
 	{
 		id: 'thomas-stieber',
 		label: 'Thomas-Stieber (Vsh vs. Φ)',
+		single: { group: 'Step 3 · Lithology & Porosity', steps: ['litho-poro'] }
+	},
+	{
+		id: 'klein-anisotropy',
+		label: 'Klein Anisotropy (Rv vs. Rh)',
 		single: { group: 'Step 3 · Lithology & Porosity', steps: ['litho-poro'] }
 	},
 	{
