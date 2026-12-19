@@ -5198,6 +5198,10 @@ class WorkspaceThomasStieberRequest(WorkspaceFilterBase, QcWeightedInputsMixin):
         None,
         description="Optional zone-specific Thomas-Stieber and Hagiwara parameters keyed by zone name; disabled zones are nullified",
     )
+    auto_pick_zonal: bool = Field(
+        False,
+        description="Auto-pick Thomas-Stieber and Hagiwara endpoints per zone with hierarchical well-level fallback",
+    )
 
 
 class WorkspaceResolutionEnhancementRequest(WorkspaceFilterBase, QcWeightedInputsMixin):
@@ -10685,6 +10689,183 @@ def _batch_fingerprint(
     ).hexdigest()
 
 
+def _auto_pick_ts_endpoints(
+    df: pd.DataFrame,
+    *,
+    exclude_tight_badhole: bool = True,
+    current_rv_shale: float = 4.0,
+    fallback: Optional[Dict[str, Optional[float]]] = None,
+    min_samples: int = 5,
+) -> Dict[str, Any]:
+    """Auto-pick Thomas-Stieber porosity & Hagiwara resistivity endpoints for a DataFrame.
+
+    Mirrors ``autoPickThomasStieberForIndices`` in ``thomasStieberZones.ts``:
+    - Clean sand porosity: P92 at Vsh <= 0.12 (relaxed Vsh <= 0.25 guarded against
+      cemented subsets via Vsh <= 0.50 P95), clamped [0.12, 0.45].
+    - Pure shale porosity: P50 at Vsh >= 0.85 (relaxed Vsh >= 0.70), clamped
+      [0.02, min(0.30, dry_sand_poro - 0.04)].
+    - Horizontal shale resistivity Rh_sh: P50 RT at Vsh >= 0.85 (relaxed Vsh >= 0.70),
+      clamped [0.2, 50.0].
+    - Vertical shale resistivity Rv_sh: coupled anisotropy >= 2.0 * Rh_sh when below
+      1.05 * Rh_sh.
+    - Relative dip/inclination theta: median |INC| or |DEVI| when present in df.
+    """
+    if df is None or df.empty:
+        return {
+            "dry_sand_poro": None,
+            "dry_shale_poro": None,
+            "rh_shale": None,
+            "rv_shale": None,
+            "theta": None,
+            "sand_inherited": False,
+            "shale_inherited": False,
+            "rh_inherited": False,
+            "valid_count": 0,
+            "clean_sand_count": 0,
+            "pure_shale_count": 0,
+        }
+
+    mask = pd.Series(True, index=df.index)
+    for col in ("COAL_FLAG", "VCOAL"):
+        if col in df.columns:
+            vals = pd.to_numeric(df[col], errors="coerce")
+            mask &= ~(vals.notna() & (vals >= 0.5))
+    if exclude_tight_badhole:
+        for col in ("BADHOLE", "BAD_HOLE", "BAD_HOLE_FLAG", "TIGHT_FLAG"):
+            if col in df.columns:
+                vals = pd.to_numeric(df[col], errors="coerce")
+                mask &= ~(vals.notna() & (vals >= 0.5))
+
+    sub = df.loc[mask]
+    phit = (
+        pd.to_numeric(sub["PHIT"], errors="coerce")
+        if "PHIT" in sub.columns
+        else pd.Series(np.nan, index=sub.index)
+    )
+    vsh_col = (
+        "VCLAY" if "VCLAY" in sub.columns else ("VSHALE" if "VSHALE" in sub.columns else None)
+    )
+    vsh = (
+        pd.to_numeric(sub[vsh_col], errors="coerce")
+        if vsh_col is not None
+        else pd.Series(np.nan, index=sub.index)
+    )
+    rt_col = next(
+        (c for c in ("RT", "RD", "RDEP", "RDEEP", "LLD") if c in sub.columns), None
+    )
+    rt = (
+        pd.to_numeric(sub[rt_col], errors="coerce")
+        if rt_col is not None
+        else pd.Series(np.nan, index=sub.index)
+    )
+
+    valid_phi = phit.notna() & np.isfinite(phit) & (phit > 0.0) & (phit < 0.6)
+    valid_vsh = vsh.notna() & np.isfinite(vsh)
+    valid_rt = rt.notna() & np.isfinite(rt) & (rt > 0.05)
+
+    clean_sand_phi = phit[valid_phi & valid_vsh & (vsh <= 0.12)].to_numpy(dtype=float)
+    relaxed_sand_phi = phit[valid_phi & valid_vsh & (vsh <= 0.25)].to_numpy(dtype=float)
+    mod_sand_phi = phit[valid_phi & valid_vsh & (vsh <= 0.50)].to_numpy(dtype=float)
+    all_phi = phit[valid_phi].to_numpy(dtype=float)
+
+    pure_shale_phi = phit[valid_phi & valid_vsh & (vsh >= 0.85)].to_numpy(dtype=float)
+    relaxed_shale_phi = phit[valid_phi & valid_vsh & (vsh >= 0.70)].to_numpy(dtype=float)
+
+    pure_shale_rt = rt[valid_rt & valid_vsh & (vsh >= 0.85)].to_numpy(dtype=float)
+    relaxed_shale_rt = rt[valid_rt & valid_vsh & (vsh >= 0.70)].to_numpy(dtype=float)
+
+    def _pct(arr: np.ndarray, q: float) -> Optional[float]:
+        if arr.size == 0:
+            return None
+        return float(np.nanpercentile(arr, q))
+
+    fb = fallback or {}
+    sand_inherited = False
+    raw_sand: Optional[float]
+    if clean_sand_phi.size >= min_samples:
+        raw_sand = _pct(clean_sand_phi, 92.0)
+    elif relaxed_sand_phi.size >= min_samples:
+        p_relax = _pct(relaxed_sand_phi, 92.0)
+        p_mod = _pct(mod_sand_phi, 95.0) if mod_sand_phi.size >= min_samples else None
+        if p_relax is not None and p_mod is not None:
+            raw_sand = max(p_relax, p_mod)
+        else:
+            raw_sand = p_relax if p_relax is not None else p_mod
+    elif fb.get("dry_sand_poro") is not None:
+        raw_sand = float(fb["dry_sand_poro"])
+        sand_inherited = True
+    else:
+        raw_sand = (
+            _pct(clean_sand_phi, 92.0)
+            or _pct(relaxed_sand_phi, 92.0)
+            or _pct(mod_sand_phi, 95.0)
+            or _pct(all_phi, 95.0)
+        )
+
+    shale_inherited = False
+    raw_shale: Optional[float]
+    if pure_shale_phi.size >= min_samples:
+        raw_shale = _pct(pure_shale_phi, 50.0)
+    elif relaxed_shale_phi.size >= min_samples:
+        raw_shale = _pct(relaxed_shale_phi, 50.0)
+    elif fb.get("dry_shale_poro") is not None:
+        raw_shale = float(fb["dry_shale_poro"])
+        shale_inherited = True
+    else:
+        raw_shale = _pct(pure_shale_phi, 50.0) or _pct(relaxed_shale_phi, 50.0)
+
+    rh_inherited = False
+    raw_rh: Optional[float]
+    if pure_shale_rt.size >= min_samples:
+        raw_rh = _pct(pure_shale_rt, 50.0)
+    elif relaxed_shale_rt.size >= min_samples:
+        raw_rh = _pct(relaxed_shale_rt, 50.0)
+    elif fb.get("rh_shale") is not None:
+        raw_rh = float(fb["rh_shale"])
+        rh_inherited = True
+    else:
+        raw_rh = _pct(pure_shale_rt, 50.0) or _pct(relaxed_shale_rt, 50.0)
+
+    dry_sand_poro = (
+        round(max(0.12, min(0.45, raw_sand)), 3) if raw_sand is not None else None
+    )
+    dry_shale_poro: Optional[float] = None
+    if raw_shale is not None:
+        max_sh = max(0.02, dry_sand_poro - 0.04) if dry_sand_poro is not None else 0.30
+        dry_shale_poro = round(max(0.02, min(min(0.30, max_sh), raw_shale)), 3)
+    rh_shale = round(max(0.2, min(50.0, raw_rh)), 2) if raw_rh is not None else None
+    rv_shale: Optional[float] = None
+    if rh_shale is not None:
+        if np.isfinite(current_rv_shale) and rh_shale * 1.05 <= current_rv_shale <= 50.0:
+            rv_shale = round(float(current_rv_shale), 2)
+        else:
+            rv_shale = round(max(rh_shale, min(50.0, rh_shale * 2.0)), 2)
+
+    theta: Optional[float] = None
+    inc_col = next((c for c in ("INC", "INCL", "DEVI") if c in sub.columns), None)
+    if inc_col is not None:
+        incs = np.abs(pd.to_numeric(sub[inc_col], errors="coerce").dropna().to_numpy(dtype=float))
+        incs = incs[np.isfinite(incs)]
+        if incs.size > 0:
+            theta = round(max(0.0, min(85.0, float(np.nanmedian(incs)))), 1)
+    if theta is None and fb.get("theta") is not None:
+        theta = round(float(fb["theta"]), 1)
+
+    return {
+        "dry_sand_poro": dry_sand_poro,
+        "dry_shale_poro": dry_shale_poro,
+        "rh_shale": rh_shale,
+        "rv_shale": rv_shale,
+        "theta": theta,
+        "sand_inherited": sand_inherited,
+        "shale_inherited": shale_inherited,
+        "rh_inherited": rh_inherited,
+        "valid_count": int(valid_phi.sum()),
+        "clean_sand_count": int(clean_sand_phi.size),
+        "pure_shale_count": int(pure_shale_phi.size),
+    }
+
+
 def _batch_evaluate_zone(
     project_id: int, well_name: str, zone: str, req: BatchEvaluationRequest
 ) -> Tuple[Dict[str, Any], pd.DataFrame, pd.DataFrame]:
@@ -10791,6 +10972,7 @@ def _batch_evaluate_zone(
         isolated.data = isolated.data.drop(columns=stale_cols, errors="ignore")
     token = _isolated_evaluation.set(isolated)
     stage = "preflight"
+    ts_auto_picked: Optional[Dict[str, Any]] = None
     try:
 
         def scoped(model: _FilterRequest) -> _FilterRequest:
@@ -10859,9 +11041,45 @@ def _batch_evaluate_zone(
                 )
             if effective_req.thomas_stieber is not None:
                 stage = "Thomas-Stieber"
-                workspace_thomas_stieber(
-                    project_id, well_name, scoped(effective_req.thomas_stieber)
-                )
+                ts_req = scoped(effective_req.thomas_stieber)
+                if getattr(ts_req, "auto_pick_zonal", False) and not (
+                    ts_req.zone_params and zone in ts_req.zone_params
+                ):
+                    try:
+                        full_well_df = _get_merged_dataframe_sync(project_id, well_name)
+                    except Exception as exc:
+                        logger.warning(
+                            "Could not load full well DataFrame for TS fallback (%s): %s",
+                            well_name,
+                            exc,
+                        )
+                        full_well_df = pd.DataFrame()
+                    well_fb = _auto_pick_ts_endpoints(
+                        full_well_df,
+                        exclude_tight_badhole=bool(ts_req.exclude_coal_badhole),
+                        current_rv_shale=float(ts_req.rv_shale),
+                    )
+                    picked = _auto_pick_ts_endpoints(
+                        isolated.data,
+                        exclude_tight_badhole=bool(ts_req.exclude_coal_badhole),
+                        current_rv_shale=float(ts_req.rv_shale),
+                        fallback=well_fb,
+                    )
+                    ts_updates: Dict[str, Any] = {}
+                    if picked["dry_sand_poro"] is not None:
+                        ts_updates["dry_sand_poro"] = picked["dry_sand_poro"]
+                    if picked["dry_shale_poro"] is not None:
+                        ts_updates["dry_shale_poro"] = picked["dry_shale_poro"]
+                    if picked["rh_shale"] is not None:
+                        ts_updates["rh_shale"] = picked["rh_shale"]
+                    if picked["rv_shale"] is not None:
+                        ts_updates["rv_shale"] = picked["rv_shale"]
+                    if picked["theta"] is not None:
+                        ts_updates["theta"] = picked["theta"]
+                    if ts_updates:
+                        ts_req = ts_req.model_copy(update=ts_updates)
+                        ts_auto_picked = {**picked, **ts_updates}
+                workspace_thomas_stieber(project_id, well_name, ts_req)
         if stages.saturation:
             stage = "saturation"
             saturation_result = workspace_saturation(
@@ -11133,6 +11351,8 @@ def _batch_evaluate_zone(
     }
     if core_parity_warning:
         result_payload["warning"] = core_parity_warning
+    if ts_auto_picked is not None:
+        result_payload["ts_auto_picked"] = ts_auto_picked
     return (
         result_payload,
         computed,

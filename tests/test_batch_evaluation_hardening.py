@@ -11,6 +11,7 @@ from quick_pp.app.backend.api.v1.routers.batch_evaluation import (
 from quick_pp.app.backend.services.batch_preview_store import (
     DurableBatchPreviewStore,
 )
+from quick_pp.app.backend.services.workspace import _auto_pick_ts_endpoints
 
 
 def test_durable_preview_store_roundtrip_and_cancel(tmp_path):
@@ -83,3 +84,42 @@ def test_v1_batch_evaluation_routes_registered():
         "/projects/{project_id}/batch-evaluation/apply",
     }
     assert expected.issubset(paths)
+
+
+def test_auto_pick_ts_endpoints_couples_anisotropy_and_falls_back():
+    zone_df = pd.DataFrame(
+        {
+            "PHIT": [0.28, 0.29, 0.30, 0.31, 0.32, 0.11, 0.10, 0.09, 0.10, 0.12],
+            "VCLAY": [0.05, 0.06, 0.08, 0.09, 0.10, 0.88, 0.90, 0.92, 0.87, 0.91],
+            "RT": [15.0, 14.0, 12.0, 10.0, 11.0, 1.4, 1.5, 1.6, 1.5, 1.7],
+            "INC": [12.0, 12.5, 13.0, 13.0, 12.5, 12.0, 12.5, 13.0, 13.0, 12.5],
+        }
+    )
+    picked = _auto_pick_ts_endpoints(zone_df, current_rv_shale=1.0)
+    assert picked["dry_sand_poro"] is not None
+    assert 0.30 <= picked["dry_sand_poro"] <= 0.33
+    assert picked["dry_shale_poro"] is not None
+    assert 0.09 <= picked["dry_shale_poro"] <= 0.12
+    assert picked["rh_shale"] == 1.5
+    # Coupled anisotropy: rv_shale >= 2 * rh_shale when current_rv_shale < 1.05 * rh_shale
+    assert picked["rv_shale"] == 3.0
+    assert picked["theta"] == 12.5
+    assert picked["sand_inherited"] is False
+    assert picked["shale_inherited"] is False
+    assert picked["rh_inherited"] is False
+
+    sparse_df = pd.DataFrame({"PHIT": [0.22], "VCLAY": [0.40], "RT": [5.0]})
+    inherited = _auto_pick_ts_endpoints(
+        sparse_df,
+        fallback={
+            "dry_sand_poro": 0.31,
+            "dry_shale_poro": 0.10,
+            "rh_shale": 1.8,
+            "theta": 15.0,
+        },
+    )
+    assert inherited["dry_sand_poro"] == 0.31
+    assert inherited["sand_inherited"] is True
+    assert inherited["shale_inherited"] is True
+    assert inherited["rh_inherited"] is True
+    assert inherited["theta"] == 15.0

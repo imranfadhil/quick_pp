@@ -475,6 +475,18 @@ def get_batch_evaluation_profile(
             profiles["CPORE"] = dataframe_to_records(
                 pd.DataFrame({"DEPTH": cp_s.index, "value": cp_vals})
             )
+    if "CPERM" in base.columns:
+        ck_s = (
+            pd.to_numeric(base["CPERM"], errors="coerce")
+            .reindex(comp.index)
+            .replace([np.inf, -np.inf], np.nan)
+            .dropna()
+        )
+        ck_s = ck_s[ck_s > 0.0]
+        if not ck_s.empty:
+            profiles["CPERM"] = dataframe_to_records(
+                pd.DataFrame({"DEPTH": ck_s.index, "value": ck_s.to_numpy(dtype=float)})
+            )
     return {"profiles": profiles}
 
 

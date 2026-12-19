@@ -18898,6 +18898,12 @@ export interface components {
         /** WorkspaceThomasStieberRequest */
         WorkspaceThomasStieberRequest: {
             /**
+             * Auto Pick Zonal
+             * @description Auto-pick Thomas-Stieber and Hagiwara endpoints per zone with hierarchical well-level fallback
+             * @default false
+             */
+            auto_pick_zonal: boolean;
+            /**
              * Badhole Flag
              * @description Optional client-side BADHOLE indicator (>=0.5 = badhole) aligned to client_depths
              */

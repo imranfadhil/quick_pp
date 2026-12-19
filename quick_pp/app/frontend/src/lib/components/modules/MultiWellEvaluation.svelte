@@ -139,6 +139,16 @@
 		results: Result[];
 		warnings?: string[];
 	};
+	type TsAutoPicked = {
+		dry_sand_poro?: number | null;
+		dry_shale_poro?: number | null;
+		rh_shale?: number | null;
+		rv_shale?: number | null;
+		theta?: number | null;
+		sand_inherited?: boolean;
+		shale_inherited?: boolean;
+		rh_inherited?: boolean;
+	};
 	type Result = {
 		well_name: string;
 		zone: string;
@@ -148,6 +158,7 @@
 		rows?: number;
 		fingerprint?: string;
 		has_zone_override?: boolean;
+		ts_auto_picked?: TsAutoPicked | null;
 		metrics?: Partial<Record<Curve, Metric>>;
 		core_parity?: {
 			phit?: PoroParityEntry;
@@ -179,7 +190,7 @@
 	let selected = $state<string[]>([]);
 	let previewRequest = $state<Request | null>(null);
 	let previewId = $state<string | null>(null);
-	let detailProfiles = $state<(Record<Curve, Point[]> & { PHIE?: Point[]; SWE?: Point[]; CPORE?: Array<{ DEPTH: number; value: number }> }) | null>(null);
+	let detailProfiles = $state<(Record<Curve, Point[]> & { PHIE?: Point[]; SWE?: Point[]; CPORE?: Array<{ DEPTH: number; value: number }>; CPERM?: Array<{ DEPTH: number; value: number }> }) | null>(null);
 	let detailLoading = $state(false);
 	let detailError = $state<string | null>(null);
 	let detailGeneration = 0;
@@ -190,6 +201,7 @@
 	let detailKey = $state<string | null>(null);
 	let gridTab = $state<'changes' | 'summary'>('changes');
 	let stages = $state<StageFlags>({ litho_poro: true, saturation: true, permeability: true });
+	let tsAutoPickZonal = $state(true);
 	let zoneOverrideDrafts = $state<Record<string, ZoneOverrideDraft>>({});
 	let templates = $state<SavedTemplate[]>([]);
 	let selectedTemplateName = $state<string>('');
@@ -798,6 +810,7 @@
 				? {
 						...common,
 						use_existing_phit_vsh: true,
+						auto_pick_zonal: tsAutoPickZonal,
 						dry_sand_poro: ts.drySandPoro,
 						dry_shale_poro: ts.dryShalePoro,
 						rsand: ts.rsand,
@@ -1284,6 +1297,20 @@
 							/>
 							HC correction
 						</label>
+						{#if workbench.tsParams.enabled}
+							<label
+								class="inline-flex items-center gap-1 text-[11px] text-indigo-800"
+								title="Auto-pick clean sand, pure shale, Rh/Rv shale resistivity, and wellbore inclination per zone with well-level fallback"
+							>
+								<input
+									type="checkbox"
+									disabled={busy}
+									bind:checked={tsAutoPickZonal}
+									onchange={clearPreview}
+								/>
+								TS zonal auto-pick
+							</label>
+						{/if}
 					</div>
 				</div>
 
@@ -1604,10 +1631,12 @@
 			<BatchEvaluationPlot
 				profiles={detailProfiles}
 				cporePoints={detailProfiles.CPORE ?? []}
+				cpermPoints={detailProfiles.CPERM ?? []}
 				metrics={detail.metrics}
 				rows={detail.rows}
 				well={detail.well_name}
 				zone={detail.zone}
+				tsAutoPicked={detail.ts_auto_picked ?? null}
 			/>
 		{:else if detailLoading}
 			<div class="p-4 text-xs" role="status">Loading full-resolution zone profile…</div>
