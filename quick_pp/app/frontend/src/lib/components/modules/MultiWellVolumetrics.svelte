@@ -18,6 +18,10 @@
 	import { depthFromMeters, depthToMeters } from '$lib/utils/depthUnits';
 	import { downloadCsv, fmtNum } from '$lib/utils/formatters';
 	import { normalizeSatBasis, satBasisCurves } from '$lib/utils/satBasis';
+	import {
+		buildWellMatrixCsvRows,
+		buildZonalVolumetricsCsvRows
+	} from '$lib/utils/volumetricExports';
 
 	const mv = workbench.multiWellVolumetrics;
 	const makeContactBinding = (field: 'goc' | 'owc' | 'gwc') => ({
@@ -98,7 +102,7 @@
 		if (typeof vshale === 'number') mv.vshMax = vshale;
 		if (typeof phit === 'number') mv.phitMin = phit;
 		if (typeof swt === 'number') mv.swtMax = swt;
-		cutoffsAppliedMessage = 'Recommended PRMS Cut-offs Applied ✓';
+		cutoffsAppliedMessage = 'Recommended Cutoff Thresholds Applied ✓';
 		setTimeout(() => {
 			cutoffsAppliedMessage = null;
 		}, 3500);
@@ -475,63 +479,17 @@
 	function exportZonalCsv() {
 		const res = projectData.volumetricResult;
 		if (!res?.zonal_summary?.length) return;
-		const rows = res.zonal_summary.map((z: any) => ({
-			Zone: z.zone,
-			Wells: z.well_count,
-			Gross_m: z.mean_gross,
-			Net_Pay_m: z.mean_net_pay,
-			NTG_pay: z.ntg_pay,
-			PHIT_pay: z.mean_phit ?? z.mean_phie,
-			Sw_pay: z.mean_sw,
-			HCPT_m: z.mean_hcpt,
-			Mode: z.mode,
-			Area_Acres: z.area_mean ?? '',
-			GRV_10e6_m3: z.grv_mean ?? '',
-			STOIIP_1P_MMbbl: z.stoiip?.p90 ?? 0,
-			STOIIP_2P_MMbbl: z.stoiip?.p50 ?? 0,
-			STOIIP_3P_MMbbl: z.stoiip?.p10 ?? 0,
-			STOIIP_Mean_MMbbl: z.stoiip?.mean ?? 0,
-			Rec_Oil_2P_MMbbl: z.rec_oil?.p50 ?? 0,
-			GIIP_1P_Bcf: z.giip?.p90 ?? 0,
-			GIIP_2P_Bcf: z.giip?.p50 ?? 0,
-			GIIP_3P_Bcf: z.giip?.p10 ?? 0,
-			Rec_Gas_2P_Bcf: z.rec_gas?.p50 ?? 0,
-			Assoc_Gas_2P_Bcf: z.assoc_gas?.p50 ?? 0
-		}));
+		const rows = buildZonalVolumetricsCsvRows(res.zonal_summary, {
+			includeMeanAndAssocGas: true
+		});
 		downloadCsv('MultiWell_Zonal_Volumetrics.csv', Object.keys(rows[0]), rows);
 	}
 
 	function exportWellMatrixCsv() {
 		const res = projectData.volumetricResult;
 		if (!res?.well_summary?.length) return;
-		const hasShf = res.well_summary.some((w: any) => w.sw_shf !== undefined && w.sw_shf !== null);
-		const rows = res.well_summary.map((w: any) => {
-			const r: Record<string, any> = {
-				well_name: w.well_name,
-				zone: w.zone,
-				flag: w.flag ?? 'PAY',
-				top: w.top,
-				bottom: w.bottom,
-				gross: w.gross,
-				net: w.net ?? w.net_pay ?? 0,
-				ntg: w.ntg ?? w.ntg_pay ?? 0,
-				net_oil_pay: w.net_oil_pay ?? 0,
-				net_gas_pay: w.net_gas_pay ?? 0,
-				phit: w.phit ?? w.phie ?? 0,
-				sw: w.sw ?? 0
-			};
-			if (hasShf) {
-				r.sw_shf = w.sw_shf ?? '';
-			}
-			r.perm_geom = w.perm_geom ?? 0;
-			r.hcpt = w.hcpt ?? 0;
-			return r;
-		});
-		downloadCsv(
-			'MultiWell_Zonal_Well_Matrix.csv',
-			Object.keys(rows[0]),
-			rows
-		);
+		const rows = buildWellMatrixCsvRows(res.well_summary);
+		downloadCsv('MultiWell_Zonal_Well_Matrix.csv', Object.keys(rows[0]), rows);
 	}
 </script>
 
@@ -708,10 +666,10 @@
 			{/if}
 		</ParameterSection>
 
-		<!-- Saturation Assessment Method (SPE-PRMS Mode 1 vs Mode 2) -->
+		<!-- Saturation Assessment Method (Log-Average Sw vs 1D Hypsometric SHF) -->
 		<ParameterSection
 			title="Saturation Assessment Method"
-			badge={mv.saturationMethod === 'shf' ? 'SHF Physics (Mode 2)' : 'Lumped Sw (Mode 1)'}
+			badge={mv.saturationMethod === 'shf' ? 'SHF Physics' : 'Log-Average Sw'}
 		>
 			<div class="flex items-center justify-between py-1 text-xs">
 				<span class="font-medium text-[var(--text-secondary)]">Sw Method:</span>
@@ -832,7 +790,7 @@
 				</div>
 			{:else}
 				<div class="mt-1 text-[10px] text-[var(--text-muted)] italic">
-					Using lumped well log cut-off water saturation distribution (SPE-PRMS Mode 1).
+					Using lumped well-log cut-off water saturation distribution.
 				</div>
 			{/if}
 		</ParameterSection>
@@ -905,13 +863,13 @@
 				step={0.02}
 			/>
 
-			<!-- Cutoff Sensitivity & PRMS Optimization -->
+			<!-- Cutoff Sensitivity & Empirical HCPV Target -->
 			<div class="mt-3 border-t border-[var(--border-hairline)] pt-2.5">
 				<div class="flex items-center justify-between">
 					<div class="flex items-center gap-1.5">
 						<span class="text-[11px] font-bold text-[var(--text-primary)]">Sensitivity Analysis</span>
-						<span class="rounded-xs bg-blue-50 px-1 py-0.2 text-[9px] font-medium text-blue-700 border border-blue-200">
-							PRMS {sensitivityTargetPct}% HCPV
+						<span class="rounded-xs bg-blue-50 px-1 py-0.2 text-[9px] font-medium text-blue-700 border border-blue-200" title="Empirical screening heuristic — not prescribed by SPE-PRMS; calibrate cutoffs to core, flow, and test data">
+							{sensitivityTargetPct}% HCPV Target
 						</span>
 					</div>
 					<button
@@ -945,7 +903,7 @@
 									? 'bg-[var(--accent-primary)] text-white font-semibold'
 									: 'bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'}"
 							>
-								{pct}% {pct === 95 ? '(PRMS)' : ''}
+								{pct}% {pct === 95 ? '(Default)' : ''}
 							</button>
 						{/each}
 					</div>
@@ -1206,7 +1164,7 @@
 						<div class="flex items-center justify-center gap-3 pt-1 text-[8.5px] text-[var(--text-secondary)]">
 							<span class="flex items-center gap-1">
 								<span class="inline-block h-2 w-2 rounded-full bg-emerald-600"></span>
-								<span>Recommended (95%)</span>
+								<span>Recommended ({sensitivityTargetPct}%)</span>
 							</span>
 							<span class="flex items-center gap-1">
 								<span class="inline-block h-2 w-2 rounded-full bg-amber-500"></span>
@@ -1214,7 +1172,7 @@
 							</span>
 							<span class="flex items-center gap-1">
 								<span class="inline-block h-0.5 w-3 border-b border-dashed border-slate-400"></span>
-								<span>Target PRMS</span>
+								<span>Target ({sensitivityTargetPct}%)</span>
 							</span>
 						</div>
 					</div>

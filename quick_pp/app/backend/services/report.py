@@ -3365,6 +3365,17 @@ def build_report_context(
             eval_df = w_df.loc[eval_mask].copy()
             perm_eval_s, _ = _resolve_perm_series(eval_df, perm_source=req_perm_source)
 
+            eval_tvd_arr = None
+            for tvd_cand in ("TVD", "TVDSS"):
+                if tvd_cand in eval_df.columns:
+                    cand_s = pd.to_numeric(eval_df[tvd_cand], errors="coerce")
+                    if (
+                        cand_s.notna().sum() >= 2
+                        and float(cand_s.max() - cand_s.min()) > 0
+                    ):
+                        eval_tvd_arr = cand_s.to_numpy(dtype=float)
+                        break
+
             rs_df = calc_reservoir_summary(
                 depth=pd.to_numeric(eval_df["DEPTH"], errors="coerce").to_numpy(
                     dtype=float
@@ -3382,6 +3393,7 @@ def build_report_context(
                 perm=perm_eval_s.to_numpy(dtype=float),
                 zones=eval_df["ZONES"].astype(str).to_numpy(),
                 cutoffs=ressum_cutoffs,
+                tvd=eval_tvd_arr,
             )
 
             res_rows = {

@@ -12,6 +12,7 @@ import type { DepthAlignViewMode } from '../utils/depthAlignmentQc';
 import type { PressureDisplayUnit, TempDisplayUnit } from '../utils/tempPressureProfile';
 import { normalizeAndSortOverrides } from '../utils/manualOverrides';
 import type { ContinuousMModel } from '../utils/continuousM';
+import type { ThomasStieberZoneEntry } from '../utils/thomasStieberZones';
 import type { ExportProfileId } from '../api/client';
 import type {
 	DepthIndexKind,
@@ -410,8 +411,19 @@ export interface LithoQuickFlagRequest {
 	clearSelectionAfter?: boolean;
 }
 
+export type TsMode = 'single' | 'by_zone';
+export type TsXplotColorBy = 'gr' | 'rt' | 'zone';
+
 export interface ThomasStieberParams {
 	enabled: boolean;
+	mode: TsMode;
+	activeZone: string | null;
+	zoneParams: Record<string, ThomasStieberZoneEntry>;
+	showContextZones: boolean;
+	xplotColorBy: TsXplotColorBy;
+	showOverlay: boolean;
+	excludeCoalBadhole: boolean;
+	useTriaxialRt: boolean;
 	useInPerm: boolean;
 	useInSaturation: boolean;
 	drySandPoro: number;
@@ -1029,6 +1041,14 @@ export interface ZonalVolumetricSummary {
 	fault_block?: string | null;
 	pressure_system?: string | null;
 	well_count: number;
+	flag_used?: 'ALL' | 'ROCK' | 'RES' | 'PAY';
+	sat_basis?: string;
+	thickness_basis?: 'TVT' | 'MD' | 'MIXED';
+	md_fallback_wells?: string[];
+	vsh_cut?: number | null;
+	phi_cut?: number | null;
+	sw_cut?: number | null;
+	cutoffs_applied?: string;
 	mean_gross: number;
 	mean_net_res: number;
 	ntg_res: number;
@@ -1037,6 +1057,8 @@ export interface ZonalVolumetricSummary {
 	mean_phie: number;
 	mean_sw: number;
 	mean_perm_geom: number;
+	mean_phi_h?: number;
+	mean_kh?: number;
 	mean_hcpt: number;
 	mode: 'area' | 'grv';
 	area_mean?: number | null;
@@ -1066,6 +1088,13 @@ export interface ZonalVolumetricSummary {
 export interface FieldVolumetricTotals {
 	total_wells: number;
 	total_zones: number;
+	sat_basis?: string;
+	thickness_basis?: 'TVT' | 'MD' | 'MIXED';
+	md_fallback_wells?: string[];
+	vsh_cut?: number | null;
+	phi_cut?: number | null;
+	sw_cut?: number | null;
+	cutoffs_applied?: string;
 	stoiip: VolumetricPercentiles;
 	rec_oil: VolumetricPercentiles;
 	giip: VolumetricPercentiles;
@@ -1090,8 +1119,8 @@ export interface VolumetricRollupRow {
 	mean_gross: number;
 	mean_net_pay: number;
 	ntg_pay: number;
-	mean_phie: number;
-	mean_sw: number;
+	mean_phie: number | null;
+	mean_sw: number | null;
 	mean_hcpt: number;
 	stoiip: { p90: number; p50: number; p10: number };
 	rec_oil: { p50: number };
@@ -1110,6 +1139,16 @@ export interface MultiWellVolumetricResult {
 		fault_block?: string | null;
 		pressure_system?: string | null;
 		flag?: 'ALL' | 'ROCK' | 'RES' | 'PAY';
+		cutoffs_applied?: string;
+		vsh_cut?: number | null;
+		phi_cut?: number | null;
+		sw_cut?: number | null;
+		sat_basis?: string;
+		phi_basis_col?: string;
+		sw_basis_col?: string;
+		depth_basis?: string;
+		thickness_basis?: 'TVT' | 'MD';
+		md_fallback?: boolean;
 		top: number;
 		bottom: number;
 		gross: number;
@@ -1121,11 +1160,13 @@ export interface MultiWellVolumetricResult {
 		ntg_pay: number;
 		net_oil_pay?: number;
 		net_gas_pay?: number;
-		phit?: number;
-		phie: number;
-		sw: number;
+		phit?: number | null;
+		phie: number | null;
+		sw: number | null;
 		sw_shf?: number | null;
-		perm_geom: number;
+		perm_geom: number | null;
+		phi_h?: number;
+		kh?: number;
 		hcpt: number;
 		curves_used?: {
 			vsh?: string;
@@ -1366,11 +1407,18 @@ class WorkbenchState {
 	leftPaneCollapsed = $state<boolean>(false);
 	/** Whether the right Crossplot/Grid pane is collapsed to zero-width. */
 	rightPaneCollapsed = $state<boolean>(false);
-	/** Sub-tab within the right bottom data dock: 'data' (Step Data / QC) or 'params' (Parameters & Fits). */
-	rightGridSubTab = $state<'data' | 'params'>('data');
+	/** Sub-tab within the right bottom data dock: 'data' (Step Data / QC), 'params' (Parameters & Fits), or 'basis' (Basis of Evaluation). */
+	rightGridSubTab = $state<'data' | 'params' | 'basis'>('data');
 
 	openParametersTab() {
 		this.rightGridSubTab = 'params';
+		if (this.rightPaneTab === 'crossplot' || this.rightPaneTab === 'missing') {
+			this.rightPaneTab = 'split';
+		}
+	}
+
+	openBasisTab() {
+		this.rightGridSubTab = 'basis';
 		if (this.rightPaneTab === 'crossplot' || this.rightPaneTab === 'missing') {
 			this.rightPaneTab = 'split';
 		}
@@ -1842,6 +1890,14 @@ class WorkbenchState {
 
 	tsParams = $state<ThomasStieberParams>({
 		enabled: false,
+		mode: 'single',
+		activeZone: null,
+		zoneParams: {},
+		showContextZones: true,
+		xplotColorBy: 'gr',
+		showOverlay: true,
+		excludeCoalBadhole: true,
+		useTriaxialRt: true,
 		useInPerm: true,
 		useInSaturation: true,
 		drySandPoro: 0.32,

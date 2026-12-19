@@ -71,6 +71,11 @@
 		spectralYAxisRange
 	} from '$lib/utils/spectralCrossplot';
 	import {
+		detectTriaxialCurves,
+		listWellZonesForTs,
+		resolveRowZoneNames
+	} from '$lib/utils/thomasStieberZones';
+	import {
 		curveDepthSeries,
 		enhancedVsRawSeries,
 		ENHANCED_CURVE_PAIRS
@@ -213,6 +218,19 @@
 	let swirrLogY = $state<boolean>(false);
 	// Pickett / Hingle sub-view and Hingle Y-axis / matrix intercept overrides
 	let pickettView = $state<'pickett' | 'hingle'>('pickett');
+	let showTsStructuralGrid = $state(true);
+	let plotResizeTick = $state(0);
+
+	const TS_ZONE_PALETTE = [
+		'#0D9488',
+		'#2563EB',
+		'#D97706',
+		'#7C3AED',
+		'#DC2626',
+		'#059669',
+		'#DB2777',
+		'#4F46E5'
+	];
 	let hingleYAxis = $state<HingleYAxis>('PHIT');
 	let hingleRhoMaOverride = $state<number | null>(null);
 	let hingleDtMaOverride = $state<number | null>(null);
@@ -290,6 +308,84 @@
 	});
 
 	let effectiveMode = $derived(workbench.effectiveCrossplot);
+
+	let tsXplotZones = $derived(
+		effectiveMode === 'thomas-stieber' || effectiveMode === 'klein-anisotropy'
+			? listWellZonesForTs(wellData.curves, wellData.tops, wellData.visibleIndices)
+			: []
+	);
+	let tsXplotActiveZone = $derived.by(() => {
+		if (workbench.tsParams.mode !== 'by_zone' || tsXplotZones.length === 0) return null;
+		const az = workbench.tsParams.activeZone;
+		if (az && tsXplotZones.includes(az)) return az;
+		return tsXplotZones[0] ?? null;
+	});
+	let tsXplotLiveQc = $derived.by(() => {
+		if (effectiveMode !== 'thomas-stieber') return null;
+		const phitArr = wellData.curves['PHIT'] ?? [];
+		const vshTsArr = wellData.curves['VSH_TS'];
+		const vclayArr = wellData.curves['VCLAY'] ?? wellData.curves['VSHALE'] ?? [];
+		const sampleFlags = resolveSampleFlags(wellData.curves, workbench.lithoParams);
+		const focusZone = tsXplotActiveZone;
+		const rowZones = focusZone ? resolveRowZoneNames(wellData.curves, wellData.tops) : null;
+		const zEntry = focusZone ? workbench.tsParams.zoneParams[focusZone] : null;
+		const phiSd = zEntry?.drySandPoro ?? workbench.tsParams.drySandPoro;
+		const phiSh = zEntry?.dryShalePoro ?? workbench.tsParams.dryShalePoro;
+		let total = 0;
+		let oob = 0;
+		for (const idx of wellData.visibleIndices) {
+			if (focusZone && rowZones && rowZones[idx] !== focusZone) continue;
+			const flag = classifySampleFlag(sampleFlags, idx);
+			if (flag === 'coal' || flag === 'tight' || flag === 'badhole') continue;
+			const phi = phitArr[idx];
+			let vsh = vshTsArr ? vshTsArr[idx] : Number.NaN;
+			if (!Number.isFinite(vsh)) {
+				const vc = vclayArr[idx];
+				if (Number.isFinite(vc)) vsh = Math.min(1, Math.max(0, vc));
+			}
+			if (!Number.isFinite(phi) || !Number.isFinite(vsh)) continue;
+			total++;
+			const vshC = Math.min(1, Math.max(0, vsh));
+			const phiLow = vshC <= phiSd ? phiSd - vshC * (1 - phiSh) : vshC * phiSh;
+			const phiHigh =
+				vshC <= 1 - phiSd
+					? phiSd + vshC * phiSh
+					: phiSh + (1 - vshC) * (1 - phiSh);
+			if (phi < phiLow - 1e-6 || phi > phiHigh + 1e-6) oob++;
+		}
+		return {
+			total,
+			oobPct: total > 0 ? Number(((100 * oob) / total).toFixed(1)) : 0,
+			disabled: Boolean(focusZone && zEntry && !zEntry.enabled)
+		};
+	});
+
+	function stepTsXplotZone(delta: number) {
+		if (tsXplotZones.length === 0) return;
+		const curIdx = tsXplotActiveZone ? tsXplotZones.indexOf(tsXplotActiveZone) : 0;
+		const nextIdx = (curIdx + delta + tsXplotZones.length) % tsXplotZones.length;
+		workbench.tsParams.activeZone = tsXplotZones[nextIdx];
+	}
+
+	// Auto-focus active zone on TS crossplot when brushing rows that lie inside a single zone
+	$effect(() => {
+		if (effectiveMode !== 'thomas-stieber' || workbench.tsParams.mode !== 'by_zone') return;
+		const brushed = workbench.brushedDepthIndices;
+		if (brushed.size === 0 || tsXplotZones.length === 0) return;
+		const rowZones = resolveRowZoneNames(wellData.curves, wellData.tops);
+		const zonesHit = new Set<string>();
+		for (const idx of brushed) {
+			const z = rowZones[idx];
+			if (z) zonesHit.add(z);
+			if (zonesHit.size > 1) return;
+		}
+		if (zonesHit.size === 1) {
+			const singleZone = Array.from(zonesHit)[0];
+			if (tsXplotZones.includes(singleZone) && workbench.tsParams.activeZone !== singleZone) {
+				workbench.tsParams.activeZone = singleZone;
+			}
+		}
+	});
 	let isRtExplainView = $derived(
 		effectiveMode === 'phi-k' &&
 			workbench.scope === 'multi-well' &&
@@ -428,9 +524,25 @@
 					? null
 					: 'No paired NPHI and RHOB values in the current selection. M-N auto-calculates from RHOB, NPHI and sonic (DTC); load the curves or adjust the filters.';
 			case 'thomas-stieber':
-				return hasTrace((name) => name.startsWith('Log Data') || isFlaggedTraceName(name))
+				return hasTrace(
+					(name) =>
+						name.startsWith('Log Data') ||
+						name.includes('(GR)') ||
+						name.includes('(log10 Rt)') ||
+						isFlaggedTraceName(name) ||
+						workbench.tsParams.xplotColorBy === 'zone'
+				)
 					? null
 					: 'No paired porosity and shale-volume values in the current selection. Calculate them or adjust the filters.';
+			case 'klein-anisotropy':
+				return hasTrace(
+					(name) =>
+						name.includes('Measured') ||
+						name.includes('Modeled') ||
+						isFlaggedTraceName(name)
+				)
+					? null
+					: 'No triaxial RV/RH curves or Thomas-Stieber laminated outputs available in the current selection. Run Thomas-Stieber or load triaxial RV/RH logs.';
 			case 'pickett':
 				return hasTrace(
 					(name) =>
@@ -811,6 +923,9 @@
 	$effect(() => {
 		if (!browser || !plotEl) return;
 		let rafId = 0;
+		let settleTimer: ReturnType<typeof setTimeout> | null = null;
+		let lastW = Math.round(plotEl.clientWidth);
+		let lastH = Math.round(plotEl.clientHeight);
 		const ro = new ResizeObserver(() => {
 			cancelAnimationFrame(rafId);
 			rafId = requestAnimationFrame(() => {
@@ -818,10 +933,21 @@
 					PlotlyLib.Plots.resize(plotEl);
 				}
 			});
+			const w = Math.round(plotEl?.clientWidth ?? 0);
+			const h = Math.round(plotEl?.clientHeight ?? 0);
+			if (Math.abs(w - lastW) > 4 || Math.abs(h - lastH) > 4) {
+				lastW = w;
+				lastH = h;
+				if (settleTimer) clearTimeout(settleTimer);
+				settleTimer = setTimeout(() => {
+					plotResizeTick += 1;
+				}, 120);
+			}
 		});
 		ro.observe(plotEl);
 		return () => {
 			cancelAnimationFrame(rafId);
+			if (settleTimer) clearTimeout(settleTimer);
 			ro.disconnect();
 		};
 	});
@@ -2760,77 +2886,201 @@
 			const vshTsArr = wellData.curves['VSH_TS'];
 			const vclayArr = wellData.curves['VCLAY'] ?? wellData.curves['VSHALE'] ?? [];
 			const grArr = wellData.curves['GR'] ?? [];
+			const rtArr =
+				wellData.curves['RT'] ??
+				wellData.curves['RD'] ??
+				wellData.curves['RDEP'] ??
+				wellData.curves['RDEEP'] ??
+				wellData.curves['LLD'] ??
+				[];
+			const vshLamArr = wellData.curves['VSH_LAM'];
+			const vshDisArr = wellData.curves['VSH_DIS'];
+			const vshStrArr = wellData.curves['VSH_STR'];
+			const phitSandArr = wellData.curves['PHIT_SAND'];
+			const tsOobArr = wellData.curves['TS_OOB_FLAG'];
 			const sampleFlags = resolveSampleFlags(wellData.curves, workbench.lithoParams);
+			const rowZones = resolveRowZoneNames(wellData.curves, wellData.tops);
+			const focusZone = tsXplotActiveZone;
+			const zoneEntry = focusZone ? workbench.tsParams.zoneParams[focusZone] : null;
+			const activeZoneDisabled = Boolean(focusZone && zoneEntry && !zoneEntry.enabled);
+			const colorBy = workbench.tsParams.xplotColorBy ?? 'gr';
+			const showContext = Boolean(focusZone && workbench.tsParams.showContextZones);
 
 			const xs: number[] = [];
 			const ys: number[] = [];
 			const colors: number[] = [];
 			const customIdx: number[] = [];
+			const hoverTexts: string[] = [];
+			const ctxXs: number[] = [];
+			const ctxYs: number[] = [];
+			const ctxTexts: string[] = [];
 			const coalXs: number[] = [];
 			const coalYs: number[] = [];
 			const coalIdx: number[] = [];
+			const tightXs: number[] = [];
+			const tightYs: number[] = [];
+			const tightIdx: number[] = [];
 			const badholeXs: number[] = [];
 			const badholeYs: number[] = [];
 			const badholeIdx: number[] = [];
-
-			let maxBulkVclay = 0;
-			for (const idx of indices) {
-				const vc = vclayArr[idx];
-				if (Number.isFinite(vc) && vc > maxBulkVclay) maxBulkVclay = vc;
-			}
+			const byZoneTraces = new Map<
+				string,
+				{ x: number[]; y: number[]; customdata: number[]; text: string[] }
+			>();
 
 			for (const idx of indices) {
 				const phi = phitArr[idx];
 				let vsh = vshTsArr ? vshTsArr[idx] : Number.NaN;
 				if (!Number.isFinite(vsh)) {
 					const vc = vclayArr[idx];
-					if (Number.isFinite(vc) && Number.isFinite(phi)) {
-						vsh =
-							maxBulkVclay > 0.88
-								? Math.min(1, Math.max(0, vc))
-								: Math.min(1, Math.max(0, vc / Math.max(1 - phi, 0.15)));
+					if (Number.isFinite(vc)) {
+						vsh = Math.min(1, Math.max(0, vc));
 					}
 				}
-				if (Number.isFinite(vsh) && Number.isFinite(phi)) {
-					const flag = classifySampleFlag(sampleFlags, idx);
-					if (flag === 'coal') {
-						coalXs.push(vsh);
-						coalYs.push(phi);
-						coalIdx.push(idx);
-					} else if (flag === 'badhole') {
-						badholeXs.push(vsh);
-						badholeYs.push(phi);
-						badholeIdx.push(idx);
+				if (!Number.isFinite(vsh) || !Number.isFinite(phi)) continue;
+
+				const zName = rowZones[idx] || 'Unassigned';
+				const inFocus = !focusZone || zName === focusZone;
+
+				if (!inFocus) {
+					if (showContext) {
+						ctxXs.push(vsh);
+						ctxYs.push(phi);
+						ctxTexts.push(
+							`${zName} (context)<br>Vsh: ${vsh.toFixed(3)} v/v<br>PHIT: ${phi.toFixed(3)} v/v`
+						);
+					}
+					continue;
+				}
+
+				const flag = classifySampleFlag(sampleFlags, idx);
+				if (flag === 'coal') {
+					coalXs.push(vsh);
+					coalYs.push(phi);
+					coalIdx.push(idx);
+				} else if (flag === 'tight') {
+					tightXs.push(vsh);
+					tightYs.push(phi);
+					tightIdx.push(idx);
+				} else if (flag === 'badhole') {
+					badholeXs.push(vsh);
+					badholeYs.push(phi);
+					badholeIdx.push(idx);
+				} else {
+					const vlam = vshLamArr?.[idx];
+					const vdis = vshDisArr?.[idx];
+					const vstr = vshStrArr?.[idx];
+					const ps = phitSandArr?.[idx];
+					const oob = tsOobArr?.[idx];
+					const rtVal = rtArr[idx];
+					let hText = `${zName !== 'Unassigned' ? `Zone: ${zName}<br>` : ''}Vsh: ${vsh.toFixed(3)} v/v<br>PHIT: ${phi.toFixed(3)} v/v`;
+					if (typeof rtVal === 'number' && Number.isFinite(rtVal) && rtVal > 0) {
+						hText += `<br>Rt: ${rtVal.toFixed(2)} Ω·m`;
+					}
+					if (typeof vlam === 'number' && Number.isFinite(vlam)) {
+						const dStr =
+							typeof vdis === 'number' && Number.isFinite(vdis) ? vdis.toFixed(3) : '—';
+						const sStr =
+							typeof vstr === 'number' && Number.isFinite(vstr) ? vstr.toFixed(3) : '—';
+						const pStr =
+							typeof ps === 'number' && Number.isFinite(ps) ? ps.toFixed(3) : '—';
+						hText += `<br>Vlam: ${vlam.toFixed(3)} · Vdis: ${dStr} · Vstr: ${sStr}`;
+						hText += `<br>Φsand: ${pStr} v/v${typeof oob === 'number' && oob >= 0.5 ? ' (OOB)' : ''}`;
+					}
+					if (colorBy === 'zone') {
+						let bucket = byZoneTraces.get(zName);
+						if (!bucket) {
+							bucket = { x: [], y: [], customdata: [], text: [] };
+							byZoneTraces.set(zName, bucket);
+						}
+						bucket.x.push(vsh);
+						bucket.y.push(phi);
+						bucket.customdata.push(idx);
+						bucket.text.push(hText);
 					} else {
 						xs.push(vsh);
 						ys.push(phi);
-						colors.push(Number.isFinite(grArr[idx]) ? grArr[idx] : vsh * 150);
+						if (colorBy === 'rt') {
+							colors.push(
+								typeof rtVal === 'number' && Number.isFinite(rtVal) && rtVal > 0.05
+									? Math.log10(rtVal)
+									: Number.NaN
+							);
+						} else {
+							colors.push(Number.isFinite(grArr[idx]) ? grArr[idx] : vsh * 150);
+						}
 						customIdx.push(idx);
+						hoverTexts.push(hText);
 					}
 				}
 			}
 
-			traces.push({
-				type: 'scatter',
-				mode: 'markers',
-				name: 'Log Data (Color: GR)',
-				x: xs,
-				y: ys,
-				customdata: customIdx,
-				marker: {
-					size: 5.5,
-					color: colors,
-					colorscale: 'Viridis',
-					opacity: 0.82,
-					colorbar: {
-						title: { text: 'GR', font: { size: 9 } },
-						thickness: 10,
-						len: 0.75,
-						tickfont: { family: 'JetBrains Mono', size: 8 }
-					}
-				},
-				hovertemplate: 'Vsh: %{x:.3f} v/v<br>PHIT: %{y:.3f} v/v<extra></extra>'
-			});
+			if (ctxXs.length > 0) {
+				traces.push({
+					type: 'scatter',
+					mode: 'markers',
+					name: 'Other Zones (Context)',
+					x: ctxXs,
+					y: ctxYs,
+					text: ctxTexts,
+					marker: {
+						size: 4,
+						color: '#94A3B8',
+						opacity: 0.18
+					},
+					hovertemplate: '%{text}<extra></extra>'
+				});
+			}
+
+			if (colorBy === 'zone') {
+				let zColorIdx = 0;
+				for (const [zLabel, b] of byZoneTraces.entries()) {
+					traces.push({
+						type: 'scatter',
+						mode: 'markers',
+						name: zLabel,
+						x: b.x,
+						y: b.y,
+						customdata: b.customdata,
+						text: b.text,
+						marker: {
+							size: 5.8,
+							color: TS_ZONE_PALETTE[zColorIdx % TS_ZONE_PALETTE.length],
+							opacity: 0.82
+						},
+						hovertemplate: '%{text}<extra></extra>'
+					});
+					zColorIdx++;
+				}
+			} else {
+				const isRtColor = colorBy === 'rt';
+				traces.push({
+					type: 'scatter',
+					mode: 'markers',
+					name: focusZone
+						? `${focusZone} (${isRtColor ? 'log10 Rt' : 'GR'})`
+						: isRtColor
+							? 'Log Data (Color: log10 Rt)'
+							: 'Log Data (Color: GR)',
+					x: xs,
+					y: ys,
+					customdata: customIdx,
+					text: hoverTexts,
+					marker: {
+						size: 5.5,
+						color: colors,
+						colorscale: isRtColor ? 'Portland' : 'Viridis',
+						opacity: 0.84,
+						colorbar: {
+							title: { text: isRtColor ? 'log₁₀(Rt)' : 'GR', font: { size: 9 } },
+							thickness: 10,
+							len: 0.75,
+							tickfont: { family: 'JetBrains Mono', size: 8 }
+						}
+					},
+					hovertemplate: '%{text}<extra></extra>'
+				});
+			}
 
 			if (coalXs.length > 0) {
 				traces.push(
@@ -2838,7 +3088,20 @@
 						x: coalXs,
 						y: coalYs,
 						customdata: coalIdx,
-						hovertemplate: 'COAL<br>Vsh: %{x:.3f} v/v<br>PHIT: %{y:.3f} v/v<extra></extra>'
+						hovertemplate:
+							'COAL (nullified in TS)<br>Vsh: %{x:.3f} v/v<br>PHIT: %{y:.3f} v/v<extra></extra>'
+					})
+				);
+			}
+
+			if (tightXs.length > 0) {
+				traces.push(
+					buildTightFlagTrace({
+						x: tightXs,
+						y: tightYs,
+						customdata: tightIdx,
+						hovertemplate:
+							'TIGHT<br>Vsh: %{x:.3f} v/v<br>PHIT: %{y:.3f} v/v<extra></extra>'
 					})
 				);
 			}
@@ -2854,8 +3117,8 @@
 				);
 			}
 
-			const phiSand = workbench.tsParams.drySandPoro;
-			const phiShale = workbench.tsParams.dryShalePoro;
+			const phiSand = zoneEntry?.drySandPoro ?? workbench.tsParams.drySandPoro;
+			const phiShale = zoneEntry?.dryShalePoro ?? workbench.tsParams.dryShalePoro;
 			const A: [number, number] = [0, phiSand];
 			const B: [number, number] = [1, phiShale];
 			const C: [number, number] = [phiSand, Number((phiSand * phiShale).toFixed(4))];
@@ -2864,24 +3127,93 @@
 				Number((phiSand + (1 - phiSand) * phiShale).toFixed(4))
 			];
 
-			// Laminated & Φsand isolines inside the A-B-C triangle
+			// Subtle domain shading for valid Thomas-Stieber parallelogram (A-C-B-D)
+			shapes.push({
+				type: 'path',
+				xref: 'x',
+				yref: 'y',
+				layer: 'below',
+				path: `M ${A[0]},${A[1]} L ${C[0]},${C[1]} L ${B[0]},${B[1]} Z`,
+				fillcolor: activeZoneDisabled
+					? 'rgba(148, 163, 184, 0.05)'
+					: 'rgba(13, 148, 136, 0.045)',
+				line: { width: 0 }
+			});
+			shapes.push({
+				type: 'path',
+				xref: 'x',
+				yref: 'y',
+				layer: 'below',
+				path: `M ${A[0]},${A[1]} L ${D[0]},${D[1]} L ${B[0]},${B[1]} Z`,
+				fillcolor: activeZoneDisabled
+					? 'rgba(148, 163, 184, 0.035)'
+					: 'rgba(220, 38, 38, 0.032)',
+				line: { width: 0 }
+			});
+
+			// Light Φe = 0 (clay-bound water limit) reference ray from origin (0,0) to C
+			shapes.push({
+				type: 'line',
+				xref: 'x',
+				yref: 'y',
+				x0: 0,
+				y0: 0,
+				x1: C[0],
+				y1: C[1],
+				line: { color: 'rgba(100, 116, 139, 0.4)', width: 1.1, dash: 'dot' }
+			});
+
+			const tsAnnotations: Array<Record<string, unknown>> = [];
+
+			// Laminated & Φsand isolines inside the lower dispersed triangle (A-B-C)
+			// and dual structural-laminated isolines inside the upper structural triangle (A-B-D)
 			for (const t of [0.2, 0.4, 0.6, 0.8]) {
-				// Vsh,lam isoline (parallel to A-C)
-				const lamX0 = A[0] + t * (B[0] - A[0]);
-				const lamY0 = A[1] + t * (B[1] - A[1]);
-				const lamX1 = C[0] + t * (B[0] - C[0]);
-				const lamY1 = C[1] + t * (B[1] - C[1]);
+				const diagX = A[0] + t * (B[0] - A[0]);
+				const diagY = A[1] + t * (B[1] - A[1]);
+
+				// Lower triangle: constant Vsh,lam isoline (parallel to A-C)
+				const lamLowX1 = C[0] + t * (B[0] - C[0]);
+				const lamLowY1 = C[1] + t * (B[1] - C[1]);
 				shapes.push({
 					type: 'line',
 					xref: 'x',
 					yref: 'y',
-					x0: lamX0,
-					y0: lamY0,
-					x1: lamX1,
-					y1: lamY1,
-					line: { color: 'rgba(37, 99, 235, 0.35)', width: 1, dash: 'dot' }
+					x0: diagX,
+					y0: diagY,
+					x1: lamLowX1,
+					y1: lamLowY1,
+					line: {
+						color: activeZoneDisabled
+							? 'rgba(100, 116, 139, 0.22)'
+							: 'rgba(37, 99, 235, 0.38)',
+						width: 1,
+						dash: 'dot'
+					}
 				});
-				// Φsand isoline (radiating from B to A-C)
+				// Label Vsh,lam % along the A-B laminated diagonal with frosted pill for readability
+				tsAnnotations.push({
+					x: diagX,
+					y: diagY,
+					xref: 'x',
+					yref: 'y',
+					text: t === 0.2 ? 'Vlam 20%' : `${Math.round(t * 100)}%`,
+					showarrow: false,
+					xanchor: 'center',
+					yanchor: 'middle',
+					bgcolor: 'rgba(239, 246, 255, 0.92)',
+					bordercolor: activeZoneDisabled
+						? 'rgba(100, 116, 139, 0.35)'
+						: 'rgba(37, 99, 235, 0.45)',
+					borderwidth: 1,
+					borderpad: 1.5,
+					font: {
+						family: 'JetBrains Mono',
+						size: 8.5,
+						color: activeZoneDisabled ? '#64748B' : '#1E40AF'
+					}
+				});
+
+				// Lower triangle: constant Φsand isoline (radiating from B to A-C)
 				const disX0 = A[0] + t * (C[0] - A[0]);
 				const disY0 = A[1] + t * (C[1] - A[1]);
 				shapes.push({
@@ -2892,73 +3224,569 @@
 					y0: disY0,
 					x1: B[0],
 					y1: B[1],
-					line: { color: 'rgba(13, 148, 136, 0.35)', width: 1, dash: 'dot' }
+					line: {
+						color: activeZoneDisabled
+							? 'rgba(100, 116, 139, 0.22)'
+							: 'rgba(13, 148, 136, 0.42)',
+						width: 1.05,
+						dash: 'dot'
+					}
+				});
+				tsAnnotations.push({
+					x: disX0,
+					y: disY0,
+					xref: 'x',
+					yref: 'y',
+					text: `Φs ${Math.round(disY0 * 100)}%`,
+					showarrow: false,
+					xanchor: 'right',
+					yanchor: 'middle',
+					xshift: -5,
+					bgcolor: 'rgba(240, 253, 250, 0.94)',
+					bordercolor: activeZoneDisabled
+						? 'rgba(100, 116, 139, 0.35)'
+						: 'rgba(13, 148, 136, 0.5)',
+					borderwidth: 1,
+					borderpad: 1.5,
+					font: {
+						family: 'JetBrains Mono',
+						size: 8.5,
+						color: activeZoneDisabled ? '#64748B' : '#0F766E'
+					}
+				});
+
+				// Upper structural triangle (A-B-D) dual isolines
+				if (showTsStructuralGrid) {
+					const lamHiX1 = D[0] + t * (B[0] - D[0]);
+					const lamHiY1 = D[1] + t * (B[1] - D[1]);
+					shapes.push({
+						type: 'line',
+						xref: 'x',
+						yref: 'y',
+						x0: diagX,
+						y0: diagY,
+						x1: lamHiX1,
+						y1: lamHiY1,
+						line: { color: 'rgba(37, 99, 235, 0.24)', width: 1, dash: 'dot' }
+					});
+					const strX0 = A[0] + t * (D[0] - A[0]);
+					const strY0 = A[1] + t * (D[1] - A[1]);
+					shapes.push({
+						type: 'line',
+						xref: 'x',
+						yref: 'y',
+						x0: strX0,
+						y0: strY0,
+						x1: B[0],
+						y1: B[1],
+						line: { color: 'rgba(220, 38, 38, 0.28)', width: 1.05, dash: 'dot' }
+					});
+					tsAnnotations.push({
+						x: strX0,
+						y: strY0,
+						xref: 'x',
+						yref: 'y',
+						text: `Φs ${Math.round(strY0 * 100)}%`,
+						showarrow: false,
+						xanchor: 'center',
+						yanchor: 'bottom',
+						yshift: 5,
+						bgcolor: 'rgba(255, 241, 242, 0.94)',
+						bordercolor: activeZoneDisabled
+							? 'rgba(100, 116, 139, 0.35)'
+							: 'rgba(220, 38, 38, 0.45)',
+						borderwidth: 1,
+						borderpad: 1.5,
+						font: {
+							family: 'JetBrains Mono',
+							size: 8.5,
+							color: activeZoneDisabled ? '#64748B' : '#B91C1C'
+						}
+					});
+				}
+			}
+
+			// Subtle domain watermarks (or disabled-zone banner)
+			tsAnnotations.push({
+				x: (A[0] + B[0] + C[0]) / 3,
+				y: (A[1] + B[1] + C[1]) / 3,
+				xref: 'x',
+				yref: 'y',
+				text: 'Dispersed + Laminated',
+				showarrow: false,
+				font: { family: 'Inter', size: 9, color: 'rgba(15, 118, 110, 0.65)' }
+			});
+			tsAnnotations.push({
+				x: (A[0] + B[0] + D[0]) / 3,
+				y: (A[1] + B[1] + D[1]) / 3,
+				xref: 'x',
+				yref: 'y',
+				text: 'Structural + Laminated (or Gas/HC)',
+				showarrow: false,
+				font: { family: 'Inter', size: 9, color: 'rgba(185, 28, 28, 0.6)' }
+			});
+			if (activeZoneDisabled && focusZone) {
+				tsAnnotations.push({
+					x: 0.5,
+					y: 0.98,
+					xref: 'paper',
+					yref: 'paper',
+					text: `TS Disabled for ${focusZone} (Conventional Bulk)`,
+					showarrow: false,
+					xanchor: 'center',
+					yanchor: 'top',
+					bgcolor: 'rgba(241, 245, 249, 0.95)',
+					bordercolor: '#94A3B8',
+					borderwidth: 1,
+					borderpad: 3,
+					font: { family: 'Inter', size: 10, color: '#475569' }
 				});
 			}
 
+			const edgeDash = activeZoneDisabled ? 'dash' : 'solid';
 			traces.push({
 				type: 'scatter',
 				mode: 'lines',
-				name: 'Laminated Shale',
+				name: 'Laminated Shale (A–B)',
 				x: [A[0], B[0]],
 				y: [A[1], B[1]],
-				line: { color: '#2563EB', width: 2.0 },
+				line: { color: activeZoneDisabled ? '#94A3B8' : '#2563EB', width: 2.0, dash: edgeDash },
 				hoverinfo: 'skip'
 			});
 			traces.push({
 				type: 'scatter',
 				mode: 'lines',
-				name: 'Dispersed (Pore-Filling)',
+				name: 'Dispersed (A–C)',
 				x: [A[0], C[0]],
 				y: [A[1], C[1]],
-				line: { color: '#0D9488', width: 2.0 },
+				line: { color: activeZoneDisabled ? '#94A3B8' : '#0D9488', width: 2.0, dash: edgeDash },
 				hoverinfo: 'skip'
 			});
 			traces.push({
 				type: 'scatter',
 				mode: 'lines',
-				name: 'Structural (Grain-Replacing)',
+				name: 'Structural (A–D)',
 				x: [A[0], D[0]],
 				y: [A[1], D[1]],
-				line: { color: '#DC2626', width: 2.0 },
+				line: { color: activeZoneDisabled ? '#94A3B8' : '#DC2626', width: 2.0, dash: edgeDash },
 				hoverinfo: 'skip'
 			});
 			traces.push({
 				type: 'scatter',
 				mode: 'lines',
-				name: 'Clay-Supported Envelope',
-				x: [C[0], B[0], 0],
-				y: [C[1], B[1], 0],
-				line: { color: '#475569', width: 1.4, dash: 'dash' },
+				name: 'Structural Envelope (D–B)',
+				x: [D[0], B[0]],
+				y: [D[1], B[1]],
+				line: {
+					color: activeZoneDisabled ? '#94A3B8' : '#DC2626',
+					width: 1.5,
+					dash: 'dash'
+				},
 				hoverinfo: 'skip'
 			});
 			traces.push({
 				type: 'scatter',
-				mode: 'markers+text',
-				name: 'TS Endpoints',
-				x: [A[0], B[0], C[0], D[0]],
-				y: [A[1], B[1], C[1], D[1]],
-				text: [
-					`Clean Sand (${phiSand.toFixed(2)})`,
-					`Pure Shale (${phiShale.toFixed(2)})`,
-					`Dispersed (${C[0].toFixed(2)}, ${C[1].toFixed(3)})`,
-					`Structural (${D[0].toFixed(2)}, ${D[1].toFixed(3)})`
-				],
-				textposition: ['top right', 'top left', 'bottom right', 'top left'],
-				textfont: { family: 'Inter', size: 10, color: '#0F172A' },
-				marker: {
-					size: 9.5,
-					color: ['#CA8A04', '#475569', '#0D9488', '#DC2626'],
-					symbol: 'diamond',
-					line: { color: '#FFFFFF', width: 1.5 }
-				}
+				mode: 'lines',
+				name: 'Clay-Supported (C–B, Φe=0)',
+				x: [C[0], B[0]],
+				y: [C[1], B[1]],
+				line: { color: '#475569', width: 1.5, dash: 'dash' },
+				hoverinfo: 'skip'
 			});
 
+			const tsVertices: Array<{
+				key: 'A' | 'B' | 'C' | 'D';
+				legendName: string;
+				hoverText: string;
+				coord: [number, number];
+				color: string;
+				badgeBg: string;
+				badgeText: string;
+				xanchor: 'left' | 'center' | 'right';
+				yanchor: 'top' | 'middle' | 'bottom';
+				xshift: number;
+				yshift: number;
+			}> = [
+				{
+					key: 'A',
+					legendName: `A · Clean Sand (Φmax=${phiSand.toFixed(2)})`,
+					hoverText: `Vertex A — Clean Sand${focusZone ? ` (${focusZone})` : ''}<br>Vsh: 0.000 v/v<br>PHIT (Φmax): ${phiSand.toFixed(3)} v/v`,
+					coord: A,
+					color: '#CA8A04',
+					badgeBg: 'rgba(254, 252, 232, 0.96)',
+					badgeText: '#92400E',
+					xanchor: 'right',
+					yanchor: 'middle',
+					xshift: -8,
+					yshift: 0
+				},
+				{
+					key: 'B',
+					legendName: `B · Pure Shale (Φsh=${phiShale.toFixed(2)})`,
+					hoverText: `Vertex B — Pure Shale${focusZone ? ` (${focusZone})` : ''}<br>Vsh: 1.000 v/v<br>PHIT (Φsh): ${phiShale.toFixed(3)} v/v`,
+					coord: B,
+					color: '#475569',
+					badgeBg: 'rgba(248, 250, 252, 0.96)',
+					badgeText: '#0F172A',
+					xanchor: 'left',
+					yanchor: 'middle',
+					xshift: 8,
+					yshift: 0
+				},
+				{
+					key: 'C',
+					legendName: `C · Dispersed (${C[0].toFixed(2)}, ${C[1].toFixed(3)})`,
+					hoverText: `Vertex C — Max Dispersed (Pore-Filling)<br>Vsh: ${C[0].toFixed(3)} v/v<br>PHIT: ${C[1].toFixed(3)} v/v`,
+					coord: C,
+					color: '#0D9488',
+					badgeBg: 'rgba(240, 253, 250, 0.96)',
+					badgeText: '#0F766E',
+					xanchor: 'center',
+					yanchor: 'top',
+					xshift: 0,
+					yshift: -8
+				},
+				{
+					key: 'D',
+					legendName: `D · Structural (${D[0].toFixed(2)}, ${D[1].toFixed(3)})`,
+					hoverText: `Vertex D — Max Structural (Grain-Replacing)<br>Vsh: ${D[0].toFixed(3)} v/v<br>PHIT: ${D[1].toFixed(3)} v/v`,
+					coord: D,
+					color: '#DC2626',
+					badgeBg: 'rgba(255, 241, 242, 0.96)',
+					badgeText: '#991B1B',
+					xanchor: 'center',
+					yanchor: 'bottom',
+					xshift: 0,
+					yshift: 8
+				}
+			];
+
+			for (const v of tsVertices) {
+				traces.push({
+					type: 'scatter',
+					mode: 'markers',
+					name: v.legendName,
+					x: [v.coord[0]],
+					y: [v.coord[1]],
+					marker: {
+						size: 10,
+						color: v.color,
+						symbol: 'diamond',
+						line: { color: '#FFFFFF', width: 1.5 }
+					},
+					hovertemplate: `${v.hoverText}<extra></extra>`
+				});
+				tsAnnotations.push({
+					x: v.coord[0],
+					y: v.coord[1],
+					xref: 'x',
+					yref: 'y',
+					text: `<b>${v.key}</b>`,
+					showarrow: false,
+					xanchor: v.xanchor,
+					yanchor: v.yanchor,
+					xshift: v.xshift,
+					yshift: v.yshift,
+					bgcolor: v.badgeBg,
+					bordercolor: v.color,
+					borderwidth: 1.2,
+					borderpad: 2.5,
+					font: { family: 'Inter', size: 10.5, color: v.badgeText }
+				});
+			}
+
 			baseLayout.xaxis.title = { text: 'Vshale (v/v)' };
-			baseLayout.xaxis.range = [-0.04, 1.05];
+			baseLayout.xaxis.range = [-0.11, 1.09];
 			baseLayout.yaxis.title = { text: 'Total Porosity PHIT (v/v)' };
 			baseLayout.yaxis.range = [0, Math.max(0.42, phiSand + (1 - phiSand) * phiShale + 0.08)];
+			// Dynamically reserve top margin for wrapped horizontal legend items so legend never covers the top of the plot
+			const tsLegendCount = traces.filter((t) => t.showlegend !== false && t.name).length;
+			const plotWidthPx = Math.max(260, plotEl?.clientWidth ?? 600);
+			const approxCols = Math.max(1, Math.floor((plotWidthPx - 60) / 165));
+			const approxRows = Math.ceil(tsLegendCount / approxCols);
+			baseLayout.margin = {
+				...baseLayout.margin,
+				t: Math.max(36, approxRows * 20 + 14)
+			};
+			baseLayout.legend = {
+				...baseLayout.legend,
+				y: 1.02,
+				yanchor: 'bottom',
+				font: { family: 'Inter', size: 9.5, color: '#334155' }
+			};
+			baseLayout.uirevision = `thomas-stieber-${workbench.projectId}-${workbench.wellId}-${workbench.tsParams.mode}-${focusZone ?? 'all'}-${workbench.selectedZones.join(',')}-${workbench.depthFilter?.min ?? ''}_${workbench.depthFilter?.max ?? ''}`;
 			baseLayout.shapes = shapes;
+			baseLayout.annotations = tsAnnotations;
+			return { traces, layout: baseLayout };
+		}
+
+		if (effectiveMode === 'klein-anisotropy') {
+			const triax = detectTriaxialCurves(wellData.curves);
+			const rowZones = resolveRowZoneNames(wellData.curves, wellData.tops);
+			const focusZone = tsXplotActiveZone;
+			const zoneEntry = focusZone ? workbench.tsParams.zoneParams[focusZone] : null;
+			const rhSh = Math.max(0.2, zoneEntry?.rhShale ?? workbench.tsParams.rhShale);
+			const rvSh = Math.max(rhSh, zoneEntry?.rvShale ?? workbench.tsParams.rvShale);
+			const rsandPrior = Math.max(0.5, zoneEntry?.rsand ?? workbench.tsParams.rsand);
+			const sampleFlags = resolveSampleFlags(wellData.curves, workbench.lithoParams);
+
+			const rvArr = triax.rvCurve ? (wellData.curves[triax.rvCurve] ?? []) : [];
+			const rhArr = triax.rhCurve ? (wellData.curves[triax.rhCurve] ?? []) : [];
+			const vshLamArr = wellData.curves['VSH_LAM'] ?? [];
+			const rsandTsArr = wellData.curves['RSAND_TS'] ?? [];
+			const grArr = wellData.curves['GR'] ?? [];
+
+			const xs: number[] = [];
+			const ys: number[] = [];
+			const colors: number[] = [];
+			const customIdx: number[] = [];
+			const hoverTexts: string[] = [];
+			const coalXs: number[] = [];
+			const coalYs: number[] = [];
+			const coalIdx: number[] = [];
+			const badholeXs: number[] = [];
+			const badholeYs: number[] = [];
+			const badholeIdx: number[] = [];
+
+			const isMeasured = triax.hasPair;
+			for (const idx of indices) {
+				const zName = rowZones[idx] || 'Unassigned';
+				if (focusZone && zName !== focusZone) continue;
+
+				let rhVal = Number.NaN;
+				let rvVal = Number.NaN;
+				const vlam = vshLamArr[idx];
+				const rsandEff =
+					typeof rsandTsArr[idx] === 'number' && Number.isFinite(rsandTsArr[idx]) && rsandTsArr[idx] > 0.05
+						? rsandTsArr[idx]
+						: rsandPrior;
+
+				if (isMeasured) {
+					rhVal = rhArr[idx];
+					rvVal = rvArr[idx];
+				} else if (typeof vlam === 'number' && Number.isFinite(vlam)) {
+					const vl = Math.max(0, Math.min(0.99, vlam));
+					const ch = vl / rhSh + (1 - vl) / rsandEff;
+					rhVal = 1 / Math.max(ch, 1e-6);
+					rvVal = vl * rvSh + (1 - vl) * rsandEff;
+				}
+				if (!Number.isFinite(rhVal) || !Number.isFinite(rvVal) || rhVal <= 0.05 || rvVal <= 0.05) {
+					continue;
+				}
+				const flag = classifySampleFlag(sampleFlags, idx);
+				if (flag === 'coal') {
+					coalXs.push(rhVal);
+					coalYs.push(rvVal);
+					coalIdx.push(idx);
+				} else if (flag === 'badhole') {
+					badholeXs.push(rhVal);
+					badholeYs.push(rvVal);
+					badholeIdx.push(idx);
+				} else {
+					xs.push(rhVal);
+					ys.push(rvVal);
+					colors.push(
+						typeof vlam === 'number' && Number.isFinite(vlam)
+							? vlam
+							: Number.isFinite(grArr[idx])
+								? grArr[idx] / 150
+								: 0.5
+					);
+					customIdx.push(idx);
+					const aniso = Math.sqrt(Math.max(rvVal / rhVal, 1e-4));
+					hoverTexts.push(
+						`${zName !== 'Unassigned' ? `Zone: ${zName}<br>` : ''}Rh: ${rhVal.toFixed(2)} Ω·m<br>Rv: ${rvVal.toFixed(2)} Ω·m<br>λ = √(Rv/Rh): ${aniso.toFixed(2)}${typeof vlam === 'number' && Number.isFinite(vlam) ? `<br>Vlam: ${vlam.toFixed(3)} v/v` : ''}`
+					);
+				}
+			}
+
+			// Klein–Martin–Allen (1997) / Hagiwara (1995) anisotropic butterfly grid
+			const kleinAnnotations: Array<Record<string, unknown>> = [];
+			const rsandCurves = [2, 5, 10, 20, 50, 100];
+			for (const rSd of rsandCurves) {
+				if (rSd <= rhSh * 1.1) continue;
+				const gx: number[] = [];
+				const gy: number[] = [];
+				for (let k = 0; k <= 30; k++) {
+					const vl = k / 30;
+					const rh = 1 / (vl / rhSh + (1 - vl) / rSd);
+					const rv = vl * rvSh + (1 - vl) * rSd;
+					gx.push(rh);
+					gy.push(rv);
+				}
+				traces.push({
+					type: 'scatter',
+					mode: 'lines',
+					name: rSd === 20 ? 'Const Rsand (Klein)' : `Rsand=${rSd}`,
+					showlegend: rSd === 20,
+					x: gx,
+					y: gy,
+					line: { color: 'rgba(13, 148, 136, 0.45)', width: 1.15, dash: 'dot' },
+					hoverinfo: 'skip'
+				});
+				kleinAnnotations.push({
+					x: Math.log10(rSd),
+					y: Math.log10(rSd),
+					xref: 'x',
+					yref: 'y',
+					text: `${rSd} Ω·m`,
+					showarrow: false,
+					xanchor: 'left',
+					yanchor: 'top',
+					xshift: 4,
+					yshift: -2,
+					bgcolor: 'rgba(240, 253, 250, 0.9)',
+					bordercolor: 'rgba(13, 148, 136, 0.4)',
+					borderwidth: 0.8,
+					borderpad: 1,
+					font: { family: 'JetBrains Mono', size: 8, color: '#0F766E' }
+				});
+			}
+
+			// Constant Vsh,lam curves across Rsand in [0.5, 200] ohm.m
+			for (const vl of [0.2, 0.4, 0.6, 0.8]) {
+				const lx: number[] = [];
+				const ly: number[] = [];
+				for (let k = 0; k <= 28; k++) {
+					const rSd = Math.pow(10, -0.2 + (k / 28) * 2.5);
+					const rh = 1 / (vl / rhSh + (1 - vl) / rSd);
+					const rv = vl * rvSh + (1 - vl) * rSd;
+					lx.push(rh);
+					ly.push(rv);
+				}
+				traces.push({
+					type: 'scatter',
+					mode: 'lines',
+					name: vl === 0.4 ? 'Const Vlam (20–80%)' : `Vlam=${Math.round(vl * 100)}%`,
+					showlegend: vl === 0.4,
+					x: lx,
+					y: ly,
+					line: { color: 'rgba(37, 99, 235, 0.42)', width: 1.1, dash: 'dash' },
+					hoverinfo: 'skip'
+				});
+				const rLabel = 80;
+				const rhLbl = 1 / (vl / rhSh + (1 - vl) / rLabel);
+				const rvLbl = vl * rvSh + (1 - vl) * rLabel;
+				kleinAnnotations.push({
+					x: Math.log10(rhLbl),
+					y: Math.log10(rvLbl),
+					xref: 'x',
+					yref: 'y',
+					text: `${Math.round(vl * 100)}%`,
+					showarrow: false,
+					bgcolor: 'rgba(239, 246, 255, 0.92)',
+					bordercolor: 'rgba(37, 99, 235, 0.45)',
+					borderwidth: 0.8,
+					borderpad: 1,
+					font: { family: 'JetBrains Mono', size: 8, color: '#1E40AF' }
+				});
+			}
+
+			// Isotropic 1:1 line (Rv = Rh)
+			traces.push({
+				type: 'scatter',
+				mode: 'lines',
+				name: 'Isotropic (Rv = Rh)',
+				x: [0.2, 500],
+				y: [0.2, 500],
+				line: { color: '#475569', width: 1.5, dash: 'dash' },
+				hoverinfo: 'skip'
+			});
+
+			// Pure shale anchor (Rh,sh, Rv,sh)
+			traces.push({
+				type: 'scatter',
+				mode: 'markers',
+				name: `Shale (${rhSh.toFixed(2)}, ${rvSh.toFixed(2)} Ω·m)`,
+				x: [rhSh],
+				y: [rvSh],
+				marker: {
+					size: 10,
+					color: '#475569',
+					symbol: 'diamond',
+					line: { color: '#FFFFFF', width: 1.5 }
+				},
+				hovertemplate: `Pure Shale Anchor<br>Rh,sh: ${rhSh.toFixed(2)} Ω·m<br>Rv,sh: ${rvSh.toFixed(2)} Ω·m<extra></extra>`
+			});
+
+			// Data scatter
+			traces.push({
+				type: 'scatter',
+				mode: 'markers',
+				name: isMeasured
+					? `Measured ${triax.rvCurve}/${triax.rhCurve}${focusZone ? ` (${focusZone})` : ''}`
+					: `Modeled (Rv, Rh)${focusZone ? ` (${focusZone})` : ''}`,
+				x: xs,
+				y: ys,
+				customdata: customIdx,
+				text: hoverTexts,
+				marker: {
+					size: 5.5,
+					color: colors,
+					colorscale: 'Viridis',
+					cmin: 0,
+					cmax: 1,
+					opacity: 0.84,
+					colorbar: {
+						title: { text: 'Vlam', font: { size: 9 } },
+						thickness: 10,
+						len: 0.75,
+						tickfont: { family: 'JetBrains Mono', size: 8 }
+					}
+				},
+				hovertemplate: '%{text}<extra></extra>'
+			});
+
+			if (coalXs.length > 0) {
+				traces.push(
+					buildCoalFlagTrace({
+						x: coalXs,
+						y: coalYs,
+						customdata: coalIdx,
+						hovertemplate:
+							'COAL<br>Rh: %{x:.2f} Ω·m<br>Rv: %{y:.2f} Ω·m<extra></extra>'
+					})
+				);
+			}
+			if (badholeXs.length > 0) {
+				traces.push(
+					buildBadholeFlagTrace({
+						x: badholeXs,
+						y: badholeYs,
+						customdata: badholeIdx,
+						hovertemplate:
+							'BADHOLE<br>Rh: %{x:.2f} Ω·m<br>Rv: %{y:.2f} Ω·m<extra></extra>'
+					})
+				);
+			}
+
+			if (!isMeasured) {
+				kleinAnnotations.push({
+					x: 0.5,
+					y: 0.98,
+					xref: 'paper',
+					yref: 'paper',
+					text: 'Modeled (Rv, Rh) from TS · Load triaxial RV/RH for measured tensor inversion',
+					showarrow: false,
+					xanchor: 'center',
+					yanchor: 'top',
+					bgcolor: 'rgba(241, 245, 249, 0.94)',
+					bordercolor: '#94A3B8',
+					borderwidth: 1,
+					borderpad: 2.5,
+					font: { family: 'Inter', size: 9, color: '#334155' }
+				});
+			}
+
+			baseLayout.xaxis.type = 'log';
+			baseLayout.yaxis.type = 'log';
+			baseLayout.xaxis.title = { text: 'Horizontal Resistivity Rh (Ω·m)' };
+			baseLayout.yaxis.title = { text: 'Vertical Resistivity Rv (Ω·m)' };
+			baseLayout.xaxis.range = [-0.5, 2.5];
+			baseLayout.yaxis.range = [-0.5, 2.6];
+			baseLayout.margin = { ...baseLayout.margin, t: 56 };
+			baseLayout.annotations = kleinAnnotations;
+			baseLayout.uirevision = `klein-anisotropy-${workbench.projectId}-${workbench.wellId}-${focusZone ?? 'all'}`;
 			return { traces, layout: baseLayout };
 		}
 
@@ -13537,15 +14365,39 @@
 			void workbench.lithoParams.pefDolo;
 			void workbench.lithoParams.pefClay;
 			void workbench.lithoParams.pefFluid;
-		} else if (mode === 'thomas-stieber') {
+		} else if (mode === 'thomas-stieber' || mode === 'klein-anisotropy') {
 			touchSampleFlagDeps();
+			void plotResizeTick;
 			void wellData.curves['PHIT'];
 			void wellData.curves['VSH_TS'];
 			void wellData.curves['VCLAY'];
 			void wellData.curves['VSHALE'];
 			void wellData.curves['GR'];
+			void wellData.curves['RT'];
+			void wellData.curves['RD'];
+			void wellData.curves['RDEP'];
+			void wellData.curves['RDEEP'];
+			void wellData.curves['LLD'];
+			void wellData.curves['RV'];
+			void wellData.curves['RH'];
+			void wellData.curves['VSH_LAM'];
+			void wellData.curves['VSH_DIS'];
+			void wellData.curves['VSH_STR'];
+			void wellData.curves['PHIT_SAND'];
+			void wellData.curves['RSAND_TS'];
+			void wellData.curves['TS_OOB_FLAG'];
+			void wellData.tops;
+			void workbench.tsParams.mode;
+			void workbench.tsParams.activeZone;
+			void workbench.tsParams.zoneParams;
+			void workbench.tsParams.showContextZones;
+			void workbench.tsParams.xplotColorBy;
 			void workbench.tsParams.drySandPoro;
 			void workbench.tsParams.dryShalePoro;
+			void workbench.tsParams.rsand;
+			void workbench.tsParams.rvShale;
+			void workbench.tsParams.rhShale;
+			void showTsStructuralGrid;
 		} else if (mode === 'histogram') {
 			touchSampleFlagDeps();
 			const cName = workbench.selectedQaqcCurve || 'GR';
@@ -14489,10 +15341,46 @@
 								workbench.lithoParams.dryClayRhob = y;
 							}
 						} else if (effectiveMode === 'thomas-stieber') {
-							if (activeEndpointKey === 'ts-sand') {
-								workbench.tsParams.drySandPoro = Math.max(0.12, Math.min(0.45, y));
+							const focusZ = tsXplotActiveZone;
+							if (workbench.tsParams.mode === 'by_zone' && focusZ) {
+								const prev = workbench.tsParams.zoneParams[focusZ] ?? {
+									enabled: true,
+									drySandPoro: workbench.tsParams.drySandPoro,
+									dryShalePoro: workbench.tsParams.dryShalePoro,
+									rsand: workbench.tsParams.rsand,
+									rvShale: workbench.tsParams.rvShale,
+									rhShale: workbench.tsParams.rhShale,
+									theta: workbench.tsParams.theta
+								};
+								const next = { ...prev };
+								if (activeEndpointKey === 'ts-sand') {
+									next.drySandPoro = Number(Math.max(0.12, Math.min(0.45, y)).toFixed(3));
+									next.sandInherited = false;
+									if (next.dryShalePoro > next.drySandPoro - 0.04) {
+										next.dryShalePoro = Number(
+											Math.max(0.02, next.drySandPoro - 0.04).toFixed(3)
+										);
+									}
+								} else if (activeEndpointKey === 'ts-shale') {
+									const maxSh = Math.max(0.02, next.drySandPoro - 0.04);
+									next.dryShalePoro = Number(
+										Math.max(0.02, Math.min(0.3, maxSh, y)).toFixed(3)
+									);
+									next.shaleInherited = false;
+								}
+								workbench.tsParams.zoneParams = {
+									...workbench.tsParams.zoneParams,
+									[focusZ]: next
+								};
+							} else if (activeEndpointKey === 'ts-sand') {
+								workbench.tsParams.drySandPoro = Number(
+									Math.max(0.12, Math.min(0.45, y)).toFixed(3)
+								);
 							} else if (activeEndpointKey === 'ts-shale') {
-								workbench.tsParams.dryShalePoro = Math.max(0.02, Math.min(0.35, y));
+								const maxSh = Math.max(0.02, workbench.tsParams.drySandPoro - 0.04);
+								workbench.tsParams.dryShalePoro = Number(
+									Math.max(0.02, Math.min(0.3, maxSh, y)).toFixed(3)
+								);
 							}
 						}
 						activeEndpointKey = null;
@@ -15896,9 +16784,55 @@
 				</button>
 			</div>
 		{:else if effectiveMode === 'thomas-stieber'}
-			<div class="flex items-center gap-1">
-				<span class="text-[10px] text-[var(--text-muted)]">Pick Φ Endpoint:</span>
-				{#each [['ts-sand', 'Sand Φmax'], ['ts-shale', 'Shale Φsh']] as [key, lbl]}
+			<div class="flex flex-wrap items-center gap-1">
+				{#if workbench.tsParams.mode === 'by_zone' && tsXplotZones.length > 0}
+					<div class="flex items-center gap-0.5 rounded-xs border border-teal-300 bg-teal-50/70 px-1 py-0.5">
+						<button
+							type="button"
+							aria-label="Previous zone"
+							onclick={() => stepTsXplotZone(-1)}
+							class="h-4 w-4 rounded-xs text-[10px] font-bold text-teal-800 hover:bg-teal-100"
+						>
+							◀
+						</button>
+						<select
+							aria-label="Active Thomas-Stieber zone"
+							value={tsXplotActiveZone ?? ''}
+							onchange={(e) =>
+								(workbench.tsParams.activeZone = (e.currentTarget as HTMLSelectElement).value)}
+							class="h-4 rounded-xs border-0 bg-transparent px-0.5 text-[10px] font-semibold text-teal-950 focus:outline-hidden"
+						>
+							{#each tsXplotZones as zName (zName)}
+								<option value={zName}>{zName}</option>
+							{/each}
+						</select>
+						<button
+							type="button"
+							aria-label="Next zone"
+							onclick={() => stepTsXplotZone(1)}
+							class="h-4 w-4 rounded-xs text-[10px] font-bold text-teal-800 hover:bg-teal-100"
+						>
+							▶
+						</button>
+					</div>
+					<button
+						type="button"
+						onclick={() =>
+							(workbench.tsParams.showContextZones = !workbench.tsParams.showContextZones)}
+						title="Show other visible zones as muted background context"
+						class="h-5 rounded-xs border px-1.5 text-[10px] font-medium transition-colors {workbench
+							.tsParams.showContextZones
+							? 'border-slate-400 bg-slate-100 text-slate-800'
+							: 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-slate-100'}"
+					>
+						+ Context
+					</button>
+				{/if}
+
+				<span class="text-[10px] text-[var(--text-muted)]">
+					{tsXplotActiveZone ? `Pick (${tsXplotActiveZone}):` : 'Pick Φ:'}
+				</span>
+				{#each [['ts-sand', 'A · Φmax'], ['ts-shale', 'B · Φsh']] as [key, lbl]}
 					<button
 						type="button"
 						onclick={() =>
@@ -15911,6 +16845,89 @@
 						{lbl}
 					</button>
 				{/each}
+
+				<div class="flex items-center gap-0.5 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-0.5">
+					{#each [
+						['gr', 'GR'],
+						['rt', 'Rt'],
+						['zone', 'Zone']
+					] as [cKey, cLbl]}
+						<button
+							type="button"
+							onclick={() => (workbench.tsParams.xplotColorBy = cKey as 'gr' | 'rt' | 'zone')}
+							class="h-4 rounded-xs px-1.5 text-[9.5px] font-semibold transition-colors {workbench
+								.tsParams.xplotColorBy === cKey
+								? 'bg-slate-800 text-white'
+								: 'text-[var(--text-secondary)] hover:bg-slate-100'}"
+						>
+							{cLbl}
+						</button>
+					{/each}
+				</div>
+
+				<button
+					type="button"
+					onclick={() => (showTsStructuralGrid = !showTsStructuralGrid)}
+					title="Toggle structural triangle (A-B-D) isoline grid"
+					class="h-5 rounded-xs border px-1.5 text-[10px] font-medium transition-colors {showTsStructuralGrid
+						? 'border-rose-300 bg-rose-50 text-rose-800 hover:bg-rose-100'
+						: 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-slate-100'}"
+				>
+					Structural Grid: {showTsStructuralGrid ? 'On' : 'Off'}
+				</button>
+
+				{#if tsXplotLiveQc}
+					<span
+						class="mono-num rounded-xs border px-1.5 py-0.5 text-[9.5px] font-semibold {tsXplotLiveQc.disabled
+							? 'border-slate-300 bg-slate-100 text-slate-600'
+							: tsXplotLiveQc.oobPct >= 25
+								? 'border-rose-300 bg-rose-50 text-rose-800'
+								: tsXplotLiveQc.oobPct >= 15
+									? 'border-amber-300 bg-amber-50 text-amber-800'
+									: 'border-emerald-300 bg-emerald-50 text-emerald-800'}"
+					>
+						{tsXplotLiveQc.disabled
+							? `TS Off (${tsXplotLiveQc.total} pts)`
+							: `${tsXplotLiveQc.total} pts · OOB ${tsXplotLiveQc.oobPct}%`}
+					</span>
+				{/if}
+			</div>
+		{:else if effectiveMode === 'klein-anisotropy'}
+			<div class="flex flex-wrap items-center gap-1">
+				{#if workbench.tsParams.mode === 'by_zone' && tsXplotZones.length > 0}
+					<div class="flex items-center gap-0.5 rounded-xs border border-teal-300 bg-teal-50/70 px-1 py-0.5">
+						<button
+							type="button"
+							aria-label="Previous zone"
+							onclick={() => stepTsXplotZone(-1)}
+							class="h-4 w-4 rounded-xs text-[10px] font-bold text-teal-800 hover:bg-teal-100"
+						>
+							◀
+						</button>
+						<select
+							aria-label="Active Klein anisotropy zone"
+							value={tsXplotActiveZone ?? ''}
+							onchange={(e) =>
+								(workbench.tsParams.activeZone = (e.currentTarget as HTMLSelectElement).value)}
+							class="h-4 rounded-xs border-0 bg-transparent px-0.5 text-[10px] font-semibold text-teal-950 focus:outline-hidden"
+						>
+							{#each tsXplotZones as zName (zName)}
+								<option value={zName}>{zName}</option>
+							{/each}
+						</select>
+						<button
+							type="button"
+							aria-label="Next zone"
+							onclick={() => stepTsXplotZone(1)}
+							class="h-4 w-4 rounded-xs text-[10px] font-bold text-teal-800 hover:bg-teal-100"
+						>
+							▶
+						</button>
+					</div>
+				{/if}
+				<span class="text-[10px] text-[var(--text-muted)]">
+					Klein–Hagiwara (1995/1997) Anisotropy Grid · Shale Rh/Rv anchor
+				</span>
 			</div>
 		{:else if effectiveMode === 'pickett'}
 			{@const hasRhobCurve = (wellData.curves['RHOB']?.length ?? 0) > 0}

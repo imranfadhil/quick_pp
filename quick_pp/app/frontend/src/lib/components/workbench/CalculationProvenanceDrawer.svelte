@@ -11,6 +11,7 @@
 		extractActiveManualOverrides,
 		formatProvenanceAuditMarkdown,
 		formatProvenanceValue,
+		groupProvenanceParams,
 		renderSsotMarkdownToHtml,
 		type CalculationProvenanceEnvelope
 	} from '$lib/utils/provenanceHelpers';
@@ -39,6 +40,7 @@
 	});
 
 	let showHistory = $state(false);
+	let showAllParams = $state(false);
 	let copyNotice = $state<string | null>(null);
 
 	let activeAnchor = $state<string | null>(null);
@@ -139,6 +141,7 @@
 		});
 	});
 
+	let groupedParams = $derived.by(() => groupProvenanceParams(paramRows));
 	let hasUpstreamStale = $derived((envelope?.stale_upstream?.length ?? 0) > 0);
 	let highClipping = $derived((envelope?.qc?.clipped_pct ?? 0) > 5);
 	let activeManualOverrides = $derived.by(() =>
@@ -476,46 +479,88 @@
 					</div>
 				{/if}
 
-				<!-- Parameter provenance table -->
+				<!-- Grouped parameter provenance tables -->
 				{#if paramRows.length > 0}
-					<div class="overflow-x-auto rounded-xs border border-[var(--border-hairline)]">
-						<table class="w-full border-collapse text-[10px]">
-							<thead>
-								<tr class="border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)] text-left">
-									<th class="px-2 py-1 font-semibold text-[var(--text-secondary)]">Parameter</th>
-									<th class="px-2 py-1 font-semibold text-[var(--text-secondary)]">Value</th>
-									<th class="px-2 py-1 font-semibold text-[var(--text-secondary)]">Unit</th>
-									<th class="px-2 py-1 font-semibold text-[var(--text-secondary)]">Origin</th>
-								</tr>
-							</thead>
-							<tbody class="divide-y divide-[var(--border-hairline)]">
-								{#each paramRows as row}
-									<tr class={row.draftValue ? 'bg-amber-50/50' : ''}>
-										<td class="mono-num px-2 py-1 text-[var(--text-primary)]">{row.key}</td>
-										<td class="mono-num px-2 py-1 text-[var(--text-primary)]">
-											<div>{row.formattedValue}</div>
-											{#if row.draftValue}
-												<div class="text-[9px] font-semibold text-amber-800">
-													draft → {row.draftValue}
-												</div>
+					<div class="space-y-1.5">
+						<div class="flex items-center justify-between text-[9.5px]">
+							<span class="font-semibold text-[var(--text-secondary)]">
+								Parameters ({showAllParams
+									? `${groupedParams.totalCount} total`
+									: `${groupedParams.activeCount} active`})
+							</span>
+							{#if groupedParams.hiddenCount > 0}
+								<button
+									type="button"
+									onclick={() => (showAllParams = !showAllParams)}
+									aria-pressed={showAllParams}
+									class="rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-1.5 py-0.5 text-[9px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
+								>
+									{showAllParams
+										? `Active only (${groupedParams.activeCount})`
+										: `Show all (${groupedParams.totalCount})`}
+								</button>
+							{/if}
+						</div>
+
+						{#each groupedParams.groups as group (group.id)}
+							{@const visibleRows = showAllParams ? group.rows : group.activeRows}
+							{#if visibleRows.length > 0}
+								<details
+									open={group.defaultOpen || showAllParams}
+									class="overflow-hidden rounded-xs border border-[var(--border-hairline)]"
+								>
+									<summary
+										class="flex cursor-pointer items-center justify-between bg-[var(--bg-subtle)] px-2 py-1 text-[9.5px] font-semibold text-[var(--text-secondary)] select-none"
+									>
+										<span>{group.label}</span>
+										<span class="mono-num text-[9px] font-medium text-[var(--text-muted)]">
+											{visibleRows.length}{#if !showAllParams && group.hiddenCount > 0}
+												<span class="ml-0.5 opacity-75">(+{group.hiddenCount} inactive)</span>
 											{/if}
-										</td>
-										<td class="mono-num px-2 py-1 text-[9.5px] text-[var(--text-muted)]">
-											{row.unit}
-										</td>
-										<td class="px-2 py-1">
-											<span
-												class="rounded-xs border px-1 py-0 text-[9px] font-semibold uppercase {ORIGIN_BADGE_CLASS[
-													row.origin
-												] ?? 'border-slate-200 bg-slate-50 text-slate-600'}"
-											>
-												{row.origin}
-											</span>
-										</td>
-									</tr>
-								{/each}
-							</tbody>
-						</table>
+										</span>
+									</summary>
+									<div class="overflow-x-auto">
+										<table class="w-full border-collapse text-[10px]">
+											<thead>
+												<tr class="border-y border-[var(--border-hairline)] bg-[var(--bg-app)] text-left">
+													<th class="px-2 py-0.5 font-semibold text-[var(--text-muted)]">Parameter</th>
+													<th class="px-2 py-0.5 font-semibold text-[var(--text-muted)]">Value</th>
+													<th class="px-2 py-0.5 font-semibold text-[var(--text-muted)]">Unit</th>
+													<th class="px-2 py-0.5 font-semibold text-[var(--text-muted)]">Origin</th>
+												</tr>
+											</thead>
+											<tbody class="divide-y divide-[var(--border-hairline)]">
+												{#each visibleRows as row (row.key)}
+													<tr class={row.draftValue ? 'bg-amber-50/50' : ''}>
+														<td class="mono-num px-2 py-1 text-[var(--text-primary)]">{row.key}</td>
+														<td class="mono-num px-2 py-1 text-[var(--text-primary)]">
+															<div>{row.formattedValue}</div>
+															{#if row.draftValue}
+																<div class="text-[9px] font-semibold text-amber-800">
+																	draft → {row.draftValue}
+																</div>
+															{/if}
+														</td>
+														<td class="mono-num px-2 py-1 text-[9.5px] text-[var(--text-muted)]">
+															{row.unit}
+														</td>
+														<td class="px-2 py-1">
+															<span
+																class="rounded-xs border px-1 py-0 text-[9px] font-semibold uppercase {ORIGIN_BADGE_CLASS[
+																	row.origin
+																] ?? 'border-slate-200 bg-slate-50 text-slate-600'}"
+															>
+																{row.origin}
+															</span>
+														</td>
+													</tr>
+												{/each}
+											</tbody>
+										</table>
+									</div>
+								</details>
+							{/if}
+						{/each}
 					</div>
 				{/if}
 

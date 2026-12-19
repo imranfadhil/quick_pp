@@ -15,51 +15,58 @@ import {
 } from '../src/lib/utils/bulkVolumes.ts';
 import { buildBulkVolumesQcPlot } from '../src/lib/utils/bulkVolumesQc.ts';
 
-test('getTrackLayout maintains exact 0..100% bounds across all 8 optional-track combinations', () => {
+test('getTrackLayout maintains exact 0..100% bounds across all optional-track combinations', () => {
 	for (const showFpt of [false, true]) {
 		for (const showMudGas of [false, true]) {
 			for (const showBulkVol of [false, true]) {
-				const layout = getTrackLayout(showFpt, showMudGas, showBulkVol);
-				assert.equal(layout.fpt !== null, showFpt);
-				assert.equal(layout.mudGas !== null, showMudGas);
-				assert.equal(layout.bulkVol !== null, showBulkVol);
+				for (const showDrt of [false, true]) {
+					const layout = getTrackLayout(showFpt, showMudGas, showBulkVol, showDrt);
+					assert.equal(layout.fpt !== null, showFpt);
+					assert.equal(layout.drt !== null, showDrt);
+					assert.equal(layout.mudGas !== null, showMudGas);
+					assert.equal(layout.bulkVol !== null, showBulkVol);
 
-				const ordered = [
-					layout.gr,
-					layout.res,
-					layout.porLogs,
-					layout.litho,
-					layout.porosity,
-					layout.perm,
-					...(layout.fpt ? [layout.fpt] : []),
-					layout.drt,
-					layout.sat,
-					...(layout.mudGas ? [layout.mudGas] : []),
-					...(layout.bulkVol ? [layout.bulkVol] : [])
-				];
+					const ordered = [
+						layout.gr,
+						layout.res,
+						layout.porLogs,
+						layout.litho,
+						layout.porosity,
+						layout.perm,
+						...(layout.fpt ? [layout.fpt] : []),
+						...(layout.drt ? [layout.drt] : []),
+						layout.sat,
+						...(layout.mudGas ? [layout.mudGas] : []),
+						...(layout.bulkVol ? [layout.bulkVol] : [])
+					];
 
-				assert.equal(ordered[0].left, 0);
-				assert.equal(ordered[0].domain[0], 0);
-				const last = ordered[ordered.length - 1];
-				assert.ok(Math.abs(last.left + last.width - 100) < 1e-3);
-				assert.equal(last.domain[1], 1);
+					assert.equal(ordered[0].left, 0);
+					assert.equal(ordered[0].domain[0], 0);
+					const last = ordered[ordered.length - 1];
+					assert.ok(Math.abs(last.left + last.width - 100) < 1e-3);
+					assert.equal(last.domain[1], 1);
 
-				for (let i = 1; i < ordered.length; i++) {
-					assert.ok(
-						ordered[i].left > ordered[i - 1].left + ordered[i - 1].width,
-						`tracks must have positive gap (fpt=${showFpt}, mg=${showMudGas}, bv=${showBulkVol})`
-					);
-				}
+					for (let i = 1; i < ordered.length; i++) {
+						assert.ok(
+							ordered[i].left > ordered[i - 1].left + ordered[i - 1].width,
+							`tracks must have positive gap (fpt=${showFpt}, drt=${showDrt}, mg=${showMudGas}, bv=${showBulkVol})`
+						);
+					}
 
-				if (showBulkVol) {
-					assert.equal(last, layout.bulkVol, 'Bulk Volumes must always be the last rightmost track');
+					if (showBulkVol) {
+						assert.equal(last, layout.bulkVol, 'Bulk Volumes must always be the last rightmost track');
+					}
 				}
 			}
 		}
 	}
 
-	// Backward compatibility when showBulkVol is false
+	// Backward compatibility when showBulkVol is false and showDrt is true
 	assert.deepEqual(getTrackLayout(false, false, false).sat, TRACK_LAYOUT.sat);
+	assert.ok(
+		computeMinTracksWidthPx(getTrackLayout(false, false, false, true)) >
+			computeMinTracksWidthPx(getTrackLayout(false, false, false, false))
+	);
 	assert.ok(
 		computeMinTracksWidthPx(getTrackLayout(false, false, true)) >
 			computeMinTracksWidthPx(getTrackLayout(false, false, false))

@@ -17,7 +17,15 @@
 	import GammaSource from '$lib/components/workbench/GammaSource.svelte';
 	import { moduleParams } from '$lib/state/moduleParams.svelte';
 	import { depthDisplay } from '$lib/state/depthDisplay.svelte';
-	import { wellData } from '$lib/state/wellData.svelte';
+	import { THOMAS_STIEBER_CURVE_MNEMONICS, wellData } from '$lib/state/wellData.svelte';
+	import {
+		autoPickAllZonesThomasStieber,
+		autoPickThomasStieberForIndices,
+		detectTriaxialCurves,
+		listWellZonesForTs,
+		resolveRowZoneNames,
+		type ThomasStieberZoneEntry
+	} from '$lib/utils/thomasStieberZones';
 	import { projectData } from '$lib/state/projectData.svelte';
 	import {
 		workbench,
@@ -197,6 +205,41 @@
 		mean_phie_ts: number;
 		mean_porosity_uplift_vv: number;
 		rt_rmse_decade: number | null;
+		valid_count?: number;
+		excluded_flag_count?: number;
+		excluded_coal_count?: number;
+		excluded_tight_count?: number;
+		excluded_badhole_count?: number;
+		scoped_to_selection?: boolean;
+		by_zone_mode?: boolean;
+		by_zone?: Record<
+			string,
+			{
+				enabled: boolean;
+				valid_count: number;
+				mean_vsh_lam?: number;
+				mean_vsh_dis?: number;
+				mean_vsh_str?: number;
+				mean_phit_sand?: number;
+				mean_phie_ts?: number;
+				mean_porosity_uplift_vv?: number;
+				rt_rmse_decade: number | null;
+				oob_pct: number | null;
+				oob_below_pct?: number;
+				oob_above_pct?: number;
+				singularity_pct?: number;
+			}
+		> | null;
+		oob_count?: number;
+		oob_pct?: number;
+		oob_below_pct?: number;
+		oob_above_pct?: number;
+		singularity_count?: number;
+		singularity_pct?: number;
+		triaxial_used?: boolean;
+		triaxial_rv_curve?: string | null;
+		triaxial_rh_curve?: string | null;
+		triaxial_valid_count?: number;
 	} | null>(null);
 
 	let hcSummary = $state<{
@@ -1533,6 +1576,9 @@
 			// 4. Optional Thomas-Stieber Laminated Shaly-Sand (clastic only; batched into same single merge)
 			if (workbench.tsParams.enabled && lp.model !== 'carbonate') {
 				const ts = workbench.tsParams;
+				const selectedTsDepths = getSelectedCalculationDepths(selectionIndices);
+				const clientOverrides = buildThomasStieberClientOverrides(batchedCurves);
+				const zonePayload = buildThomasStieberZonePayload();
 				const tsRes = await postJson<any>(
 					`/quick_pp/workspace/projects/${encodeURIComponent(workbench.projectId)}/wells/${encodeURIComponent(workbench.wellId)}/thomas_stieber`,
 					{
@@ -1547,6 +1593,11 @@
 						rv_shale: ts.rvShale,
 						rh_shale: ts.rhShale,
 						theta: ts.theta,
+						exclude_coal_badhole: ts.excludeCoalBadhole,
+						use_triaxial_rt: ts.useTriaxialRt,
+						depths: selectedTsDepths,
+						zone_params: zonePayload,
+						...clientOverrides,
 						use_enhanced_logs: workbench.enhanceParams.useEnhancedLogs,
 						...filterArgs
 					}
@@ -1605,6 +1656,346 @@
 		}
 	}
 
+	function getSelectedCalculationDepths(selectionIndices: Set<number> | null): number[] | null {
+		if (!selectionIndices || selectionIndices.size === 0) return null;
+		const deptArr = wellData.curves['DEPT'] ?? wellData.curves['DEPTH'] ?? [];
+		const out: number[] = [];
+		for (const idx of selectionIndices) {
+			const d = deptArr[idx];
+			if (typeof d === 'number' && Number.isFinite(d)) out.push(d);
+		}
+		return out.length > 0 ? out : null;
+	}
+
+	let tsBrushedIndices = $derived(wellData.getBrushedCalculationIndices());
+	let tsTriaxialInfo = $derived(detectTriaxialCurves(wellData.curves));
+	let tsAvailableZones = $derived(
+		listWellZonesForTs(wellData.curves, wellData.tops, wellData.visibleIndices)
+	);
+	let tsActiveZone = $derived.by(() => {
+		const az = workbench.tsParams.activeZone;
+		if (az && tsAvailableZones.includes(az)) return az;
+		return tsAvailableZones[0] ?? null;
+	});
+	let tsActiveZoneEntry = $derived.by((): ThomasStieberZoneEntry | null => {
+		if (!tsActiveZone) return null;
+		return workbench.tsParams.zoneParams[tsActiveZone] ?? null;
+	});
+	let hasTsCurvesPresent = $derived(
+		THOMAS_STIEBER_CURVE_MNEMONICS.some((c) =>
+			Boolean(wellData.curves[c]?.some((v) => typeof v === 'number' && Number.isFinite(v)))
+		)
+	);
+
+	function ensureTsZoneParamsPopulated(runAutoPick: boolean = false) {
+		const ts = workbench.tsParams;
+		if (tsAvailableZones.length === 0) return;
+		if (runAutoPick || Object.keys(ts.zoneParams).length === 0) {
+			const picked = autoPickAllZonesThomasStieber(
+				wellData.curves,
+				wellData.tops,
+				wellData.survey as Array<Record<string, unknown>>,
+				wellData.visibleIndices,
+				ts.zoneParams,
+				{
+					drySandPoro: ts.drySandPoro,
+					dryShalePoro: ts.dryShalePoro,
+					rsand: ts.rsand,
+					rvShale: ts.rvShale,
+					rhShale: ts.rhShale,
+					theta: ts.theta,
+					excludeTightBadhole: ts.excludeCoalBadhole
+				}
+			);
+			ts.zoneParams = { ...ts.zoneParams, ...picked };
+		} else {
+			const next = { ...ts.zoneParams };
+			let changed = false;
+			for (const z of tsAvailableZones) {
+				if (!next[z]) {
+					next[z] = {
+						enabled: true,
+						drySandPoro: ts.drySandPoro,
+						dryShalePoro: ts.dryShalePoro,
+						rsand: ts.rsand,
+						rvShale: ts.rvShale,
+						rhShale: ts.rhShale,
+						theta: ts.theta
+					};
+					changed = true;
+				}
+			}
+			if (changed) ts.zoneParams = next;
+		}
+		if (!ts.activeZone || !tsAvailableZones.includes(ts.activeZone)) {
+			ts.activeZone = tsAvailableZones[0] ?? null;
+		}
+	}
+
+	function setTsMode(nextMode: 'single' | 'by_zone') {
+		workbench.tsParams.mode = nextMode;
+		if (nextMode === 'by_zone') {
+			ensureTsZoneParamsPopulated(Object.keys(workbench.tsParams.zoneParams).length === 0);
+		}
+	}
+
+	function updateTsZoneField<K extends keyof ThomasStieberZoneEntry>(
+		zoneName: string,
+		field: K,
+		value: ThomasStieberZoneEntry[K],
+		reRun: boolean = false
+	) {
+		const ts = workbench.tsParams;
+		const prev = ts.zoneParams[zoneName] ?? {
+			enabled: true,
+			drySandPoro: ts.drySandPoro,
+			dryShalePoro: ts.dryShalePoro,
+			rsand: ts.rsand,
+			rvShale: ts.rvShale,
+			rhShale: ts.rhShale,
+			theta: ts.theta
+		};
+		const updated: ThomasStieberZoneEntry = { ...prev, [field]: value };
+		if (field === 'drySandPoro') {
+			updated.sandInherited = false;
+			if (updated.dryShalePoro > updated.drySandPoro - 0.04) {
+				updated.dryShalePoro = Number(Math.max(0.02, updated.drySandPoro - 0.04).toFixed(3));
+			}
+		} else if (field === 'dryShalePoro') {
+			updated.shaleInherited = false;
+		} else if (field === 'rhShale') {
+			updated.rhInherited = false;
+		}
+		ts.zoneParams = { ...ts.zoneParams, [zoneName]: updated };
+		if (reRun && ts.enabled) {
+			void executeThomasStieber(false);
+		}
+	}
+
+	function autoPickThomasStieberEndpoints() {
+		const ts = workbench.tsParams;
+		if (ts.mode === 'by_zone' && tsAvailableZones.length > 0) {
+			ensureTsZoneParamsPopulated(true);
+			if (ts.enabled) void executeThomasStieber(false);
+			return;
+		}
+		const targetIdx =
+			tsBrushedIndices && tsBrushedIndices.size > 0
+				? Array.from(tsBrushedIndices)
+				: wellData.visibleIndices;
+		if (targetIdx.length === 0) {
+			wellData.lastError = 'No depth rows available to auto-pick Thomas-Stieber endpoints.';
+			return;
+		}
+		const pick = autoPickThomasStieberForIndices(
+			wellData.curves,
+			wellData.survey as Array<Record<string, unknown>>,
+			targetIdx,
+			{
+				excludeTightBadhole: ts.excludeCoalBadhole,
+				currentRvShale: ts.rvShale,
+				minSamples: 3
+			}
+		);
+		if (pick.drySandPoro !== null) ts.drySandPoro = pick.drySandPoro;
+		if (pick.dryShalePoro !== null) ts.dryShalePoro = pick.dryShalePoro;
+		if (pick.rhShale !== null) ts.rhShale = pick.rhShale;
+		if (pick.rvShale !== null) ts.rvShale = pick.rvShale;
+		if (pick.theta !== null) ts.theta = pick.theta;
+		if (ts.enabled) {
+			void executeThomasStieber(false);
+		}
+	}
+
+	function autoPickSingleTsZone(zoneName: string) {
+		const ts = workbench.tsParams;
+		const rowZones = resolveRowZoneNames(wellData.curves, wellData.tops);
+		const zIndices = wellData.visibleIndices.filter((i) => rowZones[i] === zoneName);
+		if (zIndices.length === 0) return;
+
+		const globalPick = autoPickThomasStieberForIndices(
+			wellData.curves,
+			wellData.survey as Array<Record<string, unknown>>,
+			wellData.visibleIndices,
+			{
+				excludeTightBadhole: ts.excludeCoalBadhole,
+				currentRvShale: ts.rvShale,
+				minSamples: 3
+			}
+		);
+		const prev = ts.zoneParams[zoneName];
+		const pick = autoPickThomasStieberForIndices(
+			wellData.curves,
+			wellData.survey as Array<Record<string, unknown>>,
+			zIndices,
+			{
+				excludeTightBadhole: ts.excludeCoalBadhole,
+				currentRvShale: prev?.rvShale ?? ts.rvShale,
+				fallback: {
+					drySandPoro: globalPick.drySandPoro ?? ts.drySandPoro,
+					dryShalePoro: globalPick.dryShalePoro ?? ts.dryShalePoro,
+					rhShale: globalPick.rhShale ?? ts.rhShale,
+					theta: globalPick.theta ?? ts.theta
+				},
+				minSamples: 5
+			}
+		);
+		const sandP = pick.drySandPoro ?? prev?.drySandPoro ?? ts.drySandPoro;
+		const shaleP = Math.min(
+			pick.dryShalePoro ?? prev?.dryShalePoro ?? ts.dryShalePoro,
+			Math.max(0.02, Number((sandP - 0.04).toFixed(3)))
+		);
+		ts.zoneParams = {
+			...ts.zoneParams,
+			[zoneName]: {
+				enabled: prev?.enabled ?? true,
+				drySandPoro: sandP,
+				dryShalePoro: shaleP,
+				rsand: prev?.rsand ?? ts.rsand,
+				rvShale: pick.rvShale ?? prev?.rvShale ?? ts.rvShale,
+				rhShale: pick.rhShale ?? prev?.rhShale ?? ts.rhShale,
+				theta: pick.theta ?? prev?.theta ?? ts.theta,
+				sandInherited: pick.sandInherited,
+				shaleInherited: pick.shaleInherited,
+				rhInherited: pick.rhInherited
+			}
+		};
+		if (ts.enabled) void executeThomasStieber(false);
+	}
+
+	function buildThomasStieberZonePayload() {
+		const ts = workbench.tsParams;
+		if (ts.mode !== 'by_zone' || tsAvailableZones.length === 0) return null;
+		const out: Record<string, Record<string, unknown>> = {};
+		for (const z of tsAvailableZones) {
+			const e = ts.zoneParams[z] ?? {
+				enabled: true,
+				drySandPoro: ts.drySandPoro,
+				dryShalePoro: ts.dryShalePoro,
+				rsand: ts.rsand,
+				rvShale: ts.rvShale,
+				rhShale: ts.rhShale,
+				theta: ts.theta
+			};
+			out[z] = {
+				enabled: Boolean(e.enabled),
+				dry_sand_poro: e.drySandPoro,
+				dry_shale_poro: e.dryShalePoro,
+				rsand: e.rsand,
+				rv_shale: e.rvShale,
+				rh_shale: e.rhShale,
+				theta: e.theta
+			};
+		}
+		return out;
+	}
+
+	function buildThomasStieberClientOverrides(batched?: Record<string, any>) {
+		const indices =
+			wellData.visibleIndices.length > 0
+				? wellData.visibleIndices
+				: (wellData.curves['DEPT'] ?? wellData.curves['DEPTH'] ?? []).map((_, i) => i);
+		const deptArr = wellData.curves['DEPT'] ?? wellData.curves['DEPTH'] ?? [];
+		if (indices.length === 0 || deptArr.length === 0) return {};
+		const rowZones = resolveRowZoneNames(wellData.curves, wellData.tops);
+
+		// If called inside executeLithoPoro before merge, overlay batched curves by depth first
+		const batchedDepthIdx = new Map<number, number>();
+		const batchedDepths = batched?.['DEPTH'] ?? batched?.['DEPT'];
+		if (Array.isArray(batchedDepths)) {
+			for (let j = 0; j < batchedDepths.length; j++) {
+				const d = Number(batchedDepths[j]);
+				if (Number.isFinite(d)) batchedDepthIdx.set(Number(d.toFixed(4)), j);
+			}
+		}
+		const sampleVal = (names: string[], idx: number, depth: number): number | null => {
+			if (batched) {
+				const bj = batchedDepthIdx.get(Number(depth.toFixed(4)));
+				if (bj !== undefined) {
+					for (const name of names) {
+						const arr = batched[name];
+						if (Array.isArray(arr) && bj < arr.length) {
+							const v = arr[bj];
+							if (typeof v === 'number' && Number.isFinite(v)) return v;
+						}
+					}
+				}
+			}
+			for (const name of names) {
+				const arr = wellData.curves[name];
+				if (Array.isArray(arr) && idx < arr.length) {
+					const v = arr[idx];
+					if (typeof v === 'number' && Number.isFinite(v)) return v;
+				}
+			}
+			return null;
+		};
+
+		const clientDepths: (number | null)[] = [];
+		const clientZones: (string | null)[] = [];
+		const phitVals: (number | null)[] = [];
+		const vclayVals: (number | null)[] = [];
+		const coalVals: (number | null)[] = [];
+		const tightVals: (number | null)[] = [];
+		const badholeVals: (number | null)[] = [];
+		let hasPhit = false;
+		let hasVclay = false;
+		let hasCoal = false;
+		let hasTight = false;
+		let hasBadhole = false;
+		let hasZones = false;
+
+		for (const idx of indices) {
+			const d = deptArr[idx];
+			if (typeof d !== 'number' || !Number.isFinite(d)) continue;
+			clientDepths.push(d);
+
+			const zn = rowZones[idx] || null;
+			if (zn) hasZones = true;
+			clientZones.push(zn);
+
+			const p = sampleVal(['PHIT'], idx, d);
+			if (p !== null) hasPhit = true;
+			phitVals.push(p);
+
+			const vc = sampleVal(['VCLAY', 'VSHALE'], idx, d);
+			if (vc !== null) hasVclay = true;
+			vclayVals.push(vc);
+
+			const cf = sampleVal(['COAL_FLAG'], idx, d);
+			const vcoal = sampleVal(['VCOAL'], idx, d);
+			const isCoal =
+				cf !== null || vcoal !== null
+					? (cf !== null && cf >= 0.5) || (vcoal !== null && vcoal >= 0.5)
+						? 1
+						: 0
+					: null;
+			if (isCoal !== null) hasCoal = true;
+			coalVals.push(isCoal);
+
+			const tf = sampleVal(['TIGHT_FLAG'], idx, d);
+			const isTight = tf !== null ? (tf >= 0.5 ? 1 : 0) : null;
+			if (isTight !== null) hasTight = true;
+			tightVals.push(isTight);
+
+			const bh = sampleVal(['BADHOLE', 'BAD_HOLE', 'BAD_HOLE_FLAG'], idx, d);
+			const isBh = bh !== null ? (bh >= 0.5 ? 1 : 0) : null;
+			if (isBh !== null) hasBadhole = true;
+			badholeVals.push(isBh);
+		}
+
+		if (clientDepths.length === 0) return {};
+		return {
+			client_depths: clientDepths,
+			client_zones: hasZones ? clientZones : undefined,
+			phit: hasPhit ? phitVals : undefined,
+			vclay: hasVclay ? vclayVals : undefined,
+			coal_flag: hasCoal ? coalVals : undefined,
+			tight_flag: hasTight ? tightVals : undefined,
+			badhole_flag: hasBadhole ? badholeVals : undefined
+		};
+	}
+
 	async function executeThomasStieber(persist: boolean = false, chained: boolean = false) {
 		if (!workbench.projectId || !workbench.wellId) return;
 		const selectionIndices = wellData.getBrushedCalculationIndices();
@@ -1612,7 +2003,13 @@
 			wellData.lastError = 'The selection contains no rows in the active depth/zone filter.';
 			return;
 		}
+		if (workbench.tsParams.mode === 'by_zone') {
+			ensureTsZoneParamsPopulated(false);
+		}
 		const selectionMode = selectionIndices !== null;
+		const selectedDepths = getSelectedCalculationDepths(selectionIndices);
+		const clientOverrides = buildThomasStieberClientOverrides();
+		const zonePayload = buildThomasStieberZonePayload();
 		if (!chained) {
 			wellData.isCalculating = true;
 			wellData.lastError = null;
@@ -1634,6 +2031,11 @@
 					rv_shale: ts.rvShale,
 					rh_shale: ts.rhShale,
 					theta: ts.theta,
+					exclude_coal_badhole: ts.excludeCoalBadhole,
+					use_triaxial_rt: ts.useTriaxialRt,
+					depths: selectedDepths,
+					zone_params: zonePayload,
+					...clientOverrides,
 					use_enhanced_logs: workbench.enhanceParams.useEnhancedLogs,
 					...workbench.qcInputFlags,
 					min_depth: workbench.depthFilter?.min ?? null,
@@ -1647,6 +2049,7 @@
 				wellData.markModuleComputed('litho-poro', res.data, modifiedIdx);
 			}
 			workbench.tsParams.enabled = true;
+			workbench.tsParams.showOverlay = true;
 			if (res.summary) {
 				tsSummary = res.summary;
 			}
@@ -1666,8 +2069,35 @@
 		}
 	}
 
-	function clearThomasStieber() {
+	function toggleThomasStieberOverlay() {
+		workbench.tsParams.showOverlay = !workbench.tsParams.showOverlay;
+	}
+
+	async function resetThomasStieber(scope: 'full' | 'selection' = 'full') {
+		const present = THOMAS_STIEBER_CURVE_MNEMONICS.filter((c) => Boolean(wellData.curves[c]));
+		if (scope === 'selection') {
+			const sel = wellData.getBrushedCalculationIndices();
+			if (!sel || sel.size === 0) return;
+			if (present.length > 0) {
+				await wellData.clearCalculatedCurves({
+					scope: 'selection',
+					targetIndices: Array.from(sel),
+					curves: present,
+					persist: true
+				});
+			}
+			tsSummary = null;
+			return;
+		}
+		if (present.length > 0) {
+			await wellData.clearCalculatedCurves({
+				scope: 'full',
+				curves: present,
+				persist: true
+			});
+		}
 		workbench.tsParams.enabled = false;
+		workbench.tsParams.showOverlay = true;
 		tsSummary = null;
 		if (workbench.crossplotTemplateOverride === 'thomas-stieber') {
 			workbench.crossplotTemplateOverride = 'auto';
@@ -5208,138 +5638,496 @@
 		{#if workbench.lithoParams.model !== 'carbonate'}
 		<ParameterSection
 			title="Thomas-Stieber Thin-Bed & Resistivity"
-			badge={workbench.tsParams.enabled ? 'TS Active' : 'On-Demand'}
+			badge={workbench.tsParams.enabled
+				? workbench.tsParams.showOverlay
+					? 'TS Active'
+					: 'TS Hidden'
+				: 'On-Demand'}
 		>
-			<div class="mb-1.5 flex items-center justify-between rounded-xs border border-teal-200 bg-teal-50/70 px-2 py-1 text-[10px] text-teal-950">
-				<span class="font-medium">
-					Partitions <span class="mono-num font-semibold">VCLAY</span> into <span class="mono-num font-semibold">VSH_LAM + VSH_DIS + VSH_STR</span> &amp; models <span class="mono-num font-semibold">RT_MOD</span>
-				</span>
-				<button
-					type="button"
-					onclick={() => {
-						workbench.crossplotTemplateOverride =
-							workbench.crossplotTemplateOverride === 'thomas-stieber'
-								? 'auto'
-								: 'thomas-stieber';
+			<div class="mb-1.5 flex items-center justify-between gap-1 rounded-xs border border-teal-200 bg-teal-50/70 px-2 py-1 text-[10px] text-teal-950">
+				<div class="flex items-center gap-1">
+					<button
+						type="button"
+						onclick={() => setTsMode('single')}
+						class="rounded-xs border px-1.5 py-0.5 text-[9.5px] font-semibold transition-colors {workbench.tsParams.mode ===
+						'single'
+							? 'border-teal-700 bg-teal-700 text-white'
+							: 'border-teal-300 bg-white text-teal-800 hover:bg-teal-100'}"
+					>
+						Single
+					</button>
+					<button
+						type="button"
+						disabled={tsAvailableZones.length === 0}
+						title={tsAvailableZones.length > 0
+							? `Configure per-zone endpoints across ${tsAvailableZones.length} zones`
+							: 'No zones/formation tops available in the active filter'}
+						onclick={() => setTsMode('by_zone')}
+						class="rounded-xs border px-1.5 py-0.5 text-[9.5px] font-semibold transition-colors disabled:opacity-40 {workbench.tsParams.mode ===
+						'by_zone'
+							? 'border-teal-700 bg-teal-700 text-white'
+							: 'border-teal-300 bg-white text-teal-800 hover:bg-teal-100'}"
+					>
+						By Zone ({tsAvailableZones.length})
+					</button>
+				</div>
+				<div class="flex shrink-0 items-center gap-1">
+					<button
+						type="button"
+						onclick={autoPickThomasStieberEndpoints}
+						title={workbench.tsParams.mode === 'by_zone'
+							? 'Auto-pick Φmax, Φsh, Rh,sh, Rv,sh & survey θ for all zones (inherits well baseline where sand/shale is sparse)'
+							: tsBrushedIndices
+								? `Auto-pick Φmax, Φsh, Rh,sh, Rv,sh & survey θ from brushed selection (${tsBrushedIndices.size} pts)`
+								: 'Auto-pick Φmax, Φsh, Rh,sh, Rv,sh & survey θ from active filter'}
+						class="rounded-xs border border-teal-300 bg-white px-1.5 py-0.5 text-[9.5px] font-semibold text-teal-800 hover:bg-teal-100"
+					>
+						{workbench.tsParams.mode === 'by_zone' ? 'Auto-Pick All' : 'Auto-Pick'}
+					</button>
+					<button
+						type="button"
+						onclick={() => {
+							workbench.crossplotTemplateOverride =
+								workbench.crossplotTemplateOverride === 'thomas-stieber'
+									? 'auto'
+									: 'thomas-stieber';
+						}}
+						class="rounded-xs border px-1.5 py-0.5 text-[9.5px] font-semibold transition-colors {workbench.crossplotTemplateOverride ===
+						'thomas-stieber'
+							? 'border-teal-700 bg-teal-700 text-white'
+							: 'border-teal-300 bg-white text-teal-800 hover:bg-teal-100'}"
+					>
+						{workbench.crossplotTemplateOverride === 'thomas-stieber'
+							? 'TS Xplot Active'
+							: 'TS Xplot →'}
+					</button>
+				</div>
+			</div>
+
+			{#if workbench.tsParams.mode === 'by_zone' && tsAvailableZones.length > 0}
+				<div class="mb-1.5 overflow-hidden rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)]">
+					<table class="w-full table-fixed border-collapse text-[10px]">
+						<thead>
+							<tr class="border-b border-[var(--border-hairline)] bg-slate-50 text-[9px] font-semibold text-[var(--text-muted)] uppercase">
+								<th class="w-6 py-1 text-center">On</th>
+								<th class="py-1 pl-1 text-left">Zone</th>
+								<th class="w-[56px] py-1 text-right">Φmax</th>
+								<th class="w-[56px] py-1 text-right">Φsh</th>
+								<th class="w-[44px] py-1 pr-1 text-right">OOB</th>
+							</tr>
+						</thead>
+						<tbody class="divide-y divide-[var(--border-hairline)]">
+							{#each tsAvailableZones as zName (zName)}
+								{@const entry = workbench.tsParams.zoneParams[zName]}
+								{@const zStat = tsSummary?.by_zone?.[zName]}
+								{@const isFocused = tsActiveZone === zName}
+								<tr
+									class="transition-colors {isFocused
+										? 'bg-teal-50/90'
+										: 'hover:bg-slate-50'} {entry && !entry.enabled ? 'opacity-55' : ''}"
+								>
+									<td class="py-0.5 text-center">
+										<input
+											type="checkbox"
+											checked={entry?.enabled ?? true}
+											aria-label={`Enable Thomas-Stieber for zone ${zName}`}
+											onchange={(e) =>
+												updateTsZoneField(
+													zName,
+													'enabled',
+													(e.currentTarget as HTMLInputElement).checked,
+													true
+												)}
+											class="h-3 w-3 rounded-xs border-slate-300 text-teal-700 focus:ring-teal-600"
+										/>
+									</td>
+									<td class="truncate py-0.5 pl-1">
+										<button
+											type="button"
+											onclick={() => (workbench.tsParams.activeZone = zName)}
+											title={`Focus ${zName} on TS Crossplot & edit Hagiwara resistivity parameters`}
+											class="w-full truncate text-left font-medium {isFocused
+												? 'font-bold text-teal-900'
+												: 'text-[var(--text-primary)]'}"
+										>
+											{zName}
+										</button>
+									</td>
+									<td class="px-0.5 py-0.5 text-right">
+										<input
+											type="number"
+											step="0.005"
+											min="0.12"
+											max="0.45"
+											aria-label={`${zName} clean sand porosity Φmax (v/v)`}
+											title={entry?.sandInherited
+												? 'Inherited from well baseline (sparse clean sand in zone)'
+												: 'Clean sand porosity Φmax (v/v)'}
+											value={entry?.drySandPoro ?? workbench.tsParams.drySandPoro}
+											onchange={(e) => {
+												const v = Number((e.currentTarget as HTMLInputElement).value);
+												if (Number.isFinite(v)) {
+													updateTsZoneField(
+														zName,
+														'drySandPoro',
+														Number(Math.max(0.12, Math.min(0.45, v)).toFixed(3)),
+														true
+													);
+												}
+											}}
+											class="mono-num w-full rounded-xs border px-1 py-0 text-right text-[10px] {entry?.sandInherited
+												? 'border-amber-300 bg-amber-50/70 italic'
+												: 'border-[var(--border-hairline)] bg-white'}"
+										/>
+									</td>
+									<td class="px-0.5 py-0.5 text-right">
+										<input
+											type="number"
+											step="0.005"
+											min="0.02"
+											max="0.30"
+											aria-label={`${zName} pure shale porosity Φsh (v/v)`}
+											title={entry?.shaleInherited
+												? 'Inherited from well baseline (sparse pure shale in zone)'
+												: 'Pure shale porosity Φsh (v/v)'}
+											value={entry?.dryShalePoro ?? workbench.tsParams.dryShalePoro}
+											onchange={(e) => {
+												const v = Number((e.currentTarget as HTMLInputElement).value);
+												if (Number.isFinite(v)) {
+													updateTsZoneField(
+														zName,
+														'dryShalePoro',
+														Number(Math.max(0.02, Math.min(0.3, v)).toFixed(3)),
+														true
+													);
+												}
+											}}
+											class="mono-num w-full rounded-xs border px-1 py-0 text-right text-[10px] {entry?.shaleInherited
+												? 'border-amber-300 bg-amber-50/70 italic'
+												: 'border-[var(--border-hairline)] bg-white'}"
+										/>
+									</td>
+									<td class="py-0.5 pr-1 text-right">
+										{#if entry && !entry.enabled}
+											<span class="rounded-xs bg-slate-100 px-1 text-[8.5px] text-slate-500">
+												Off
+											</span>
+										{:else if zStat && zStat.oob_pct !== null && zStat.oob_pct !== undefined}
+											<span
+												class="mono-num rounded-xs px-1 text-[8.5px] font-semibold {zStat.oob_pct >=
+												25
+													? 'bg-rose-100 text-rose-800'
+													: zStat.oob_pct >= 15
+														? 'bg-amber-100 text-amber-800'
+														: 'bg-emerald-100 text-emerald-800'}"
+											>
+												{Math.round(zStat.oob_pct)}%
+											</span>
+										{:else}
+											<span class="text-[9px] text-slate-400">—</span>
+										{/if}
+									</td>
+								</tr>
+							{/each}
+						</tbody>
+					</table>
+				</div>
+
+				{#if tsActiveZone && tsActiveZoneEntry}
+					<div class="mb-1.5 rounded-xs border border-teal-200/80 bg-teal-50/35 px-1.5 py-1">
+						<div class="mb-1 flex items-center justify-between gap-1">
+							<span class="truncate text-[10px] font-semibold text-teal-950">
+								Hagiwara · {tsActiveZone}
+								{#if !tsActiveZoneEntry.enabled}
+									<span class="font-normal text-slate-500">(TS Off)</span>
+								{/if}
+							</span>
+							<button
+								type="button"
+								onclick={() => autoPickSingleTsZone(tsActiveZone)}
+								title={`Auto-pick Φmax, Φsh, Rh,sh, Rv,sh & survey θ for ${tsActiveZone}`}
+								class="shrink-0 rounded-xs border border-teal-300 bg-white px-1.5 py-0.5 text-[9px] font-semibold text-teal-800 hover:bg-teal-100"
+							>
+								Pick {tsActiveZone}
+							</button>
+						</div>
+						<NumericScrubber
+							label="Sand Lamina Rt (Rsand)"
+							value={tsActiveZoneEntry.rsand}
+							unit="Ω·m"
+							min={0.5}
+							max={500}
+							step={1.0}
+							decimals={1}
+							onchange={(v) => updateTsZoneField(tsActiveZone, 'rsand', v, false)}
+							onrun={() => {
+								if (workbench.tsParams.enabled) executeThomasStieber(false);
+							}}
+						/>
+						<NumericScrubber
+							label="Shale Vertical Rt (Rv,sh)"
+							value={tsActiveZoneEntry.rvShale}
+							unit="Ω·m"
+							min={0.2}
+							max={50}
+							step={0.2}
+							decimals={2}
+							onchange={(v) => updateTsZoneField(tsActiveZone, 'rvShale', v, false)}
+							onrun={() => {
+								if (workbench.tsParams.enabled) executeThomasStieber(false);
+							}}
+						/>
+						<NumericScrubber
+							label="Shale Horizontal Rt (Rh,sh)"
+							value={tsActiveZoneEntry.rhShale}
+							unit="Ω·m"
+							min={0.2}
+							max={50}
+							step={0.2}
+							decimals={2}
+							onchange={(v) => updateTsZoneField(tsActiveZone, 'rhShale', v, false)}
+							onrun={() => {
+								if (workbench.tsParams.enabled) executeThomasStieber(false);
+							}}
+						/>
+						<NumericScrubber
+							label="Relative Dip Angle (θ)"
+							value={tsActiveZoneEntry.theta}
+							unit="deg"
+							min={0}
+							max={85}
+							step={1.0}
+							decimals={1}
+							onchange={(v) => updateTsZoneField(tsActiveZone, 'theta', v, false)}
+							onrun={() => {
+								if (workbench.tsParams.enabled) executeThomasStieber(false);
+							}}
+						/>
+						{#if tsActiveZoneEntry.rvShale < tsActiveZoneEntry.rhShale}
+							<div class="mt-0.5 text-[9px] text-amber-800">
+								⚠ Rv,sh ({fmtNum(tsActiveZoneEntry.rvShale, 2)}) &lt; Rh,sh ({fmtNum(tsActiveZoneEntry.rhShale, 2)}) — shales typically have Rv,sh ≥ Rh,sh.
+							</div>
+						{/if}
+					</div>
+				{/if}
+			{:else}
+				<div class="mb-1 text-[10px] font-semibold tracking-wider text-[var(--text-muted)] uppercase">
+					Shale &amp; Sand Porosity Endpoints
+				</div>
+				<NumericScrubber
+					label="Clean Sand Porosity (Φmax)"
+					bind:value={workbench.tsParams.drySandPoro}
+					unit="v/v"
+					min={0.12}
+					max={0.45}
+					step={0.005}
+					decimals={3}
+					onrun={() => {
+						if (workbench.tsParams.enabled) executeThomasStieber(false);
 					}}
-					class="ml-1 shrink-0 rounded-xs border px-1.5 py-0.5 text-[9.5px] font-semibold transition-colors {workbench.crossplotTemplateOverride ===
-					'thomas-stieber'
-						? 'border-teal-700 bg-teal-700 text-white'
-						: 'border-teal-300 bg-white text-teal-800 hover:bg-teal-100'}"
-				>
-					{workbench.crossplotTemplateOverride === 'thomas-stieber'
-						? 'TS Xplot Active'
-						: 'TS Xplot →'}
-				</button>
+				/>
+				<NumericScrubber
+					label="Pure Shale Porosity (Φsh)"
+					bind:value={workbench.tsParams.dryShalePoro}
+					unit="v/v"
+					min={0.02}
+					max={0.30}
+					step={0.005}
+					decimals={3}
+					onrun={() => {
+						if (workbench.tsParams.enabled) executeThomasStieber(false);
+					}}
+				/>
+
+				<div class="mt-2 mb-1 text-[10px] font-semibold tracking-wider text-[var(--text-muted)] uppercase">
+					Hagiwara (1995) Resistivity Modelling (Track 2)
+				</div>
+				<NumericScrubber
+					label="Sand Lamina Rt (Rsand)"
+					bind:value={workbench.tsParams.rsand}
+					unit="Ω·m"
+					min={0.5}
+					max={500}
+					step={1.0}
+					decimals={1}
+					onrun={() => {
+						if (workbench.tsParams.enabled) executeThomasStieber(false);
+					}}
+				/>
+				<NumericScrubber
+					label="Shale Vertical Rt (Rv,sh)"
+					bind:value={workbench.tsParams.rvShale}
+					unit="Ω·m"
+					min={0.2}
+					max={50}
+					step={0.2}
+					decimals={2}
+					onrun={() => {
+						if (workbench.tsParams.enabled) executeThomasStieber(false);
+					}}
+				/>
+				<NumericScrubber
+					label="Shale Horizontal Rt (Rh,sh)"
+					bind:value={workbench.tsParams.rhShale}
+					unit="Ω·m"
+					min={0.2}
+					max={50}
+					step={0.2}
+					decimals={2}
+					onrun={() => {
+						if (workbench.tsParams.enabled) executeThomasStieber(false);
+					}}
+				/>
+				<NumericScrubber
+					label="Relative Dip Angle (θ)"
+					bind:value={workbench.tsParams.theta}
+					unit="deg"
+					min={0}
+					max={85}
+					step={1.0}
+					decimals={1}
+					onrun={() => {
+						if (workbench.tsParams.enabled) executeThomasStieber(false);
+					}}
+				/>
+				{#if workbench.tsParams.rvShale < workbench.tsParams.rhShale}
+					<div class="mt-0.5 text-[9px] text-amber-800">
+						⚠ Rv,sh ({fmtNum(workbench.tsParams.rvShale, 2)}) &lt; Rh,sh ({fmtNum(workbench.tsParams.rhShale, 2)}) — shales typically have Rv,sh ≥ Rh,sh.
+					</div>
+				{/if}
+			{/if}
+
+			<div class="mt-1.5 flex items-center justify-between gap-2 text-[10.5px] text-[var(--text-secondary)]">
+				<label for="ts-exclude-coal-bh" class="flex cursor-pointer items-center gap-1.5 select-none">
+					<input
+						id="ts-exclude-coal-bh"
+						type="checkbox"
+						bind:checked={workbench.tsParams.excludeCoalBadhole}
+						onchange={() => {
+							if (workbench.tsParams.enabled) executeThomasStieber(false);
+						}}
+						class="h-3.5 w-3.5 rounded-xs border-slate-300 text-teal-700 focus:ring-teal-600"
+					/>
+					<span>Exclude tight &amp; badhole rows (coal always nullified)</span>
+				</label>
+				{#if tsBrushedIndices !== null}
+					<span class="mono-num rounded-xs border border-amber-300 bg-amber-50 px-1 py-0.5 text-[9px] font-semibold text-amber-900">
+						Sel: {tsBrushedIndices.size} pts
+					</span>
+				{/if}
 			</div>
 
-			<div class="mb-1 text-[10px] font-semibold tracking-wider text-[var(--text-muted)] uppercase">
-				Shale &amp; Sand Porosity Endpoints
-			</div>
-			<NumericScrubber
-				label="Clean Sand Porosity (Φmax)"
-				bind:value={workbench.tsParams.drySandPoro}
-				unit="v/v"
-				min={0.12}
-				max={0.45}
-				step={0.005}
-				decimals={3}
-				onrun={() => {
-					if (workbench.tsParams.enabled) executeThomasStieber(false);
-				}}
-			/>
-			<NumericScrubber
-				label="Pure Shale Porosity (Φsh)"
-				bind:value={workbench.tsParams.dryShalePoro}
-				unit="v/v"
-				min={0.02}
-				max={0.30}
-				step={0.005}
-				decimals={3}
-				onrun={() => {
-					if (workbench.tsParams.enabled) executeThomasStieber(false);
-				}}
-			/>
+			{#if tsTriaxialInfo.hasPair}
+				<div class="mt-1 flex items-center justify-between gap-1 rounded-xs border border-indigo-200 bg-indigo-50/60 px-1.5 py-1 text-[10px] text-indigo-950">
+					<label for="ts-use-triaxial" class="flex cursor-pointer items-center gap-1.5 select-none">
+						<input
+							id="ts-use-triaxial"
+							type="checkbox"
+							bind:checked={workbench.tsParams.useTriaxialRt}
+							onchange={() => {
+								if (workbench.tsParams.enabled) executeThomasStieber(false);
+							}}
+							class="h-3.5 w-3.5 rounded-xs border-indigo-300 text-indigo-700 focus:ring-indigo-600"
+						/>
+						<span>
+							Triaxial <span class="mono-num font-semibold">{tsTriaxialInfo.rvCurve}/{tsTriaxialInfo.rhCurve}</span> (Hagiwara 1997)
+						</span>
+					</label>
+					<button
+						type="button"
+						onclick={() => {
+							workbench.crossplotTemplateOverride = 'klein-anisotropy';
+						}}
+						class="shrink-0 rounded-xs border border-indigo-300 bg-white px-1.5 py-0.5 text-[9px] font-semibold text-indigo-800 hover:bg-indigo-100"
+					>
+						Klein Rv–Rh →
+					</button>
+				</div>
+			{/if}
 
-			<div class="mt-2 mb-1 text-[10px] font-semibold tracking-wider text-[var(--text-muted)] uppercase">
-				Hagiwara (1995) Resistivity Modelling (Track 2)
-			</div>
-			<NumericScrubber
-				label="Sand Lamina Rt (Rsand)"
-				bind:value={workbench.tsParams.rsand}
-				unit="Ω·m"
-				min={0.5}
-				max={500}
-				step={1.0}
-				decimals={1}
-				onrun={() => {
-					if (workbench.tsParams.enabled) executeThomasStieber(false);
-				}}
-			/>
-			<NumericScrubber
-				label="Shale Vertical Rt (Rv,sh)"
-				bind:value={workbench.tsParams.rvShale}
-				unit="Ω·m"
-				min={0.2}
-				max={50}
-				step={0.2}
-				decimals={2}
-				onrun={() => {
-					if (workbench.tsParams.enabled) executeThomasStieber(false);
-				}}
-			/>
-			<NumericScrubber
-				label="Shale Horizontal Rt (Rh,sh)"
-				bind:value={workbench.tsParams.rhShale}
-				unit="Ω·m"
-				min={0.2}
-				max={50}
-				step={0.2}
-				decimals={2}
-				onrun={() => {
-					if (workbench.tsParams.enabled) executeThomasStieber(false);
-				}}
-			/>
-			<NumericScrubber
-				label="Relative Dip Angle (θ)"
-				bind:value={workbench.tsParams.theta}
-				unit="deg"
-				min={0}
-				max={85}
-				step={1.0}
-				decimals={1}
-				onrun={() => {
-					if (workbench.tsParams.enabled) executeThomasStieber(false);
-				}}
-			/>
-
-			<div class="mt-1.5 flex items-center gap-1.5">
+			<div class="mt-1.5 flex flex-wrap items-center gap-1.5">
 				<button
 					type="button"
 					disabled={wellData.isCalculating || workbench.lithoParams.model === 'vsh_bulk'}
 					onclick={() => executeThomasStieber(false)}
-					class="h-7 flex-1 rounded-sm border border-teal-700 bg-teal-700 px-2 text-xs font-semibold text-white hover:bg-teal-800 disabled:opacity-50"
+					class="h-7 min-w-[130px] flex-1 rounded-sm border border-teal-700 bg-teal-700 px-2 text-xs font-semibold text-white hover:bg-teal-800 disabled:opacity-50"
 				>
 					{wellData.isCalculating
 						? 'Estimating TS...'
-						: workbench.tsParams.enabled
-							? 'Update Thomas-Stieber'
-							: 'Estimate Thomas-Stieber'}
+						: tsBrushedIndices !== null
+							? workbench.tsParams.enabled
+								? `Update TS (${tsBrushedIndices.size} pts)`
+								: `Estimate TS (${tsBrushedIndices.size} pts)`
+							: workbench.tsParams.mode === 'by_zone'
+								? workbench.tsParams.enabled
+									? 'Update TS (By Zone)'
+									: 'Estimate TS (By Zone)'
+								: workbench.tsParams.enabled
+									? 'Update Thomas-Stieber'
+									: 'Estimate Thomas-Stieber'}
 				</button>
-				{#if workbench.tsParams.enabled}
+				{#if workbench.tsParams.enabled || hasTsCurvesPresent}
 					<button
 						type="button"
-						onclick={clearThomasStieber}
-						title="Hide Thomas-Stieber curves and headers from well tracks"
+						onclick={toggleThomasStieberOverlay}
+						title={workbench.tsParams.showOverlay
+							? 'Hide Thomas-Stieber track overlay (keeps computed curves)'
+							: 'Show Thomas-Stieber track overlay'}
 						class="h-7 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 text-xs font-medium text-[var(--text-secondary)] hover:bg-slate-100"
 					>
-						Hide TS
+						{workbench.tsParams.showOverlay ? 'Hide' : 'Show'}
+					</button>
+					{#if tsBrushedIndices !== null && tsBrushedIndices.size > 0 && hasTsCurvesPresent}
+						<button
+							type="button"
+							disabled={wellData.isCalculating}
+							onclick={() => resetThomasStieber('selection')}
+							title="Clear Thomas-Stieber curves only inside the brushed selection"
+							class="h-7 rounded-sm border border-amber-300 bg-amber-50 px-2 text-xs font-medium text-amber-900 hover:bg-amber-100 disabled:opacity-50"
+						>
+							Clear Sel
+						</button>
+					{/if}
+					<button
+						type="button"
+						disabled={wellData.isCalculating}
+						onclick={() => resetThomasStieber('full')}
+						title="Reset and delete all Thomas-Stieber curves from well tracks, cache, and database"
+						class="h-7 rounded-sm border border-rose-300 bg-rose-50 px-2 text-xs font-semibold text-rose-800 hover:bg-rose-100 disabled:opacity-50"
+					>
+						Reset TS
 					</button>
 				{/if}
 			</div>
 
 			{#if workbench.tsParams.enabled && tsSummary}
-				<div class="mt-1.5 rounded-sm border border-teal-200 bg-teal-50/50 p-1.5 text-[10px]">
+				<div class="mt-1.5 space-y-1 rounded-sm border border-teal-200 bg-teal-50/50 p-1.5 text-[10px]">
+					<div class="flex items-center justify-between text-[9px] text-slate-600">
+						<span class="font-semibold text-teal-900">
+							{tsSummary.scoped_to_selection
+								? 'Brushed Selection'
+								: tsSummary.by_zone_mode
+									? 'By Zone'
+									: 'Active Filter'}
+							{#if tsSummary.valid_count !== undefined}
+								· <span class="mono-num">{tsSummary.valid_count}</span> pts
+							{/if}
+						</span>
+						{#if (tsSummary.excluded_flag_count ?? 0) > 0}
+							<span class="mono-num text-slate-500">
+								Nullified:
+								{#if (tsSummary.excluded_coal_count ?? 0) > 0}
+									{tsSummary.excluded_coal_count} coal
+								{/if}
+								{#if (tsSummary.excluded_tight_count ?? 0) > 0}
+									{(tsSummary.excluded_coal_count ?? 0) > 0 ? ' · ' : ''}{tsSummary.excluded_tight_count} tight
+								{/if}
+								{#if (tsSummary.excluded_badhole_count ?? 0) > 0}
+									{(tsSummary.excluded_coal_count ?? 0) > 0 || (tsSummary.excluded_tight_count ?? 0) > 0 ? ' · ' : ''}{tsSummary.excluded_badhole_count} bh
+								{/if}
+							</span>
+						{/if}
+					</div>
 					<div class="grid grid-cols-6 gap-1 text-center">
 						<div>
 							<div class="text-[var(--text-muted)]">Vsh,lam</div>
@@ -5380,6 +6168,32 @@
 							</div>
 						</div>
 					</div>
+					{#if tsSummary.oob_pct !== undefined}
+						<div
+							class="flex flex-wrap items-center justify-between gap-1 rounded-xs border px-1.5 py-0.5 text-[9px] {(tsSummary.oob_pct ?? 0) >= 25
+								? 'border-amber-300 bg-amber-50 text-amber-950'
+								: 'border-teal-200/80 bg-white/70 text-slate-700'}"
+						>
+							<span class="mono-num font-semibold">
+								Simplex OOB: {fmtNum(tsSummary.oob_pct, 1)}%
+								<span class="font-normal text-slate-500">
+									(↓{fmtNum(tsSummary.oob_below_pct, 1)}% · ↑{fmtNum(tsSummary.oob_above_pct, 1)}%)
+								</span>
+							</span>
+							{#if (tsSummary.singularity_pct ?? 0) > 0}
+								<span class="mono-num text-purple-900">
+									Rt Singularity: {fmtNum(tsSummary.singularity_pct, 1)}%
+								</span>
+							{/if}
+							{#if (tsSummary.oob_pct ?? 0) >= 25}
+								<div class="w-full text-[8.5px] leading-tight text-amber-900">
+									{(tsSummary.oob_below_pct ?? 0) >= (tsSummary.oob_above_pct ?? 0)
+										? 'High OOB below dispersed envelope — try Auto-Pick or lower Φmax / check cementation.'
+										: 'High OOB above structural envelope — check HC/gas effect or raise Φmax.'}
+								</div>
+							{/if}
+						</div>
+					{/if}
 				</div>
 			{/if}
 		</ParameterSection>

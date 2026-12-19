@@ -20,7 +20,7 @@
 		scal: 'SCAL & Rel-Perm',
 		ressum: 'Reservoir Summary',
 		inventory: 'Field Inventory',
-		'batch-evaluation': 'Multi-Well Evaluation',
+		'batch-evaluation': 'Batch Interpretation & QC',
 		'rock-typing': 'Rock Typing (DRT)',
 		'perm-transform': 'Perm Transform',
 		shf: 'Saturation Height (SHF)',

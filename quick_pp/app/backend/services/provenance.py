@@ -197,6 +197,79 @@ def build_scope_metadata(
     }
 
 
+_DEFAULT_EXCLUDED_REQ_KEYS = frozenset(
+    {
+        "save",
+        "persist",
+        "min_depth",
+        "max_depth",
+        "zones",
+        "project_id",
+        "well_name",
+        "depths",
+        "curves",
+        "curve_mapping",
+        "row_indices",
+        "selected_indices",
+    }
+)
+
+
+def extract_provenance_params_from_request(
+    req: Any,
+    *,
+    origin: str = "user",
+    exclude: Optional[Iterable[str]] = None,
+    skip_none: bool = True,
+    max_list_len: int = 8,
+) -> Dict[str, Dict[str, Any]]:
+    """Serialize scalar and small-struct request fields into provenance ``params_used``.
+
+    Skips control keys (e.g. ``save``, ``persist``, depth filters), large arrays/curve
+    payloads, and nested blobs so every physical endpoint, threshold, and calibration
+    input on a Pydantic request model is captured automatically for reproducibility.
+    """
+    if req is None:
+        return {}
+    if hasattr(req, "model_dump"):
+        raw = req.model_dump()
+    elif hasattr(req, "dict"):
+        raw = req.dict()
+    elif isinstance(req, dict):
+        raw = req
+    else:
+        return {}
+
+    excluded = set(_DEFAULT_EXCLUDED_REQ_KEYS)
+    if exclude:
+        excluded.update(str(k) for k in exclude)
+
+    out: Dict[str, Dict[str, Any]] = {}
+    for key, val in raw.items():
+        if key in excluded:
+            continue
+        if val is None and skip_none:
+            continue
+        if isinstance(val, (bool, int, str)):
+            out[key] = {"value": val, "origin": origin}
+        elif isinstance(val, float):
+            if np.isfinite(val):
+                out[key] = {"value": round(val, 6), "origin": origin}
+        elif isinstance(val, (list, tuple)):
+            if 0 < len(val) <= max_list_len and all(
+                isinstance(x, (bool, int, float, str)) or x is None for x in val
+            ):
+                compact = [
+                    round(x, 6) if isinstance(x, float) and np.isfinite(x) else x
+                    for x in val
+                ]
+                out[key] = {
+                    "value": ", ".join(str(x) for x in compact),
+                    "origin": origin,
+                }
+    return out
+
+
 def compute_qc_counts(
     values: Any,
     *,
@@ -1181,6 +1254,7 @@ __all__ = [
     "build_scope_metadata",
     "classify_curve_conditioning_tier",
     "compute_qc_counts",
+    "extract_provenance_params_from_request",
     "get_git_sha",
     "hash_curve_array",
     "record_calc_run",

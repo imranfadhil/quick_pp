@@ -50,7 +50,7 @@ __all__ = [
 def _weighted_zone_metrics(group: pd.DataFrame, omega: float = 0.33) -> pd.Series:
     """Compute thickness-weighted and pore-volume-weighted petrophysical averages for a zone.
 
-    Follows PRMS/SEC reserves audit and Static Geomodeling Handover standards:
+    Follows standard petrophysical audit and Static Geomodeling Handover practices:
       - Vshale & Porosity: thickness-weighted average (sum(x * h) / sum(h))
       - Water Saturation: pore-volume weighted average (sum(phit * swt * h) / sum(phit * h))
       - BVHC: thickness-weighted hydrocarbon pore volume (sum(phit * (1 - swt) * h) / sum(h))
@@ -203,7 +203,7 @@ def calc_reservoir_summary(
     """Calculate reservoir summary based on cutoffs on vshale, phit, and swt.
 
     This function aggregates petrophysical properties over specified zones and flags
-    (all, rock, reservoir, pay) using PRMS/SEC-compliant weighting:
+    (all, rock, reservoir, pay) using standard petrophysical weighting:
       - Porosity (`av_phit`, `av_phit_pay`) and Vshale (`av_vshale`): thickness-weighted
       - Water saturation (`av_swt`, `av_sw_pay`): pore-volume weighted
         (sum(phit * swt * h) / sum(phit * h))
@@ -1304,7 +1304,7 @@ def cutoffs_analysis(
     """Perform sensitivity analysis on Vshale, PHIT and SWT cutoffs against hydrocarbon pore volume.
 
     Calculates the cumulative hydrocarbon pore volume (HCPV) and net pay retention across
-    independent marginal cutoff sweeps, determining PRMS/SEC cutoff thresholds corresponding
+    independent marginal cutoff sweeps, determining empirical cutoff thresholds corresponding
     to the specified target recovery percentile (default 95%) plus the joint retained HCPV %.
 
     Args:

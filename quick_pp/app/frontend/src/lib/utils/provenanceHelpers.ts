@@ -556,3 +556,234 @@ export function detectMixedScopeRuns(
 		message: `Mixed partial-interval CalcRuns detected (${scopeList.join(' vs ')})${methodNote}; verify full-well consistency before sign-off.`
 	};
 }
+
+export interface ProvenanceParamRowBase {
+	key: string;
+	value: unknown;
+	draftValue?: string | null;
+}
+
+export interface ProvenanceParamGroup<T extends ProvenanceParamRowBase = ProvenanceParamRowBase> {
+	id: string;
+	label: string;
+	defaultOpen: boolean;
+	rows: T[];
+	activeRows: T[];
+	hiddenCount: number;
+}
+
+export interface GroupedProvenanceParams<T extends ProvenanceParamRowBase = ProvenanceParamRowBase> {
+	groups: ProvenanceParamGroup<T>[];
+	totalCount: number;
+	activeCount: number;
+	hiddenCount: number;
+}
+
+const PARAM_GROUP_DEFS: ReadonlyArray<{ id: string; label: string; defaultOpen: boolean }> = [
+	{ id: 'model', label: 'Model & Core Parameters', defaultOpen: true },
+	{ id: 'vsh_gamma', label: 'Vshale & Gamma', defaultOpen: true },
+	{ id: 'hc_cond', label: 'HC Correction & Conditioning', defaultOpen: false },
+	{ id: 'badhole_qc', label: 'Badhole & QC Weighting', defaultOpen: false },
+	{ id: 'flags', label: 'Special Lithology Flags (Tight / Coal)', defaultOpen: false },
+	{ id: 'carbonate', label: 'Carbonate', defaultOpen: false },
+	{ id: 'multi_mineral', label: 'Multi-Mineral & Kerogen', defaultOpen: false },
+	{ id: 'other', label: 'Other Parameters', defaultOpen: false }
+];
+
+function classifyParamGroup(key: string): string {
+	const k = key.toLowerCase();
+	if (
+		k === 'model' ||
+		k === 'method' ||
+		k === 'lithology_model' ||
+		k === 'phit_source' ||
+		k === 'rho_ma_source' ||
+		k === 'fluid_density_mode' ||
+		k === 'rho_fl_default' ||
+		k === 'sonic_fluid_dt' ||
+		k === 'silt_line_angle' ||
+		k.startsWith('dry_') ||
+		k === 'fluid_point' ||
+		k === 'a' ||
+		k === 'm' ||
+		k === 'm_p50' ||
+		k === 'n' ||
+		k === 'rw' ||
+		k === 'rw_p50' ||
+		k === 'water_salinity_ppm' ||
+		k === 'temp_source' ||
+		k === 'fluid_typing_method' ||
+		k === 'porosity_curve' ||
+		k === 'choo_b_effective' ||
+		k === 'matrix_porosity_only' ||
+		k === 'use_thomas_stieber'
+	) {
+		return 'model';
+	}
+	if (
+		k.startsWith('vsh_') ||
+		k.startsWith('gamma_') ||
+		k.startsWith('gr_') ||
+		k.startsWith('cgr_') ||
+		k === 'thorium_curve' ||
+		k === 'potassium_curve' ||
+		k.startsWith('sp_')
+	) {
+		return 'vsh_gamma';
+	}
+	if (
+		k.startsWith('hc_') ||
+		k.startsWith('correction_') ||
+		k.startsWith('mean_corr_') ||
+		k === 'corr_angle' ||
+		k === 'use_fluid_systems' ||
+		k === 'rho_hc' ||
+		k === 'use_hc_corrected' ||
+		k === 'use_env_corrected' ||
+		k === 'use_enhanced_logs' ||
+		k === 'use_raw_ori_logs' ||
+		k === 'use_imputed_logs' ||
+		k === 'use_normalized_logs'
+	) {
+		return 'hc_cond';
+	}
+	if (
+		k.startsWith('badhole_') ||
+		k.startsWith('qc_') ||
+		k.startsWith('confidence_')
+	) {
+		return 'badhole_qc';
+	}
+	if (
+		k.startsWith('tight_') ||
+		k.startsWith('coal_') ||
+		k === 'enable_tight_flagging' ||
+		k === 'enable_coal_flagging'
+	) {
+		return 'flags';
+	}
+	if (k.startsWith('carbonate_') || k.startsWith('vug_')) {
+		return 'carbonate';
+	}
+	if (k.startsWith('mm_') || k.startsWith('kerogen_') || k === 'apply_kerogen_correction') {
+		return 'multi_mineral';
+	}
+	return 'other';
+}
+
+function isParamActiveInContext(
+	key: string,
+	row: ProvenanceParamRowBase,
+	valueMap: Map<string, unknown>
+): boolean {
+	// Always surface rows that have an unapplied draft diff
+	if (row.draftValue) return true;
+
+	const k = key.toLowerCase();
+	const tightEnabled = valueMap.get('enable_tight_flagging');
+	if (k.startsWith('tight_') && tightEnabled === false) return false;
+
+	const coalEnabled = valueMap.get('enable_coal_flagging');
+	if (k.startsWith('coal_') && coalEnabled === false) return false;
+
+	const gammaSourceRaw = valueMap.get('gamma_source');
+	const gammaSource =
+		typeof gammaSourceRaw === 'string' ? gammaSourceRaw.trim().toLowerCase() : null;
+	if (gammaSource) {
+		if (
+			(k.startsWith('cgr_') || k === 'thorium_curve' || k === 'potassium_curve') &&
+			gammaSource !== 'cgr'
+		) {
+			return false;
+		}
+		if (k.startsWith('sp_') && gammaSource !== 'sp') {
+			return false;
+		}
+		if (gammaSource === 'sp' && (k === 'gamma_clean' || k === 'gamma_shale')) {
+			return false;
+		}
+	}
+
+	const modelRaw = valueMap.get('model') ?? valueMap.get('lithology_model');
+	const model = typeof modelRaw === 'string' ? modelRaw.trim().toLowerCase() : null;
+	if (model) {
+		if ((k.startsWith('carbonate_') || k.startsWith('vug_')) && model !== 'carbonate') {
+			return false;
+		}
+		if (k.startsWith('mm_') && model !== 'multi_mineral') {
+			return false;
+		}
+		if (
+			(k.startsWith('vsh_gr_') || k === 'gamma_clean' || k === 'gamma_shale') &&
+			model !== 'vsh_gr' &&
+			model !== 'ssc' &&
+			model !== 'sand_shale' &&
+			model !== 'carbonate'
+		) {
+			return false;
+		}
+	}
+
+	const kerogenOn = valueMap.get('apply_kerogen_correction');
+	const kerogenStripped = valueMap.get('kerogen_stripped');
+	if (
+		k.startsWith('kerogen_') &&
+		k !== 'kerogen_stripped' &&
+		(kerogenOn === false || kerogenStripped === false)
+	) {
+		return false;
+	}
+
+	return true;
+}
+
+/**
+ * Group provenance parameters into collapsible domain sections matching the
+ * left-pane inspector mental model, while flagging inactive feature branches
+ * so the drawer can default to a concise active-only view.
+ */
+export function groupProvenanceParams<T extends ProvenanceParamRowBase>(
+	rows: readonly T[]
+): GroupedProvenanceParams<T> {
+	const valueMap = new Map<string, unknown>();
+	for (const r of rows) {
+		valueMap.set(r.key.toLowerCase(), r.value);
+	}
+
+	const buckets = new Map<string, { all: T[]; active: T[] }>();
+	for (const def of PARAM_GROUP_DEFS) {
+		buckets.set(def.id, { all: [], active: [] });
+	}
+
+	let activeCount = 0;
+	for (const row of rows) {
+		const groupId = classifyParamGroup(row.key);
+		const bucket = buckets.get(groupId)!;
+		bucket.all.push(row);
+		if (isParamActiveInContext(row.key, row, valueMap)) {
+			bucket.active.push(row);
+			activeCount += 1;
+		}
+	}
+
+	const groups: ProvenanceParamGroup<T>[] = [];
+	for (const def of PARAM_GROUP_DEFS) {
+		const bucket = buckets.get(def.id)!;
+		if (bucket.all.length === 0) continue;
+		groups.push({
+			id: def.id,
+			label: def.label,
+			defaultOpen: def.defaultOpen,
+			rows: bucket.all,
+			activeRows: bucket.active,
+			hiddenCount: bucket.all.length - bucket.active.length
+		});
+	}
+
+	return {
+		groups,
+		totalCount: rows.length,
+		activeCount,
+		hiddenCount: rows.length - activeCount
+	};
+}

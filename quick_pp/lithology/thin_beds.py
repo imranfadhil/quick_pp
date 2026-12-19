@@ -55,6 +55,8 @@ class ThinBeds:
         self.fluid_point = fluid_point or Config.TS_ENDPOINTS["FLUID_POINT"]
         self.validate_vertices()
         self.last_lrlc_oob_flag: Optional[np.ndarray] = None
+        self.last_oob_below_flag: Optional[np.ndarray] = None
+        self.last_oob_above_flag: Optional[np.ndarray] = None
         self.last_laminar_singularity_flag: Optional[np.ndarray] = None
 
         logger.debug(
@@ -135,12 +137,11 @@ class ThinBeds:
             phi_sh + (1.0 - vsh_c) * (1.0 - phi_sh),
         )
         finite = np.isfinite(phi) & np.isfinite(vsh)
-        oob = finite & (
-            (vsh < -tol)
-            | (vsh > 1.0 + tol)
-            | (phi < phi_low - tol)
-            | (phi > phi_high + tol)
-        )
+        oob_below = finite & (phi < phi_low - tol)
+        oob_above = finite & (phi > phi_high + tol)
+        self.last_oob_below_flag = oob_below.astype(np.int8)
+        self.last_oob_above_flag = oob_above.astype(np.int8)
+        oob = finite & ((vsh < -tol) | (vsh > 1.0 + tol) | oob_below | oob_above)
         if not np.any(oob):
             return phi.copy(), vsh.copy(), oob.astype(np.int8)
 
@@ -337,9 +338,14 @@ class ThinBeds:
             max(phi_sd * 1.15, 0.45),
         )
 
-        # Effective porosity: total porosity minus clay-bound water held by
-        # structural and dispersed clay (laminated shale already excluded).
-        phie_ts = np.clip(phit_proj - (vsh_dis + vsh_str) * phi_sh, 0.0, 1.0)
+        # Effective porosity: total porosity minus clay-bound water held by all
+        # shale modes (laminated + dispersed + structural):
+        # Phi_e = Phi_T - (Vlam + Vdis + Vstr) * Phi_sh = (1 - Vlam) * Phi_e_sand
+        phie_ts = np.clip(
+            phit_proj - (vsh_lam + vsh_dis + vsh_str) * phi_sh,
+            0.0,
+            phit_proj,
+        )
 
         logger.debug(
             f"Lithology-porosity fraction calculation completed for {len(vsh_lam)} points"
@@ -397,6 +403,128 @@ class ThinBeds:
         if is_scalar:
             return float(ra[0])
         return ra
+
+    def invert_sand_resistivity(
+        self,
+        rt: np.ndarray | float,
+        vsh_lam: np.ndarray | float,
+        rh_shale: float,
+        rv_shale: Optional[float] = None,
+        theta: float = 0.0,
+        *,
+        min_sand_frac: float = 0.02,
+        min_rsand: float = 0.05,
+        max_rsand: float = 5000.0,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Invert true sand-lamina resistivity ``Rsand`` from measured apparent resistivity ``Rt``.
+
+        Inverts the exact Hagiwara (1995) / Moran & Gianzero (1979) anisotropic forward model:
+            ``C_h = Vlam / Rh_shale + (1 - Vlam) / Rsand``
+            ``R_v = Vlam * Rv_shale + (1 - Vlam) * Rsand``
+            ``R_a = R_h / sqrt(cos^2(theta) + (R_h / R_v) * sin^2(theta))``
+
+        Unlike heuristic conductivity damping or ``max(r_inv, rt)`` floors, this solver:
+        - Preserves exact parallel-conductivity inversion at ``theta = 0`` (including saline
+          wet sands where ``Rsand < Rt < Rh_shale``).
+        - Accounts for relative dip angle ``theta`` and vertical shale resistivity ``Rv_shale``
+          via monotonic log-space bracketed Newton-bisection when ``theta > 0``.
+        - Flags and masks laminar singularities (``1 - Vlam < min_sand_frac`` or measured ``Rt``
+          at/above the asymptotic laminated-shale limit ``Rh_shale / (Vlam * cos(theta))``) as
+          ``NaN`` instead of silently injecting an arbitrary hydrocarbon prior.
+
+        Returns:
+            ``(rsand_inv, singularity_flag)`` arrays matching the broadcast shape of ``rt`` and ``vsh_lam``.
+        """
+        rt_arr = np.atleast_1d(np.asarray(rt, dtype=float))
+        vlam_arr = np.atleast_1d(np.asarray(vsh_lam, dtype=float))
+        rt_arr, vlam_arr = np.broadcast_arrays(rt_arr, vlam_arr)
+        rt_arr = rt_arr.astype(float, copy=False)
+        vlam_arr = np.clip(vlam_arr.astype(float, copy=False), 0.0, 1.0)
+
+        rh_sh = max(float(rh_shale), 1e-4)
+        rv_sh = max(float(rv_shale) if rv_shale is not None else rh_sh, 1e-4)
+        theta_clamped = max(0.0, min(float(theta), 89.9))
+        rad = np.radians(theta_clamped)
+        cos_t = float(np.cos(rad))
+        cos2 = cos_t * cos_t
+        sin2 = float(np.sin(rad)) ** 2
+
+        sand_frac = 1.0 - vlam_arr
+        finite_in = np.isfinite(rt_arr) & (rt_arr > 0.0) & np.isfinite(vlam_arr)
+        low_sand = (~np.isfinite(sand_frac)) | (sand_frac < float(min_sand_frac))
+
+        rsand_out = np.full(rt_arr.shape, np.nan, dtype=float)
+        singularity = np.zeros(rt_arr.shape, dtype=np.int8)
+        singularity[finite_in & low_sand] = 1
+
+        clean_mask = finite_in & (~low_sand) & (vlam_arr <= 1e-6)
+        if np.any(clean_mask):
+            rsand_out[clean_mask] = np.clip(rt_arr[clean_mask], min_rsand, max_rsand)
+
+        work_mask = finite_in & (~low_sand) & (vlam_arr > 1e-6)
+        if not np.any(work_mask):
+            return rsand_out, singularity
+
+        rt_w = rt_arr[work_mask]
+        vl_w = vlam_arr[work_mask]
+        sf_w = sand_frac[work_mask]
+
+        if sin2 < 1e-8:
+            # Closed-form horizontal parallel conductivity inverse (theta = 0 deg)
+            c_sand = (1.0 / rt_w - vl_w / rh_sh) / sf_w
+            valid_c = np.isfinite(c_sand) & (c_sand > (1.0 / max_rsand))
+            r_inv = np.where(valid_c, 1.0 / np.where(valid_c, c_sand, 1.0), np.nan)
+            r_inv = np.where(valid_c, np.clip(r_inv, min_rsand, max_rsand), np.nan)
+            sing_w = (~valid_c).astype(np.int8)
+        else:
+            # Exact dip-aware monotonic inversion of Hagiwara (1995) R_a(Rsand) = Rt
+            # Upper bound of achievable R_a at Rsand = max_rsand and lower bound at min_rsand
+            def _eval_ra(r_s: np.ndarray) -> np.ndarray:
+                ch = vl_w / rh_sh + sf_w / r_s
+                rh = 1.0 / np.maximum(ch, 1e-9)
+                rv = vl_w * rv_sh + sf_w * r_s
+                ratio = rh / np.maximum(rv, 1e-9)
+                return rh / np.sqrt(np.maximum(cos2 + ratio * sin2, 1e-9))
+
+            ra_lo = _eval_ra(np.full_like(rt_w, min_rsand))
+            ra_hi = _eval_ra(np.full_like(rt_w, max_rsand))
+
+            # Singularity: measured Rt meets or exceeds the achievable high-Rsand ceiling
+            above_max = rt_w >= ra_hi
+            below_min = rt_w <= ra_lo
+            solve_ok = (~above_max) & (~below_min)
+
+            r_inv = np.full_like(rt_w, np.nan)
+            r_inv[below_min] = min_rsand
+            sing_w = above_max.astype(np.int8)
+
+            if np.any(solve_ok):
+                lo = np.full(int(np.sum(solve_ok)), np.log(min_rsand), dtype=float)
+                hi = np.full(int(np.sum(solve_ok)), np.log(max_rsand), dtype=float)
+                rt_sub = rt_w[solve_ok]
+                vl_sub = vl_w[solve_ok]
+                sf_sub = sf_w[solve_ok]
+                log_rt = np.log(rt_sub)
+
+                # Vectorized bisection in log-space (40 steps -> < 1e-10 relative error)
+                for _ in range(40):
+                    mid = 0.5 * (lo + hi)
+                    r_mid = np.exp(mid)
+                    ch_m = vl_sub / rh_sh + sf_sub / r_mid
+                    rh_m = 1.0 / np.maximum(ch_m, 1e-9)
+                    rv_m = vl_sub * rv_sh + sf_sub * r_mid
+                    ra_m = rh_m / np.sqrt(
+                        np.maximum(cos2 + (rh_m / np.maximum(rv_m, 1e-9)) * sin2, 1e-9)
+                    )
+                    too_low = np.log(np.maximum(ra_m, 1e-12)) < log_rt
+                    lo = np.where(too_low, mid, lo)
+                    hi = np.where(too_low, hi, mid)
+
+                r_inv[solve_ok] = np.clip(np.exp(0.5 * (lo + hi)), min_rsand, max_rsand)
+
+        rsand_out[work_mask] = r_inv
+        singularity[work_mask] = sing_w
+        return rsand_out, singularity
 
     def apparent_resistivity(self, rv, rh, theta):
         """Calculate the apparent resistivity based on Hagiwara (1997) / Moran & Gianzero (1979).
@@ -465,7 +593,14 @@ class ThinBeds:
     def sand_resistivity_micro(self, rv, rh, rv_shale, rh_shale):
         """Calculate the microscopic anisotropy resistivity of the sand based on Hagiwara (1997).
 
-        Accounts for intrinsic shale microscopic anisotropy (Rv_shale != Rh_shale).
+        Accounts for intrinsic shale microscopic anisotropy (Rv_shale != Rh_shale) by
+        solving the coupled laminated sand-shale tensor equations exactly:
+            1 / Rh = Vlam / Rh_shale + (1 - Vlam) / Rsand
+            Rv     = Vlam * Rv_shale + (1 - Vlam) * Rsand
+
+        Eliminating Vlam yields:
+            (1 - Rh_shale / Rh) * Rsand^2 - (Rv - (Rh_shale / Rh) * Rv_shale) * Rsand
+            + Rh_shale * (Rv - Rv_shale) = 0
 
         Args:
             rv (np.ndarray or float): Vertical resistivity of the formation [Ohm.m].
@@ -477,16 +612,24 @@ class ThinBeds:
             np.ndarray or float: The microscopic resistivity of the sand layers [Ohm.m].
         """
         logger.debug("Calculating microscopic sand resistivity")
-        alpha = self.sand_resistivity_macro(rv, rh, rh_shale)
-        alpha_arr = np.asarray(alpha, dtype=float)
-        is_scalar = alpha_arr.ndim == 0
-        alpha_arr = np.atleast_1d(alpha_arr)
+        rv_arr = np.asarray(rv, dtype=float)
+        rh_arr = np.asarray(rh, dtype=float)
+        is_scalar = rv_arr.ndim == 0 and rh_arr.ndim == 0
+        rv_arr = np.atleast_1d(rv_arr)
+        rh_arr = np.atleast_1d(rh_arr)
 
-        beta = alpha_arr / max(rh_shale, 1e-4)
-        aniso_sh = rh_shale / max(rv_shale, 1e-4) - 1.0
-        disc = np.maximum((beta - 1.0) ** 2 + 4.0 * beta * aniso_sh, 0.0)
-        denom = 1.0 + 0.5 * (beta - 1.0 - np.sqrt(disc))
-        r_micro = np.where(np.abs(denom) > 1e-4, alpha_arr / denom, alpha_arr)
+        rh_sh = max(float(rh_shale), 1e-4)
+        rv_sh = max(float(rv_shale), 1e-4)
+        ratio_h = rh_sh / np.maximum(rh_arr, 1e-4)
+        a_coef = 1.0 - ratio_h
+        b_coef = rv_arr - ratio_h * rv_sh
+        c_coef = rh_sh * (rv_arr - rv_sh)
+
+        disc = np.maximum(b_coef * b_coef - 4.0 * a_coef * c_coef, 0.0)
+        valid_a = np.abs(a_coef) > 1e-4
+        safe_a = np.where(valid_a, a_coef, 1.0)
+        r_quad = (b_coef + np.sqrt(disc)) / (2.0 * safe_a)
+        r_micro = np.where(valid_a & (r_quad > 0.0), r_quad, rh_arr)
         r_micro = np.clip(r_micro, 0.05, 5000.0)
 
         if is_scalar:

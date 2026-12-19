@@ -573,9 +573,16 @@
 	});
 	let hasBulkVolData = $derived(bulkVolumeAnalysis.hasValidData);
 	let bulkVolTrackVisible = $derived(showBulkVolTrack && hasBulkVolData);
+	let showRockFlagTrack = $state(true);
+	let rockFlagTrackVisible = $derived(showRockFlagTrack);
 
 	let trackLayout = $derived(
-		getTrackLayout(fptTrackVisible, mudGasTrackVisible, bulkVolTrackVisible)
+		getTrackLayout(
+			fptTrackVisible,
+			mudGasTrackVisible,
+			bulkVolTrackVisible,
+			rockFlagTrackVisible
+		)
 	);
 	let minCanvasWidthPx = $derived(
 		plotAreaLeft + plotAreaRight + computeMinTracksWidthPx(trackLayout)
@@ -775,6 +782,7 @@
 	let hasRxo = $derived(hasCurveData(RXO_ALIASES, (v) => v > 0));
 	let hasRxoEst = $derived(hasCurveData(['RXO_EST'], (v) => v > 0));
 	let hasRtMod = $derived(hasCurveData(['RT_MOD'], (v) => v > 0));
+	let hasRsandTs = $derived(hasCurveData(['RSAND_TS'], (v) => v > 0));
 	let hasRhob = $derived(hasCurveData(['RHOB']));
 	let hasNphi = $derived(hasCurveData(['NPHI']));
 	let hasDtc = $derived(hasCurveData(DTC_ALIASES, (v) => v > 0));
@@ -982,7 +990,9 @@
 	);
 	let cpiUncertaintyActive = $derived(hasCpiUncertainty && workbench.logShowUncertainty);
 
-	let tsOverlayActive = $derived(workbench.tsParams.enabled && showTsOverlay && hasTsComputed);
+	let tsOverlayActive = $derived(
+		workbench.tsParams.enabled && workbench.tsParams.showOverlay && showTsOverlay && hasTsComputed
+	);
 	let mobilityData = $derived.by(() =>
 		buildMobilityPoints(wellData.pressureTests, (depth) =>
 			wellData.isDepthInActiveFilter(depth)
@@ -1051,6 +1061,7 @@
 	let layerAvailable = $derived<Record<WellPlotLayerId, boolean>>({
 		dualDepth: hasTvdss,
 		fptTrack: hasFptInActiveZone || (fptOverlayScope === 'field' && fptOverlayLoading),
+		rockFlagTrack: true,
 		mudGasTrack: hasAnyMudGas,
 		bulkVolTrack: hasBulkVolData,
 		sp: hasSp,
@@ -1075,6 +1086,7 @@
 	let layerValues = $derived<Record<WellPlotLayerId, boolean>>({
 		dualDepth: showTvdssTrack,
 		fptTrack: showFptTrack,
+		rockFlagTrack: showRockFlagTrack,
 		mudGasTrack: showMudGasTrack,
 		bulkVolTrack: showBulkVolTrack,
 		sp: showSp,
@@ -1089,7 +1101,7 @@
 		enhancedLogs: showEnhancedOverlay,
 		logBlocking: showLogBlocking,
 		cpiUncertainty: workbench.logShowUncertainty,
-		tsOverlay: showTsOverlay,
+		tsOverlay: showTsOverlay && workbench.tsParams.showOverlay,
 		contacts: workbench.logShowContacts,
 		fptContacts: showFptContacts,
 		coreTies: workbench.coreTiePick.showTieOverlay || workbench.coreTiePick.active,
@@ -1107,6 +1119,9 @@
 				break;
 			case 'fptTrack':
 				showFptTrack = next;
+				break;
+			case 'rockFlagTrack':
+				showRockFlagTrack = next;
 				break;
 			case 'mudGasTrack':
 				showMudGasTrack = next;
@@ -1152,6 +1167,7 @@
 				break;
 			case 'tsOverlay':
 				showTsOverlay = next;
+				workbench.tsParams.showOverlay = next;
 				break;
 			case 'contacts':
 				workbench.logShowContacts = next;
@@ -1652,16 +1668,24 @@
 			}
 
 			// When Thomas-Stieber is estimated and active, split VCLAY fill into VSH_LAM + VSH_DIS + VSH_STR
+			// on rows where TS was computed, while falling back per-row to bulk VCLAY outside brushed/interval TS runs.
 			if (spec.mnemonic === 'VCLAY' && tsOverlayActive) {
 				const vlam = pick('VSH_LAM');
 				const vdis = pick('VSH_DIS');
 				const vstr = pick('VSH_STR');
+				const isTsRow = (i: number) =>
+					(vlam[i] !== null && Number.isFinite(vlam[i]!)) ||
+					(vdis[i] !== null && Number.isFinite(vdis[i]!)) ||
+					(vstr[i] !== null && Number.isFinite(vstr[i]!));
 				const hasLam = vlam.some((v) => v !== null && v > 1e-4);
 				const hasDis = vdis.some((v) => v !== null && v > 1e-4);
 				const hasStr = vstr.some((v) => v !== null && v > 1e-4);
 				if (hasLam || hasDis || hasStr) {
-					// Stack laminated (innermost) first, then dispersed, then structural so
-					// the fills sum back to the bulk VCLAY thickness
+					const vclayFallback = arr.map((v, i) => (isTsRow(i) ? 0 : v));
+					if (vclayFallback.some((v) => v !== null && v > 1e-4)) {
+						out.push({ spec, arr: vclayFallback });
+					}
+					// Stack structural, laminated, then dispersed so fills sum back to bulk VCLAY on TS rows
 					if (hasStr) {
 						out.push({
 							spec: {
@@ -2956,8 +2980,25 @@
 					y: svgDepth,
 					xaxis: 'x2',
 					yaxis: 'y',
+					connectgaps: false,
 					line: { color: PETRO_COLORS.rtMod, width: 1.65, dash: '4px,2px' },
 					hovertemplate: 'RT_MOD (Hagiwara TS): %{x:.2f} ohm.m<extra></extra>'
+				});
+			}
+			const rsandTs = pick('RSAND_TS');
+			if (rsandTs.some((v) => v !== null && v > 0)) {
+				const rsandDec = decimateSvg(rsandTs);
+				traces.push({
+					type: 'scatter',
+					mode: 'lines',
+					name: 'RSAND_TS',
+					x: rsandDec.map((v) => (v !== null && v > 0 ? v : null)),
+					y: svgDepth,
+					xaxis: 'x2',
+					yaxis: 'y',
+					connectgaps: false,
+					line: { color: '#0D9488', width: 1.6, dash: '2px,2px' },
+					hovertemplate: 'RSAND_TS (Sand Lamina): %{x:.2f} ohm.m<extra></extra>'
 				});
 			}
 		}
@@ -3575,13 +3616,18 @@
 					type: 'scatter',
 					mode: 'lines',
 					name: spec.mnemonic,
-					x: svgDepth.map((_, i) => (hasLithAt(i) ? nextStrokeCum[i] : null)),
+					// Only plot stroke & hover where the mineral has non-zero volume (>0.001 v/v)
+					// so zero-volume minerals (e.g. VCALC=0 in clastics) never hijack hover tooltips.
+					x: svgDepth.map((_, i) =>
+						hasLithAt(i) && rawStrokeVals[i] > 1e-3 ? nextStrokeCum[i] : null
+					),
 					customdata: includePoreInLitho
 						? decArr.map((bulk, i) => [bulk, rawArr[i]])
 						: decArr,
 					y: svgDepth,
 					xaxis: 'x4',
 					yaxis: 'y',
+					connectgaps: false,
 					line: { color: spec.strokeHex, width: 0.9 },
 					hovertemplate: includePoreInLitho
 						? `${spec.mnemonic} (${spec.shortLabel}): %{customdata[0]:.3f} v/v bulk (%{customdata[1]:.3f} matrix)<extra></extra>`
@@ -3931,6 +3977,7 @@
 					y: svgDepth,
 					xaxis: 'x5',
 					yaxis: 'y',
+					connectgaps: false,
 					line: { color: PETRO_COLORS.phitSand, width: 2.2, dash: '6px,3px' },
 					hovertemplate: 'PHIT_SAND (TS): %{customdata:.3f} v/v<extra></extra>'
 				});
@@ -4229,7 +4276,7 @@
 		// and improves it with zero-bleed stepped ('hv') rectangular blocks, unified ROCK_TYPE_PALETTE colors,
 		// a stepped reservoir-quality staircase curve, and rich DRT + indicator (FZI / R35 / RFN) hover tooltips.
 		const rtInfo = activeRockTypeInfo;
-		if (rtInfo.uniqueFlags.length > 0 || rtInfo.hasZero) {
+		if (rockFlagTrackVisible && (rtInfo.uniqueFlags.length > 0 || rtInfo.hasZero)) {
 			const sampleFlagAt = (sIdx: number): number => {
 				const g = sampleGrid[sIdx];
 				if (!g || g.visIdx < 0) return -1;
@@ -5050,13 +5097,17 @@
 					gridwidth: 1
 				}
 			},
-			xaxis7: {
-				...axisCommon,
-				domain: trackLayout.drt.domain,
-				range: [0, 1],
-				showgrid: false,
-				zeroline: false
-			},
+			...(rockFlagTrackVisible && trackLayout.drt
+				? {
+						xaxis7: {
+							...axisCommon,
+							domain: trackLayout.drt.domain,
+							range: [0, 1],
+							showgrid: false,
+							zeroline: false
+						}
+					}
+				: {}),
 			xaxis8: {
 				...axisCommon,
 				domain: trackLayout.sat.domain,
@@ -5150,6 +5201,9 @@
 		'RFOC',
 		'RXO_EST',
 		'RT_MOD',
+		'RSAND_TS',
+		'TS_OOB_FLAG',
+		'TS_SINGULARITY_FLAG',
 		'NPHI',
 		'RHOB',
 		'NPHI_ENV_CORR',
@@ -5180,6 +5234,7 @@
 		'PHIT',
 		'PHIE',
 		'PHIT_SAND',
+		'PHIE_TS',
 		'PHIT_BLK',
 		'PHIE_BLK',
 		'PHIT_P10',
@@ -5197,6 +5252,8 @@
 		'VCOAL',
 		'VSH_LAM',
 		'VSH_DIS',
+		'VSH_STR',
+		'VSH_TS',
 		'PERM',
 		'PERM_TRANS',
 		'PERM_P10',
@@ -5278,6 +5335,7 @@
 			showMobility,
 			mobilityData,
 			fptTrackVisible,
+			rockFlagTrackVisible,
 			hasFptContactsInActiveZone,
 			fptOverlayResult,
 			fptTrackMode,
@@ -7114,23 +7172,40 @@
 					</div>
 				{/if}
 
-				{#if tsOverlayActive && hasRtMod}
+				{#if tsOverlayActive && (hasRtMod || hasRsandTs)}
 					{@const dimmedResList = [hasRm && 'RM', hasRs && 'RS', hasRxo && 'RXO'].filter(Boolean)}
-					<!-- Hagiwara Modeled Resistivity: RT_MOD (dashed purple) -->
-					<div class="flex flex-col">
-						<div
-							class="mono-num flex items-center justify-between text-[8px] leading-none font-semibold whitespace-nowrap"
-							style="color: {PETRO_COLORS.rtMod}"
-						>
-							<span>0.2</span>
-							<span class="font-sans text-[8px] font-bold">RT_MOD (TS) ►</span>
-							<span>2000</span>
+					{#if hasRtMod}
+						<!-- Hagiwara Modeled Resistivity: RT_MOD (dashed purple) -->
+						<div class="flex flex-col">
+							<div
+								class="mono-num flex items-center justify-between text-[8px] leading-none font-semibold whitespace-nowrap"
+								style="color: {PETRO_COLORS.rtMod}"
+							>
+								<span>0.2</span>
+								<span class="font-sans text-[8px] font-bold">RT_MOD (TS) ►</span>
+								<span>2000</span>
+							</div>
+							<div
+								class="mt-[1px] h-0 w-full border-t-[1.5px] border-dashed"
+								style="border-color: {PETRO_COLORS.rtMod}"
+							></div>
 						</div>
-						<div
-							class="mt-[1px] h-0 w-full border-t-[1.5px] border-dashed"
-							style="border-color: {PETRO_COLORS.rtMod}"
-						></div>
-					</div>
+					{/if}
+					{#if hasRsandTs}
+						<!-- Inverted Sand-Lamina Resistivity: RSAND_TS (dotted teal) -->
+						<div class="flex flex-col">
+							<div
+								class="mono-num flex items-center justify-between text-[8px] leading-none font-semibold whitespace-nowrap text-teal-700"
+							>
+								<span>0.2</span>
+								<span class="font-sans text-[8px] font-bold">RSAND_TS ►</span>
+								<span>2000</span>
+							</div>
+							<div
+								class="mt-[1px] h-0 w-full border-t-[1.5px] border-dotted border-teal-700"
+							></div>
+						</div>
+					{/if}
 
 					<!-- Dimmed secondary resistivities & Log Decade Ticks -->
 					<div class="flex flex-col">
@@ -7420,20 +7495,24 @@
 							class="mono-num flex items-center justify-between text-[8px] leading-none font-semibold whitespace-nowrap text-slate-700"
 						>
 							<span>0</span>
-							<span class="font-sans text-[8px] font-bold">LITH (LAM / DIS) ►</span>
+							<span class="font-sans text-[8px] font-bold">LITH (LAM/DIS/STR) ►</span>
 							<span>1.0</span>
 						</div>
 						<div class="mt-[1px] flex h-[2px] w-full overflow-hidden rounded-full">
 							<div
-								class="h-full w-1/3"
+								class="h-full w-1/4"
+								style="background: {PETRO_COLORS.vshStrFill}"
+							></div>
+							<div
+								class="h-full w-1/4"
 								style="background: {PETRO_COLORS.vshLamFill}"
 							></div>
 							<div
-								class="h-full w-1/3"
+								class="h-full w-1/4"
 								style="background: {PETRO_COLORS.vshDisFill}"
 							></div>
 							<div
-								class="h-full w-1/3"
+								class="h-full w-1/4"
 								style="background: {PETRO_COLORS.sandFill}"
 							></div>
 						</div>
@@ -7773,6 +7852,7 @@
 			{/if}
 
 			<!-- Track 7: ROCK_FLAG / DRT (Compact Rock Type Track between PERM and SW) -->
+			{#if rockFlagTrackVisible && trackLayout.drt}
 			<div
 				style="left: {trackLayout.drt.left}%; width: {trackLayout.drt.width}%;"
 				class="absolute inset-y-0 flex flex-col justify-between overflow-hidden border-x border-slate-200/70 bg-slate-50/40 px-0.5 py-0.5"
@@ -7829,6 +7909,7 @@
 					<div class="h-0.5 w-full rounded-full bg-slate-300"></div>
 				{/if}
 			</div>
+			{/if}
 
 			<!-- Track 8: SW (1.0 <- 0.0 v/v), Fluid Types & Pay / Override Flags -->
 			<div
@@ -9156,6 +9237,19 @@
 								>
 							</div>
 						{/if}
+						{#if tsOverlayActive && readout.RSAND_TS !== null && readout.RSAND_TS !== undefined}
+							<div class="flex items-center justify-between">
+								<span class="font-bold text-teal-700">RSAND_TS</span>
+								<span class="mono-num font-semibold"
+									>{fmtNum(readout.RSAND_TS, 2)}</span
+								>
+							</div>
+						{:else if tsOverlayActive && readout.TS_SINGULARITY_FLAG !== null && readout.TS_SINGULARITY_FLAG !== undefined && readout.TS_SINGULARITY_FLAG >= 0.5}
+							<div class="flex items-center justify-between text-amber-800">
+								<span class="font-bold">RSAND_TS</span>
+								<span class="mono-num font-semibold">SING</span>
+							</div>
+						{/if}
 						{#if (readout.RM ?? readout.RMED ?? readout.ILM ?? readout.RLA3) !== null && (readout.RM ?? readout.RMED ?? readout.ILM ?? readout.RLA3) !== undefined}
 							<div class="flex items-center justify-between">
 								<span class="font-bold" style="color: {PETRO_COLORS.rm}">RM</span>
@@ -9315,7 +9409,7 @@
 							<span>T4 · LITH</span>
 							<span class="text-[7.5px] text-slate-600">v/v</span>
 						</div>
-						{#if tsOverlayActive && readout.VSH_LAM !== null && readout.VSH_LAM !== undefined}
+						{#if tsOverlayActive && (readout.VSH_LAM !== null && readout.VSH_LAM !== undefined || readout.VSH_DIS !== null && readout.VSH_DIS !== undefined || readout.VSH_STR !== null && readout.VSH_STR !== undefined)}
 							<div class="flex items-center justify-between">
 								<span class="font-bold text-slate-700">VSH_LAM</span>
 								<span class="mono-num font-semibold"
@@ -9328,6 +9422,27 @@
 									>{fmtNum(readout.VSH_DIS, 3)}</span
 								>
 							</div>
+							<div class="flex items-center justify-between">
+								<span class="font-bold" style="color: {PETRO_COLORS.vshStrStroke}"
+									>VSH_STR</span
+								>
+								<span class="mono-num font-semibold"
+									>{fmtNum(readout.VSH_STR, 3)}</span
+								>
+							</div>
+							{#if readout.VSH_LAM !== null && readout.VSH_LAM !== undefined}
+								<div class="flex items-center justify-between text-teal-800">
+									<span class="font-bold">NTG_TS</span>
+									<span class="mono-num font-semibold"
+										>{fmtNum(Math.max(0, 1 - readout.VSH_LAM), 3)}</span
+									>
+								</div>
+							{/if}
+							{#if readout.TS_OOB_FLAG !== null && readout.TS_OOB_FLAG !== undefined && readout.TS_OOB_FLAG >= 0.5}
+								<div class="mt-0.5 rounded-xs bg-amber-100 px-1 text-center text-[7px] font-bold text-amber-900">
+									TS OOB (Projected)
+								</div>
+							{/if}
 						{:else}
 							<div class="flex items-center justify-between">
 								<span class="font-bold text-amber-800">VCLAY</span>
@@ -9497,6 +9612,24 @@
 									<span class="text-[7px] text-slate-400">v/v</span></span
 								>
 							</div>
+							{#if readout.PHIE_TS !== null && readout.PHIE_TS !== undefined}
+								<div class="flex items-center justify-between text-blue-800">
+									<span class="font-bold">PHIE_TS</span>
+									<span class="mono-num font-semibold"
+										>{fmtNum(readout.PHIE_TS, 3)}
+										<span class="text-[7px] text-slate-400">v/v</span></span
+									>
+								</div>
+							{/if}
+							{#if readout.PHIT !== null && readout.PHIT !== undefined && readout.PHIT_SAND > readout.PHIT + 0.001}
+								<div class="flex items-center justify-between text-teal-800">
+									<span class="font-bold">ΔΦ_TS</span>
+									<span class="mono-num font-semibold"
+										>+{fmtNum(readout.PHIT_SAND - readout.PHIT, 3)}
+										<span class="text-[7px] text-slate-400">v/v</span></span
+									>
+								</div>
+							{/if}
 						{/if}
 						{#if logBlockingActive && (readout.PHIT_BLK ?? readout.PHIE_BLK) !== null && (readout.PHIT_BLK ?? readout.PHIE_BLK) !== undefined}
 							<div class="flex items-center justify-between text-slate-700">
@@ -9634,6 +9767,7 @@
 					{/if}
 
 					<!-- Track 7: Discrete Rock Type (DRT / ROCK_FLAG) -->
+					{#if rockFlagTrackVisible && trackLayout.drt}
 					<div
 						style="left: {trackLayout.drt.left}%; width: {trackLayout.drt.width}%;"
 						class="absolute {isAbove
@@ -9658,6 +9792,7 @@
 							<span class="mt-0.5 text-[7.5px] text-slate-600">—</span>
 						{/if}
 					</div>
+					{/if}
 
 					<!-- Track 8: Water Saturation & Pay -->
 					<div

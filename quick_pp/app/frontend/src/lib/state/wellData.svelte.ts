@@ -346,6 +346,22 @@ export interface DepthSnapshotRestoreResponse {
 
 export type CurveSpliceOverlapMode = 'blend' | 'splice_depth' | 'keep_first' | 'keep_last' | 'mean';
 
+export const THOMAS_STIEBER_CURVE_MNEMONICS = [
+	'VSH_LAM',
+	'VSH_DIS',
+	'VSH_STR',
+	'VSAND_DIS',
+	'PHIT_SAND',
+	'PHISAND_TS',
+	'PHIT_TS',
+	'PHIE_TS',
+	'RSAND_TS',
+	'RT_MOD',
+	'VSH_TS',
+	'TS_OOB_FLAG',
+	'TS_SINGULARITY_FLAG'
+] as const;
+
 export type CalculatedCurveGroupKey = 'qaqc' | 'litho_poro' | 'perm' | 'saturation' | 'source_rock' | 'ressum';
 
 export const CALCULATED_CURVE_GROUPS: Record<
@@ -493,12 +509,16 @@ export const CALCULATED_CURVE_GROUPS: Record<
 			'VSH_LAM',
 			'VSH_DIS',
 			'VSH_STR',
+			'VSAND_DIS',
 			'PHIT_SAND',
 			'PHISAND_TS',
 			'PHIT_TS',
 			'PHIE_TS',
 			'RSAND_TS',
 			'RT_MOD',
+			'VSH_TS',
+			'TS_OOB_FLAG',
+			'TS_SINGULARITY_FLAG',
 			'PHID_RAW_100',
 			'RHO_FL',
 			'RHO_FL_TIER',
@@ -2670,7 +2690,43 @@ class WellDataState {
 			workbench.saturationParams.bqvTopDepth = null;
 			workbench.saturationParams.bqvBottomDepth = null;
 			workbench.saturationParams.bqvSelectedZone = null;
-			workbench.tsParams.enabled = false;
+			const tsCfg = (this.config as Record<string, any> | undefined) ?? {};
+			const savedTsEnabled = tsCfg.thomas_stieber_enabled;
+			const hasLoadedTsCurves = Boolean(
+				this.curves['PHIT_SAND']?.some((v) => typeof v === 'number' && Number.isFinite(v)) ||
+					this.curves['VSH_LAM']?.some((v) => typeof v === 'number' && Number.isFinite(v))
+			);
+			workbench.tsParams.enabled =
+				typeof savedTsEnabled === 'boolean'
+					? savedTsEnabled && hasLoadedTsCurves
+					: hasLoadedTsCurves;
+			workbench.tsParams.showOverlay = true;
+			const rawZoneParams = tsCfg.thomas_stieber_zone_params;
+			if (rawZoneParams && typeof rawZoneParams === 'object' && !Array.isArray(rawZoneParams)) {
+				const restored: Record<string, any> = {};
+				for (const [zName, zVal] of Object.entries(rawZoneParams as Record<string, any>)) {
+					if (!zVal || typeof zVal !== 'object') continue;
+					restored[zName] = {
+						enabled: zVal.enabled !== false,
+						drySandPoro: Number(zVal.dry_sand_poro ?? zVal.drySandPoro ?? 0.32),
+						dryShalePoro: Number(zVal.dry_shale_poro ?? zVal.dryShalePoro ?? 0.1),
+						rsand: Number(zVal.rsand ?? 20.0),
+						rvShale: Number(zVal.rv_shale ?? zVal.rvShale ?? 4.0),
+						rhShale: Number(zVal.rh_shale ?? zVal.rhShale ?? 1.5),
+						theta: Number(zVal.theta ?? 0.0)
+					};
+				}
+				workbench.tsParams.zoneParams = restored;
+				workbench.tsParams.mode =
+					tsCfg.thomas_stieber_zone_mode && Object.keys(restored).length > 0
+						? 'by_zone'
+						: 'single';
+				workbench.tsParams.activeZone = Object.keys(restored)[0] ?? null;
+			} else {
+				workbench.tsParams.zoneParams = {};
+				workbench.tsParams.mode = 'single';
+				workbench.tsParams.activeZone = null;
+			}
 			const restoredSatOv = extractWellManualOverrides(this.config, 'saturation');
 			if (restoredSatOv.found) {
 				workbench.saturationParams.manualOverrides = restoredSatOv.overrides;
@@ -3502,9 +3558,29 @@ class WellDataState {
 			} else {
 				this.lastSavedMessage = `${finalLabel.replace(/\s*✓$/, '')} (curves saved; parameters failed)`;
 			}
-			// Persist any previewed CalculationProvenanceEnvelope for saved modules into CalcRun
+			// Persist any previewed CalculationProvenanceEnvelope for saved modules into CalcRun.
+			// Step 3 ('litho-poro') computes 'hc_correction', 'lithology', and 'porosity' envelopes;
+			// persist each separately so none is shadowed by porosity (e.g. den).
+			const provenanceModulesToPersist: string[] = [];
 			for (const mk of paramModules) {
 				const norm = normalizeProvenanceModuleKey(mk);
+				if (norm === 'litho-poro') {
+					if (this.latestProvenanceByModule['hc_correction']?.saved === false) {
+						provenanceModulesToPersist.push('hc_correction');
+					}
+					if (this.latestProvenanceByModule['lithology']?.saved === false) {
+						provenanceModulesToPersist.push('lithology');
+					}
+					if (this.latestProvenanceByModule['porosity']?.saved === false) {
+						provenanceModulesToPersist.push('porosity');
+					} else if (this.latestProvenanceByModule['litho-poro']?.saved === false) {
+						provenanceModulesToPersist.push('litho-poro');
+					}
+				} else {
+					provenanceModulesToPersist.push(norm);
+				}
+			}
+			for (const norm of Array.from(new Set(provenanceModulesToPersist))) {
 				const prevEnv = this.latestProvenanceByModule[norm];
 				if (prevEnv && prevEnv.saved === false) {
 					try {
@@ -4479,8 +4555,9 @@ class WellDataState {
 	 * for specific formations/zones, or within the active depth/zone filter.
 	 */
 	async clearCalculatedCurves(opts?: {
-		scope?: 'full' | 'formation' | 'filtered';
+		scope?: 'full' | 'formation' | 'filtered' | 'selection';
 		zones?: string[];
+		targetIndices?: number[];
 		groups?: CalculatedCurveGroupKey[];
 		curves?: string[];
 		persist?: boolean;
@@ -4558,6 +4635,13 @@ class WellDataState {
 				this.porosityComparison = null;
 				this.porosityComparisonError = null;
 			}
+			if (
+				clearedSet.has('PHIT_SAND') ||
+				clearedSet.has('VSH_LAM') ||
+				clearedSet.has('RT_MOD')
+			) {
+				workbench.tsParams.enabled = false;
+			}
 			if (groupSet.has('perm') || clearedSet.has('PERM')) {
 				this.permCoreMetrics = null;
 				this.permeabilityComparison = null;
@@ -4599,11 +4683,15 @@ class WellDataState {
 			return { clearedCurves: targetCurves, clearedRows: deptArr.length };
 		}
 
-		// Partial clear: 'formation' or 'filtered'
+		// Partial clear: 'formation', 'filtered', or 'selection'
 		const zonesToUse =
 			scope === 'formation' ? (opts?.zones ?? []).filter(Boolean) : workbench.selectedZones;
 		const targetIndices =
-			scope === 'formation' ? this.resolveIndicesForZones(zonesToUse) : this.visibleIndices;
+			scope === 'selection'
+				? (opts?.targetIndices ?? Array.from(this.getBrushedCalculationIndices() ?? []))
+				: scope === 'formation'
+					? this.resolveIndicesForZones(zonesToUse)
+					: this.visibleIndices;
 
 		if (targetIndices.length === 0) {
 			appStatus.info(
@@ -4650,6 +4738,13 @@ class WellDataState {
 			);
 			workbench.selectedQaqcCurve = remaining.includes('GR') ? 'GR' : (remaining[0] ?? 'GR');
 		}
+		if (
+			(droppedSet.has('PHIT_SAND') || droppedSet.has('VSH_LAM')) &&
+			!nextCurves['PHIT_SAND'] &&
+			!nextCurves['VSH_LAM']
+		) {
+			workbench.tsParams.enabled = false;
+		}
 
 		const clearedDepths = targetIndices
 			.map((i) => deptArr[i])
@@ -4661,8 +4756,8 @@ class WellDataState {
 				await postJson(
 					`/quick_pp/workspace/projects/${encodeURIComponent(workbench.projectId)}/wells/${encodeURIComponent(workbench.wellId)}/clear_calculated`,
 					{
-						scope,
-						zones: zonesToUse.length > 0 ? zonesToUse : null,
+						scope: scope === 'selection' ? 'filtered' : scope,
+						zones: scope === 'selection' ? null : zonesToUse.length > 0 ? zonesToUse : null,
 						min_depth:
 							scope === 'filtered' ? (workbench.depthFilter?.min ?? null) : null,
 						max_depth:
@@ -4679,9 +4774,11 @@ class WellDataState {
 		}
 
 		const scopeDesc =
-			scope === 'formation' && zonesToUse.length > 0
-				? `in ${zonesToUse.join(', ')}`
-				: `in filtered interval (${targetIndices.length.toLocaleString()} pts)`;
+			scope === 'selection'
+				? `in brushed selection (${targetIndices.length.toLocaleString()} pts)`
+				: scope === 'formation' && zonesToUse.length > 0
+					? `in ${zonesToUse.join(', ')}`
+					: `in filtered interval (${targetIndices.length.toLocaleString()} pts)`;
 		const msg = `Cleared ${targetCurves.length} calc curve${targetCurves.length === 1 ? '' : 's'} ${scopeDesc} ✓`;
 		this.lastSavedMessage = msg;
 		appStatus.success(msg, workbench.wellId ?? undefined);

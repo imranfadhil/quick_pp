@@ -616,16 +616,27 @@
 					<span class="text-[10px] text-[var(--text-muted)]">
 						Automated payload verification & QA alerts
 					</span>
-					<button
-						type="button"
-						disabled={isRunningPreCheck ||
-							workbench.isGeneratingReport ||
-							!workbench.projectId}
-						onclick={runPreRenderAudit}
-						class="shrink-0 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2 py-0.5 text-[10px] font-semibold text-[var(--text-primary)] hover:bg-slate-200 disabled:opacity-45"
-					>
-						{isRunningPreCheck ? 'Checking...' : '↻ Run Audit'}
-					</button>
+					<div class="flex shrink-0 items-center gap-1">
+						{#if isSingleWell}
+							<button
+								type="button"
+								onclick={() => workbench.openBasisTab()}
+								class="shrink-0 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2 py-0.5 text-[10px] font-semibold text-[var(--accent-primary)] hover:bg-slate-200"
+							>
+								📋 Basis
+							</button>
+						{/if}
+						<button
+							type="button"
+							disabled={isRunningPreCheck ||
+								workbench.isGeneratingReport ||
+								!workbench.projectId}
+							onclick={runPreRenderAudit}
+							class="shrink-0 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2 py-0.5 text-[10px] font-semibold text-[var(--text-primary)] hover:bg-slate-200 disabled:opacity-45"
+						>
+							{isRunningPreCheck ? 'Checking...' : '↻ Run Audit'}
+						</button>
+					</div>
 				</div>
 
 				{#if activeGateChecks.length === 0 && activeAnomalyFlags.length === 0}

@@ -85,7 +85,7 @@ export interface ActiveTrackLayout {
 	porosity: TrackLayoutEntry;
 	perm: TrackLayoutEntry;
 	fpt: TrackLayoutEntry | null;
-	drt: TrackLayoutEntry;
+	drt: TrackLayoutEntry | null;
 	sat: TrackLayoutEntry;
 	mudGas: TrackLayoutEntry | null;
 	bulkVol: TrackLayoutEntry | null;
@@ -150,7 +150,7 @@ function buildDynamicTrackLayout(activeKeys: readonly AllTrackKey[]): ActiveTrac
 		porosity: entries.porosity!,
 		perm: entries.perm!,
 		fpt: entries.fpt ?? null,
-		drt: entries.drt!,
+		drt: entries.drt ?? null,
 		sat: entries.sat!,
 		mudGas: entries.mudGas ?? null,
 		bulkVol: entries.bulkVol ?? null
@@ -160,9 +160,10 @@ function buildDynamicTrackLayout(activeKeys: readonly AllTrackKey[]): ActiveTrac
 export function getTrackLayout(
 	showFpt: boolean,
 	showMudGas = false,
-	showBulkVol = false
+	showBulkVol = false,
+	showDrt = true
 ): ActiveTrackLayout {
-	if (!showBulkVol) {
+	if (showDrt && !showBulkVol) {
 		if (showFpt && showMudGas) {
 			return { ...TRACK_LAYOUT_WITH_FPT_AND_MUD_GAS, bulkVol: null };
 		}
@@ -177,9 +178,10 @@ export function getTrackLayout(
 
 	const active: AllTrackKey[] = ['gr', 'res', 'porLogs', 'litho', 'porosity', 'perm'];
 	if (showFpt) active.push('fpt');
-	active.push('drt', 'sat');
+	if (showDrt) active.push('drt');
+	active.push('sat');
 	if (showMudGas) active.push('mudGas');
-	active.push('bulkVol');
+	if (showBulkVol) active.push('bulkVol');
 	return buildDynamicTrackLayout(active);
 }
 
@@ -195,9 +197,9 @@ export function computeMinTracksWidthPx(layout: ActiveTrackLayout): number {
 		TRACK_MIN_WIDTH_PX.litho +
 		TRACK_MIN_WIDTH_PX.porosity +
 		TRACK_MIN_WIDTH_PX.perm +
-		TRACK_MIN_WIDTH_PX.drt +
 		TRACK_MIN_WIDTH_PX.sat;
 	if (layout.fpt) sum += TRACK_MIN_WIDTH_PX.fpt;
+	if (layout.drt) sum += TRACK_MIN_WIDTH_PX.drt;
 	if (layout.mudGas) sum += TRACK_MIN_WIDTH_PX.mudGas;
 	if (layout.bulkVol) sum += TRACK_MIN_WIDTH_PX.bulkVol;
 	return sum;

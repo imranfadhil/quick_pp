@@ -44,6 +44,174 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/projects/{project_id}/batch-evaluation/apply": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Apply reviewed durable batch evaluation results
+         * @description Save checked previewed results after verifying input fingerprints remain current.
+         */
+        post: operations["apply_batch_evaluation_api_v1_projects__project_id__batch_evaluation_apply_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/projects/{project_id}/batch-evaluation/availability": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Well x Zone coverage matrix for batch evaluation
+         * @description Return sample counts and core plug presence for each requested well/zone pair.
+         */
+        get: operations["get_batch_availability_api_v1_projects__project_id__batch_evaluation_availability_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/projects/{project_id}/batch-evaluation/jobs/{preview_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Poll batch evaluation preview job status
+         * @description Return progress, status, warnings, and completed well/zone results.
+         */
+        get: operations["get_batch_evaluation_job_api_v1_projects__project_id__batch_evaluation_jobs__preview_id__get"];
+        put?: never;
+        post?: never;
+        /**
+         * Release durable batch preview
+         * @description Delete a durable preview directory and its Parquet artifacts.
+         */
+        delete: operations["delete_batch_evaluation_job_api_v1_projects__project_id__batch_evaluation_jobs__preview_id__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/projects/{project_id}/batch-evaluation/jobs/{preview_id}/cancel": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Cancel an in-flight preview job
+         * @description Request graceful cancellation for a running batch evaluation preview job.
+         */
+        post: operations["cancel_batch_evaluation_job_api_v1_projects__project_id__batch_evaluation_jobs__preview_id__cancel_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/projects/{project_id}/batch-evaluation/jobs/{preview_id}/profile": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Load full-resolution before/after profile from durable preview store
+         * @description Return full-resolution before/after profiles for one previewed well/zone.
+         */
+        get: operations["get_batch_evaluation_profile_api_v1_projects__project_id__batch_evaluation_jobs__preview_id__profile_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/projects/{project_id}/batch-evaluation/preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Start a durable batch evaluation preview job
+         * @description Create a durable Parquet-backed preview job and run evaluations.
+         */
+        post: operations["start_batch_evaluation_preview_api_v1_projects__project_id__batch_evaluation_preview_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/projects/{project_id}/batch-evaluation/templates": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List named batch evaluation parameter templates
+         * @description Return the latest append-only version of each named template in this project.
+         */
+        get: operations["list_batch_templates_api_v1_projects__project_id__batch_evaluation_templates_get"];
+        put?: never;
+        /**
+         * Save a named batch evaluation parameter template
+         * @description Append a new versioned project-level template to ``parameter_sets``.
+         */
+        post: operations["create_batch_template_api_v1_projects__project_id__batch_evaluation_templates_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/projects/{project_id}/wells/{well_name}/workflow-basis": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get lightweight single-well Basis of Evaluation summary
+         * @description Return latest executed CalcRun per stage, DAG staleness, datum, core basis, and overrides.
+         */
+        get: operations["get_well_workflow_basis_v1"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/provenance/projects/{project_id}/runs": {
         parameters: {
             query?: never;
@@ -5860,9 +6028,9 @@ export interface components {
          * BatchEvaluationRequest
          * @description Single-well model settings to preview for selected well/zone combinations.
          *
-         *     Well and zone lists must each contain 1-100 non-blank names. Optional correction
-         *     and Thomas-Stieber settings are applied as part of the isolated evaluation chain;
-         *     parameter snapshots are persisted per zone only when a preview is applied.
+         *     Well and zone lists must each contain 1-100 non-blank names. Optional correction,
+         *     Thomas-Stieber, stage toggles, and per-zone overrides are applied independently
+         *     per well and zone; parameter snapshots are persisted per zone only when applied.
          */
         BatchEvaluationRequest: {
             den_correction?: components["schemas"]["WorkspaceDenCorrectionRequest"] | null;
@@ -5877,11 +6045,55 @@ export interface components {
             permeability: components["schemas"]["WorkspacePermeabilityRequest"];
             porosity: components["schemas"]["WorkspacePorosityRequest"];
             saturation: components["schemas"]["WorkspaceSaturationRequest"];
+            stages?: components["schemas"]["BatchEvaluationStages"];
+            /** Template Name */
+            template_name?: string | null;
             thomas_stieber?: components["schemas"]["WorkspaceThomasStieberRequest"] | null;
             /** Well Names */
             well_names: string[];
+            /** Zone Overrides */
+            zone_overrides?: {
+                [key: string]: {
+                    [key: string]: unknown;
+                };
+            };
             /** Zones */
             zones: string[];
+        };
+        /**
+         * BatchEvaluationStages
+         * @description Selective execution toggles for the multi-well evaluation pipeline.
+         */
+        BatchEvaluationStages: {
+            /**
+             * Litho Poro
+             * @default true
+             */
+            litho_poro: boolean;
+            /**
+             * Permeability
+             * @default true
+             */
+            permeability: boolean;
+            /**
+             * Saturation
+             * @default true
+             */
+            saturation: boolean;
+        };
+        /**
+         * BatchTemplateCreateRequest
+         * @description Create a new append-only version of a named batch parameter template.
+         */
+        BatchTemplateCreateRequest: {
+            /** Comment */
+            comment?: string | null;
+            /** Name */
+            name: string;
+            /** Payload */
+            payload?: {
+                [key: string]: unknown;
+            };
         };
         /** Body_commit_handover_package_endpoint_quick_pp_database_projects_import_handover_commit_post */
         Body_commit_handover_package_endpoint_quick_pp_database_projects_import_handover_commit_post: {
@@ -6007,6 +6219,28 @@ export interface components {
              * @description 'user' or 'assistant'
              */
             role: string;
+        };
+        /**
+         * CoreBasisSummary
+         * @description API RP 40 core measurement & permeability basis homogeneity summary.
+         */
+        CoreBasisSummary: {
+            /** Drying Methods */
+            drying_methods?: string[];
+            /**
+             * Mixed Perm Basis Warning
+             * @default false
+             */
+            mixed_perm_basis_warning: boolean;
+            /** Perm Bases Detected */
+            perm_bases_detected?: string[];
+            /** Property Names */
+            property_names?: string[];
+            /**
+             * Total Samples
+             * @default 0
+             */
+            total_samples: number;
         };
         /** CoreCorrectionsInput */
         CoreCorrectionsInput: {
@@ -6165,6 +6399,41 @@ export interface components {
              * @description Calibrated Vshale from Gamma Ray (fraction)
              */
             vsh_gr?: number | null;
+        };
+        /**
+         * DatumSummary
+         * @description Elevation datum & depth reference metadata for a well.
+         */
+        DatumSummary: {
+            /** Air Gap */
+            air_gap?: number | null;
+            /** Depth Reference */
+            depth_reference?: string | null;
+            /** Depth Uom */
+            depth_uom?: string | null;
+            /** Df Elev */
+            df_elev?: number | null;
+            /** Gl Elev */
+            gl_elev?: number | null;
+            /**
+             * Has Survey
+             * @default false
+             */
+            has_survey: boolean;
+            /** Kb Elev */
+            kb_elev?: number | null;
+            /**
+             * Missing Datum Warning
+             * @default false
+             */
+            missing_datum_warning: boolean;
+            /**
+             * Survey Point Count
+             * @default 0
+             */
+            survey_point_count: number;
+            /** Water Depth */
+            water_depth?: number | null;
         };
         /**
          * DeckValidationRequest
@@ -8266,6 +8535,30 @@ export interface components {
              */
             value?: number | null;
         };
+        /**
+         * ManualOverrideSummary
+         * @description Audited manual depth-interval curve override entry.
+         */
+        ManualOverrideSummary: {
+            /** Bottom Depth */
+            bottom_depth?: number | null;
+            /** Curve Names */
+            curve_names?: string[];
+            /** Override Metadata */
+            override_metadata?: {
+                [key: string]: unknown;
+            } | null;
+            /** Reason */
+            reason?: string | null;
+            /** Run Id */
+            run_id: string;
+            /** Top Depth */
+            top_depth?: number | null;
+            /** Triggered By */
+            triggered_by?: string | null;
+            /** Ts Utc */
+            ts_utc: string;
+        };
         /** MfaVerifyChallengeRequest */
         MfaVerifyChallengeRequest: {
             /**
@@ -9931,6 +10224,21 @@ export interface components {
              */
             zones?: string[];
         };
+        /**
+         * StaleSummary
+         * @description Aggregated DAG staleness metrics for the well.
+         */
+        StaleSummary: {
+            /**
+             * Stale Count
+             * @default 0
+             */
+            stale_count: number;
+            /** Stale Curve Names */
+            stale_curve_names?: string[];
+            /** Stale Stage Keys */
+            stale_stage_keys?: string[];
+        };
         /** StochasticReservoirSummaryInput */
         StochasticReservoirSummaryInput: {
             /**
@@ -10794,6 +11102,112 @@ export interface components {
             x_coord?: number | null;
             /** Y Coord */
             y_coord?: number | null;
+        };
+        /**
+         * WorkflowBasisCounts
+         * @description High-level execution counters for the single-well workflow.
+         */
+        WorkflowBasisCounts: {
+            /**
+             * Executed Stages
+             * @default 0
+             */
+            executed_stages: number;
+            /**
+             * Manual Override Count
+             * @default 0
+             */
+            manual_override_count: number;
+            /**
+             * Not Run Stages
+             * @default 0
+             */
+            not_run_stages: number;
+            /**
+             * Stale Stages
+             * @default 0
+             */
+            stale_stages: number;
+            /**
+             * Total Runs
+             * @default 0
+             */
+            total_runs: number;
+        };
+        /**
+         * WorkflowBasisResponse
+         * @description Lightweight single-well Basis of Evaluation summary payload.
+         */
+        WorkflowBasisResponse: {
+            core_basis: components["schemas"]["CoreBasisSummary"];
+            datum: components["schemas"]["DatumSummary"];
+            /** Generated At Utc */
+            generated_at_utc: string;
+            /** Manual Overrides */
+            manual_overrides: components["schemas"]["ManualOverrideSummary"][];
+            /** Project Id */
+            project_id: number;
+            /** Stages */
+            stages: components["schemas"]["WorkflowBasisStage"][];
+            stale_summary: components["schemas"]["StaleSummary"];
+            summary_counts: components["schemas"]["WorkflowBasisCounts"];
+            /** Uwi */
+            uwi: string;
+            /** Well Id */
+            well_id: number;
+            /** Well Name */
+            well_name: string;
+        };
+        /**
+         * WorkflowBasisStage
+         * @description Summary of the latest executed CalcRun for one single-well workflow stage.
+         */
+        WorkflowBasisStage: {
+            /** Group Label */
+            group_label: string;
+            /** Input Tiers */
+            input_tiers?: string[];
+            /** Label */
+            label: string;
+            /** Latest Run */
+            latest_run?: {
+                [key: string]: unknown;
+            } | null;
+            /** Param Origin */
+            param_origin?: string | null;
+            /** Param Set Version */
+            param_set_version?: number | null;
+            /** Previous Run */
+            previous_run?: {
+                [key: string]: unknown;
+            } | null;
+            /**
+             * Run Count
+             * @default 0
+             */
+            run_count: number;
+            /** Stage Key */
+            stage_key: string;
+            /** Stale Curves */
+            stale_curves?: string[];
+            /** Stale Reasons */
+            stale_reasons?: string[];
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "executed" | "stale" | "not_run";
+            /** Step Id */
+            step_id: string;
+            /** Step Num */
+            step_num: number;
+            /**
+             * Zone Override Count
+             * @default 0
+             */
+            zone_override_count: number;
+            /** Zone Override Keys */
+            zone_override_keys?: string[];
         };
         /** WorkspaceBadholeBrushRequest */
         WorkspaceBadholeBrushRequest: {
@@ -11806,7 +12220,7 @@ export interface components {
             min_depth?: number | null;
             /**
              * Percentile
-             * @description Target recovery percentile of maximum hydrocarbon pore volume (HCPV) (PRMS recommended: 95%)
+             * @description Target recovery percentile of maximum hydrocarbon pore volume (HCPV) (default heuristic: 95%; not a PRMS mandate — calibrate to core/flow/test data)
              * @default 95
              */
             percentile: number;
@@ -14744,7 +15158,7 @@ export interface components {
             min_depth?: number | null;
             /**
              * Percentile
-             * @description Target recovery percentile of maximum hydrocarbon pore volume (HCPV) (PRMS recommended: 95%)
+             * @description Target recovery percentile of maximum hydrocarbon pore volume (HCPV) (default heuristic: 95%; not a PRMS mandate — calibrate to core/flow/test data)
              * @default 95
              */
             percentile: number;
@@ -18706,11 +19120,42 @@ export interface components {
         /** WorkspaceThomasStieberRequest */
         WorkspaceThomasStieberRequest: {
             /**
+             * Auto Pick Zonal
+             * @description Auto-pick Thomas-Stieber and Hagiwara endpoints per zone with hierarchical well-level fallback
+             * @default false
+             */
+            auto_pick_zonal: boolean;
+            /**
+             * Badhole Flag
+             * @description Optional client-side BADHOLE indicator (>=0.5 = badhole) aligned to client_depths
+             */
+            badhole_flag?: (number | null)[] | null;
+            /**
+             * Client Depths
+             * @description Optional depth grid aligning with client-side unsaved curve/flag overrides (phit, vclay, coal_flag, tight_flag, badhole_flag)
+             */
+            client_depths?: (number | null)[] | null;
+            /**
+             * Client Zones
+             * @description Optional client-side zone labels aligned to client_depths for zone-by-zone Thomas-Stieber evaluation
+             */
+            client_zones?: (string | null)[] | null;
+            /**
+             * Coal Flag
+             * @description Optional client-side COAL_FLAG/VCOAL indicator (>=0.5 = coal) aligned to client_depths
+             */
+            coal_flag?: (number | null)[] | null;
+            /**
              * Confidence Weighting
              * @description Blend GR/NPHI/RHOB/RT/DTC toward a local high-confidence trend by <LOG>_QC_CONF
              * @default true
              */
             confidence_weighting: boolean;
+            /**
+             * Depths
+             * @description Optional explicit depth sample list (e.g. brushed selection) constraining calculation, summary KPIs, and cache updates
+             */
+            depths?: number[] | null;
             /**
              * Dry Clay Point
              * @default [
@@ -18752,6 +19197,12 @@ export interface components {
              */
             estimate_structural_shale: boolean;
             /**
+             * Exclude Coal Badhole
+             * @description Exclude flagged tight and badhole rows from Thomas-Stieber calculation and summary metrics (coal rows are always nullified)
+             * @default true
+             */
+            exclude_coal_badhole: boolean;
+            /**
              * Fault Blocks
              * @description Optional fault block / compartment filter
              */
@@ -18778,6 +19229,11 @@ export interface components {
              */
             min_depth?: number | null;
             /**
+             * Phit
+             * @description Optional client-side PHIT array override aligned to client_depths
+             */
+            phit?: (number | null)[] | null;
+            /**
              * Pressure Systems
              * @description Optional pressure system filter
              */
@@ -18793,6 +19249,11 @@ export interface components {
              */
             qc_min_conf: number;
             /**
+             * Rh Curve
+             * @description Optional explicit horizontal resistivity mnemonic (auto-detects RH, RH_1D, RH_2D, RH_INV, RT_H, RTH, RH90, RH60)
+             */
+            rh_curve?: string | null;
+            /**
              * Rh Shale
              * @description Hagiwara horizontal shale resistivity Rh_shale (ohm.m)
              * @default 1.5
@@ -18804,6 +19265,11 @@ export interface components {
              * @default 20
              */
             rsand: number;
+            /**
+             * Rv Curve
+             * @description Optional explicit vertical resistivity mnemonic (auto-detects RV, RV_1D, RV_2D, RV_INV, RT_V, RTV, RV90, RV60)
+             */
+            rv_curve?: string | null;
             /**
              * Rv Shale
              * @description Hagiwara vertical shale resistivity Rv_shale (ohm.m)
@@ -18822,6 +19288,11 @@ export interface components {
              * @default 0
              */
             theta: number;
+            /**
+             * Tight Flag
+             * @description Optional client-side TIGHT_FLAG indicator (>=0.5 = tight) aligned to client_depths
+             */
+            tight_flag?: (number | null)[] | null;
             /**
              * Use Enhanced Logs
              * @description Use resolution-enhanced NPHI_ENH/RHOB_ENH/GR_ENH curves when present
@@ -18865,10 +19336,73 @@ export interface components {
              */
             use_raw_ori_logs: boolean;
             /**
+             * Use Triaxial Rt
+             * @description Use triaxial RV/RH inversion (Hagiwara 1997) for RSAND_TS when both vertical and horizontal resistivity curves are present
+             * @default true
+             */
+            use_triaxial_rt: boolean;
+            /**
+             * Vclay
+             * @description Optional client-side VCLAY/VSHALE array override aligned to client_depths
+             */
+            vclay?: (number | null)[] | null;
+            /**
+             * Zone Params
+             * @description Optional zone-specific Thomas-Stieber and Hagiwara parameters keyed by zone name; disabled zones are nullified
+             */
+            zone_params?: {
+                [key: string]: components["schemas"]["WorkspaceThomasStieberZoneParams"];
+            } | null;
+            /**
              * Zones
              * @description List of zone names to filter
              */
             zones?: string[] | null;
+        };
+        /** WorkspaceThomasStieberZoneParams */
+        WorkspaceThomasStieberZoneParams: {
+            /**
+             * Dry Sand Poro
+             * @description Clean sand endpoint porosity (v/v)
+             * @default 0.28
+             */
+            dry_sand_poro: number;
+            /**
+             * Dry Shale Poro
+             * @description Pure shale endpoint porosity (v/v)
+             * @default 0.1
+             */
+            dry_shale_poro: number;
+            /**
+             * Enabled
+             * @description Whether Thomas-Stieber is active in this zone (False nullifies TS curves in this zone)
+             * @default true
+             */
+            enabled: boolean;
+            /**
+             * Rh Shale
+             * @description Hagiwara horizontal shale resistivity Rh_shale (ohm.m)
+             * @default 1.5
+             */
+            rh_shale: number;
+            /**
+             * Rsand
+             * @description Hagiwara sand lamina resistivity Rsand (ohm.m)
+             * @default 20
+             */
+            rsand: number;
+            /**
+             * Rv Shale
+             * @description Hagiwara vertical shale resistivity Rv_shale (ohm.m)
+             * @default 4
+             */
+            rv_shale: number;
+            /**
+             * Theta
+             * @description Relative dip / wellbore deviation angle theta (degrees)
+             * @default 0
+             */
+            theta: number;
         };
         /** WorkspaceWellConfigRequest */
         WorkspaceWellConfigRequest: {
@@ -20123,6 +20657,371 @@ export interface operations {
                     "application/json": {
                         [key: string]: unknown;
                     };
+                };
+            };
+        };
+    };
+    apply_batch_evaluation_api_v1_projects__project_id__batch_evaluation_apply_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Target project ID */
+                project_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BatchEvaluationApplyRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_batch_availability_api_v1_projects__project_id__batch_evaluation_availability_get: {
+        parameters: {
+            query?: {
+                well_names?: string[];
+                zones?: string[];
+            };
+            header?: never;
+            path: {
+                /** @description Target project ID */
+                project_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_batch_evaluation_job_api_v1_projects__project_id__batch_evaluation_jobs__preview_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                preview_id: string;
+                /** @description Target project ID */
+                project_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    delete_batch_evaluation_job_api_v1_projects__project_id__batch_evaluation_jobs__preview_id__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                preview_id: string;
+                /** @description Target project ID */
+                project_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: string;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    cancel_batch_evaluation_job_api_v1_projects__project_id__batch_evaluation_jobs__preview_id__cancel_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                preview_id: string;
+                /** @description Target project ID */
+                project_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_batch_evaluation_profile_api_v1_projects__project_id__batch_evaluation_jobs__preview_id__profile_get: {
+        parameters: {
+            query: {
+                well_name: string;
+                zone: string;
+            };
+            header?: never;
+            path: {
+                preview_id: string;
+                /** @description Target project ID */
+                project_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    start_batch_evaluation_preview_api_v1_projects__project_id__batch_evaluation_preview_post: {
+        parameters: {
+            query?: {
+                /** @description When true, wait for completion before returning. */
+                sync?: boolean;
+            };
+            header?: never;
+            path: {
+                /** @description Target project ID */
+                project_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BatchEvaluationRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_batch_templates_api_v1_projects__project_id__batch_evaluation_templates_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Target project ID */
+                project_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    create_batch_template_api_v1_projects__project_id__batch_evaluation_templates_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Target project ID */
+                project_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BatchTemplateCreateRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_well_workflow_basis_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Target well name */
+                well_name: string;
+                /** @description Target project ID */
+                project_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkflowBasisResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };

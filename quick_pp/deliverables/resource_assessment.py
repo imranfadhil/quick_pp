@@ -377,7 +377,7 @@ def _build_cutoff_justification(
                 "HCPV_RETAINED_AT_APPLIED_PCT": retained_at_applied,
                 "PORO_SAT_BASIS": ctx.poro_sat_basis,
                 "PRMS_AUDIT_NOTE": (
-                    "Retains >= 95% HCPV (PRMS aligned)"
+                    "Retains >= 95% HCPV (screening heuristic; confirm with core/flow/test data)"
                     if (retained_at_applied is not None and retained_at_applied >= 94.5)
                     else "Retains < 95% HCPV — document economic/flow-capacity justification"
                     if retained_at_applied is not None
