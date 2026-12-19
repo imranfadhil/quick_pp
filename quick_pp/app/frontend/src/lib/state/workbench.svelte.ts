@@ -1041,6 +1041,14 @@ export interface ZonalVolumetricSummary {
 	fault_block?: string | null;
 	pressure_system?: string | null;
 	well_count: number;
+	flag_used?: 'ALL' | 'ROCK' | 'RES' | 'PAY';
+	sat_basis?: string;
+	thickness_basis?: 'TVT' | 'MD' | 'MIXED';
+	md_fallback_wells?: string[];
+	vsh_cut?: number | null;
+	phi_cut?: number | null;
+	sw_cut?: number | null;
+	cutoffs_applied?: string;
 	mean_gross: number;
 	mean_net_res: number;
 	ntg_res: number;
@@ -1049,6 +1057,8 @@ export interface ZonalVolumetricSummary {
 	mean_phie: number;
 	mean_sw: number;
 	mean_perm_geom: number;
+	mean_phi_h?: number;
+	mean_kh?: number;
 	mean_hcpt: number;
 	mode: 'area' | 'grv';
 	area_mean?: number | null;
@@ -1078,6 +1088,13 @@ export interface ZonalVolumetricSummary {
 export interface FieldVolumetricTotals {
 	total_wells: number;
 	total_zones: number;
+	sat_basis?: string;
+	thickness_basis?: 'TVT' | 'MD' | 'MIXED';
+	md_fallback_wells?: string[];
+	vsh_cut?: number | null;
+	phi_cut?: number | null;
+	sw_cut?: number | null;
+	cutoffs_applied?: string;
 	stoiip: VolumetricPercentiles;
 	rec_oil: VolumetricPercentiles;
 	giip: VolumetricPercentiles;
@@ -1102,8 +1119,8 @@ export interface VolumetricRollupRow {
 	mean_gross: number;
 	mean_net_pay: number;
 	ntg_pay: number;
-	mean_phie: number;
-	mean_sw: number;
+	mean_phie: number | null;
+	mean_sw: number | null;
 	mean_hcpt: number;
 	stoiip: { p90: number; p50: number; p10: number };
 	rec_oil: { p50: number };
@@ -1122,6 +1139,16 @@ export interface MultiWellVolumetricResult {
 		fault_block?: string | null;
 		pressure_system?: string | null;
 		flag?: 'ALL' | 'ROCK' | 'RES' | 'PAY';
+		cutoffs_applied?: string;
+		vsh_cut?: number | null;
+		phi_cut?: number | null;
+		sw_cut?: number | null;
+		sat_basis?: string;
+		phi_basis_col?: string;
+		sw_basis_col?: string;
+		depth_basis?: string;
+		thickness_basis?: 'TVT' | 'MD';
+		md_fallback?: boolean;
 		top: number;
 		bottom: number;
 		gross: number;
@@ -1133,11 +1160,13 @@ export interface MultiWellVolumetricResult {
 		ntg_pay: number;
 		net_oil_pay?: number;
 		net_gas_pay?: number;
-		phit?: number;
-		phie: number;
-		sw: number;
+		phit?: number | null;
+		phie: number | null;
+		sw: number | null;
 		sw_shf?: number | null;
-		perm_geom: number;
+		perm_geom: number | null;
+		phi_h?: number;
+		kh?: number;
 		hcpt: number;
 		curves_used?: {
 			vsh?: string;

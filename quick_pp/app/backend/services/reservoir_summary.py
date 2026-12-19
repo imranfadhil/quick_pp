@@ -1,4 +1,4 @@
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 import numpy as np
 import pandas as pd
@@ -84,6 +84,15 @@ async def calculate_reservoir_summary_(inputs: InputData):
     try:
         input_dict = inputs.model_dump()
         input_df = pd.DataFrame.from_records(input_dict["data"])
+        tvd_series: Optional[pd.Series] = None
+        thickness_basis = "MD"
+        for tvd_cand in ("TVD", "tvd", "TVDSS", "tvdss"):
+            if tvd_cand in input_df.columns:
+                cand_s = pd.to_numeric(input_df[tvd_cand], errors="coerce")
+                if cand_s.notna().sum() >= 2 and float(cand_s.max() - cand_s.min()) > 0:
+                    tvd_series = cand_s
+                    thickness_basis = "TVT"
+                    break
         ressum_df = calc_reservoir_summary(
             depth=input_df["depth"],
             vshale=input_df["vclay"],
@@ -92,8 +101,11 @@ async def calculate_reservoir_summary_(inputs: InputData):
             perm=input_df["perm"],
             zones=input_df["zones"],
             cutoffs=input_dict["cut_offs"],
+            tvd=tvd_series,
         )
         ressum_df.dropna(inplace=True)
+        ressum_df["thickness_basis"] = thickness_basis
+        ressum_df["md_fallback"] = thickness_basis == "MD"
         return ressum_df.to_dict(orient="records")
     except Exception as e:
         raise HTTPException(

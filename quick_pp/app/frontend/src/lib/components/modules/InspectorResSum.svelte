@@ -802,12 +802,14 @@
 					<div class="flex items-center gap-1">
 						{#if activeThicknessBasis}
 							<span
-								class="mono-num rounded-xs border border-slate-300 bg-[var(--bg-surface)] px-1 py-0.5 text-[9px] font-semibold text-slate-700"
+								class="mono-num rounded-xs border px-1 py-0.5 text-[9px] font-semibold {activeThicknessBasis === 'TVT'
+									? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+									: 'border-amber-300 bg-amber-100 text-amber-900'}"
 								title={activeThicknessBasis === 'TVT'
 									? 'True Vertical Thickness integrated from TVD/TVDSS'
-									: 'Measured Depth thickness (no TVD/TVDSS available)'}
+									: 'No valid TVD/TVDSS curve found — using Measured Depth (MD) fallback; thickness may be overstated in deviated wells'}
 							>
-								{activeThicknessBasis}
+								{activeThicknessBasis === 'TVT' ? 'TVT' : 'MD ⚠'}
 							</span>
 						{/if}
 						<span

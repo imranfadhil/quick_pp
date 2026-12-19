@@ -5,6 +5,11 @@
 	import { workbench } from '$lib/state/workbench.svelte';
 	import { depthFromMeters } from '$lib/utils/depthUnits';
 	import { downloadCsv, fmtNum } from '$lib/utils/formatters';
+	import {
+		buildWellMatrixCsvRows,
+		buildZonalVolumetricsCsvRows,
+		sortWellSummaryRows
+	} from '$lib/utils/volumetricExports';
 
 	const mv = workbench.multiWellVolumetrics;
 
@@ -32,61 +37,15 @@
 	function exportZonalCsv() {
 		const res = projectData.volumetricResult;
 		if (!res?.zonal_summary?.length) return;
-		const rows = res.zonal_summary.map((z: any) => ({
-			Zone: z.zone,
-			Wells: z.well_count,
-			Gross_m: z.mean_gross,
-			Net_Pay_m: z.mean_net_pay,
-			NTG_pay: z.ntg_pay,
-			PHIT_pay: z.mean_phit ?? z.mean_phie,
-			Sw_pay: z.mean_sw,
-			HCPT_m: z.mean_hcpt,
-			Mode: z.mode,
-			Area_Acres: z.area_mean ?? '',
-			GRV_10e6_m3: z.grv_mean ?? '',
-			STOIIP_1P_MMbbl: z.stoiip?.p90 ?? 0,
-			STOIIP_2P_MMbbl: z.stoiip?.p50 ?? 0,
-			STOIIP_3P_MMbbl: z.stoiip?.p10 ?? 0,
-			Rec_Oil_2P_MMbbl: z.rec_oil?.p50 ?? 0,
-			GIIP_1P_Bcf: z.giip?.p90 ?? 0,
-			GIIP_2P_Bcf: z.giip?.p50 ?? 0,
-			GIIP_3P_Bcf: z.giip?.p10 ?? 0,
-			Rec_Gas_2P_Bcf: z.rec_gas?.p50 ?? 0
-		}));
+		const rows = buildZonalVolumetricsCsvRows(res.zonal_summary);
 		downloadCsv('MultiWell_Zonal_Volumetrics.csv', Object.keys(rows[0]), rows);
 	}
 
 	function exportWellMatrixCsv() {
 		const res = projectData.volumetricResult;
 		if (!res?.well_summary?.length) return;
-		const hasShf = res.well_summary.some((w: any) => w.sw_shf !== undefined && w.sw_shf !== null);
-		const rows = res.well_summary.map((w: any) => {
-			const r: Record<string, any> = {
-				well_name: w.well_name,
-				zone: w.zone,
-				flag: w.flag ?? 'PAY',
-				top: w.top,
-				bottom: w.bottom,
-				gross: w.gross,
-				net: w.net ?? w.net_pay ?? 0,
-				ntg: w.ntg ?? w.ntg_pay ?? 0,
-				net_oil_pay: w.net_oil_pay ?? 0,
-				net_gas_pay: w.net_gas_pay ?? 0,
-				phit: w.phit ?? w.phie ?? 0,
-				sw: w.sw ?? 0
-			};
-			if (hasShf) {
-				r.sw_shf = w.sw_shf ?? '';
-			}
-			r.perm_geom = w.perm_geom ?? 0;
-			r.hcpt = w.hcpt ?? 0;
-			return r;
-		});
-		downloadCsv(
-			'MultiWell_Zonal_Well_Matrix.csv',
-			Object.keys(rows[0]),
-			rows
-		);
+		const rows = buildWellMatrixCsvRows(res.well_summary);
+		downloadCsv('MultiWell_Zonal_Well_Matrix.csv', Object.keys(rows[0]), rows);
 	}
 </script>
 
@@ -321,6 +280,8 @@
 									<th class="px-2 font-semibold">Well</th>
 									<th class="px-1.5 font-semibold">Zone</th>
 									<th class="px-1 text-center font-semibold">Flag</th>
+									<th class="px-1 text-center font-semibold">Basis</th>
+									<th class="px-1.5 text-left font-semibold">Cutoffs</th>
 									<th class="px-1.5 text-right font-semibold"
 										>Gross ({depthDisplay.unit})</th
 									>
@@ -328,12 +289,18 @@
 										>Net ({depthDisplay.unit})</th
 									>
 									<th class="px-1.5 text-right font-semibold">NTG</th>
-									<th class="px-1.5 text-right font-semibold">Φt</th>
+									<th class="px-1.5 text-right font-semibold">Φ</th>
 									<th class="px-1.5 text-right font-semibold">Sw</th>
 									{#if hasShf}
 										<th class="px-1.5 text-right font-semibold text-purple-700 bg-purple-50/50">Sw SHF</th>
 									{/if}
 									<th class="px-1.5 text-right font-semibold">K (mD)</th>
+									<th class="px-1.5 text-right font-semibold"
+										>Φh ({depthDisplay.unit})</th
+									>
+									<th class="px-1.5 text-right font-semibold"
+										>Kh (mD·{depthDisplay.unit})</th
+									>
 									<th class="px-1.5 text-right font-semibold"
 										>HCPT ({depthDisplay.unit})</th
 									>
@@ -341,7 +308,7 @@
 								</tr>
 							</thead>
 							<tbody class="divide-y divide-[var(--border-hairline)]">
-								{#each activeResult.well_summary as w}
+								{#each sortWellSummaryRows(activeResult.well_summary) as w}
 									{@const flagName = w.flag ?? 'PAY'}
 									<tr class="h-6 hover:bg-[var(--bg-subtle)]/50">
 										<td class="px-2 font-semibold text-slate-800">{w.well_name}</td>
@@ -358,6 +325,20 @@
 											}">
 												{flagName}
 											</span>
+										</td>
+										<td class="px-1 text-center">
+											{#if (w.thickness_basis ?? w.depth_basis) === 'TVT'}
+												<span class="inline-block rounded-xs bg-emerald-50 border border-emerald-200 px-1 py-0.2 text-[9px] font-semibold text-emerald-800" title="True Vertical Thickness integrated from TVD/TVDSS">
+													TVT
+												</span>
+											{:else}
+												<span class="inline-block rounded-xs bg-amber-100 border border-amber-300 px-1 py-0.2 text-[9px] font-bold text-amber-900" title="No valid TVD/TVDSS curve found — using Measured Depth (MD) fallback">
+													MD ⚠
+												</span>
+											{/if}
+										</td>
+										<td class="px-1.5 font-mono text-[9.5px] text-[var(--text-secondary)] whitespace-nowrap">
+											{w.cutoffs_applied ?? '—'}
 										</td>
 										<td class="mono-num px-1.5 text-right"
 											>{w.gross != null
@@ -382,12 +363,14 @@
 												: '—'}</td
 										>
 										<td class="mono-num px-1.5 text-right">{fmtNum(w.ntg ?? w.ntg_pay, 2)}</td>
-										<td class="mono-num px-1.5 text-right">{fmtNum(w.phit ?? w.phie, 3)}</td>
-										<td class="mono-num px-1.5 text-right">{fmtNum(w.sw, 3)}</td>
+										<td class="mono-num px-1.5 text-right">{(w.phit ?? w.phie) != null ? fmtNum(w.phit ?? w.phie, 3) : '—'}</td>
+										<td class="mono-num px-1.5 text-right">{w.sw != null ? fmtNum(w.sw, 3) : '—'}</td>
 										{#if hasShf}
 											<td class="mono-num px-1.5 text-right text-purple-800 bg-purple-50/30">{w.sw_shf !== undefined && w.sw_shf !== null ? fmtNum(w.sw_shf, 3) : '—'}</td>
 										{/if}
-										<td class="mono-num px-1.5 text-right">{fmtNum(w.perm_geom, 1)}</td>
+										<td class="mono-num px-1.5 text-right">{w.perm_geom != null ? fmtNum(w.perm_geom, 1) : '—'}</td>
+										<td class="mono-num px-1.5 text-right">{w.phi_h != null ? fmtNum(depthFromMeters(Number(w.phi_h), depthDisplay.unit), 2) : '—'}</td>
+										<td class="mono-num px-1.5 text-right">{w.kh != null ? fmtNum(depthFromMeters(Number(w.kh), depthDisplay.unit), 1) : '—'}</td>
 										<td class="mono-num px-1.5 text-right font-bold {flagName === 'PAY' ? 'text-emerald-800' : 'text-slate-500'}"
 											>{w.hcpt != null
 												? fmtNum(

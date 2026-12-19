@@ -18,6 +18,10 @@
 	import { depthFromMeters, depthToMeters } from '$lib/utils/depthUnits';
 	import { downloadCsv, fmtNum } from '$lib/utils/formatters';
 	import { normalizeSatBasis, satBasisCurves } from '$lib/utils/satBasis';
+	import {
+		buildWellMatrixCsvRows,
+		buildZonalVolumetricsCsvRows
+	} from '$lib/utils/volumetricExports';
 
 	const mv = workbench.multiWellVolumetrics;
 	const makeContactBinding = (field: 'goc' | 'owc' | 'gwc') => ({
@@ -475,63 +479,17 @@
 	function exportZonalCsv() {
 		const res = projectData.volumetricResult;
 		if (!res?.zonal_summary?.length) return;
-		const rows = res.zonal_summary.map((z: any) => ({
-			Zone: z.zone,
-			Wells: z.well_count,
-			Gross_m: z.mean_gross,
-			Net_Pay_m: z.mean_net_pay,
-			NTG_pay: z.ntg_pay,
-			PHIT_pay: z.mean_phit ?? z.mean_phie,
-			Sw_pay: z.mean_sw,
-			HCPT_m: z.mean_hcpt,
-			Mode: z.mode,
-			Area_Acres: z.area_mean ?? '',
-			GRV_10e6_m3: z.grv_mean ?? '',
-			STOIIP_1P_MMbbl: z.stoiip?.p90 ?? 0,
-			STOIIP_2P_MMbbl: z.stoiip?.p50 ?? 0,
-			STOIIP_3P_MMbbl: z.stoiip?.p10 ?? 0,
-			STOIIP_Mean_MMbbl: z.stoiip?.mean ?? 0,
-			Rec_Oil_2P_MMbbl: z.rec_oil?.p50 ?? 0,
-			GIIP_1P_Bcf: z.giip?.p90 ?? 0,
-			GIIP_2P_Bcf: z.giip?.p50 ?? 0,
-			GIIP_3P_Bcf: z.giip?.p10 ?? 0,
-			Rec_Gas_2P_Bcf: z.rec_gas?.p50 ?? 0,
-			Assoc_Gas_2P_Bcf: z.assoc_gas?.p50 ?? 0
-		}));
+		const rows = buildZonalVolumetricsCsvRows(res.zonal_summary, {
+			includeMeanAndAssocGas: true
+		});
 		downloadCsv('MultiWell_Zonal_Volumetrics.csv', Object.keys(rows[0]), rows);
 	}
 
 	function exportWellMatrixCsv() {
 		const res = projectData.volumetricResult;
 		if (!res?.well_summary?.length) return;
-		const hasShf = res.well_summary.some((w: any) => w.sw_shf !== undefined && w.sw_shf !== null);
-		const rows = res.well_summary.map((w: any) => {
-			const r: Record<string, any> = {
-				well_name: w.well_name,
-				zone: w.zone,
-				flag: w.flag ?? 'PAY',
-				top: w.top,
-				bottom: w.bottom,
-				gross: w.gross,
-				net: w.net ?? w.net_pay ?? 0,
-				ntg: w.ntg ?? w.ntg_pay ?? 0,
-				net_oil_pay: w.net_oil_pay ?? 0,
-				net_gas_pay: w.net_gas_pay ?? 0,
-				phit: w.phit ?? w.phie ?? 0,
-				sw: w.sw ?? 0
-			};
-			if (hasShf) {
-				r.sw_shf = w.sw_shf ?? '';
-			}
-			r.perm_geom = w.perm_geom ?? 0;
-			r.hcpt = w.hcpt ?? 0;
-			return r;
-		});
-		downloadCsv(
-			'MultiWell_Zonal_Well_Matrix.csv',
-			Object.keys(rows[0]),
-			rows
-		);
+		const rows = buildWellMatrixCsvRows(res.well_summary);
+		downloadCsv('MultiWell_Zonal_Well_Matrix.csv', Object.keys(rows[0]), rows);
 	}
 </script>
 

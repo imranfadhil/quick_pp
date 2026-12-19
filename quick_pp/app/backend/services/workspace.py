@@ -39633,6 +39633,7 @@ def workspace_multi_well_volumetrics(
 
         well_records: List[Dict[str, Any]] = []
         skipped_wells_basis: List[Dict[str, str]] = []
+        md_fallback_wells: List[str] = []
         for wdf in well_dfs:
             wn = str(wdf["WELL_NAME"].iloc[0])
 
@@ -39681,6 +39682,22 @@ def workspace_multi_well_volumetrics(
                 )
             )
 
+            # Prefer TVD over TVDSS for True Vertical Thickness (TVT) integration;
+            # keep TVDSS-first `tvd` series for gravity-driven contact alignment.
+            tvd_for_tvt: Optional[pd.Series] = None
+            w_thickness_basis = "MD"
+            for tvt_cand in (tvd_col, tvdss_col):
+                if tvt_cand is not None:
+                    cand_s = pd.to_numeric(wdf[tvt_cand], errors="coerce")
+                    if (
+                        cand_s.notna().sum() >= 2
+                        and float(cand_s.max() - cand_s.min()) > 0
+                    ):
+                        tvd_for_tvt = cand_s
+                        w_thickness_basis = "TVT"
+                        break
+            if w_thickness_basis == "MD":
+                md_fallback_wells.append(wn)
             # Robust Vclay / Vshale curve detection (picks up saved interpreted curve from Lithology step)
             vclay_candidates = (
                 "VCLAY",
@@ -39853,6 +39870,7 @@ def workspace_multi_well_volumetrics(
                     perm=perm.fillna(0.01).clip(lower=0.001),
                     zones=zones,
                     cutoffs=cutoffs_dict,
+                    tvd=tvd_for_tvt,
                 )
                 if rs_df.empty:
                     continue
@@ -39863,11 +39881,11 @@ def workspace_multi_well_volumetrics(
                     & (swt.fillna(1.0) <= sw_cut)
                 )
 
-                depth_diffs = np.abs(np.diff(depth.to_numpy()))
+                dz_ref = tvd_for_tvt if tvd_for_tvt is not None else depth
+                depth_diffs = np.abs(np.diff(dz_ref.dropna().to_numpy(dtype=float)))
+                depth_diffs = depth_diffs[depth_diffs > 0]
                 sample_dz = (
-                    float(np.median(depth_diffs))
-                    if len(depth_diffs) > 0 and np.median(depth_diffs) > 0
-                    else 0.1524
+                    float(np.median(depth_diffs)) if len(depth_diffs) > 0 else 0.1524
                 )
 
                 for _, row in rs_df.iterrows():
@@ -39892,29 +39910,27 @@ def workspace_multi_well_volumetrics(
                     net_v = float(row.get("net", 0.0))
                     ntg_v = float(row.get("ntg", 0.0))
 
-                    # Porosity (PHIT) for this cutoff stage
-                    phi_v = float(
+                    # Extensive reservoir-engineering properties (zero when net == 0)
+                    phi_raw = (
                         row.get("av_phit")
                         if pd.notna(row.get("av_phit")) and row.get("av_phit") > 0
                         else (
                             row.get("av_phit_pay")
                             if pd.notna(row.get("av_phit_pay"))
                             and row.get("av_phit_pay") > 0
-                            else 0.0
+                            else None
                         )
                     )
-                    # Water Saturation for this cutoff stage
-                    sw_v = float(
+                    sw_raw = (
                         row.get("av_swt")
                         if pd.notna(row.get("av_swt"))
                         else (
                             row.get("av_sw_pay")
                             if pd.notna(row.get("av_sw_pay"))
-                            else 1.0
+                            else None
                         )
                     )
-                    # Geometric mean Permeability for this cutoff stage
-                    perm_v = float(
+                    perm_raw = (
                         row.get("av_perm_gm")
                         if pd.notna(row.get("av_perm_gm")) and row.get("av_perm_gm") > 0
                         else (
@@ -39925,15 +39941,70 @@ def workspace_multi_well_volumetrics(
                                 row.get("av_perm_am")
                                 if pd.notna(row.get("av_perm_am"))
                                 and row.get("av_perm_am") > 0
-                                else 0.0
+                                else None
                             )
                         )
                     )
-                    hcpt_v = float(row.get("hcpt", net_v * phi_v * (1.0 - sw_v)))
+
+                    # Preserve null intensive averages on zero-net intervals so downstream
+                    # aggregations are never biased by artificial 0 porosity / 1 Sw values.
+                    if net_v > 0:
+                        phi_v: Optional[float] = (
+                            float(phi_raw) if phi_raw is not None else None
+                        )
+                        sw_v: Optional[float] = (
+                            float(sw_raw) if sw_raw is not None else None
+                        )
+                        perm_v: Optional[float] = (
+                            float(perm_raw) if perm_raw is not None else None
+                        )
+                        hcpt_default = (
+                            net_v * phi_v * (1.0 - sw_v)
+                            if phi_v is not None and sw_v is not None
+                            else 0.0
+                        )
+                        hcpt_v = float(row.get("hcpt", hcpt_default))
+                        phi_h_v = net_v * phi_v if phi_v is not None else 0.0
+                        kh_v = net_v * perm_v if perm_v is not None else 0.0
+                    else:
+                        phi_v = None
+                        sw_v = None
+                        perm_v = None
+                        hcpt_v = 0.0
+                        phi_h_v = 0.0
+                        kh_v = 0.0
+
+                    # Per-flag cutoffs applied (SPE/SPWLA hierarchical flag progression)
+                    row_vsh_cut: Optional[float] = None
+                    row_phi_cut: Optional[float] = None
+                    row_sw_cut: Optional[float] = None
+                    if flag_label == "ALL":
+                        cutoffs_applied_str = "None"
+                    elif flag_label == "ROCK":
+                        row_phi_cut = round(float(phi_cut), 4)
+                        cutoffs_applied_str = f"{basis_phi_name} >= {row_phi_cut:.3g}"
+                    elif flag_label == "RES":
+                        row_phi_cut = round(float(phi_cut), 4)
+                        row_vsh_cut = round(float(vsh_cut), 4)
+                        cutoffs_applied_str = (
+                            f"{basis_phi_name} >= {row_phi_cut:.3g}, "
+                            f"VSH <= {row_vsh_cut:.3g}"
+                        )
+                    elif flag_label == "PAY":
+                        row_phi_cut = round(float(phi_cut), 4)
+                        row_vsh_cut = round(float(vsh_cut), 4)
+                        row_sw_cut = round(float(sw_cut), 4)
+                        cutoffs_applied_str = (
+                            f"{basis_phi_name} >= {row_phi_cut:.3g}, "
+                            f"VSH <= {row_vsh_cut:.3g}, "
+                            f"{basis_sw_name} <= {row_sw_cut:.3g}"
+                        )
+                    else:
+                        cutoffs_applied_str = "None"
 
                     # Average SHF water saturation for this flag interval (if available)
                     sw_shf_v = None
-                    if shf_series is not None:
+                    if shf_series is not None and net_v > 0:
                         flag_samples_mask = zones == z_name
                         if flag_label == "ROCK":
                             flag_samples_mask = flag_samples_mask & (
@@ -40064,6 +40135,16 @@ def workspace_multi_well_volumetrics(
                             "fault_block": z_fb_val,
                             "pressure_system": z_ps_val,
                             "flag": flag_label,
+                            "cutoffs_applied": cutoffs_applied_str,
+                            "vsh_cut": row_vsh_cut,
+                            "phi_cut": row_phi_cut,
+                            "sw_cut": row_sw_cut,
+                            "sat_basis": active_vol_basis,
+                            "phi_basis_col": basis_phi_name,
+                            "sw_basis_col": basis_sw_name,
+                            "depth_basis": w_thickness_basis,
+                            "thickness_basis": w_thickness_basis,
+                            "md_fallback": w_thickness_basis == "MD",
                             "top": round(top_v, 2),
                             "bottom": round(bot_v, 2),
                             "gross": round(gross_v, 2),
@@ -40071,17 +40152,21 @@ def workspace_multi_well_volumetrics(
                             "ntg": round(ntg_v, 4),
                             "net_oil_pay": oil_pay_m,
                             "net_gas_pay": gas_pay_m,
-                            "phit": round(phi_v, 4),
-                            "sw": round(sw_v, 4),
+                            "phit": round(phi_v, 4) if phi_v is not None else None,
+                            "sw": round(sw_v, 4) if sw_v is not None else None,
                             "sw_shf": sw_shf_v,
-                            "perm_geom": round(perm_v, 2),
+                            "perm_geom": round(perm_v, 2)
+                            if perm_v is not None
+                            else None,
+                            "phi_h": round(phi_h_v, 2),
+                            "kh": round(kh_v, 2),
                             "hcpt": round(hcpt_v, 2),
                             # Backward compatibility aliases
                             "net_res": round(net_v, 2),
                             "ntg_res": round(ntg_v, 4),
                             "net_pay": round(net_v, 2),
                             "ntg_pay": round(ntg_v, 4),
-                            "phie": round(phi_v, 4),
+                            "phie": round(phi_v, 4) if phi_v is not None else None,
                             "curves_used": {
                                 "vsh": vclay_col or "None",
                                 "phi": phi_col or "None",
@@ -40104,6 +40189,17 @@ def workspace_multi_well_volumetrics(
             raise ValueError(
                 "No valid reservoir summary zones computed across selected wells."
             )
+
+        # Deterministic stratigraphic & hierarchical flag ordering: ALL -> ROCK -> RES -> PAY
+        _flag_order = {"ALL": 0, "ROCK": 1, "RES": 2, "PAY": 3}
+        well_records.sort(
+            key=lambda r: (
+                str(r.get("well_name", "")),
+                float(r.get("top", 0.0)) if r.get("top") is not None else 0.0,
+                str(r.get("zone", "")),
+                _flag_order.get(str(r.get("flag", "")).upper(), 99),
+            )
+        )
 
         # Group by zone
         zone_groups: Dict[str, List[Dict[str, Any]]] = {}
@@ -40159,8 +40255,29 @@ def workspace_multi_well_volumetrics(
 
             # For volumetric Monte Carlo distributions, strictly use the PAY rows (or RES if pay is 0)
             pay_rows = [r for r in rows if r.get("flag") == "PAY"]
+            flag_used = "PAY"
             if not pay_rows:
-                pay_rows = [r for r in rows if r.get("flag") == "RES"] or rows
+                res_fallback = [r for r in rows if r.get("flag") == "RES"]
+                if res_fallback:
+                    pay_rows = res_fallback
+                    flag_used = "RES"
+                else:
+                    pay_rows = rows
+                    flag_used = "ALL"
+
+            if flag_used == "PAY":
+                zone_cutoffs_applied = (
+                    f"{basis_phi_name} >= {float(phi_cut):.3g}, "
+                    f"VSH <= {float(vsh_cut):.3g}, "
+                    f"{basis_sw_name} <= {float(sw_cut):.3g}"
+                )
+            elif flag_used == "RES":
+                zone_cutoffs_applied = (
+                    f"{basis_phi_name} >= {float(phi_cut):.3g}, "
+                    f"VSH <= {float(vsh_cut):.3g}"
+                )
+            else:
+                zone_cutoffs_applied = "None"
 
             res_rows = [r for r in rows if r.get("flag") == "RES"]
 
@@ -40174,12 +40291,20 @@ def workspace_multi_well_volumetrics(
             net_oil_pay_vals = [r.get("net_oil_pay", r["net"]) for r in pay_rows]
             net_gas_pay_vals = [r.get("net_gas_pay", 0.0) for r in pay_rows]
             phie_vals = [
-                r.get("phit", r.get("phie", 0.0))
+                r["phit"]
                 for r in pay_rows
-                if r.get("phit", r.get("phie", 0.0)) > 0
+                if r.get("phit") is not None and r["phit"] > 0
             ]
-            sw_vals = [r["sw"] for r in pay_rows if r["sw"] > 0]
-            perm_vals = [r["perm_geom"] for r in pay_rows if r["perm_geom"] > 0]
+            sw_vals = [
+                r["sw"] for r in pay_rows if r.get("sw") is not None and r["sw"] > 0
+            ]
+            perm_vals = [
+                r["perm_geom"]
+                for r in pay_rows
+                if r.get("perm_geom") is not None and r["perm_geom"] > 0
+            ]
+            phi_h_vals = [r.get("phi_h", 0.0) for r in pay_rows]
+            kh_vals = [r.get("kh", 0.0) for r in pay_rows]
             hcpt_vals = [r["hcpt"] for r in pay_rows]
 
             mean_gross = float(np.mean(gross_vals)) if gross_vals else 0.0
@@ -40193,6 +40318,8 @@ def workspace_multi_well_volumetrics(
             mean_phie = float(np.mean(phie_vals)) if phie_vals else 0.15
             mean_sw = float(np.mean(sw_vals)) if sw_vals else 0.40
             mean_perm = float(np.mean(perm_vals)) if perm_vals else 10.0
+            mean_phi_h = float(np.mean(phi_h_vals)) if phi_h_vals else 0.0
+            mean_kh = float(np.mean(kh_vals)) if kh_vals else 0.0
             mean_hcpt = float(np.mean(hcpt_vals)) if hcpt_vals else 0.0
 
             # Regime
@@ -40659,12 +40786,34 @@ def workspace_multi_well_volumetrics(
                     and str(r["pressure_system"]).strip()
                 }
             )
+            z_bases = {str(r.get("thickness_basis", "MD")) for r in rows}
+            z_md_wells = sorted(
+                {str(r["well_name"]) for r in rows if r.get("thickness_basis") == "MD"}
+            )
+            z_thickness_basis = (
+                "TVT"
+                if z_bases == {"TVT"}
+                else ("MD" if z_bases == {"MD"} else "MIXED")
+            )
             zonal_summaries.append(
                 {
                     "zone": z_name,
                     "fault_block": ", ".join(z_fbs) if z_fbs else None,
                     "pressure_system": ", ".join(z_pss) if z_pss else None,
                     "well_count": w_count,
+                    "flag_used": flag_used,
+                    "sat_basis": active_vol_basis,
+                    "saturation_method": req.saturation_method,
+                    "thickness_basis": z_thickness_basis,
+                    "md_fallback_wells": z_md_wells,
+                    "vsh_cut": round(float(vsh_cut), 4)
+                    if flag_used in ("RES", "PAY")
+                    else None,
+                    "phi_cut": round(float(phi_cut), 4)
+                    if flag_used in ("ROCK", "RES", "PAY")
+                    else None,
+                    "sw_cut": round(float(sw_cut), 4) if flag_used == "PAY" else None,
+                    "cutoffs_applied": zone_cutoffs_applied,
                     "regime": regime_label,
                     "contacts": zc,
                     "mean_gross": round(mean_gross, 2),
@@ -40678,6 +40827,8 @@ def workspace_multi_well_volumetrics(
                     "mean_phit": round(mean_phie, 3),
                     "mean_sw": round(mean_sw, 3),
                     "mean_perm_geom": round(mean_perm, 2),
+                    "mean_phi_h": round(mean_phi_h, 2),
+                    "mean_kh": round(mean_kh, 2),
                     "mean_hcpt": round(mean_hcpt, 2),
                     "mode": req.mode,
                     "area_mean": round(float(np.mean(lhs_df["area"])), 1)
@@ -40769,9 +40920,28 @@ def workspace_multi_well_volumetrics(
                     combined_lhs[c_name].to_numpy(), c_name, c_lbl, c_unit
                 )
 
+        all_bases = {str(r.get("thickness_basis", "MD")) for r in well_records}
+        field_thickness_basis = (
+            "TVT"
+            if all_bases == {"TVT"}
+            else ("MD" if all_bases == {"MD"} else "MIXED")
+        )
+        field_md_fallback_wells = sorted(set(md_fallback_wells))
+
         field_totals = {
             "total_wells": len({r["well_name"] for r in well_records}),
             "total_zones": len(zonal_summaries),
+            "sat_basis": active_vol_basis,
+            "thickness_basis": field_thickness_basis,
+            "md_fallback_wells": field_md_fallback_wells,
+            "vsh_cut": round(float(vsh_cut), 4),
+            "phi_cut": round(float(phi_cut), 4),
+            "sw_cut": round(float(sw_cut), 4),
+            "cutoffs_applied": (
+                f"{basis_phi_name} >= {float(phi_cut):.3g}, "
+                f"VSH <= {float(vsh_cut):.3g}, "
+                f"{basis_sw_name} <= {float(sw_cut):.3g}"
+            ),
             "stoiip": field_st,
             "rec_oil": field_ro,
             "giip": field_gi,
@@ -41083,6 +41253,16 @@ def workspace_multi_well_volumetrics(
                     ro_roll = {"p90": 0.0, "p50": 0.0, "p10": 0.0, "mean": 0.0}
                     gi_roll = {"p90": 0.0, "p50": 0.0, "p10": 0.0, "mean": 0.0}
                     rg_roll = {"p90": 0.0, "p50": 0.0, "p10": 0.0, "mean": 0.0}
+                phi_vals_b = [
+                    float(r["phie"])
+                    for r in rows
+                    if r.get("phie") is not None and math.isfinite(float(r["phie"]))
+                ]
+                sw_vals_b = [
+                    float(r["sw"])
+                    for r in rows
+                    if r.get("sw") is not None and math.isfinite(float(r["sw"]))
+                ]
                 out_rows.append(
                     {
                         "label": label,
@@ -41090,22 +41270,32 @@ def workspace_multi_well_volumetrics(
                         "zone_count": len(z_set),
                         "zones": z_set,
                         "mean_gross": round(
-                            float(np.mean([r.get("gross", 0.0) for r in rows])), 2
+                            float(
+                                np.mean([float(r.get("gross") or 0.0) for r in rows])
+                            ),
+                            2,
                         ),
                         "mean_net_pay": round(
-                            float(np.mean([r.get("net_pay", 0.0) for r in rows])), 2
+                            float(
+                                np.mean([float(r.get("net_pay") or 0.0) for r in rows])
+                            ),
+                            2,
                         ),
                         "ntg_pay": round(
-                            float(np.mean([r.get("ntg_pay", 0.0) for r in rows])), 3
+                            float(
+                                np.mean([float(r.get("ntg_pay") or 0.0) for r in rows])
+                            ),
+                            3,
                         ),
-                        "mean_phie": round(
-                            float(np.mean([r.get("phie", 0.0) for r in rows])), 3
-                        ),
-                        "mean_sw": round(
-                            float(np.mean([r.get("sw", 0.0) for r in rows])), 3
-                        ),
+                        "mean_phie": round(float(np.mean(phi_vals_b)), 3)
+                        if phi_vals_b
+                        else None,
+                        "mean_sw": round(float(np.mean(sw_vals_b)), 3)
+                        if sw_vals_b
+                        else None,
                         "mean_hcpt": round(
-                            float(np.mean([r.get("hcpt", 0.0) for r in rows])), 2
+                            float(np.mean([float(r.get("hcpt") or 0.0) for r in rows])),
+                            2,
                         ),
                         "stoiip": {
                             "p90": round(float(st_roll["p90"]), 2),
