@@ -781,7 +781,7 @@
 							<div class="flex items-center justify-between border-b border-purple-200 pb-2 mb-2">
 								<div>
 									<h4 class="font-bold text-xs text-purple-950 flex items-center gap-1.5">
-										<span>⚡ 1D Hypsometric Saturation-Height Function (SPE-PRMS Mode 2)</span>
+										<span>⚡ 1D Hypsometric Saturation-Height Function</span>
 									</h4>
 									<p class="text-[11px] text-purple-800">
 										Physics-coupled capillary transition zone evaluation eliminating lumped arithmetic averaging bias.
@@ -980,11 +980,11 @@
 									Basis of Estimate & Reservoir Assumptions Register
 								</h4>
 								<p class="text-[11px] text-[var(--text-secondary)]">
-									Formal audit documentation complying with SPE/WPC/AAPG/SPEE Petroleum Resources Management System (PRMS 2018).
+									Structured basis documentation aligned with SPE/WPC/AAPG/SPEE Petroleum Resources Management System (PRMS 2018) terminology.
 								</p>
 							</div>
-							<span class="rounded-xs bg-emerald-100 text-emerald-900 border border-emerald-300 px-2 py-0.5 text-xs font-bold">
-								SPE-PRMS Compliant
+							<span class="rounded-xs bg-blue-50 text-blue-900 border border-blue-200 px-2 py-0.5 text-xs font-bold">
+								PRMS-Oriented
 							</span>
 						</div>
 

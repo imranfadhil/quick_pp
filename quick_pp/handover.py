@@ -283,11 +283,19 @@ def _compute_well_zonal_summary(
 
     df = well_df.sort_values("DEPTH").reset_index(drop=True)
     depths = pd.to_numeric(df["DEPTH"], errors="coerce").to_numpy(dtype=float)
-    tvd_arr = (
-        pd.to_numeric(df["TVD"], errors="coerce").to_numpy(dtype=float)
-        if "TVD" in df.columns and df["TVD"].notna().sum() >= 2
-        else None
-    )
+    # Prefer TVD over TVDSS for True Vertical Thickness (TVT) integration
+    tvd_arr: Optional[np.ndarray] = None
+    thickness_basis = "MD"
+    for tvd_cand in ("TVD", "TVDSS"):
+        if tvd_cand in df.columns:
+            cand_arr = pd.to_numeric(df[tvd_cand], errors="coerce").to_numpy(
+                dtype=float
+            )
+            finite_c = cand_arr[np.isfinite(cand_arr)]
+            if finite_c.size >= 2 and float(finite_c.max() - finite_c.min()) > 0:
+                tvd_arr = cand_arr
+                thickness_basis = "TVT"
+                break
 
     # Resolve VSHALE / VCLAY, PHIE/PHIT, SWE/SWT, PERM_TRANS/PERM
     vsh_col = next(
@@ -392,6 +400,142 @@ def _compute_well_zonal_summary(
             tvd=tvd_arr,
         )
         if not res_df.empty:
+            phi_basis_name = phi_col or ("PHIE" if use_eff else "PHIT")
+            sw_basis_name = sw_col or ("SWE" if use_eff else "SWT")
+            basis_label = "effective" if use_eff else "total"
+            vsh_cut_val = float(active_cutoffs.get("VSHALE", 0.4))
+            phi_cut_val = float(
+                active_cutoffs.get(phi_basis_name, active_cutoffs.get("PHIT", 0.01))
+            )
+            sw_cut_val = float(
+                active_cutoffs.get(sw_basis_name, active_cutoffs.get("SWT", 0.9))
+            )
+
+            flag_norm = (
+                res_df["flag"]
+                .astype(str)
+                .str.strip()
+                .str.lower()
+                .map({"all": "ALL", "rock": "ROCK", "reservoir": "RES", "pay": "PAY"})
+                .fillna(res_df["flag"].astype(str).str.upper())
+            )
+            res_df["flag"] = flag_norm
+            res_df["_flag_rank"] = flag_norm.map(
+                {"ALL": 0, "ROCK": 1, "RES": 2, "PAY": 3}
+            ).fillna(99)
+            if "top" in res_df.columns:
+                res_df = res_df.sort_values(
+                    ["top", "zones", "_flag_rank"],
+                    kind="stable",
+                ).reset_index(drop=True)
+            else:
+                res_df = res_df.sort_values(
+                    ["zones", "_flag_rank"],
+                    kind="stable",
+                ).reset_index(drop=True)
+            res_df = res_df.drop(columns=["_flag_rank"])
+
+            # Null-safe zero-net handling: preserve NaN for intensive properties
+            if "net" in res_df.columns:
+                zero_net_mask = (
+                    pd.to_numeric(res_df["net"], errors="coerce").fillna(0.0) <= 0
+                )
+                intensive_cols = [
+                    c
+                    for c in (
+                        "av_phit",
+                        "av_swt",
+                        "av_vshale",
+                        "av_perm_am",
+                        "av_perm_gm",
+                        "av_perm_hm",
+                        "av_perm_pw",
+                        "av_phit_pay",
+                        "av_sw_pay",
+                        "av_perm_arith_pay",
+                        "av_perm_geom_pay",
+                        "av_perm_harm_pay",
+                        "av_perm_power_pay",
+                        "kv_kh_ratio",
+                    )
+                    if c in res_df.columns
+                ]
+                if zero_net_mask.any() and intensive_cols:
+                    res_df.loc[zero_net_mask, intensive_cols] = np.nan
+
+            # Per-flag cutoffs & metadata columns (consistent with UI & CSV exports)
+            vsh_cuts: List[Optional[float]] = []
+            phi_cuts: List[Optional[float]] = []
+            sw_cuts: List[Optional[float]] = []
+            cutoffs_applied_list: List[str] = []
+            for flg in res_df["flag"]:
+                if flg == "ALL":
+                    vsh_cuts.append(None)
+                    phi_cuts.append(None)
+                    sw_cuts.append(None)
+                    cutoffs_applied_list.append("None")
+                elif flg == "ROCK":
+                    vsh_cuts.append(None)
+                    phi_cuts.append(round(phi_cut_val, 4))
+                    sw_cuts.append(None)
+                    cutoffs_applied_list.append(
+                        f"{phi_basis_name} >= {phi_cut_val:.3g}"
+                    )
+                elif flg == "RES":
+                    vsh_cuts.append(round(vsh_cut_val, 4))
+                    phi_cuts.append(round(phi_cut_val, 4))
+                    sw_cuts.append(None)
+                    cutoffs_applied_list.append(
+                        f"{phi_basis_name} >= {phi_cut_val:.3g}, VSH <= {vsh_cut_val:.3g}"
+                    )
+                elif flg == "PAY":
+                    vsh_cuts.append(round(vsh_cut_val, 4))
+                    phi_cuts.append(round(phi_cut_val, 4))
+                    sw_cuts.append(round(sw_cut_val, 4))
+                    cutoffs_applied_list.append(
+                        f"{phi_basis_name} >= {phi_cut_val:.3g}, "
+                        f"VSH <= {vsh_cut_val:.3g}, "
+                        f"{sw_basis_name} <= {sw_cut_val:.3g}"
+                    )
+                else:
+                    vsh_cuts.append(None)
+                    phi_cuts.append(None)
+                    sw_cuts.append(None)
+                    cutoffs_applied_list.append("None")
+
+            res_df["THICKNESS_BASIS"] = thickness_basis
+            res_df["MD_FALLBACK"] = thickness_basis == "MD"
+            res_df["PORO_SAT_BASIS"] = basis_label
+            res_df["PHI_BASIS_COL"] = phi_basis_name
+            res_df["SW_BASIS_COL"] = sw_basis_name
+            res_df["VSH_CUT"] = vsh_cuts
+            res_df["PHI_CUT"] = phi_cuts
+            res_df["SW_CUT"] = sw_cuts
+            res_df["CUTOFFS_APPLIED"] = cutoffs_applied_list
+
+            # Reservoir capacity columns (PHI_H, KH)
+            net_s = (
+                pd.to_numeric(res_df["net"], errors="coerce").fillna(0.0)
+                if "net" in res_df.columns
+                else pd.Series(0.0, index=res_df.index)
+            )
+            phi_s = (
+                pd.to_numeric(res_df["av_phit"], errors="coerce")
+                if "av_phit" in res_df.columns
+                else pd.Series(np.nan, index=res_df.index)
+            )
+            perm_s = (
+                pd.to_numeric(res_df["av_perm_gm"], errors="coerce")
+                if "av_perm_gm" in res_df.columns
+                else pd.Series(np.nan, index=res_df.index)
+            )
+            res_df["PHI_H"] = (
+                (net_s * phi_s).where((net_s > 0) & phi_s.notna(), 0.0).round(3)
+            )
+            res_df["KH"] = (
+                (net_s * perm_s).where((net_s > 0) & perm_s.notna(), 0.0).round(2)
+            )
+
             res_df.insert(0, "WELL_NAME", well_name)
         return res_df
     except Exception as e:

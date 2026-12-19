@@ -365,6 +365,32 @@ def build_static_reservoir_summaries(
         if not wz.empty:
             wz["DEPTH_UOM"] = ctx.units.depth_unit
             wz["KH_UOM"] = ctx.units.kh_unit
+            wz["MD_FALLBACK"] = wz["THICKNESS_BASIS"] == "MD"
+            phi_cut_w = w.cutoffs.get(ctx.primary_poro_name, w.cutoffs.get("PHIT"))
+            vsh_cut_w = w.cutoffs.get("VSHALE")
+            sw_cut_w = w.cutoffs.get(ctx.primary_sw_name, w.cutoffs.get("SWT"))
+            wz["VSH_CUT"] = (
+                round(float(vsh_cut_w), 4) if vsh_cut_w is not None else np.nan
+            )
+            wz["PHI_CUT"] = (
+                round(float(phi_cut_w), 4) if phi_cut_w is not None else np.nan
+            )
+            wz["SW_CUT"] = round(float(sw_cut_w), 4) if sw_cut_w is not None else np.nan
+            cut_parts = []
+            if phi_cut_w is not None:
+                cut_parts.append(f"{ctx.primary_poro_name} >= {float(phi_cut_w):.3g}")
+            if vsh_cut_w is not None:
+                cut_parts.append(f"VSH <= {float(vsh_cut_w):.3g}")
+            if sw_cut_w is not None:
+                cut_parts.append(f"{ctx.primary_sw_name} <= {float(sw_cut_w):.3g}")
+            wz["CUTOFFS_APPLIED"] = ", ".join(cut_parts) if cut_parts else "None"
+            poro_col_w = f"{ctx.primary_poro_name}_AVG"
+            if poro_col_w in wz.columns and "NET_PAY_TVT" in wz.columns:
+                net_w = pd.to_numeric(wz["NET_PAY_TVT"], errors="coerce").fillna(0.0)
+                phi_w = pd.to_numeric(wz[poro_col_w], errors="coerce")
+                wz["PHI_H"] = (
+                    (net_w * phi_w).where((net_w > 0) & phi_w.notna(), 0.0).round(3)
+                )
             wz_dfs.append(wz)
 
         if w.rock_flag_col and w.rock_flag_col in df.columns:
@@ -389,6 +415,38 @@ def build_static_reservoir_summaries(
             if not wzrt.empty:
                 wzrt["DEPTH_UOM"] = ctx.units.depth_unit
                 wzrt["KH_UOM"] = ctx.units.kh_unit
+                wzrt["MD_FALLBACK"] = wzrt["THICKNESS_BASIS"] == "MD"
+                phi_cut_w = w.cutoffs.get(ctx.primary_poro_name, w.cutoffs.get("PHIT"))
+                vsh_cut_w = w.cutoffs.get("VSHALE")
+                sw_cut_w = w.cutoffs.get(ctx.primary_sw_name, w.cutoffs.get("SWT"))
+                wzrt["VSH_CUT"] = (
+                    round(float(vsh_cut_w), 4) if vsh_cut_w is not None else np.nan
+                )
+                wzrt["PHI_CUT"] = (
+                    round(float(phi_cut_w), 4) if phi_cut_w is not None else np.nan
+                )
+                wzrt["SW_CUT"] = (
+                    round(float(sw_cut_w), 4) if sw_cut_w is not None else np.nan
+                )
+                cut_parts = []
+                if phi_cut_w is not None:
+                    cut_parts.append(
+                        f"{ctx.primary_poro_name} >= {float(phi_cut_w):.3g}"
+                    )
+                if vsh_cut_w is not None:
+                    cut_parts.append(f"VSH <= {float(vsh_cut_w):.3g}")
+                if sw_cut_w is not None:
+                    cut_parts.append(f"{ctx.primary_sw_name} <= {float(sw_cut_w):.3g}")
+                wzrt["CUTOFFS_APPLIED"] = ", ".join(cut_parts) if cut_parts else "None"
+                poro_col_w = f"{ctx.primary_poro_name}_AVG"
+                if poro_col_w in wzrt.columns and "NET_PAY_TVT" in wzrt.columns:
+                    net_w = pd.to_numeric(wzrt["NET_PAY_TVT"], errors="coerce").fillna(
+                        0.0
+                    )
+                    phi_w = pd.to_numeric(wzrt[poro_col_w], errors="coerce")
+                    wzrt["PHI_H"] = (
+                        (net_w * phi_w).where((net_w > 0) & phi_w.notna(), 0.0).round(3)
+                    )
                 wzrt_dfs.append(wzrt)
 
     poro_avg_col = f"{ctx.primary_poro_name}_AVG"
@@ -413,8 +471,14 @@ def build_static_reservoir_summaries(
         "KV_KH",
         "KH_SUM",
         "KH_SUM_RES",
+        "PHI_H",
         "HCPV_THICKNESS",
+        "VSH_CUT",
+        "PHI_CUT",
+        "SW_CUT",
+        "CUTOFFS_APPLIED",
         "THICKNESS_BASIS",
+        "MD_FALLBACK",
         "PORO_SAT_BASIS",
         "DEPTH_UOM",
         "KH_UOM",

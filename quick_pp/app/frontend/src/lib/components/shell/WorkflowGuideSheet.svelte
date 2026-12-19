@@ -884,7 +884,7 @@
 					</div>
 
 					<p>
-						Applies Vsh, porosity, Sw, and optional permeability cutoffs, runs PRMS 95% HCPV
+						Applies Vsh, porosity, Sw, and optional permeability cutoffs, runs 95% HCPV heuristic
 						empirical cutoff sensitivity sweeps, computes thickness- and pore-volume-weighted
 						zonal averages, propagates stochastic log uncertainty (P10/P50/P90), and upscales
 						fine logs onto coarse cellular grids.
@@ -910,7 +910,7 @@
 					<div class="grid grid-cols-2 gap-2 text-[10px]">
 						<div>
 							<span class="font-bold text-[var(--text-primary)]">Inputs &amp; Cutoffs:</span> VCLAY/VSHALE,
-							PHIT/SWT (default) or PHIE/SWE, PERM_TRANS/PERM (optional k_min), PRMS 95% HCPV Sensitivity
+							PHIT/SWT (default) or PHIE/SWE, PERM_TRANS/PERM (optional k_min), 95% HCPV Sensitivity
 						</div>
 						<div>
 							<span class="font-bold text-[var(--text-primary)]">Outputs:</span> RES_FLAG,
@@ -1459,7 +1459,7 @@
 					</div>
 
 					<p>
-						Runs pooled PRMS 95% HCPV cutoff sensitivity sweeps, inherits Step 5 SHF / FPT
+						Runs pooled 95% HCPV heuristic cutoff sensitivity sweeps, inherits Step 5 SHF / FPT
 						fluid contacts (OWC, GOC, GWC, FWL), supports AREA or GRV geometry and
 						Log-Average vs. 1D Hypsometric SHF saturation integration, and executes Iman-Conover
 						Latin Hypercube Monte Carlo simulation for P90/P50/P10 Oil &amp; Gas reserves and

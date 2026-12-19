@@ -102,7 +102,7 @@
 		if (typeof vshale === 'number') mv.vshMax = vshale;
 		if (typeof phit === 'number') mv.phitMin = phit;
 		if (typeof swt === 'number') mv.swtMax = swt;
-		cutoffsAppliedMessage = 'Recommended PRMS Cut-offs Applied ✓';
+		cutoffsAppliedMessage = 'Recommended Cutoff Thresholds Applied ✓';
 		setTimeout(() => {
 			cutoffsAppliedMessage = null;
 		}, 3500);
@@ -666,10 +666,10 @@
 			{/if}
 		</ParameterSection>
 
-		<!-- Saturation Assessment Method (SPE-PRMS Mode 1 vs Mode 2) -->
+		<!-- Saturation Assessment Method (Log-Average Sw vs 1D Hypsometric SHF) -->
 		<ParameterSection
 			title="Saturation Assessment Method"
-			badge={mv.saturationMethod === 'shf' ? 'SHF Physics (Mode 2)' : 'Lumped Sw (Mode 1)'}
+			badge={mv.saturationMethod === 'shf' ? 'SHF Physics' : 'Log-Average Sw'}
 		>
 			<div class="flex items-center justify-between py-1 text-xs">
 				<span class="font-medium text-[var(--text-secondary)]">Sw Method:</span>
@@ -790,7 +790,7 @@
 				</div>
 			{:else}
 				<div class="mt-1 text-[10px] text-[var(--text-muted)] italic">
-					Using lumped well log cut-off water saturation distribution (SPE-PRMS Mode 1).
+					Using lumped well-log cut-off water saturation distribution.
 				</div>
 			{/if}
 		</ParameterSection>
@@ -863,13 +863,13 @@
 				step={0.02}
 			/>
 
-			<!-- Cutoff Sensitivity & PRMS Optimization -->
+			<!-- Cutoff Sensitivity & Empirical HCPV Target -->
 			<div class="mt-3 border-t border-[var(--border-hairline)] pt-2.5">
 				<div class="flex items-center justify-between">
 					<div class="flex items-center gap-1.5">
 						<span class="text-[11px] font-bold text-[var(--text-primary)]">Sensitivity Analysis</span>
-						<span class="rounded-xs bg-blue-50 px-1 py-0.2 text-[9px] font-medium text-blue-700 border border-blue-200">
-							PRMS {sensitivityTargetPct}% HCPV
+						<span class="rounded-xs bg-blue-50 px-1 py-0.2 text-[9px] font-medium text-blue-700 border border-blue-200" title="Empirical screening heuristic — not prescribed by SPE-PRMS; calibrate cutoffs to core, flow, and test data">
+							{sensitivityTargetPct}% HCPV Target
 						</span>
 					</div>
 					<button
@@ -903,7 +903,7 @@
 									? 'bg-[var(--accent-primary)] text-white font-semibold'
 									: 'bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'}"
 							>
-								{pct}% {pct === 95 ? '(PRMS)' : ''}
+								{pct}% {pct === 95 ? '(Default)' : ''}
 							</button>
 						{/each}
 					</div>
@@ -1164,7 +1164,7 @@
 						<div class="flex items-center justify-center gap-3 pt-1 text-[8.5px] text-[var(--text-secondary)]">
 							<span class="flex items-center gap-1">
 								<span class="inline-block h-2 w-2 rounded-full bg-emerald-600"></span>
-								<span>Recommended (95%)</span>
+								<span>Recommended ({sensitivityTargetPct}%)</span>
 							</span>
 							<span class="flex items-center gap-1">
 								<span class="inline-block h-2 w-2 rounded-full bg-amber-500"></span>
@@ -1172,7 +1172,7 @@
 							</span>
 							<span class="flex items-center gap-1">
 								<span class="inline-block h-0.5 w-3 border-b border-dashed border-slate-400"></span>
-								<span>Target PRMS</span>
+								<span>Target ({sensitivityTargetPct}%)</span>
 							</span>
 						</div>
 					</div>

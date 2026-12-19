@@ -11998,7 +11998,7 @@ export interface components {
             min_depth?: number | null;
             /**
              * Percentile
-             * @description Target recovery percentile of maximum hydrocarbon pore volume (HCPV) (PRMS recommended: 95%)
+             * @description Target recovery percentile of maximum hydrocarbon pore volume (HCPV) (default heuristic: 95%; not a PRMS mandate — calibrate to core/flow/test data)
              * @default 95
              */
             percentile: number;
@@ -14936,7 +14936,7 @@ export interface components {
             min_depth?: number | null;
             /**
              * Percentile
-             * @description Target recovery percentile of maximum hydrocarbon pore volume (HCPV) (PRMS recommended: 95%)
+             * @description Target recovery percentile of maximum hydrocarbon pore volume (HCPV) (default heuristic: 95%; not a PRMS mandate — calibrate to core/flow/test data)
              * @default 95
              */
             percentile: number;

@@ -5928,7 +5928,7 @@ class WorkspaceCutoffsSensitivityRequest(WorkspaceFilterBase):
         95.0,
         ge=50.0,
         le=99.9,
-        description="Target recovery percentile of maximum hydrocarbon pore volume (HCPV) (PRMS recommended: 95%)",
+        description="Target recovery percentile of maximum hydrocarbon pore volume (HCPV) (default heuristic: 95%; not a PRMS mandate — calibrate to core/flow/test data)",
     )
 
 
@@ -41013,7 +41013,7 @@ def workspace_multi_well_volumetrics(
 
         assumptions_register = {
             "standard": "SPE-PRMS (2018) Guidelines for Evaluation of Petroleum Reserves and Resources",
-            "saturation_method": "1D Hypsometric Saturation-Height Function (SPE-PRMS Mode 2)"
+            "saturation_method": "1D Hypsometric Saturation-Height Function"
             if req.saturation_method == "shf"
             else "Log-Derived Average Sw (Lumped Distribution Mode 1)",
             "structural_mode": "Drainage Area (Acres × Net Pay)"

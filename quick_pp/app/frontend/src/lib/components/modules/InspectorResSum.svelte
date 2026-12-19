@@ -342,7 +342,7 @@
 		if (typeof vshale === 'number') rp.vshMax = vshale;
 		if (typeof phit === 'number') rp.phitMin = phit;
 		if (typeof swt === 'number') rp.swtMax = swt;
-		cutoffsAppliedMessage = 'Recommended PRMS Cut-offs Applied ✓';
+		cutoffsAppliedMessage = 'Recommended Cutoff Thresholds Applied ✓';
 		executeResSum(false);
 		setTimeout(() => {
 			cutoffsAppliedMessage = null;
@@ -876,13 +876,13 @@
 				{/if}
 			</div>
 
-			<!-- Cutoff Sensitivity & PRMS Optimization -->
+			<!-- Cutoff Sensitivity & Empirical HCPV Target -->
 			<div class="mt-3 border-t border-[var(--border-hairline)] pt-2.5">
 				<div class="flex items-center justify-between">
 					<div class="flex items-center gap-1.5">
 						<span class="text-[11px] font-bold text-[var(--text-primary)]">Sensitivity Analysis</span>
-						<span class="rounded-xs bg-blue-50 px-1 py-0.2 text-[9px] font-medium text-blue-700 border border-blue-200">
-							PRMS {sensitivityTargetPct}% HCPV
+						<span class="rounded-xs bg-blue-50 px-1 py-0.2 text-[9px] font-medium text-blue-700 border border-blue-200" title="Empirical screening heuristic — not prescribed by SPE-PRMS; calibrate cutoffs to core, flow, and test data">
+							{sensitivityTargetPct}% HCPV Target
 						</span>
 					</div>
 					<button
@@ -916,7 +916,7 @@
 									? 'bg-[var(--accent-primary)] text-white font-semibold'
 									: 'bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'}"
 							>
-								{pct}% {pct === 95 ? '(PRMS)' : ''}
+								{pct}% {pct === 95 ? '(Default)' : ''}
 							</button>
 						{/each}
 					</div>
@@ -1190,7 +1190,7 @@
 							</span>
 							<span class="flex items-center gap-1">
 								<span class="inline-block h-0.5 w-3 border-b border-dashed border-slate-400"></span>
-								<span>Target PRMS</span>
+								<span>Target ({sensitivityTargetPct}%)</span>
 							</span>
 						</div>
 					</div>
