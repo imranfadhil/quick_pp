@@ -289,7 +289,7 @@
 				group: 'Evaluation',
 				badge: 'BATCH',
 				badgeClass: 'bg-teal-100 text-teal-700',
-				label: 'Multi-Well Evaluation',
+				label: 'Batch Interpretation & QC',
 				description: 'Apply a shared single-well interpretation to selected wells and zones',
 				active: step === 'batch-evaluation',
 				done: false,

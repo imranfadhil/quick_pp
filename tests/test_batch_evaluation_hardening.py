@@ -11,7 +11,10 @@ from quick_pp.app.backend.api.v1.routers.batch_evaluation import (
 from quick_pp.app.backend.services.batch_preview_store import (
     DurableBatchPreviewStore,
 )
-from quick_pp.app.backend.services.workspace import _auto_pick_ts_endpoints
+from quick_pp.app.backend.services.workspace import (
+    _auto_pick_ts_endpoints,
+    _compute_batch_physics_qc,
+)
 
 
 def test_durable_preview_store_roundtrip_and_cancel(tmp_path):
@@ -123,3 +126,49 @@ def test_auto_pick_ts_endpoints_couples_anisotropy_and_falls_back():
     assert inherited["shale_inherited"] is True
     assert inherited["rh_inherited"] is True
     assert inherited["theta"] == 15.0
+
+
+def test_compute_batch_physics_qc_flags_oob_ordering_and_clamping():
+    clean_comp = pd.DataFrame(
+        {
+            "DEPTH": [1000.0, 1001.0, 1002.0, 1003.0],
+            "VCLAY": [0.1, 0.2, 0.3, 0.4],
+            "PHIT": [0.22, 0.20, 0.18, 0.16],
+            "PHIE": [0.20, 0.17, 0.14, 0.11],
+            "SWT": [0.30, 0.35, 0.50, 0.60],
+            "SWE": [0.35, 0.42, 0.60, 0.72],
+            "PERM": [12.0, 8.0, 4.0, 1.5],
+        }
+    )
+    baseline = pd.DataFrame(
+        {
+            "DEPTH": [1000.0, 1001.0, 1002.0, 1003.0],
+            "COAL_FLAG": [0, 0, 1, 0],
+            "BADHOLE": [0, 1, 0, 0],
+        }
+    )
+    pass_qc = _compute_batch_physics_qc(
+        clean_comp,
+        baseline,
+        ["VCLAY", "PHIT", "PERM", "SWT"],
+        perm_min=0.001,
+        perm_max=10000.0,
+    )
+    assert pass_qc["status"] == "pass"
+    assert pass_qc["flags"]["coal_rows"] == 1
+    assert pass_qc["flags"]["badhole_rows"] == 1
+
+    bad_comp = clean_comp.copy()
+    bad_comp.loc[0, "PHIE"] = 0.25  # PHIE > PHIT violation
+    bad_comp.loc[1, "PHIT"] = 0.55  # OOB > 0.45
+    fail_qc = _compute_batch_physics_qc(
+        bad_comp,
+        baseline,
+        ["VCLAY", "PHIT", "PERM", "SWT"],
+        perm_min=0.001,
+        perm_max=10000.0,
+    )
+    assert fail_qc["status"] == "fail"
+    assert fail_qc["phie_gt_phit"] == 1
+    assert any("PHIE > PHIT" in msg for msg in fail_qc["issues"])
+    assert any("PHIT out of physical bounds" in msg for msg in fail_qc["issues"])

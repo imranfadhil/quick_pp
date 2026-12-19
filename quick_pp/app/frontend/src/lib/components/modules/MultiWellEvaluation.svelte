@@ -97,6 +97,24 @@
 		rmse_delta: number | null;
 		bias_delta: number | null;
 	};
+	type PermParityEntry = {
+		count: number;
+		before: { log10_rmse?: number | null; bias?: number | null; factor_error?: number | null };
+		after: { log10_rmse?: number | null; bias?: number | null; factor_error?: number | null };
+	};
+	type PhysicsQc = {
+		status: 'pass' | 'warn' | 'fail';
+		issues: string[];
+		curves: Record<string, { valid_pct: number; oob_pct: number; clamped_pct: number }>;
+		phie_gt_phit: number;
+		swe_lt_swt: number;
+		flags: { coal_rows: number; badhole_rows: number; tight_rows: number };
+	};
+	type ProfileFlags = {
+		coal?: number[];
+		badhole?: number[];
+		tight?: number[];
+	};
 	type StageFlags = {
 		litho_poro: boolean;
 		saturation: boolean;
@@ -159,10 +177,12 @@
 		fingerprint?: string;
 		has_zone_override?: boolean;
 		ts_auto_picked?: TsAutoPicked | null;
+		qc?: PhysicsQc | null;
 		metrics?: Partial<Record<Curve, Metric>>;
 		core_parity?: {
 			phit?: PoroParityEntry;
 			phie?: PoroParityEntry;
+			perm?: PermParityEntry;
 		} | null;
 	};
 	type Request = {
@@ -191,6 +211,7 @@
 	let previewRequest = $state<Request | null>(null);
 	let previewId = $state<string | null>(null);
 	let detailProfiles = $state<(Record<Curve, Point[]> & { PHIE?: Point[]; SWE?: Point[]; CPORE?: Array<{ DEPTH: number; value: number }>; CPERM?: Array<{ DEPTH: number; value: number }> }) | null>(null);
+	let detailFlags = $state<ProfileFlags | null>(null);
 	let detailLoading = $state(false);
 	let detailError = $state<string | null>(null);
 	let detailGeneration = 0;
@@ -200,6 +221,8 @@
 	let message = $state<string | null>(null);
 	let detailKey = $state<string | null>(null);
 	let gridTab = $state<'changes' | 'summary'>('changes');
+	let evalViewMode = $state<'summary_qc' | 'delta' | 'core'>('delta');
+	let resultFilter = $state<'all' | 'pass' | 'warn' | 'fail' | 'error' | 'cored'>('all');
 	let stages = $state<StageFlags>({ litho_poro: true, saturation: true, permeability: true });
 	let tsAutoPickZonal = $state(true);
 	let zoneOverrideDrafts = $state<Record<string, ZoneOverrideDraft>>({});
@@ -495,8 +518,14 @@
 			'well_name',
 			'zone',
 			'status',
+			'qc_status',
+			'qc_issues',
 			'rows',
 			'has_zone_override',
+			'VCLAY_med',
+			'PHIT_med',
+			'PERM_med',
+			'SWT_med',
 			'VCLAY_delta',
 			'PHIT_delta',
 			'PERM_ratio',
@@ -504,6 +533,7 @@
 			'CPORE_rmse_before',
 			'CPORE_rmse_after',
 			'CPORE_rmse_delta',
+			'CPERM_log10_rmse_after',
 			'warning',
 			'error'
 		];
@@ -515,13 +545,20 @@
 		const lines = [headers.join(',')];
 		for (const r of results) {
 			const cp = r.core_parity?.[basisKey] ?? r.core_parity?.phit ?? r.core_parity?.phie;
+			const ck = r.core_parity?.perm;
 			lines.push(
 				[
 					r.well_name,
 					r.zone,
 					r.status,
+					r.qc?.status ?? '',
+					(r.qc?.issues ?? []).join('; '),
 					r.rows ?? '',
 					r.has_zone_override ? 'true' : 'false',
+					r.metrics?.VCLAY?.after_all ?? '',
+					r.metrics?.PHIT?.after_all ?? '',
+					r.metrics?.PERM?.after_all ?? '',
+					r.metrics?.SWT?.after_all ?? '',
 					r.metrics?.VCLAY?.delta ?? '',
 					r.metrics?.PHIT?.delta ?? '',
 					r.metrics?.PERM?.ratio ?? '',
@@ -529,6 +566,7 @@
 					cp?.before?.rmse ?? '',
 					cp?.after?.rmse ?? '',
 					cp?.rmse_delta ?? '',
+					ck?.after?.log10_rmse ?? '',
 					r.warning ?? '',
 					r.error ?? ''
 				]
@@ -584,10 +622,62 @@
 		}
 	}
 
+	let kpiCounts = $derived.by(() => {
+		let ready = 0;
+		let saved = 0;
+		let errors = 0;
+		let pass = 0;
+		let warn = 0;
+		let fail = 0;
+		let cored = 0;
+		let anyPaired = false;
+		for (const r of results) {
+			if (r.status === 'ready') ready++;
+			else if (r.status === 'saved') saved++;
+			else if (r.status === 'error') errors++;
+			if (r.qc?.status === 'pass') pass++;
+			else if (r.qc?.status === 'warn') warn++;
+			else if (r.qc?.status === 'fail') fail++;
+			if (r.core_parity?.phit || r.core_parity?.phie || r.core_parity?.perm) cored++;
+			if (r.metrics && Object.values(r.metrics).some((m) => (m?.paired ?? 0) > 0)) {
+				anyPaired = true;
+			}
+		}
+		return { ready, saved, errors, pass, warn, fail, cored, anyPaired };
+	});
+
+	let groupedErrors = $derived.by(() => {
+		const map = new Map<string, number>();
+		for (const r of results) {
+			if (r.status !== 'error') continue;
+			const msg = (r.error ?? 'Unknown error').split('\n')[0].trim();
+			map.set(msg, (map.get(msg) ?? 0) + 1);
+		}
+		return [...map.entries()].sort((a, b) => b[1] - a[1]);
+	});
+
+	let filteredResults = $derived.by(() => {
+		return results.filter((r) => {
+			if (resultFilter === 'all') return true;
+			if (resultFilter === 'error') return r.status === 'error';
+			if (resultFilter === 'cored') {
+				return Boolean(r.core_parity?.phit || r.core_parity?.phie || r.core_parity?.perm);
+			}
+			return r.qc?.status === resultFilter;
+		});
+	});
+
+	function selectSafeReadyRows() {
+		selected = results
+			.filter((r) => r.status === 'ready' && r.qc?.status !== 'fail')
+			.map((r) => key(r.well_name, r.zone));
+	}
+
 	function releasePreview() {
 		stopPolling();
 		detailGeneration++;
 		detailProfiles = null;
+		detailFlags = null;
 		detailError = null;
 		detailLoading = false;
 		jobStatus = 'idle';
@@ -617,14 +707,18 @@
 		const id = previewId;
 		detailKey = key(result.well_name, result.zone);
 		detailProfiles = null;
+		detailFlags = null;
 		detailError = null;
 		detailLoading = true;
 		try {
 			const query = new URLSearchParams({ well_name: result.well_name, zone: result.zone });
-			const response = await getJson<{ profiles: Record<Curve, Point[]> }>(
+			const response = await getJson<{ profiles: Record<Curve, Point[]>; flags?: ProfileFlags }>(
 				`/api/v1/projects/${encodeURIComponent(projectId)}/batch-evaluation/jobs/${encodeURIComponent(id)}/profile?${query}`
 			);
-			if (generation === detailGeneration && !destroyed) detailProfiles = response.profiles;
+			if (generation === detailGeneration && !destroyed) {
+				detailProfiles = response.profiles;
+				detailFlags = response.flags ?? null;
+			}
 		} catch (e) {
 			if (generation === detailGeneration && !destroyed)
 				detailError = e instanceof Error ? e.message : String(e);
@@ -859,9 +953,11 @@
 				return;
 			}
 			busy = false;
-			selected = results
-				.filter((r) => r.status === 'ready')
-				.map((r) => key(r.well_name, r.zone));
+			selectSafeReadyRows();
+			const hasPaired = results.some(
+				(r) => r.metrics && Object.values(r.metrics).some((m) => (m?.paired ?? 0) > 0)
+			);
+			evalViewMode = hasPaired ? 'delta' : 'summary_qc';
 			const first = results.find((r) => r.status === 'ready');
 			if (first && !detailKey) void selectDetail(first);
 			if (job.status === 'cancelled') {
@@ -1002,11 +1098,11 @@
 		<div
 			class="h-full overflow-auto bg-[var(--bg-surface)] p-3 text-xs text-[var(--text-primary)]"
 		>
-			<h2 class="text-base font-semibold">Multi-Well Evaluation</h2>
+			<h2 class="text-base font-semibold">Batch Interpretation &amp; QC</h2>
 			<p class="mt-1 text-[var(--text-secondary)]">
-				Repeat the current single-well lithology, porosity, permeability and saturation
-				settings independently per well and zone. This is not a pooled calibration. Depth
-				filters and brushed selections are not applied.
+				Run consistent single-well models across selected wells and zones. Physics QC runs
+				on every result; comparison against prior curves or core plugs is shown when
+				available.
 			</p>
 			<div class="-mx-2 mt-2">
 				<InputConditioningBar scope="multi-well" onchange={clearPreview} />
@@ -1552,46 +1648,48 @@
 						2
 					)}</pre>
 			</details>
-			<div class="mt-3 flex flex-wrap items-center gap-2">
-				<button
-					type="button"
-					class="rounded bg-blue-600 px-3 py-1.5 font-semibold text-white disabled:opacity-40"
-					disabled={busy ||
-						projectData.isLoading ||
-						wellData.isLoading ||
-						!project ||
-						!wells.length ||
-						!zones.length ||
-						batchBlockers.length > 0}
-					onclick={preview}
-				>
-					{jobStatus === 'running'
-						? `Running ${jobCompleted}/${jobTotal}…`
-						: busy
-							? 'Working…'
-							: 'Preview evaluation'}
-				</button>
-				{#if jobStatus === 'running'}
+			<div class="sticky bottom-0 -mx-3 mt-3 border-t border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3 py-2">
+				<div class="flex flex-wrap items-center gap-2">
 					<button
 						type="button"
-						class="rounded border border-red-500 px-2.5 py-1.5 font-semibold text-red-700 hover:bg-red-50"
-						onclick={cancelPreview}
+						class="rounded bg-blue-600 px-3 py-1.5 font-semibold text-white disabled:opacity-40"
+						disabled={busy ||
+							projectData.isLoading ||
+							wellData.isLoading ||
+							!project ||
+							!wells.length ||
+							!zones.length ||
+							batchBlockers.length > 0}
+						onclick={preview}
 					>
-						Cancel
+						{jobStatus === 'running'
+							? `Running ${jobCompleted}/${jobTotal}…`
+							: busy
+								? 'Working…'
+								: 'Run preview'}
 					</button>
-				{/if}
-				<button
-					type="button"
-					class="rounded border border-emerald-600 px-3 py-1.5 font-semibold text-emerald-700 disabled:opacity-40"
-					disabled={busy || selected.length === 0}
-					onclick={apply}
-				>
-					Apply selected ({selected.length})
-				</button>
+					{#if jobStatus === 'running'}
+						<button
+							type="button"
+							class="rounded border border-red-500 px-2.5 py-1.5 font-semibold text-red-700 hover:bg-red-50"
+							onclick={cancelPreview}
+						>
+							Cancel
+						</button>
+					{/if}
+					<button
+						type="button"
+						class="rounded border border-emerald-600 px-3 py-1.5 font-semibold text-emerald-700 disabled:opacity-40"
+						disabled={busy || selected.length === 0}
+						onclick={apply}
+					>
+						Apply selected ({selected.length})
+					</button>
+				</div>
 				{#if jobStatus === 'running' && jobTotal > 0}
-					<div class="w-full" role="status" aria-live="polite">
+					<div class="mt-2 w-full" role="status" aria-live="polite">
 						<div class="mb-0.5 flex justify-between text-[11px] text-[var(--text-secondary)]">
-							<span>{jobCurrent ? `Evaluating ${jobCurrent}` : 'Starting job…'}</span>
+							<span>{jobCurrent ? `Interpreting ${jobCurrent}` : 'Starting job…'}</span>
 							<span>{jobCompleted} / {jobTotal}</span>
 						</div>
 						<div class="h-1.5 w-full overflow-hidden rounded bg-slate-200">
@@ -1602,10 +1700,9 @@
 						</div>
 					</div>
 				{/if}
-				<span class="text-[var(--text-secondary)]"
-					>Apply saves checked previewed results without recalculation. Previews are stored
-					durably and expire after 30 minutes.</span
-				>
+				<p class="mt-1 text-[10px] text-[var(--text-secondary)]">
+					QC-failing rows are left unchecked by default. Previews persist durably for 30 min.
+				</p>
 			</div>
 			{#if jobWarnings.length > 0}
 				<details class="mt-2 rounded border border-amber-200 bg-amber-50 p-2 text-[11px] text-amber-900">
@@ -1632,6 +1729,7 @@
 				profiles={detailProfiles}
 				cporePoints={detailProfiles.CPORE ?? []}
 				cpermPoints={detailProfiles.CPERM ?? []}
+				flags={detailFlags}
 				metrics={detail.metrics}
 				rows={detail.rows}
 				well={detail.well_name}
@@ -1691,113 +1789,270 @@
 				{/if}
 			</div>
 			{#if gridTab === 'changes'}
-				<p class="shrink-0 p-2 text-[var(--text-secondary)]">
-					Paired valid samples: median differences (Δ), or median after/before ratio (PERM
-					×). Select a successful row to view tracks; check rows to apply. Hover a cell
-					for coverage.
-				</p>
 				{#if results.length}
+					<div class="shrink-0 space-y-1.5 border-b border-[var(--border-hairline)] p-2">
+						<div class="flex flex-wrap items-center justify-between gap-2">
+							<div class="inline-flex rounded border border-[var(--border-hairline)] text-[11px]">
+								<button
+									type="button"
+									class="px-2 py-0.5 {evalViewMode === 'summary_qc' ? 'bg-slate-800 font-semibold text-white' : 'hover:bg-black/5'}"
+									aria-pressed={evalViewMode === 'summary_qc'}
+									onclick={() => (evalViewMode = 'summary_qc')}
+								>Summary &amp; QC</button>
+								<button
+									type="button"
+									class="border-l border-[var(--border-hairline)] px-2 py-0.5 {evalViewMode === 'delta' ? 'bg-slate-800 font-semibold text-white' : 'hover:bg-black/5'}"
+									aria-pressed={evalViewMode === 'delta'}
+									onclick={() => (evalViewMode = 'delta')}
+								>Δ vs Existing</button>
+								<button
+									type="button"
+									class="border-l border-[var(--border-hairline)] px-2 py-0.5 {evalViewMode === 'core' ? 'bg-slate-800 font-semibold text-white' : 'hover:bg-black/5'}"
+									aria-pressed={evalViewMode === 'core'}
+									onclick={() => (evalViewMode = 'core')}
+								>Core Parity</button>
+							</div>
+							<button
+								type="button"
+								class="text-[11px] text-blue-700 underline hover:text-blue-900"
+								onclick={selectSafeReadyRows}
+							>Select QC-safe</button>
+						</div>
+						<div class="flex flex-wrap items-center gap-1 text-[10px]">
+							<button
+								type="button"
+								class="rounded px-1.5 py-0.5 {resultFilter === 'all' ? 'bg-slate-700 text-white' : 'bg-slate-100 text-slate-700'}"
+								onclick={() => (resultFilter = 'all')}
+							>All ({results.length})</button>
+							<button
+								type="button"
+								class="rounded px-1.5 py-0.5 {resultFilter === 'pass' ? 'bg-emerald-700 text-white' : 'bg-emerald-50 text-emerald-800'}"
+								onclick={() => (resultFilter = 'pass')}
+							>Pass ({kpiCounts.pass})</button>
+							<button
+								type="button"
+								class="rounded px-1.5 py-0.5 {resultFilter === 'warn' ? 'bg-amber-700 text-white' : 'bg-amber-50 text-amber-800'}"
+								onclick={() => (resultFilter = 'warn')}
+							>Warn ({kpiCounts.warn})</button>
+							<button
+								type="button"
+								class="rounded px-1.5 py-0.5 {resultFilter === 'fail' ? 'bg-red-700 text-white' : 'bg-red-50 text-red-800'}"
+								onclick={() => (resultFilter = 'fail')}
+							>Fail ({kpiCounts.fail})</button>
+							{#if kpiCounts.errors > 0}
+								<button
+									type="button"
+									class="rounded px-1.5 py-0.5 {resultFilter === 'error' ? 'bg-rose-800 text-white' : 'bg-rose-50 text-rose-800'}"
+									onclick={() => (resultFilter = 'error')}
+								>Errors ({kpiCounts.errors})</button>
+							{/if}
+							{#if kpiCounts.cored > 0}
+								<button
+									type="button"
+									class="rounded px-1.5 py-0.5 {resultFilter === 'cored' ? 'bg-indigo-700 text-white' : 'bg-indigo-50 text-indigo-800'}"
+									onclick={() => (resultFilter = 'cored')}
+								>Cored ({kpiCounts.cored})</button>
+							{/if}
+							{#if kpiCounts.saved > 0}
+								<span class="ml-auto font-medium text-emerald-700">Saved: {kpiCounts.saved}</span>
+							{/if}
+						</div>
+						{#if groupedErrors.length > 0}
+							<details class="rounded border border-red-200 bg-red-50 px-2 py-1 text-[10px] text-red-900">
+								<summary class="cursor-pointer font-semibold">
+									{kpiCounts.errors} failed well/zone{kpiCounts.errors === 1 ? '' : 's'} ({groupedErrors.length} unique reason{groupedErrors.length === 1 ? '' : 's'})
+								</summary>
+								<ul class="mt-1 list-disc space-y-0.5 pl-4">
+									{#each groupedErrors as [msg, count]}
+										<li><strong>{count}×</strong> {msg}</li>
+									{/each}
+								</ul>
+							</details>
+						{/if}
+					</div>
 					<div class="min-h-0 flex-1 overflow-auto">
 						<table class="w-full border-collapse text-left">
-							<thead
-								><tr class="border-b border-[var(--border-hairline)]">
-									<th class="p-1">Apply</th><th class="p-1">Well / zone</th><th
-										class="p-1">Status</th
-									>
-									{#each curves as curve}<th class="p-1"
-											>{curve} {curve === 'PERM' ? '×' : 'Δ'}</th
-										>{/each}
-									<th class="p-1" title="Core Porosity (CPORE) RMSE Before → After">CPORE RMSE</th>
-								</tr></thead
-							>
+							<thead>
+								<tr class="border-b border-[var(--border-hairline)]">
+									<th class="p-1">Apply</th>
+									<th class="p-1">Well / zone</th>
+									<th class="p-1">QC</th>
+									{#if evalViewMode === 'summary_qc'}
+										{#each curves as curve}
+											<th class="p-1">{curve}{curve === 'PERM' ? ' (mD)' : ''}</th>
+										{/each}
+										<th class="p-1">Flags</th>
+									{:else if evalViewMode === 'delta'}
+										{#each curves as curve}
+											<th class="p-1">{curve} {curve === 'PERM' ? '×' : 'Δ'}</th>
+										{/each}
+										<th class="p-1" title="Core Porosity (CPORE) RMSE Before → After">CPORE RMSE</th>
+									{:else}
+										<th class="p-1">CPORE n</th>
+										<th class="p-1">RMSE (Δ)</th>
+										<th class="p-1">CCC</th>
+										<th class="p-1">CPERM n</th>
+										<th class="p-1">log10 RMSE</th>
+									{/if}
+								</tr>
+							</thead>
 							<tbody>
-								{#each results as r}
+								{#each filteredResults as r}
 									{@const basisKey = projectData.poroSatBasis === 'effective' ? 'phie' : 'phit'}
 									{@const cp = r.core_parity?.[basisKey] ?? r.core_parity?.phit ?? r.core_parity?.phie}
+									{@const ck = r.core_parity?.perm}
+									{@const qcStatus = r.qc?.status}
 									<tr
-										class="border-b border-[var(--border-hairline)] {detailKey ===
-										key(r.well_name, r.zone)
-											? 'bg-blue-50'
-											: ''}"
+										class="border-b border-[var(--border-hairline)] {detailKey === key(r.well_name, r.zone) ? 'bg-blue-50' : ''}"
 									>
-										<td class="p-1"
-											><input
+										<td class="p-1">
+											<input
 												aria-label={`Apply ${r.well_name} ${r.zone}`}
 												type="checkbox"
 												disabled={r.status !== 'ready' || busy}
-												checked={selected.includes(
-													key(r.well_name, r.zone)
-												)}
-												onchange={() =>
-													(selected = toggle(
-														selected,
-														key(r.well_name, r.zone)
-													))}
-											/></td
-										>
-										<td class="p-1"
-											><button
+												checked={selected.includes(key(r.well_name, r.zone))}
+												onchange={() => (selected = toggle(selected, key(r.well_name, r.zone)))}
+											/>
+										</td>
+										<td class="p-1">
+											<button
 												type="button"
 												class="underline"
 												disabled={!r.metrics}
-												aria-pressed={detailKey ===
-													key(r.well_name, r.zone)}
+												aria-pressed={detailKey === key(r.well_name, r.zone)}
 												onclick={() => selectDetail(r)}
-												>{r.well_name} / {r.zone}{#if r.has_zone_override} <span title="Per-zone override applied" class="text-[10px] font-semibold text-blue-700">[ovr]</span>{/if}</button
-											></td
-										>
-										<td class="p-1">
+											>{r.well_name} / {r.zone}{#if r.has_zone_override} <span title="Per-zone override applied" class="text-[10px] font-semibold text-blue-700">[ovr]</span>{/if}</button>
+										</td>
+										<td class="p-1 whitespace-nowrap">
 											{#if r.error}
 												<details>
-													<summary class="cursor-pointer text-red-700"
-														>{r.status}</summary
-													>
+													<summary class="cursor-pointer font-semibold text-red-700">error</summary>
 													<span class="block min-w-36">{r.error}</span>
 												</details>
+											{:else if r.status === 'saved'}
+												<span class="rounded bg-emerald-100 px-1 py-0.5 text-[10px] font-semibold text-emerald-800">saved</span>
+											{:else if qcStatus === 'pass'}
+												<span
+													class="rounded bg-emerald-50 px-1 py-0.5 text-[10px] font-semibold text-emerald-800"
+													title="All Tier 1 physics & domain QC checks passed"
+												>pass</span>
+											{:else if qcStatus === 'warn'}
+												<span
+													class="cursor-help rounded bg-amber-50 px-1 py-0.5 text-[10px] font-semibold text-amber-800"
+													title={(r.qc?.issues ?? []).join('\n')}
+												>warn ({r.qc?.issues.length ?? 0})</span>
+											{:else if qcStatus === 'fail'}
+												<span
+													class="cursor-help rounded bg-red-100 px-1 py-0.5 text-[10px] font-semibold text-red-800"
+													title={(r.qc?.issues ?? []).join('\n')}
+												>fail ({r.qc?.issues.length ?? 0})</span>
 											{:else}
 												{r.status}
 											{/if}
 										</td>
-										{#each curves as curve}
-											{@const metric = r.metrics?.[curve]}
-											{@const value =
-												curve === 'PERM' ? metric?.ratio : metric?.delta}
-											<td
-												class="p-1 {value == null
-													? ''
-													: (curve === 'PERM' ? value >= 1 : value >= 0)
-														? 'bg-blue-50 text-blue-800'
-														: 'bg-amber-50 text-amber-800'}"
-												title={`Paired: ${metric?.paired ?? 0}; preview valid: ${metric?.valid ?? 0}; zone rows: ${r.rows ?? 0}; paired median: ${format(metric?.before)} → ${format(metric?.after)}; all-valid preview median: ${format(metric?.after_all)}`}
-											>
-												{format(value)}
+
+										{#if evalViewMode === 'summary_qc'}
+											{#each curves as curve}
+												{@const metric = r.metrics?.[curve]}
+												{@const cqc = r.qc?.curves?.[curve]}
+												<td
+													class="mono-num p-1 whitespace-nowrap {(cqc?.oob_pct ?? 0) >= 10
+														? 'bg-red-50 text-red-800'
+														: (cqc?.oob_pct ?? 0) > 0 || (curve === 'PERM' && (cqc?.clamped_pct ?? 0) >= 15)
+															? 'bg-amber-50 text-amber-800'
+															: ''}"
+													title={`Median: ${format(metric?.after_all)} | Valid: ${cqc?.valid_pct ?? 0}% | OOB: ${cqc?.oob_pct ?? 0}% | Clamped: ${cqc?.clamped_pct ?? 0}%`}
+												>
+													{format(metric?.after_all)}
+												</td>
+											{/each}
+											<td class="p-1 text-[10px] whitespace-nowrap text-[var(--text-secondary)]">
+												{#if r.qc?.flags}
+													{@const fl = r.qc.flags}
+													{@const parts = [
+														fl.coal_rows ? `C:${fl.coal_rows}` : '',
+														fl.badhole_rows ? `B:${fl.badhole_rows}` : '',
+														fl.tight_rows ? `T:${fl.tight_rows}` : ''
+													].filter(Boolean)}
+													{parts.length ? parts.join(' ') : '—'}
+												{:else}
+													—
+												{/if}
 											</td>
-										{/each}
-										<td
-											class="mono-num p-1 whitespace-nowrap {cp?.rmse_delta == null
-												? 'text-[var(--text-muted)]'
-												: cp.rmse_delta <= -0.002
-													? 'bg-emerald-50 font-semibold text-emerald-800'
-													: cp.rmse_delta >= 0.002
-														? 'bg-red-50 font-semibold text-red-800'
-														: 'text-[var(--text-primary)]'}"
-											title={cp
-												? `CPORE parity (n=${cp.count}): RMSE ${format(cp.before?.rmse)} → ${format(cp.after?.rmse)} | Bias ${format(cp.before?.bias)} → ${format(cp.after?.bias)} | CCC ${format(cp.before?.ccc)} → ${format(cp.after?.ccc)}`
-												: 'No overlapping CPORE plugs in this zone'}
-										>
-											{#if cp?.after?.rmse != null}
-												{cp.after.rmse.toFixed(3)}{#if cp.rmse_delta != null} ({cp.rmse_delta >= 0 ? '+' : ''}{cp.rmse_delta.toFixed(3)}){/if}
-											{:else}
-												—
-											{/if}
-										</td>
+										{:else if evalViewMode === 'delta'}
+											{#each curves as curve}
+												{@const metric = r.metrics?.[curve]}
+												{@const isUnpaired = (metric?.paired ?? 0) === 0 && metric?.after_all != null}
+												{@const value = curve === 'PERM' ? metric?.ratio : metric?.delta}
+												<td
+													class="mono-num p-1 whitespace-nowrap {isUnpaired
+														? 'bg-sky-50 text-sky-800'
+														: value == null
+															? ''
+															: (curve === 'PERM' ? value >= 1 : value >= 0)
+																? 'bg-blue-50 text-blue-800'
+																: 'bg-amber-50 text-amber-800'}"
+													title={isUnpaired
+														? `New curve (no prior baseline). Median: ${format(metric?.after_all)} (${metric?.valid ?? 0} valid)`
+														: `Paired: ${metric?.paired ?? 0}; preview valid: ${metric?.valid ?? 0}; zone rows: ${r.rows ?? 0}; paired median: ${format(metric?.before)} → ${format(metric?.after)}; all-valid preview median: ${format(metric?.after_all)}`}
+												>
+													{#if isUnpaired}
+														{format(metric?.after_all)} <span class="text-[9px] font-semibold">new</span>
+													{:else}
+														{format(value)}
+													{/if}
+												</td>
+											{/each}
+											<td
+												class="mono-num p-1 whitespace-nowrap {cp?.rmse_delta == null
+													? 'text-[var(--text-muted)]'
+													: cp.rmse_delta <= -0.002
+														? 'bg-emerald-50 font-semibold text-emerald-800'
+														: cp.rmse_delta >= 0.002
+															? 'bg-red-50 font-semibold text-red-800'
+															: 'text-[var(--text-primary)]'}"
+												title={cp
+													? `CPORE parity (n=${cp.count}): RMSE ${format(cp.before?.rmse)} → ${format(cp.after?.rmse)} | Bias ${format(cp.before?.bias)} → ${format(cp.after?.bias)} | CCC ${format(cp.before?.ccc)} → ${format(cp.after?.ccc)}`
+													: 'No overlapping CPORE plugs in this zone'}
+											>
+												{#if cp?.after?.rmse != null}
+													{cp.after.rmse.toFixed(3)}{#if cp.rmse_delta != null} ({cp.rmse_delta >= 0 ? '+' : ''}{cp.rmse_delta.toFixed(3)}){/if}
+												{:else}
+													—
+												{/if}
+											</td>
+										{:else}
+											<td class="mono-num p-1">{cp?.count ?? '—'}</td>
+											<td
+												class="mono-num p-1 whitespace-nowrap {cp?.rmse_delta == null
+													? ''
+													: cp.rmse_delta <= -0.002
+														? 'bg-emerald-50 text-emerald-800'
+														: cp.rmse_delta >= 0.002
+															? 'bg-red-50 text-red-800'
+															: ''}"
+											>
+												{#if cp?.after?.rmse != null}
+													{cp.after.rmse.toFixed(3)}{#if cp.rmse_delta != null} ({cp.rmse_delta >= 0 ? '+' : ''}{cp.rmse_delta.toFixed(3)}){/if}
+												{:else}
+													—
+												{/if}
+											</td>
+											<td class="mono-num p-1">{cp?.after?.ccc != null ? cp.after.ccc.toFixed(2) : '—'}</td>
+											<td class="mono-num p-1">{ck?.count ?? '—'}</td>
+											<td class="mono-num p-1">
+												{ck?.after?.log10_rmse != null ? ck.after.log10_rmse.toFixed(2) : '—'}
+											</td>
+										{/if}
 									</tr>
 								{/each}
 							</tbody>
 						</table>
 					</div>
 				{:else}
-					<p class="p-2 text-[var(--text-secondary)]">No preview results yet.</p>
+					<p class="p-2 text-[var(--text-secondary)]">
+						No interpretation results yet. Run a preview to compute curves and Tier 1 physics QC.
+					</p>
 				{/if}
 			{:else}
 				<p class="shrink-0 p-2 text-[var(--text-secondary)]">

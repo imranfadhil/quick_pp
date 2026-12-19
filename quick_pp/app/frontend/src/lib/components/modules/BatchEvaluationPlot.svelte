@@ -16,10 +16,16 @@
 		shale_inherited?: boolean;
 		rh_inherited?: boolean;
 	};
+	type ProfileFlags = {
+		coal?: number[];
+		badhole?: number[];
+		tight?: number[];
+	};
 	type Props = {
 		profiles: Partial<Record<Curve, Point[]>>;
 		cporePoints?: Array<{ DEPTH: number; value: number }>;
 		cpermPoints?: Array<{ DEPTH: number; value: number }>;
+		flags?: ProfileFlags | null;
 		metrics: Partial<Record<Curve, { paired: number; valid: number }>>;
 		rows: number;
 		well: string;
@@ -31,6 +37,7 @@
 		profiles,
 		cporePoints = [],
 		cpermPoints = [],
+		flags = null,
 		metrics,
 		rows,
 		well,
@@ -49,6 +56,12 @@
 	let view = $state<'all4' | 'all3' | Curve>('all4');
 	let depthZoom = $state(1);
 	let showDeltaFill = $state(true);
+	let showFlags = $state(true);
+	let hasAnyFlags = $derived(
+		(flags?.coal?.length ?? 0) > 0 ||
+			(flags?.badhole?.length ?? 0) > 0 ||
+			(flags?.tight?.length ?? 0) > 0
+	);
 	let hoverDepth = $state<number | null>(null);
 	let containerWidth = $state(720);
 	let containerHeight = $state(520);
@@ -73,6 +86,19 @@
 	let depths = $derived(
 		tracks.flatMap((curve) => sortedProfiles[curve].map((p) => p.DEPTH)).filter(Number.isFinite)
 	);
+	let hasAnyBaseline = $derived(tracks.some((c) => (metrics[c]?.paired ?? 0) > 0));
+	let medianStepM = $derived.by(() => {
+		const sorted = [...new Set(depths)].sort((a, b) => a - b);
+		if (sorted.length < 2) return 0.15;
+		const diffs: number[] = [];
+		for (let i = 1; i < sorted.length; i++) {
+			const d = sorted[i] - sorted[i - 1];
+			if (d > 0) diffs.push(d);
+		}
+		if (!diffs.length) return 0.15;
+		diffs.sort((a, b) => a - b);
+		return diffs[Math.floor(diffs.length / 2)];
+	});
 	let top = $derived(depths.reduce((min, value) => Math.min(min, value), Infinity));
 	let bottom = $derived(depths.reduce((max, value) => Math.max(max, value), -Infinity));
 
@@ -312,6 +338,12 @@
 				{/if}
 			</div>
 			<div class="flex flex-wrap items-center gap-3 text-[11px]">
+				{#if hasAnyFlags}
+					<label class="inline-flex items-center gap-1">
+						<input type="checkbox" bind:checked={showFlags} />
+						Flags
+					</label>
+				{/if}
 				<label class="inline-flex items-center gap-1">
 					<input type="checkbox" bind:checked={showDeltaFill} />
 					Δ fill
@@ -334,13 +366,26 @@
 		</div>
 		<div class="mt-1 flex flex-wrap items-center justify-between gap-2 text-[11px] text-[var(--text-secondary)]">
 			<div class="flex flex-wrap items-center gap-2">
-				<span><span class="font-mono text-slate-500">╌╌</span> Existing</span>
+				{#if hasAnyBaseline}
+					<span><span class="font-mono text-slate-500">╌╌</span> Existing</span>
+				{:else}
+					<span class="rounded bg-sky-50 px-1 text-[10px] font-medium text-sky-800">New curve</span>
+				{/if}
 				<span><span class="font-mono text-blue-600">━━</span> Preview</span>
 				{#if cporePoints.length > 0}
 					<span class="text-red-600">● CPORE ({cporePoints.length})</span>
 				{/if}
 				{#if cpermPoints.length > 0}
 					<span class="text-amber-700">◆ CPERM ({cpermPoints.length})</span>
+				{/if}
+				{#if showFlags && (flags?.coal?.length ?? 0) > 0}
+					<span class="text-slate-700">▮ Coal ({flags?.coal?.length})</span>
+				{/if}
+				{#if showFlags && (flags?.badhole?.length ?? 0) > 0}
+					<span class="text-amber-600">▮ Badhole ({flags?.badhole?.length})</span>
+				{/if}
+				{#if showFlags && (flags?.tight?.length ?? 0) > 0}
+					<span class="text-violet-600">▮ Tight ({flags?.tight?.length})</span>
 				{/if}
 				<span>· MD ({depthDisplay.unit}) · {rows} rows</span>
 			</div>
@@ -402,6 +447,43 @@
 				onmousemove={onPointerMove}
 				onmouseleave={() => (hoverDepth = null)}
 			>
+				{#if showFlags && hasAnyFlags && Number.isFinite(top) && Number.isFinite(bottom) && bottom > top}
+					{@const bandH = Math.max(2, (medianStepM / (bottom - top)) * (plotBottom - plotTop))}
+					{#each flags?.badhole ?? [] as fd}
+						<rect
+							x={left}
+							y={y(fd) - bandH / 2}
+							width={svgWidth - left - rightPad}
+							height={bandH}
+							fill="#f59e0b"
+							fill-opacity="0.16"
+							pointer-events="none"
+						/>
+					{/each}
+					{#each flags?.tight ?? [] as fd}
+						<rect
+							x={left}
+							y={y(fd) - bandH / 2}
+							width={svgWidth - left - rightPad}
+							height={bandH}
+							fill="#8b5cf6"
+							fill-opacity="0.14"
+							pointer-events="none"
+						/>
+					{/each}
+					{#each flags?.coal ?? [] as fd}
+						<rect
+							x={left}
+							y={y(fd) - bandH / 2}
+							width={svgWidth - left - rightPad}
+							height={bandH}
+							fill="#334155"
+							fill-opacity="0.22"
+							pointer-events="none"
+						/>
+					{/each}
+				{/if}
+
 				{#each niceDepthTicks as tick}
 					{@const py = y(tick.depthM)}
 					<line

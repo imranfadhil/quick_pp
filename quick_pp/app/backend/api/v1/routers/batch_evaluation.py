@@ -63,6 +63,12 @@ _PROFILE_BASELINE_COLS = (
     "SWE",
     "CPORE",
     "CPERM",
+    "COAL_FLAG",
+    "COAL",
+    "BADHOLE",
+    "BADHOLE_BASE",
+    "BAD_HOLE",
+    "TIGHT_FLAG",
 )
 
 
@@ -487,7 +493,27 @@ def get_batch_evaluation_profile(
             profiles["CPERM"] = dataframe_to_records(
                 pd.DataFrame({"DEPTH": ck_s.index, "value": ck_s.to_numpy(dtype=float)})
             )
-    return {"profiles": profiles}
+
+    def _flag_depths(cols: tuple[str, ...]) -> List[float]:
+        mask = pd.Series(False, index=comp.index, dtype=bool)
+        for col in cols:
+            if col in base.columns:
+                s = (
+                    pd.to_numeric(base[col], errors="coerce")
+                    .reindex(comp.index)
+                    .fillna(0.0)
+                )
+                mask |= s >= 0.5
+        return [
+            float(d) for d in comp.index[mask].to_numpy(dtype=float) if np.isfinite(d)
+        ]
+
+    flags = {
+        "coal": _flag_depths(("COAL_FLAG", "COAL")),
+        "badhole": _flag_depths(("BADHOLE", "BADHOLE_BASE", "BAD_HOLE")),
+        "tight": _flag_depths(("TIGHT_FLAG",)),
+    }
+    return {"profiles": profiles, "flags": flags}
 
 
 @router.post("/apply", summary="Apply reviewed durable batch evaluation results")
@@ -605,6 +631,24 @@ def apply_batch_evaluation(
                             {
                                 "template_name": base_request.template_name,
                                 "stages": base_request.stages.model_dump(),
+                                "conditioning": {
+                                    "use_raw_ori_logs": getattr(
+                                        base_request.lithology, "use_raw_ori_logs", None
+                                    ),
+                                    "use_imputed_logs": getattr(
+                                        base_request.lithology, "use_imputed_logs", None
+                                    ),
+                                    "use_normalized_logs": getattr(
+                                        base_request.lithology,
+                                        "use_normalized_logs",
+                                        None,
+                                    ),
+                                    "use_enhanced_logs": getattr(
+                                        base_request.lithology,
+                                        "use_enhanced_logs",
+                                        None,
+                                    ),
+                                },
                                 "zone_overrides": list(
                                     base_request.zone_overrides.keys()
                                 ),

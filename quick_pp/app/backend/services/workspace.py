@@ -10743,7 +10743,9 @@ def _auto_pick_ts_endpoints(
         else pd.Series(np.nan, index=sub.index)
     )
     vsh_col = (
-        "VCLAY" if "VCLAY" in sub.columns else ("VSHALE" if "VSHALE" in sub.columns else None)
+        "VCLAY"
+        if "VCLAY" in sub.columns
+        else ("VSHALE" if "VSHALE" in sub.columns else None)
     )
     vsh = (
         pd.to_numeric(sub[vsh_col], errors="coerce")
@@ -10769,7 +10771,9 @@ def _auto_pick_ts_endpoints(
     all_phi = phit[valid_phi].to_numpy(dtype=float)
 
     pure_shale_phi = phit[valid_phi & valid_vsh & (vsh >= 0.85)].to_numpy(dtype=float)
-    relaxed_shale_phi = phit[valid_phi & valid_vsh & (vsh >= 0.70)].to_numpy(dtype=float)
+    relaxed_shale_phi = phit[valid_phi & valid_vsh & (vsh >= 0.70)].to_numpy(
+        dtype=float
+    )
 
     pure_shale_rt = rt[valid_rt & valid_vsh & (vsh >= 0.85)].to_numpy(dtype=float)
     relaxed_shale_rt = rt[valid_rt & valid_vsh & (vsh >= 0.70)].to_numpy(dtype=float)
@@ -10836,7 +10840,10 @@ def _auto_pick_ts_endpoints(
     rh_shale = round(max(0.2, min(50.0, raw_rh)), 2) if raw_rh is not None else None
     rv_shale: Optional[float] = None
     if rh_shale is not None:
-        if np.isfinite(current_rv_shale) and rh_shale * 1.05 <= current_rv_shale <= 50.0:
+        if (
+            np.isfinite(current_rv_shale)
+            and rh_shale * 1.05 <= current_rv_shale <= 50.0
+        ):
             rv_shale = round(float(current_rv_shale), 2)
         else:
             rv_shale = round(max(rh_shale, min(50.0, rh_shale * 2.0)), 2)
@@ -10844,7 +10851,9 @@ def _auto_pick_ts_endpoints(
     theta: Optional[float] = None
     inc_col = next((c for c in ("INC", "INCL", "DEVI") if c in sub.columns), None)
     if inc_col is not None:
-        incs = np.abs(pd.to_numeric(sub[inc_col], errors="coerce").dropna().to_numpy(dtype=float))
+        incs = np.abs(
+            pd.to_numeric(sub[inc_col], errors="coerce").dropna().to_numpy(dtype=float)
+        )
         incs = incs[np.isfinite(incs)]
         if incs.size > 0:
             theta = round(max(0.0, min(85.0, float(np.nanmedian(incs)))), 1)
@@ -10863,6 +10872,122 @@ def _auto_pick_ts_endpoints(
         "valid_count": int(valid_phi.sum()),
         "clean_sand_count": int(clean_sand_phi.size),
         "pure_shale_count": int(pure_shale_phi.size),
+    }
+
+
+def _compute_batch_physics_qc(
+    computed: pd.DataFrame,
+    baseline: pd.DataFrame,
+    active_curves: List[str],
+    *,
+    perm_min: Optional[float] = None,
+    perm_max: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Compute Tier 1 physics & domain QC metrics independent of prior interpretations.
+
+    Checks physical bounds, clamping saturation, cross-curve ordering (PHIE <= PHIT,
+    SWE >= SWT), valid row coverage, and excluded/flagged sample counts.
+    """
+    n_rows = max(1, int(len(baseline)))
+    comp_idx = computed.set_index("DEPTH") if "DEPTH" in computed.columns else computed
+    base_idx = baseline.set_index("DEPTH") if "DEPTH" in baseline.columns else baseline
+
+    issues: List[str] = []
+    severity = "pass"
+
+    def _bump(level: str, msg: str) -> None:
+        nonlocal severity
+        issues.append(msg)
+        if level == "fail":
+            severity = "fail"
+        elif level == "warn" and severity == "pass":
+            severity = "warn"
+
+    curve_qc: Dict[str, Any] = {}
+    for curve in active_curves:
+        if curve not in comp_idx.columns:
+            continue
+        vals = pd.to_numeric(comp_idx[curve], errors="coerce").replace(
+            [np.inf, -np.inf], np.nan
+        )
+        valid = vals.dropna()
+        n_valid = int(valid.size)
+        valid_pct = round(100.0 * n_valid / n_rows, 1)
+        oob_count = 0
+        clamped_count = 0
+
+        if n_valid > 0:
+            if curve == "VCLAY":
+                oob_count = int(((valid < -1e-4) | (valid > 1.0 + 1e-4)).sum())
+                clamped_count = int(((valid <= 1e-5) | (valid >= 1.0 - 1e-5)).sum())
+            elif curve == "PHIT":
+                oob_count = int(((valid < -1e-4) | (valid > 0.45)).sum())
+            elif curve == "SWT":
+                oob_count = int(((valid <= 0.0) | (valid > 1.0 + 1e-4)).sum())
+                clamped_count = int((valid >= 0.999).sum())
+            elif curve == "PERM":
+                oob_count = int((valid <= 0.0).sum())
+                if perm_min is not None:
+                    clamped_count += int((valid <= float(perm_min) * 1.001).sum())
+                if perm_max is not None:
+                    clamped_count += int((valid >= float(perm_max) * 0.999).sum())
+
+        oob_pct = round(100.0 * oob_count / n_valid, 1) if n_valid > 0 else 0.0
+        clamped_pct = round(100.0 * clamped_count / n_valid, 1) if n_valid > 0 else 0.0
+        curve_qc[curve] = {
+            "valid_pct": valid_pct,
+            "oob_pct": oob_pct,
+            "clamped_pct": clamped_pct,
+        }
+
+        if oob_pct >= 10.0:
+            _bump("fail", f"{curve} out of physical bounds ({oob_pct:.1f}%)")
+        elif oob_pct > 0.0:
+            _bump("warn", f"{curve} out of physical bounds ({oob_pct:.1f}%)")
+        if curve == "PERM" and clamped_pct >= 15.0:
+            _bump("warn", f"PERM clamped at bounds ({clamped_pct:.1f}%)")
+        if valid_pct < 50.0:
+            _bump("warn", f"Low {curve} coverage ({valid_pct:.1f}%)")
+
+    phie_gt_phit = 0
+    if "PHIE" in comp_idx.columns and "PHIT" in comp_idx.columns:
+        phie = pd.to_numeric(comp_idx["PHIE"], errors="coerce")
+        phit = pd.to_numeric(comp_idx["PHIT"], errors="coerce")
+        phie_gt_phit = int((phie.notna() & phit.notna() & (phie > phit + 1e-4)).sum())
+        if phie_gt_phit > 0:
+            _bump("fail", f"PHIE > PHIT in {phie_gt_phit} rows")
+
+    swe_lt_swt = 0
+    if "SWE" in comp_idx.columns and "SWT" in comp_idx.columns:
+        swe = pd.to_numeric(comp_idx["SWE"], errors="coerce")
+        swt = pd.to_numeric(comp_idx["SWT"], errors="coerce")
+        swe_lt_swt = int((swe.notna() & swt.notna() & (swe < swt - 1e-4)).sum())
+        if swe_lt_swt > 0:
+            _bump("warn", f"SWE < SWT in {swe_lt_swt} rows")
+
+    def _count_flag(cols: Tuple[str, ...]) -> int:
+        mask = pd.Series(False, index=base_idx.index, dtype=bool)
+        for col in cols:
+            if col in base_idx.columns:
+                s = pd.to_numeric(base_idx[col], errors="coerce").fillna(0.0)
+                mask |= s >= 0.5
+        return int(mask.sum())
+
+    flags = {
+        "coal_rows": _count_flag(("COAL_FLAG", "COAL", "VCOAL")),
+        "badhole_rows": _count_flag(
+            ("BADHOLE", "BADHOLE_BASE", "BAD_HOLE", "BAD_HOLE_FLAG")
+        ),
+        "tight_rows": _count_flag(("TIGHT_FLAG",)),
+    }
+
+    return {
+        "status": severity,
+        "issues": issues,
+        "curves": curve_qc,
+        "phie_gt_phit": phie_gt_phit,
+        "swe_lt_swt": swe_lt_swt,
+        "flags": flags,
     }
 
 
@@ -11335,6 +11460,14 @@ def _batch_evaluate_zone(
         core_parity = None
         core_parity_warning = f"Core parity unavailable: {exc}"
 
+    qc_summary = _compute_batch_physics_qc(
+        computed,
+        baseline,
+        active_curves,
+        perm_min=effective_req.permeability.perm_min,
+        perm_max=effective_req.permeability.perm_max,
+    )
+
     fingerprint = _batch_fingerprint(
         project_id, well_name, zone, effective_req, baseline
     )
@@ -11344,6 +11477,7 @@ def _batch_evaluate_zone(
         "status": "ready",
         "rows": len(baseline),
         "metrics": metrics,
+        "qc": qc_summary,
         "core_parity": core_parity,
         "fingerprint": fingerprint,
         "stages": stages.model_dump(),
