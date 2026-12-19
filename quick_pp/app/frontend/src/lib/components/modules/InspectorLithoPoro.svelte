@@ -17,7 +17,7 @@
 	import GammaSource from '$lib/components/workbench/GammaSource.svelte';
 	import { moduleParams } from '$lib/state/moduleParams.svelte';
 	import { depthDisplay } from '$lib/state/depthDisplay.svelte';
-	import { wellData } from '$lib/state/wellData.svelte';
+	import { THOMAS_STIEBER_CURVE_MNEMONICS, wellData } from '$lib/state/wellData.svelte';
 	import { projectData } from '$lib/state/projectData.svelte';
 	import {
 		workbench,
@@ -197,6 +197,18 @@
 		mean_phie_ts: number;
 		mean_porosity_uplift_vv: number;
 		rt_rmse_decade: number | null;
+		valid_count?: number;
+		excluded_flag_count?: number;
+		excluded_coal_count?: number;
+		excluded_tight_count?: number;
+		excluded_badhole_count?: number;
+		scoped_to_selection?: boolean;
+		oob_count?: number;
+		oob_pct?: number;
+		oob_below_pct?: number;
+		oob_above_pct?: number;
+		singularity_count?: number;
+		singularity_pct?: number;
 	} | null>(null);
 
 	let hcSummary = $state<{
@@ -1533,6 +1545,8 @@
 			// 4. Optional Thomas-Stieber Laminated Shaly-Sand (clastic only; batched into same single merge)
 			if (workbench.tsParams.enabled && lp.model !== 'carbonate') {
 				const ts = workbench.tsParams;
+				const selectedTsDepths = getSelectedCalculationDepths(selectionIndices);
+				const clientOverrides = buildThomasStieberClientOverrides(batchedCurves);
 				const tsRes = await postJson<any>(
 					`/quick_pp/workspace/projects/${encodeURIComponent(workbench.projectId)}/wells/${encodeURIComponent(workbench.wellId)}/thomas_stieber`,
 					{
@@ -1547,6 +1561,9 @@
 						rv_shale: ts.rvShale,
 						rh_shale: ts.rhShale,
 						theta: ts.theta,
+						exclude_coal_badhole: ts.excludeCoalBadhole,
+						depths: selectedTsDepths,
+						...clientOverrides,
 						use_enhanced_logs: workbench.enhanceParams.useEnhancedLogs,
 						...filterArgs
 					}
@@ -1605,6 +1622,245 @@
 		}
 	}
 
+	function getSelectedCalculationDepths(selectionIndices: Set<number> | null): number[] | null {
+		if (!selectionIndices || selectionIndices.size === 0) return null;
+		const deptArr = wellData.curves['DEPT'] ?? wellData.curves['DEPTH'] ?? [];
+		const out: number[] = [];
+		for (const idx of selectionIndices) {
+			const d = deptArr[idx];
+			if (typeof d === 'number' && Number.isFinite(d)) out.push(d);
+		}
+		return out.length > 0 ? out : null;
+	}
+
+	let tsBrushedIndices = $derived(wellData.getBrushedCalculationIndices());
+	let hasTsCurvesPresent = $derived(
+		THOMAS_STIEBER_CURVE_MNEMONICS.some((c) =>
+			Boolean(wellData.curves[c]?.some((v) => typeof v === 'number' && Number.isFinite(v)))
+		)
+	);
+
+	function calcPercentile(values: number[], pct: number): number | null {
+		if (values.length === 0) return null;
+		const sorted = [...values].sort((a, b) => a - b);
+		const pos = Math.max(0, Math.min(1, pct)) * (sorted.length - 1);
+		const lo = Math.floor(pos);
+		const hi = Math.ceil(pos);
+		if (lo === hi) return sorted[lo];
+		return sorted[lo] + (pos - lo) * (sorted[hi] - sorted[lo]);
+	}
+
+	function autoPickThomasStieberEndpoints() {
+		const targetIdx =
+			tsBrushedIndices && tsBrushedIndices.size > 0
+				? Array.from(tsBrushedIndices)
+				: wellData.visibleIndices;
+		if (targetIdx.length === 0) {
+			wellData.lastError = 'No depth rows available to auto-pick Thomas-Stieber endpoints.';
+			return;
+		}
+		const phitArr = wellData.curves['PHIT'] ?? [];
+		const vshArr = wellData.curves['VCLAY'] ?? wellData.curves['VSHALE'] ?? [];
+		const rtArr =
+			wellData.curves['RT'] ??
+			wellData.curves['RD'] ??
+			wellData.curves['RDEP'] ??
+			wellData.curves['RDEEP'] ??
+			wellData.curves['LLD'] ??
+			[];
+		const deptArr = wellData.curves['DEPT'] ?? wellData.curves['DEPTH'] ?? [];
+		const flagCurves = ['COAL_FLAG', 'VCOAL', 'BADHOLE', 'BAD_HOLE', 'BAD_HOLE_FLAG', 'TIGHT_FLAG']
+			.map((k) => wellData.curves[k])
+			.filter((a): a is number[] => Array.isArray(a));
+
+		const cleanSandPhi: number[] = [];
+		const relaxedSandPhi: number[] = [];
+		const allPhi: number[] = [];
+		const pureShalePhi: number[] = [];
+		const relaxedShalePhi: number[] = [];
+		const pureShaleRt: number[] = [];
+		const relaxedShaleRt: number[] = [];
+		let minDepthM = Number.POSITIVE_INFINITY;
+		let maxDepthM = Number.NEGATIVE_INFINITY;
+
+		for (const idx of targetIdx) {
+			if (
+				workbench.tsParams.excludeCoalBadhole &&
+				flagCurves.some((arr) => Number.isFinite(arr[idx]) && arr[idx] >= 0.5)
+			) {
+				continue;
+			}
+			const d = deptArr[idx];
+			if (typeof d === 'number' && Number.isFinite(d)) {
+				if (d < minDepthM) minDepthM = d;
+				if (d > maxDepthM) maxDepthM = d;
+			}
+			const phi = phitArr[idx];
+			const vsh = vshArr[idx];
+			const rt = rtArr[idx];
+			if (typeof phi === 'number' && Number.isFinite(phi) && phi > 0 && phi < 0.6) {
+				allPhi.push(phi);
+				if (typeof vsh === 'number' && Number.isFinite(vsh)) {
+					if (vsh <= 0.12) cleanSandPhi.push(phi);
+					if (vsh <= 0.25) relaxedSandPhi.push(phi);
+					if (vsh >= 0.85) pureShalePhi.push(phi);
+					if (vsh >= 0.70) relaxedShalePhi.push(phi);
+				}
+			}
+			if (
+				typeof rt === 'number' &&
+				Number.isFinite(rt) &&
+				rt > 0.05 &&
+				typeof vsh === 'number' &&
+				Number.isFinite(vsh)
+			) {
+				if (vsh >= 0.85) pureShaleRt.push(rt);
+				if (vsh >= 0.70) relaxedShaleRt.push(rt);
+			}
+		}
+
+		const sandP =
+			calcPercentile(cleanSandPhi, 0.92) ??
+			calcPercentile(relaxedSandPhi, 0.92) ??
+			calcPercentile(allPhi, 0.95);
+		const shaleP =
+			calcPercentile(pureShalePhi, 0.5) ?? calcPercentile(relaxedShalePhi, 0.5);
+		const shaleRt =
+			calcPercentile(pureShaleRt, 0.5) ?? calcPercentile(relaxedShaleRt, 0.5);
+
+		if (sandP !== null) {
+			workbench.tsParams.drySandPoro = Number(
+				Math.max(0.12, Math.min(0.45, sandP)).toFixed(3)
+			);
+		}
+		if (shaleP !== null) {
+			const maxSh = Math.max(0.02, workbench.tsParams.drySandPoro - 0.04);
+			workbench.tsParams.dryShalePoro = Number(
+				Math.max(0.02, Math.min(0.3, maxSh, shaleP)).toFixed(3)
+			);
+		}
+		if (shaleRt !== null) {
+			workbench.tsParams.rhShale = Number(
+				Math.max(0.2, Math.min(50, shaleRt)).toFixed(2)
+			);
+		}
+		if (Array.isArray(wellData.survey) && wellData.survey.length > 0 && Number.isFinite(minDepthM)) {
+			const incs: number[] = [];
+			for (const row of wellData.survey as Array<Record<string, unknown>>) {
+				const md = Number(row.md ?? row.MD ?? row.depth ?? row.DEPTH);
+				const inc = Number(row.inc ?? row.INC ?? row.inclination ?? row.DEVI);
+				if (Number.isFinite(md) && Number.isFinite(inc) && md >= minDepthM && md <= maxDepthM) {
+					incs.push(Math.abs(inc));
+				}
+			}
+			const medInc = calcPercentile(incs, 0.5);
+			if (medInc !== null) {
+				workbench.tsParams.theta = Number(Math.max(0, Math.min(85, medInc)).toFixed(1));
+			}
+		}
+		if (workbench.tsParams.enabled) {
+			void executeThomasStieber(false);
+		}
+	}
+
+	function buildThomasStieberClientOverrides(batched?: Record<string, any>) {
+		const indices =
+			wellData.visibleIndices.length > 0
+				? wellData.visibleIndices
+				: (wellData.curves['DEPT'] ?? wellData.curves['DEPTH'] ?? []).map((_, i) => i);
+		const deptArr = wellData.curves['DEPT'] ?? wellData.curves['DEPTH'] ?? [];
+		if (indices.length === 0 || deptArr.length === 0) return {};
+
+		// If called inside executeLithoPoro before merge, overlay batched curves by depth first
+		const batchedDepthIdx = new Map<number, number>();
+		const batchedDepths = batched?.['DEPTH'] ?? batched?.['DEPT'];
+		if (Array.isArray(batchedDepths)) {
+			for (let j = 0; j < batchedDepths.length; j++) {
+				const d = Number(batchedDepths[j]);
+				if (Number.isFinite(d)) batchedDepthIdx.set(Number(d.toFixed(4)), j);
+			}
+		}
+		const sampleVal = (names: string[], idx: number, depth: number): number | null => {
+			if (batched) {
+				const bj = batchedDepthIdx.get(Number(depth.toFixed(4)));
+				if (bj !== undefined) {
+					for (const name of names) {
+						const arr = batched[name];
+						if (Array.isArray(arr) && bj < arr.length) {
+							const v = arr[bj];
+							if (typeof v === 'number' && Number.isFinite(v)) return v;
+						}
+					}
+				}
+			}
+			for (const name of names) {
+				const arr = wellData.curves[name];
+				if (Array.isArray(arr) && idx < arr.length) {
+					const v = arr[idx];
+					if (typeof v === 'number' && Number.isFinite(v)) return v;
+				}
+			}
+			return null;
+		};
+
+		const clientDepths: (number | null)[] = [];
+		const phitVals: (number | null)[] = [];
+		const vclayVals: (number | null)[] = [];
+		const coalVals: (number | null)[] = [];
+		const tightVals: (number | null)[] = [];
+		const badholeVals: (number | null)[] = [];
+		let hasPhit = false;
+		let hasVclay = false;
+		let hasCoal = false;
+		let hasTight = false;
+		let hasBadhole = false;
+
+		for (const idx of indices) {
+			const d = deptArr[idx];
+			if (typeof d !== 'number' || !Number.isFinite(d)) continue;
+			clientDepths.push(d);
+
+			const p = sampleVal(['PHIT'], idx, d);
+			if (p !== null) hasPhit = true;
+			phitVals.push(p);
+
+			const vc = sampleVal(['VCLAY', 'VSHALE'], idx, d);
+			if (vc !== null) hasVclay = true;
+			vclayVals.push(vc);
+
+			const cf = sampleVal(['COAL_FLAG'], idx, d);
+			const vcoal = sampleVal(['VCOAL'], idx, d);
+			const isCoal =
+				cf !== null || vcoal !== null
+					? (cf !== null && cf >= 0.5) || (vcoal !== null && vcoal >= 0.5)
+						? 1
+						: 0
+					: null;
+			if (isCoal !== null) hasCoal = true;
+			coalVals.push(isCoal);
+
+			const tf = sampleVal(['TIGHT_FLAG'], idx, d);
+			const isTight = tf !== null ? (tf >= 0.5 ? 1 : 0) : null;
+			if (isTight !== null) hasTight = true;
+			tightVals.push(isTight);
+
+			const bh = sampleVal(['BADHOLE', 'BAD_HOLE', 'BAD_HOLE_FLAG'], idx, d);
+			const isBh = bh !== null ? (bh >= 0.5 ? 1 : 0) : null;
+			if (isBh !== null) hasBadhole = true;
+			badholeVals.push(isBh);
+		}
+
+		if (clientDepths.length === 0) return {};
+		return {
+			client_depths: clientDepths,
+			phit: hasPhit ? phitVals : undefined,
+			vclay: hasVclay ? vclayVals : undefined,
+			coal_flag: hasCoal ? coalVals : undefined,
+			tight_flag: hasTight ? tightVals : undefined,
+			badhole_flag: hasBadhole ? badholeVals : undefined
+		};
+	}
+
 	async function executeThomasStieber(persist: boolean = false, chained: boolean = false) {
 		if (!workbench.projectId || !workbench.wellId) return;
 		const selectionIndices = wellData.getBrushedCalculationIndices();
@@ -1613,6 +1869,8 @@
 			return;
 		}
 		const selectionMode = selectionIndices !== null;
+		const selectedDepths = getSelectedCalculationDepths(selectionIndices);
+		const clientOverrides = buildThomasStieberClientOverrides();
 		if (!chained) {
 			wellData.isCalculating = true;
 			wellData.lastError = null;
@@ -1634,6 +1892,9 @@
 					rv_shale: ts.rvShale,
 					rh_shale: ts.rhShale,
 					theta: ts.theta,
+					exclude_coal_badhole: ts.excludeCoalBadhole,
+					depths: selectedDepths,
+					...clientOverrides,
 					use_enhanced_logs: workbench.enhanceParams.useEnhancedLogs,
 					...workbench.qcInputFlags,
 					min_depth: workbench.depthFilter?.min ?? null,
@@ -1647,6 +1908,7 @@
 				wellData.markModuleComputed('litho-poro', res.data, modifiedIdx);
 			}
 			workbench.tsParams.enabled = true;
+			workbench.tsParams.showOverlay = true;
 			if (res.summary) {
 				tsSummary = res.summary;
 			}
@@ -1666,8 +1928,35 @@
 		}
 	}
 
-	function clearThomasStieber() {
+	function toggleThomasStieberOverlay() {
+		workbench.tsParams.showOverlay = !workbench.tsParams.showOverlay;
+	}
+
+	async function resetThomasStieber(scope: 'full' | 'selection' = 'full') {
+		const present = THOMAS_STIEBER_CURVE_MNEMONICS.filter((c) => Boolean(wellData.curves[c]));
+		if (scope === 'selection') {
+			const sel = wellData.getBrushedCalculationIndices();
+			if (!sel || sel.size === 0) return;
+			if (present.length > 0) {
+				await wellData.clearCalculatedCurves({
+					scope: 'selection',
+					targetIndices: Array.from(sel),
+					curves: present,
+					persist: true
+				});
+			}
+			tsSummary = null;
+			return;
+		}
+		if (present.length > 0) {
+			await wellData.clearCalculatedCurves({
+				scope: 'full',
+				curves: present,
+				persist: true
+			});
+		}
 		workbench.tsParams.enabled = false;
+		workbench.tsParams.showOverlay = true;
 		tsSummary = null;
 		if (workbench.crossplotTemplateOverride === 'thomas-stieber') {
 			workbench.crossplotTemplateOverride = 'auto';
@@ -5208,29 +5497,45 @@
 		{#if workbench.lithoParams.model !== 'carbonate'}
 		<ParameterSection
 			title="Thomas-Stieber Thin-Bed & Resistivity"
-			badge={workbench.tsParams.enabled ? 'TS Active' : 'On-Demand'}
+			badge={workbench.tsParams.enabled
+				? workbench.tsParams.showOverlay
+					? 'TS Active'
+					: 'TS Hidden'
+				: 'On-Demand'}
 		>
-			<div class="mb-1.5 flex items-center justify-between rounded-xs border border-teal-200 bg-teal-50/70 px-2 py-1 text-[10px] text-teal-950">
+			<div class="mb-1.5 flex items-center justify-between gap-1 rounded-xs border border-teal-200 bg-teal-50/70 px-2 py-1 text-[10px] text-teal-950">
 				<span class="font-medium">
 					Partitions <span class="mono-num font-semibold">VCLAY</span> into <span class="mono-num font-semibold">VSH_LAM + VSH_DIS + VSH_STR</span> &amp; models <span class="mono-num font-semibold">RT_MOD</span>
 				</span>
-				<button
-					type="button"
-					onclick={() => {
-						workbench.crossplotTemplateOverride =
-							workbench.crossplotTemplateOverride === 'thomas-stieber'
-								? 'auto'
-								: 'thomas-stieber';
-					}}
-					class="ml-1 shrink-0 rounded-xs border px-1.5 py-0.5 text-[9.5px] font-semibold transition-colors {workbench.crossplotTemplateOverride ===
-					'thomas-stieber'
-						? 'border-teal-700 bg-teal-700 text-white'
-						: 'border-teal-300 bg-white text-teal-800 hover:bg-teal-100'}"
-				>
-					{workbench.crossplotTemplateOverride === 'thomas-stieber'
-						? 'TS Xplot Active'
-						: 'TS Xplot →'}
-				</button>
+				<div class="flex shrink-0 items-center gap-1">
+					<button
+						type="button"
+						onclick={autoPickThomasStieberEndpoints}
+						title={tsBrushedIndices
+							? `Auto-pick Φmax, Φsh, Rh,sh & survey θ from brushed selection (${tsBrushedIndices.size} pts)`
+							: 'Auto-pick Φmax, Φsh, Rh,sh & survey θ from active filter'}
+						class="rounded-xs border border-teal-300 bg-white px-1.5 py-0.5 text-[9.5px] font-semibold text-teal-800 hover:bg-teal-100"
+					>
+						Auto-Pick
+					</button>
+					<button
+						type="button"
+						onclick={() => {
+							workbench.crossplotTemplateOverride =
+								workbench.crossplotTemplateOverride === 'thomas-stieber'
+									? 'auto'
+									: 'thomas-stieber';
+						}}
+						class="rounded-xs border px-1.5 py-0.5 text-[9.5px] font-semibold transition-colors {workbench.crossplotTemplateOverride ===
+						'thomas-stieber'
+							? 'border-teal-700 bg-teal-700 text-white'
+							: 'border-teal-300 bg-white text-teal-800 hover:bg-teal-100'}"
+					>
+						{workbench.crossplotTemplateOverride === 'thomas-stieber'
+							? 'TS Xplot Active'
+							: 'TS Xplot →'}
+					</button>
+				</div>
 			</div>
 
 			<div class="mb-1 text-[10px] font-semibold tracking-wider text-[var(--text-muted)] uppercase">
@@ -5313,33 +5618,101 @@
 				}}
 			/>
 
-			<div class="mt-1.5 flex items-center gap-1.5">
+			<div class="mt-1.5 flex items-center justify-between gap-2 text-[10.5px] text-[var(--text-secondary)]">
+				<label for="ts-exclude-coal-bh" class="flex cursor-pointer items-center gap-1.5 select-none">
+					<input
+						id="ts-exclude-coal-bh"
+						type="checkbox"
+						bind:checked={workbench.tsParams.excludeCoalBadhole}
+						onchange={() => {
+							if (workbench.tsParams.enabled) executeThomasStieber(false);
+						}}
+						class="h-3.5 w-3.5 rounded-xs border-slate-300 text-teal-700 focus:ring-teal-600"
+					/>
+					<span>Exclude tight &amp; badhole rows (coal always nullified)</span>
+				</label>
+				{#if tsBrushedIndices !== null}
+					<span class="mono-num rounded-xs border border-amber-300 bg-amber-50 px-1 py-0.5 text-[9px] font-semibold text-amber-900">
+						Sel: {tsBrushedIndices.size} pts
+					</span>
+				{/if}
+			</div>
+
+			<div class="mt-1.5 flex flex-wrap items-center gap-1.5">
 				<button
 					type="button"
 					disabled={wellData.isCalculating || workbench.lithoParams.model === 'vsh_bulk'}
 					onclick={() => executeThomasStieber(false)}
-					class="h-7 flex-1 rounded-sm border border-teal-700 bg-teal-700 px-2 text-xs font-semibold text-white hover:bg-teal-800 disabled:opacity-50"
+					class="h-7 min-w-[130px] flex-1 rounded-sm border border-teal-700 bg-teal-700 px-2 text-xs font-semibold text-white hover:bg-teal-800 disabled:opacity-50"
 				>
 					{wellData.isCalculating
 						? 'Estimating TS...'
-						: workbench.tsParams.enabled
-							? 'Update Thomas-Stieber'
-							: 'Estimate Thomas-Stieber'}
+						: tsBrushedIndices !== null
+							? workbench.tsParams.enabled
+								? `Update TS (${tsBrushedIndices.size} pts)`
+								: `Estimate TS (${tsBrushedIndices.size} pts)`
+							: workbench.tsParams.enabled
+								? 'Update Thomas-Stieber'
+								: 'Estimate Thomas-Stieber'}
 				</button>
-				{#if workbench.tsParams.enabled}
+				{#if workbench.tsParams.enabled || hasTsCurvesPresent}
 					<button
 						type="button"
-						onclick={clearThomasStieber}
-						title="Hide Thomas-Stieber curves and headers from well tracks"
+						onclick={toggleThomasStieberOverlay}
+						title={workbench.tsParams.showOverlay
+							? 'Hide Thomas-Stieber track overlay (keeps computed curves)'
+							: 'Show Thomas-Stieber track overlay'}
 						class="h-7 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 text-xs font-medium text-[var(--text-secondary)] hover:bg-slate-100"
 					>
-						Hide TS
+						{workbench.tsParams.showOverlay ? 'Hide' : 'Show'}
+					</button>
+					{#if tsBrushedIndices !== null && tsBrushedIndices.size > 0 && hasTsCurvesPresent}
+						<button
+							type="button"
+							disabled={wellData.isCalculating}
+							onclick={() => resetThomasStieber('selection')}
+							title="Clear Thomas-Stieber curves only inside the brushed selection"
+							class="h-7 rounded-sm border border-amber-300 bg-amber-50 px-2 text-xs font-medium text-amber-900 hover:bg-amber-100 disabled:opacity-50"
+						>
+							Clear Sel
+						</button>
+					{/if}
+					<button
+						type="button"
+						disabled={wellData.isCalculating}
+						onclick={() => resetThomasStieber('full')}
+						title="Reset and delete all Thomas-Stieber curves from well tracks, cache, and database"
+						class="h-7 rounded-sm border border-rose-300 bg-rose-50 px-2 text-xs font-semibold text-rose-800 hover:bg-rose-100 disabled:opacity-50"
+					>
+						Reset TS
 					</button>
 				{/if}
 			</div>
 
 			{#if workbench.tsParams.enabled && tsSummary}
-				<div class="mt-1.5 rounded-sm border border-teal-200 bg-teal-50/50 p-1.5 text-[10px]">
+				<div class="mt-1.5 space-y-1 rounded-sm border border-teal-200 bg-teal-50/50 p-1.5 text-[10px]">
+					<div class="flex items-center justify-between text-[9px] text-slate-600">
+						<span class="font-semibold text-teal-900">
+							{tsSummary.scoped_to_selection ? 'Brushed Selection' : 'Active Filter'}
+							{#if tsSummary.valid_count !== undefined}
+								· <span class="mono-num">{tsSummary.valid_count}</span> pts
+							{/if}
+						</span>
+						{#if (tsSummary.excluded_flag_count ?? 0) > 0}
+							<span class="mono-num text-slate-500">
+								Nullified:
+								{#if (tsSummary.excluded_coal_count ?? 0) > 0}
+									{tsSummary.excluded_coal_count} coal
+								{/if}
+								{#if (tsSummary.excluded_tight_count ?? 0) > 0}
+									{(tsSummary.excluded_coal_count ?? 0) > 0 ? ' · ' : ''}{tsSummary.excluded_tight_count} tight
+								{/if}
+								{#if (tsSummary.excluded_badhole_count ?? 0) > 0}
+									{(tsSummary.excluded_coal_count ?? 0) > 0 || (tsSummary.excluded_tight_count ?? 0) > 0 ? ' · ' : ''}{tsSummary.excluded_badhole_count} bh
+								{/if}
+							</span>
+						{/if}
+					</div>
 					<div class="grid grid-cols-6 gap-1 text-center">
 						<div>
 							<div class="text-[var(--text-muted)]">Vsh,lam</div>
@@ -5380,6 +5753,32 @@
 							</div>
 						</div>
 					</div>
+					{#if tsSummary.oob_pct !== undefined}
+						<div
+							class="flex flex-wrap items-center justify-between gap-1 rounded-xs border px-1.5 py-0.5 text-[9px] {(tsSummary.oob_pct ?? 0) >= 25
+								? 'border-amber-300 bg-amber-50 text-amber-950'
+								: 'border-teal-200/80 bg-white/70 text-slate-700'}"
+						>
+							<span class="mono-num font-semibold">
+								Simplex OOB: {fmtNum(tsSummary.oob_pct, 1)}%
+								<span class="font-normal text-slate-500">
+									(↓{fmtNum(tsSummary.oob_below_pct, 1)}% · ↑{fmtNum(tsSummary.oob_above_pct, 1)}%)
+								</span>
+							</span>
+							{#if (tsSummary.singularity_pct ?? 0) > 0}
+								<span class="mono-num text-purple-900">
+									Rt Singularity: {fmtNum(tsSummary.singularity_pct, 1)}%
+								</span>
+							{/if}
+							{#if (tsSummary.oob_pct ?? 0) >= 25}
+								<div class="w-full text-[8.5px] leading-tight text-amber-900">
+									{(tsSummary.oob_below_pct ?? 0) >= (tsSummary.oob_above_pct ?? 0)
+										? 'High OOB below dispersed envelope — try Auto-Pick or lower Φmax / check cementation.'
+										: 'High OOB above structural envelope — check HC/gas effect or raise Φmax.'}
+								</div>
+							{/if}
+						</div>
+					{/if}
 				</div>
 			{/if}
 		</ParameterSection>

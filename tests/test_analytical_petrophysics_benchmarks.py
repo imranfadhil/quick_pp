@@ -272,12 +272,14 @@ def test_thomas_stieber_hagiwara_and_minimum_curvature_benchmarks():
     tb = ThinBeds(dry_sand_poro=0.30, dry_shale_poro=0.10)
     # Pure laminated sand-shale with Vlam=0.40, Vdis=0, Vstr=0:
     # Bulk phi = (1 - 0.40)*0.30 + 0.40*0.10 = 0.2200
+    # Bulk effective porosity excludes shale lamina CBW:
+    # phie = 0.2200 - 0.40 * 0.10 = 0.1800 = (1 - Vlam) * phi_sd
     vlam, vdis, _vsd, phi_sd, vstr, _, phie = tb.litho_poro_fraction(0.22, 0.40)
     assert np.isclose(vlam, 0.40, rtol=1e-4)
     assert np.isclose(vdis, 0.0, atol=1e-4)
     assert np.isclose(vstr, 0.0, atol=1e-4)
     assert np.isclose(phi_sd, 0.30, rtol=1e-4)
-    assert np.isclose(phie, 0.22, rtol=1e-4)
+    assert np.isclose(phie, 0.18, rtol=1e-4)
 
     # Hagiwara (1997) macroscopic sand resistivity exact inverse:
     # Vlam=0.4, Rsand=25 ohm.m, Rsh=2.0 ohm.m

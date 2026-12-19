@@ -86,7 +86,7 @@ export function buildPermRequestPayload(options?: { save?: boolean }) {
 	const useTs =
 		thomasStieberAvailable(
 			lp.model,
-			Boolean(workbench.tsParams.enabled || phitSand.some((v) => Number.isFinite(v)))
+			Boolean(workbench.tsParams.enabled && phitSand.some((v) => Number.isFinite(v)))
 		) && workbench.tsParams.useInPerm;
 	const clean = (arr: number[] | undefined) =>
 		arr?.length ? arr.map((v) => (Number.isFinite(v) ? v : null)) : undefined;

@@ -412,6 +412,8 @@ export interface LithoQuickFlagRequest {
 
 export interface ThomasStieberParams {
 	enabled: boolean;
+	showOverlay: boolean;
+	excludeCoalBadhole: boolean;
 	useInPerm: boolean;
 	useInSaturation: boolean;
 	drySandPoro: number;
@@ -1842,6 +1844,8 @@ class WorkbenchState {
 
 	tsParams = $state<ThomasStieberParams>({
 		enabled: false,
+		showOverlay: true,
+		excludeCoalBadhole: true,
 		useInPerm: true,
 		useInSaturation: true,
 		drySandPoro: 0.32,

@@ -5135,6 +5135,38 @@ class WorkspaceThomasStieberRequest(WorkspaceFilterBase, QcWeightedInputsMixin):
         True,
         description="Classify grain-replacing (structural) shale above the laminated line and emit VSH_STR / PHIT_TS / PHIE_TS / PHISAND_TS",
     )
+    depths: Optional[List[float]] = Field(
+        None,
+        description="Optional explicit depth sample list (e.g. brushed selection) constraining calculation, summary KPIs, and cache updates",
+    )
+    exclude_coal_badhole: bool = Field(
+        True,
+        description="Exclude flagged tight and badhole rows from Thomas-Stieber calculation and summary metrics (coal rows are always nullified)",
+    )
+    client_depths: Optional[List[Optional[float]]] = Field(
+        None,
+        description="Optional depth grid aligning with client-side unsaved curve/flag overrides (phit, vclay, coal_flag, tight_flag, badhole_flag)",
+    )
+    phit: Optional[List[Optional[float]]] = Field(
+        None,
+        description="Optional client-side PHIT array override aligned to client_depths",
+    )
+    vclay: Optional[List[Optional[float]]] = Field(
+        None,
+        description="Optional client-side VCLAY/VSHALE array override aligned to client_depths",
+    )
+    coal_flag: Optional[List[Optional[float]]] = Field(
+        None,
+        description="Optional client-side COAL_FLAG/VCOAL indicator (>=0.5 = coal) aligned to client_depths",
+    )
+    tight_flag: Optional[List[Optional[float]]] = Field(
+        None,
+        description="Optional client-side TIGHT_FLAG indicator (>=0.5 = tight) aligned to client_depths",
+    )
+    badhole_flag: Optional[List[Optional[float]]] = Field(
+        None,
+        description="Optional client-side BADHOLE indicator (>=0.5 = badhole) aligned to client_depths",
+    )
 
 
 class WorkspaceResolutionEnhancementRequest(WorkspaceFilterBase, QcWeightedInputsMixin):
@@ -13309,6 +13341,61 @@ def workspace_thomas_stieber(
             project_id, well_name, req.min_depth, req.max_depth, req.zones
         )
         df = _apply_qc_weighted_inputs(df, req)
+
+        # Overlay unsaved client-side PHIT, VCLAY, and special-lithology/badhole flags by depth
+        # so Thomas-Stieber always honors the analyst's live Coal/Tight/Badhole flags even before Save.
+        if req.client_depths:
+            df_d_key = (
+                pd.to_numeric(df["DEPTH"], errors="coerce")
+                .fillna(-999999.0)
+                .round(4)
+            )
+            c_depths_s = pd.to_numeric(pd.Series(req.client_depths), errors="coerce")
+            for arr_vals, col_name in (
+                (req.phit, "PHIT"),
+                (req.vclay, "VCLAY"),
+                (req.coal_flag, "COAL_FLAG"),
+                (req.tight_flag, "TIGHT_FLAG"),
+                (req.badhole_flag, "BADHOLE"),
+            ):
+                if arr_vals is not None and len(arr_vals) == len(req.client_depths):
+                    val_s = pd.to_numeric(pd.Series(arr_vals), errors="coerce")
+                    valid_c = c_depths_s.notna()
+                    if valid_c.any():
+                        lookup = dict(
+                            zip(
+                                c_depths_s.loc[valid_c].round(4).to_numpy(dtype=float),
+                                val_s.loc[valid_c].to_numpy(dtype=float),
+                                strict=False,
+                            )
+                        )
+                        mapped = df_d_key.map(lookup)
+                        if col_name in df.columns:
+                            existing = pd.to_numeric(df[col_name], errors="coerce")
+                            df[col_name] = mapped.where(mapped.notna(), existing)
+                        else:
+                            df[col_name] = mapped
+
+        scoped_to_selection = False
+        if req.depths:
+            depth_s = pd.to_numeric(df["DEPTH"], errors="coerce")
+            req_d_arr = np.round(
+                pd.to_numeric(pd.Series(req.depths), errors="coerce")
+                .dropna()
+                .to_numpy(dtype=float),
+                4,
+            )
+            if len(req_d_arr) > 0:
+                df_d_round = np.round(
+                    depth_s.fillna(-999999.0).to_numpy(dtype=float), 4
+                )
+                sel_mask = pd.Series(np.isin(df_d_round, req_d_arr), index=df.index)
+                if not sel_mask.any():
+                    raise ValueError(
+                        "The selected depth rows do not intersect the active depth/zone filter"
+                    )
+                df = df.loc[sel_mask].copy()
+                scoped_to_selection = True
         dry_sand_poro = max(0.05, min(float(req.dry_sand_poro), 0.50))
         dry_shale_poro = max(0.01, min(float(req.dry_shale_poro), 0.45))
 
@@ -13368,6 +13455,50 @@ def workspace_thomas_stieber(
             raise ValueError(
                 "No valid porosity and shale volume rows available for Thomas-Stieber estimation"
             )
+
+        # Coal is never a sand-shale rock: ALWAYS nullify Thomas-Stieber outputs on coal seams.
+        coal_flag_mask = pd.Series(False, index=df.index, dtype=bool)
+        for flag_col in ("COAL_FLAG", "VCOAL"):
+            if flag_col in df.columns:
+                coal_flag_mask = coal_flag_mask | (
+                    pd.to_numeric(df[flag_col], errors="coerce").fillna(0.0) >= 0.5
+                )
+        tight_flag_mask = pd.Series(False, index=df.index, dtype=bool)
+        if "TIGHT_FLAG" in df.columns:
+            tight_flag_mask = (
+                pd.to_numeric(df["TIGHT_FLAG"], errors="coerce").fillna(0.0) >= 0.5
+            )
+        badhole_flag_mask = pd.Series(False, index=df.index, dtype=bool)
+        for flag_col in ("BADHOLE", "BAD_HOLE", "BAD_HOLE_FLAG"):
+            if flag_col in df.columns:
+                badhole_flag_mask = badhole_flag_mask | (
+                    pd.to_numeric(df[flag_col], errors="coerce").fillna(0.0) >= 0.5
+                )
+
+        excluded_coal_count = int((valid_mask & coal_flag_mask).sum())
+        excluded_tight_count = (
+            int((valid_mask & ~coal_flag_mask & tight_flag_mask).sum())
+            if req.exclude_coal_badhole
+            else 0
+        )
+        excluded_badhole_count = (
+            int((valid_mask & ~coal_flag_mask & ~tight_flag_mask & badhole_flag_mask).sum())
+            if req.exclude_coal_badhole
+            else 0
+        )
+        excluded_flag_mask = (
+            coal_flag_mask | tight_flag_mask | badhole_flag_mask
+            if req.exclude_coal_badhole
+            else coal_flag_mask
+        )
+        excluded_flag_count = int((valid_mask & excluded_flag_mask).sum())
+        if excluded_flag_count > 0:
+            non_flagged_valid = valid_mask & ~excluded_flag_mask
+            if not non_flagged_valid.any():
+                raise ValueError(
+                    "All rows in the selected interval are flagged as coal, tight, or badhole"
+                )
+            valid_mask = non_flagged_valid
 
         phit_v = np.clip(phit_s.loc[valid_mask].to_numpy(dtype=float), 0.0, 0.55)
         vclay_bulk_v = np.clip(
@@ -13459,31 +13590,48 @@ def workspace_thomas_stieber(
         )
         rt_mod_v = np.clip(rt_mod_v, 0.05, 5000.0)
 
-        # Invert true sand-lamina resistivity RSAND_TS from measured RT & VSH_LAM (with Hagiwara parallel conductivity)
-        rsand_ts_v = np.full_like(rt_mod_v, rsand)
+        # Exact dip-aware Hagiwara (1995) inverse for true sand-lamina resistivity RSAND_TS
+        rsand_ts_v = np.full_like(rt_mod_v, np.nan)
+        ts_singularity_v = np.zeros(len(rt_mod_v), dtype=float)
+        if tb.last_laminar_singularity_flag is not None:
+            ts_singularity_v = np.maximum(
+                ts_singularity_v,
+                np.asarray(tb.last_laminar_singularity_flag, dtype=float),
+            )
         for rt_alias in ("RT", "RD", "RDEP", "RDEEP", "LLD", "RILD"):
             if rt_alias in df.columns:
                 rt_m = pd.to_numeric(
                     df.loc[valid_mask, rt_alias], errors="coerce"
                 ).to_numpy(dtype=float)
-                valid_rt_m = np.isfinite(rt_m) & (rt_m > 0.05)
-                if valid_rt_m.any():
-                    # Parallel horizontal conductivity: 1/Rt = Vsh_lam/Rh_shale + (1 - Vsh_lam)/Rsand
-                    c_meas = 1.0 / np.maximum(rt_m, 0.05)
-                    c_sh = vsh_lam_norm / rh_shale
-                    sand_frac = np.maximum(1.0 - vsh_lam_norm, 0.05)
-                    # Blend measured conductivity subtraction with forward Rsand prior where shale fraction is high
-                    c_sand_inv = (c_meas - 0.85 * c_sh) / sand_frac
-                    r_inv = np.where(
-                        c_sand_inv > (1.0 / max(rsand * 3.0, 500.0)),
-                        1.0 / np.maximum(c_sand_inv, 1e-4),
-                        rsand,
-                    )
-                    r_inv = np.clip(
-                        np.maximum(r_inv, rt_m), 0.1, max(rsand * 3.0, 1000.0)
-                    )
-                    rsand_ts_v = np.where(valid_rt_m, r_inv, rsand)
+                r_inv, sing_rt = tb.invert_sand_resistivity(
+                    rt_m,
+                    vsh_lam_norm,
+                    rh_shale=rh_shale,
+                    rv_shale=rv_shale,
+                    theta=theta,
+                    max_rsand=max(rsand * 5.0, 1000.0),
+                )
+                rsand_ts_v = r_inv
+                ts_singularity_v = np.maximum(
+                    ts_singularity_v, np.asarray(sing_rt, dtype=float)
+                )
                 break
+
+        ts_oob_v = (
+            np.asarray(tb.last_lrlc_oob_flag, dtype=float)
+            if tb.last_lrlc_oob_flag is not None
+            else np.zeros(len(rt_mod_v), dtype=float)
+        )
+        ts_oob_below_v = (
+            np.asarray(tb.last_oob_below_flag, dtype=float)
+            if tb.last_oob_below_flag is not None
+            else np.zeros(len(rt_mod_v), dtype=float)
+        )
+        ts_oob_above_v = (
+            np.asarray(tb.last_oob_above_flag, dtype=float)
+            if tb.last_oob_above_flag is not None
+            else np.zeros(len(rt_mod_v), dtype=float)
+        )
 
         out_df = pd.DataFrame({"DEPTH": df["DEPTH"]})
         for col_name, arr_vals in (
@@ -13498,6 +13646,8 @@ def workspace_thomas_stieber(
             ("RT_MOD", rt_mod_v),
             ("RSAND_TS", rsand_ts_v),
             ("VSH_TS", vsh_ts_v),
+            ("TS_OOB_FLAG", ts_oob_v),
+            ("TS_SINGULARITY_FLAG", ts_singularity_v),
         ):
             s_col = pd.Series(np.nan, index=df.index, dtype=float)
             s_col.loc[valid_mask] = arr_vals
@@ -13515,11 +13665,15 @@ def workspace_thomas_stieber(
             "RT_MOD",
             "RSAND_TS",
             "VSH_TS",
+            "TS_OOB_FLAG",
+            "TS_SINGULARITY_FLAG",
         ]
         saved_rows = 0
-        save_df = out_df.loc[valid_mask, ["DEPTH"] + save_cols]
+        save_df = out_df[["DEPTH"] + save_cols]
         if req.save:
-            saved_rows = _save_curves_to_well(project_id, well_name, save_df)
+            saved_rows = _save_curves_to_well(
+                project_id, well_name, save_df, clear_nulls=True
+            )
         else:
             _update_in_memory_well_cache(project_id, well_name, save_df)
 
@@ -13551,6 +13705,14 @@ def workspace_thomas_stieber(
             if sand_mask.any()
             else 0.0
         )
+        n_valid = int(valid_mask.sum())
+        oob_count = int(np.sum(ts_oob_v > 0.5))
+        oob_below_count = int(np.sum(ts_oob_below_v > 0.5))
+        oob_above_count = int(np.sum(ts_oob_above_v > 0.5))
+        singularity_count = int(np.sum(ts_singularity_v > 0.5))
+
+        def _pct(cnt: int) -> float:
+            return round(100.0 * cnt / max(n_valid, 1), 1)
 
         _record_well_model_config(
             project_id,
@@ -13571,6 +13733,18 @@ def workspace_thomas_stieber(
                 "mean_phie_ts": round(float(np.nanmean(phie_ts_clamped)), 4),
                 "mean_porosity_uplift_vv": mean_uplift,
                 "rt_rmse_decade": rt_rmse_decade,
+                "valid_count": n_valid,
+                "excluded_flag_count": excluded_flag_count,
+                "excluded_coal_count": excluded_coal_count,
+                "excluded_tight_count": excluded_tight_count,
+                "excluded_badhole_count": excluded_badhole_count,
+                "scoped_to_selection": scoped_to_selection,
+                "oob_count": oob_count,
+                "oob_pct": _pct(oob_count),
+                "oob_below_pct": _pct(oob_below_count),
+                "oob_above_pct": _pct(oob_above_count),
+                "singularity_count": singularity_count,
+                "singularity_pct": _pct(singularity_count),
                 "lower_vertex_vsh": round(dry_sand_poro, 4),
                 "lower_vertex_phit": round(dry_sand_poro * dry_shale_poro, 4),
                 "upper_vertex_vsh": round(1.0 - dry_sand_poro, 4),
@@ -17246,40 +17420,53 @@ def workspace_saturation(
             vclay_bulk.clip(0.0, 1.0) * (1.0 - phit_bulk.clip(0.0, 1.0))
         ).clip(0.0, 1.0)
 
-        use_ts = (
-            bool(req.use_thomas_stieber)
-            and "PHIT_SAND" in df.columns
-            and pd.to_numeric(df["PHIT_SAND"], errors="coerce").notna().any()
+        phit_sand_raw = (
+            pd.to_numeric(df["PHIT_SAND"], errors="coerce")
+            if "PHIT_SAND" in df.columns
+            else pd.Series(np.nan, index=df.index, dtype=float)
         )
-        phit = (
-            pd.to_numeric(df["PHIT_SAND"], errors="coerce").fillna(phit_bulk)
+        use_ts = bool(req.use_thomas_stieber) and phit_sand_raw.notna().any()
+        ts_row_mask = (
+            phit_sand_raw.notna()
             if use_ts
-            else phit_bulk
+            else pd.Series(False, index=df.index, dtype=bool)
         )
-        vclay = (
-            pd.to_numeric(df["VSH_DIS"], errors="coerce").fillna(vclay_bulk)
-            if (use_ts and "VSH_DIS" in df.columns)
-            else vclay_bulk
+        phit = phit_sand_raw.where(ts_row_mask, phit_bulk) if use_ts else phit_bulk
+        vsh_lam_raw = (
+            pd.to_numeric(df["VSH_LAM"], errors="coerce")
+            if (use_ts and "VSH_LAM" in df.columns)
+            else pd.Series(np.nan, index=df.index, dtype=float)
         )
-        vclay_ws_dry = (
-            pd.to_numeric(df["VSH_DIS"], errors="coerce").fillna(vclay_dry_bulk)
-            if (use_ts and "VSH_DIS" in df.columns)
-            else vclay_dry_bulk
+        vsh_lam_s = (
+            vsh_lam_raw.where(ts_row_mask, 0.0).fillna(0.0).clip(0.0, 0.99)
+            if use_ts
+            else pd.Series(0.0, index=df.index, dtype=float)
         )
+        # Inside the sand lamina, dispersed clay volume fraction is V_dis_sand = VSH_DIS / (1 - VSH_LAM)
+        # (wet-shale basis). Rows outside a brushed/partial TS interval fall back cleanly to bulk VCLAY.
+        v_dis_sand_wet: Optional[pd.Series] = None
+        if use_ts and "VSH_DIS" in df.columns:
+            vsh_dis_raw = pd.to_numeric(df["VSH_DIS"], errors="coerce")
+            sand_lam_frac_s = (1.0 - vsh_lam_s).clip(lower=0.02)
+            v_dis_sand_wet = (vsh_dis_raw / sand_lam_frac_s).clip(0.0, 1.0)
+            vclay = v_dis_sand_wet.where(ts_row_mask & vsh_dis_raw.notna(), vclay_bulk)
+        else:
+            vclay = vclay_bulk
+        vclay_ws_dry = vclay_dry_bulk.copy()
         if (req.lithology_model or "").lower() == "vsh_bulk" and not use_ts:
             if "VSHALE" not in df:
                 raise ValueError("Bulk VSHALE is required for bulk-shale saturation")
             shale_volume = pd.to_numeric(df["VSHALE"], errors="coerce")
         else:
             shale_volume = vclay
-        vsh_lam_s = (
-            pd.to_numeric(df["VSH_LAM"], errors="coerce").fillna(0.0).clip(0.0, 0.99)
-            if (use_ts and "VSH_LAM" in df.columns)
-            else pd.Series(0.0, index=df.index, dtype=float)
+        rt_sand_raw = (
+            pd.to_numeric(df["RSAND_TS"], errors="coerce")
+            if (use_ts and "RSAND_TS" in df.columns)
+            else pd.Series(np.nan, index=df.index, dtype=float)
         )
         rt = (
-            pd.to_numeric(df["RSAND_TS"], errors="coerce").fillna(rt_raw)
-            if (use_ts and "RSAND_TS" in df.columns)
+            rt_sand_raw.where(ts_row_mask & rt_sand_raw.notna(), rt_raw)
+            if use_ts
             else rt_raw
         )
         use_enh = (
@@ -17572,14 +17759,30 @@ def workspace_saturation(
         # Convert dry-clay bulk volume V_cl,dry to wet-shale equivalent V_sh,wet = V_cl,dry / (1 - PHIT_SH)
         # so clay-bound water V_cbw = V_sh,wet * PHIT_SH yields PHIE = 0 and SWB = Qvn = 1 in pure clay shale.
         one_minus_phish = (1.0 - phit_sh_s.clip(0.0, 0.80)).clip(lower=0.20)
-        vclay_ws_wet = (vclay_ws_dry / one_minus_phish).clip(0.0, 1.0)
         vclay_bulk_wet = (vclay_dry_bulk / one_minus_phish).clip(0.0, 1.0)
+        if use_ts and v_dis_sand_wet is not None:
+            ts_dis_mask = ts_row_mask & v_dis_sand_wet.notna()
+            # v_dis_sand_wet is already wet-shale fraction inside the sand lamina;
+            # convert to dry-clay bulk volume for CEC/Waxman-Smits without double-dividing.
+            vclay_ws_wet = v_dis_sand_wet.where(ts_dis_mask, vclay_bulk_wet).clip(
+                0.0, 1.0
+            )
+            vclay_ws_dry = (
+                (v_dis_sand_wet * one_minus_phish)
+                .where(ts_dis_mask, vclay_dry_bulk)
+                .clip(0.0, 1.0)
+            )
+        else:
+            vclay_ws_wet = (vclay_ws_dry / one_minus_phish).clip(0.0, 1.0)
 
         # Effective porosity on the same basis as `phit` (sand-lamina level under Thomas-Stieber,
         # bulk otherwise). Simandoux and Indonesian are formulated on PHIE and return SWE natively.
         if use_ts:
-            phie_eval = (phit - vclay_ws_wet * phit_sh_s).clip(lower=0.0)
-            phie_eval = pd.concat([phie_eval, phit], axis=1).min(axis=1, skipna=False)
+            phie_ts_lam = (phit - vclay_ws_wet * phit_sh_s).clip(lower=0.0)
+            phie_ts_lam = pd.concat([phie_ts_lam, phit], axis=1).min(
+                axis=1, skipna=False
+            )
+            phie_eval = phie_ts_lam.where(ts_row_mask, phie_bulk)
         else:
             phie_eval = phie_bulk
 
@@ -18029,7 +18232,8 @@ def workspace_saturation(
 
         if use_ts:
             # Map sand-lamina water saturation Sw_sand back to bulk SWT so bulk HCPV = PHIT_bulk * (1 - SWT)
-            # equals thin-bed sand HCPV = (1 - VSH_LAM) * PHIT_SAND * (1 - Sw_sand)
+            # equals thin-bed sand HCPV = (1 - VSH_LAM) * PHIT_SAND * (1 - Sw_sand).
+            # Restrict strictly to rows where Thomas-Stieber was evaluated (ts_row_mask).
             sand_frac = (1.0 - vsh_lam_s).clip(0.0, 1.0)
             denom_phi = phit_bulk.clip(lower=1e-4)
             for sw_series in (
@@ -18039,7 +18243,12 @@ def workspace_saturation(
                 swt_indonesian_s,
                 swt_dual_water_s,
             ):
-                valid_sw = sw_series.notna() & phit_bulk.notna() & (phit_bulk > 1e-4)
+                valid_sw = (
+                    ts_row_mask
+                    & sw_series.notna()
+                    & phit_bulk.notna()
+                    & (phit_bulk > 1e-4)
+                )
                 if valid_sw.any():
                     hcpv_lam = (
                         sand_frac.loc[valid_sw]
@@ -36053,12 +36262,16 @@ CALCULATED_CURVES_BY_GROUP: Dict[str, Tuple[str, ...]] = {
         "VSH_LAM",
         "VSH_DIS",
         "VSH_STR",
+        "VSAND_DIS",
         "PHIT_SAND",
         "PHISAND_TS",
         "PHIT_TS",
         "PHIE_TS",
         "RSAND_TS",
         "RT_MOD",
+        "VSH_TS",
+        "TS_OOB_FLAG",
+        "TS_SINGULARITY_FLAG",
         "PHID_RAW_100",
         "RHO_FL",
         "RHO_FL_TIER",
@@ -36276,10 +36489,12 @@ def workspace_clear_calculated_curves(
 
         # Case 1: Full-well (Top to Bottom) clear -> drop calculated curve columns completely
         if not has_partial_filter:
+            preserved_cache: Dict[str, pd.DataFrame] = {}
             for key, (_, cdf) in list(_merged_data_cache.items()):
                 if key.startswith(f"{project_id}_{well_name}_"):
                     updated = cdf.drop(columns=target_candidates, errors="ignore")
                     _merged_data_cache[key] = (time.time(), updated)
+                    preserved_cache[key] = updated.copy()
 
             eph_proj = _ephemeral_wells.get(project_id, {})
             if well_name in eph_proj:
@@ -36325,6 +36540,18 @@ def workspace_clear_calculated_curves(
                             )
                             session.flush()
                 invalidate_well_cache(project_id=project_id, well_name=well_name)
+                # Restore non-cleared unsaved in-memory curves (e.g. COAL_FLAG, BADHOLE, PHIT)
+                # so clearing one subset (such as Reset TS) does not silently wipe other preview curves.
+                for key, preserved_df in preserved_cache.items():
+                    _merged_data_cache[key] = (time.time(), preserved_df)
+
+            if set(target_candidates) & {"PHIT_SAND", "VSH_LAM", "RT_MOD"}:
+                _record_well_model_config(
+                    project_id,
+                    well_name,
+                    {"thomas_stieber_enabled": False},
+                    persist_db=bool(req.save),
+                )
 
             return {
                 "well_name": well_name,
@@ -36519,6 +36746,14 @@ def workspace_clear_calculated_curves(
             _merged_data_cache[f"{project_id}_{well_name}_0.16"] = (
                 time.time(),
                 updated_full.copy(),
+            )
+
+        if set(dropped_curves) & {"PHIT_SAND", "VSH_LAM", "RT_MOD"}:
+            _record_well_model_config(
+                project_id,
+                well_name,
+                {"thomas_stieber_enabled": False},
+                persist_db=bool(req.save),
             )
 
         return {

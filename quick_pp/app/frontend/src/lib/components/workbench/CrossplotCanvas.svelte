@@ -213,6 +213,7 @@
 	let swirrLogY = $state<boolean>(false);
 	// Pickett / Hingle sub-view and Hingle Y-axis / matrix intercept overrides
 	let pickettView = $state<'pickett' | 'hingle'>('pickett');
+	let showTsStructuralGrid = $state(true);
 	let hingleYAxis = $state<HingleYAxis>('PHIT');
 	let hingleRhoMaOverride = $state<number | null>(null);
 	let hingleDtMaOverride = $state<number | null>(null);
@@ -2760,35 +2761,35 @@
 			const vshTsArr = wellData.curves['VSH_TS'];
 			const vclayArr = wellData.curves['VCLAY'] ?? wellData.curves['VSHALE'] ?? [];
 			const grArr = wellData.curves['GR'] ?? [];
+			const vshLamArr = wellData.curves['VSH_LAM'];
+			const vshDisArr = wellData.curves['VSH_DIS'];
+			const vshStrArr = wellData.curves['VSH_STR'];
+			const phitSandArr = wellData.curves['PHIT_SAND'];
+			const tsOobArr = wellData.curves['TS_OOB_FLAG'];
 			const sampleFlags = resolveSampleFlags(wellData.curves, workbench.lithoParams);
 
 			const xs: number[] = [];
 			const ys: number[] = [];
 			const colors: number[] = [];
 			const customIdx: number[] = [];
+			const hoverTexts: string[] = [];
 			const coalXs: number[] = [];
 			const coalYs: number[] = [];
 			const coalIdx: number[] = [];
+			const tightXs: number[] = [];
+			const tightYs: number[] = [];
+			const tightIdx: number[] = [];
 			const badholeXs: number[] = [];
 			const badholeYs: number[] = [];
 			const badholeIdx: number[] = [];
-
-			let maxBulkVclay = 0;
-			for (const idx of indices) {
-				const vc = vclayArr[idx];
-				if (Number.isFinite(vc) && vc > maxBulkVclay) maxBulkVclay = vc;
-			}
 
 			for (const idx of indices) {
 				const phi = phitArr[idx];
 				let vsh = vshTsArr ? vshTsArr[idx] : Number.NaN;
 				if (!Number.isFinite(vsh)) {
 					const vc = vclayArr[idx];
-					if (Number.isFinite(vc) && Number.isFinite(phi)) {
-						vsh =
-							maxBulkVclay > 0.88
-								? Math.min(1, Math.max(0, vc))
-								: Math.min(1, Math.max(0, vc / Math.max(1 - phi, 0.15)));
+					if (Number.isFinite(vc)) {
+						vsh = Math.min(1, Math.max(0, vc));
 					}
 				}
 				if (Number.isFinite(vsh) && Number.isFinite(phi)) {
@@ -2797,6 +2798,10 @@
 						coalXs.push(vsh);
 						coalYs.push(phi);
 						coalIdx.push(idx);
+					} else if (flag === 'tight') {
+						tightXs.push(vsh);
+						tightYs.push(phi);
+						tightIdx.push(idx);
 					} else if (flag === 'badhole') {
 						badholeXs.push(vsh);
 						badholeYs.push(phi);
@@ -2806,6 +2811,23 @@
 						ys.push(phi);
 						colors.push(Number.isFinite(grArr[idx]) ? grArr[idx] : vsh * 150);
 						customIdx.push(idx);
+						const vlam = vshLamArr?.[idx];
+						const vdis = vshDisArr?.[idx];
+						const vstr = vshStrArr?.[idx];
+						const ps = phitSandArr?.[idx];
+						const oob = tsOobArr?.[idx];
+						let hText = `Vsh: ${vsh.toFixed(3)} v/v<br>PHIT: ${phi.toFixed(3)} v/v`;
+						if (typeof vlam === 'number' && Number.isFinite(vlam)) {
+							const dStr =
+								typeof vdis === 'number' && Number.isFinite(vdis) ? vdis.toFixed(3) : '—';
+							const sStr =
+								typeof vstr === 'number' && Number.isFinite(vstr) ? vstr.toFixed(3) : '—';
+							const pStr =
+								typeof ps === 'number' && Number.isFinite(ps) ? ps.toFixed(3) : '—';
+							hText += `<br>Vlam: ${vlam.toFixed(3)} · Vdis: ${dStr} · Vstr: ${sStr}`;
+							hText += `<br>Φsand: ${pStr} v/v${typeof oob === 'number' && oob >= 0.5 ? ' (OOB)' : ''}`;
+						}
+						hoverTexts.push(hText);
 					}
 				}
 			}
@@ -2817,6 +2839,7 @@
 				x: xs,
 				y: ys,
 				customdata: customIdx,
+				text: hoverTexts,
 				marker: {
 					size: 5.5,
 					color: colors,
@@ -2829,7 +2852,7 @@
 						tickfont: { family: 'JetBrains Mono', size: 8 }
 					}
 				},
-				hovertemplate: 'Vsh: %{x:.3f} v/v<br>PHIT: %{y:.3f} v/v<extra></extra>'
+				hovertemplate: '%{text}<extra></extra>'
 			});
 
 			if (coalXs.length > 0) {
@@ -2838,7 +2861,20 @@
 						x: coalXs,
 						y: coalYs,
 						customdata: coalIdx,
-						hovertemplate: 'COAL<br>Vsh: %{x:.3f} v/v<br>PHIT: %{y:.3f} v/v<extra></extra>'
+						hovertemplate:
+							'COAL (nullified in TS)<br>Vsh: %{x:.3f} v/v<br>PHIT: %{y:.3f} v/v<extra></extra>'
+					})
+				);
+			}
+
+			if (tightXs.length > 0) {
+				traces.push(
+					buildTightFlagTrace({
+						x: tightXs,
+						y: tightYs,
+						customdata: tightIdx,
+						hovertemplate:
+							'TIGHT<br>Vsh: %{x:.3f} v/v<br>PHIT: %{y:.3f} v/v<extra></extra>'
 					})
 				);
 			}
@@ -2864,24 +2900,74 @@
 				Number((phiSand + (1 - phiSand) * phiShale).toFixed(4))
 			];
 
-			// Laminated & Φsand isolines inside the A-B-C triangle
+			// Subtle domain shading for valid Thomas-Stieber parallelogram (A-C-B-D)
+			shapes.push({
+				type: 'path',
+				xref: 'x',
+				yref: 'y',
+				layer: 'below',
+				path: `M ${A[0]},${A[1]} L ${C[0]},${C[1]} L ${B[0]},${B[1]} Z`,
+				fillcolor: 'rgba(13, 148, 136, 0.045)',
+				line: { width: 0 }
+			});
+			shapes.push({
+				type: 'path',
+				xref: 'x',
+				yref: 'y',
+				layer: 'below',
+				path: `M ${A[0]},${A[1]} L ${D[0]},${D[1]} L ${B[0]},${B[1]} Z`,
+				fillcolor: 'rgba(220, 38, 38, 0.032)',
+				line: { width: 0 }
+			});
+
+			// Light Φe = 0 (clay-bound water limit) reference ray from origin (0,0) to C
+			shapes.push({
+				type: 'line',
+				xref: 'x',
+				yref: 'y',
+				x0: 0,
+				y0: 0,
+				x1: C[0],
+				y1: C[1],
+				line: { color: 'rgba(100, 116, 139, 0.4)', width: 1.1, dash: 'dot' }
+			});
+
+			const tsAnnotations: Array<Record<string, unknown>> = [];
+
+			// Laminated & Φsand isolines inside the lower dispersed triangle (A-B-C)
+			// and dual structural-laminated isolines inside the upper structural triangle (A-B-D)
 			for (const t of [0.2, 0.4, 0.6, 0.8]) {
-				// Vsh,lam isoline (parallel to A-C)
-				const lamX0 = A[0] + t * (B[0] - A[0]);
-				const lamY0 = A[1] + t * (B[1] - A[1]);
-				const lamX1 = C[0] + t * (B[0] - C[0]);
-				const lamY1 = C[1] + t * (B[1] - C[1]);
+				const diagX = A[0] + t * (B[0] - A[0]);
+				const diagY = A[1] + t * (B[1] - A[1]);
+
+				// Lower triangle: constant Vsh,lam isoline (parallel to A-C)
+				const lamLowX1 = C[0] + t * (B[0] - C[0]);
+				const lamLowY1 = C[1] + t * (B[1] - C[1]);
 				shapes.push({
 					type: 'line',
 					xref: 'x',
 					yref: 'y',
-					x0: lamX0,
-					y0: lamY0,
-					x1: lamX1,
-					y1: lamY1,
-					line: { color: 'rgba(37, 99, 235, 0.35)', width: 1, dash: 'dot' }
+					x0: diagX,
+					y0: diagY,
+					x1: lamLowX1,
+					y1: lamLowY1,
+					line: { color: 'rgba(37, 99, 235, 0.38)', width: 1, dash: 'dot' }
 				});
-				// Φsand isoline (radiating from B to A-C)
+				// Label Vsh,lam % along the A-B laminated diagonal
+				tsAnnotations.push({
+					x: diagX,
+					y: diagY,
+					xref: 'x',
+					yref: 'y',
+					text: `${Math.round(t * 100)}%`,
+					showarrow: false,
+					xanchor: 'center',
+					yanchor: 'bottom',
+					yshift: 2,
+					font: { family: 'JetBrains Mono', size: 8.5, color: 'rgba(30, 64, 175, 0.85)' }
+				});
+
+				// Lower triangle: constant Φsand isoline (radiating from B to A-C)
 				const disX0 = A[0] + t * (C[0] - A[0]);
 				const disY0 = A[1] + t * (C[1] - A[1]);
 				shapes.push({
@@ -2892,14 +2978,78 @@
 					y0: disY0,
 					x1: B[0],
 					y1: B[1],
-					line: { color: 'rgba(13, 148, 136, 0.35)', width: 1, dash: 'dot' }
+					line: { color: 'rgba(13, 148, 136, 0.36)', width: 1, dash: 'dot' }
 				});
+				if (t === 0.4 || t === 0.8) {
+					tsAnnotations.push({
+						x: disX0,
+						y: disY0,
+						xref: 'x',
+						yref: 'y',
+						text: `${disY0.toFixed(2)}`,
+						showarrow: false,
+						xanchor: 'right',
+						yanchor: 'top',
+						xshift: -2,
+						font: { family: 'JetBrains Mono', size: 8, color: 'rgba(15, 118, 110, 0.85)' }
+					});
+				}
+
+				// Upper structural triangle (A-B-D) dual isolines
+				if (showTsStructuralGrid) {
+					// Constant Vsh,lam isoline (parallel to A-D / constant Φe)
+					const lamHiX1 = D[0] + t * (B[0] - D[0]);
+					const lamHiY1 = D[1] + t * (B[1] - D[1]);
+					shapes.push({
+						type: 'line',
+						xref: 'x',
+						yref: 'y',
+						x0: diagX,
+						y0: diagY,
+						x1: lamHiX1,
+						y1: lamHiY1,
+						line: { color: 'rgba(37, 99, 235, 0.24)', width: 1, dash: 'dot' }
+					});
+					// Constant structural clay-in-sand / Φsand ray (radiating from B to A-D)
+					const strX0 = A[0] + t * (D[0] - A[0]);
+					const strY0 = A[1] + t * (D[1] - A[1]);
+					shapes.push({
+						type: 'line',
+						xref: 'x',
+						yref: 'y',
+						x0: strX0,
+						y0: strY0,
+						x1: B[0],
+						y1: B[1],
+						line: { color: 'rgba(220, 38, 38, 0.25)', width: 1, dash: 'dot' }
+					});
+				}
 			}
+
+			// Subtle domain watermarks for lower (dispersed) and upper (structural) triangles
+			tsAnnotations.push({
+				x: (A[0] + B[0] + C[0]) / 3,
+				y: (A[1] + B[1] + C[1]) / 3,
+				xref: 'x',
+				yref: 'y',
+				text: 'Dispersed + Laminated',
+				showarrow: false,
+				font: { family: 'Inter', size: 9, color: 'rgba(15, 118, 110, 0.65)' }
+			});
+			tsAnnotations.push({
+				x: (A[0] + B[0] + D[0]) / 3,
+				y: (A[1] + B[1] + D[1]) / 3,
+				xref: 'x',
+				yref: 'y',
+				text: 'Structural + Laminated (or Gas/HC)',
+				showarrow: false,
+				font: { family: 'Inter', size: 9, color: 'rgba(185, 28, 28, 0.6)' }
+			});
 
 			traces.push({
 				type: 'scatter',
 				mode: 'lines',
-				name: 'Laminated Shale',
+				name: 'Laminated Shale (A–B)',
 				x: [A[0], B[0]],
 				y: [A[1], B[1]],
 				line: { color: '#2563EB', width: 2.0 },
@@ -2908,7 +3058,7 @@
 			traces.push({
 				type: 'scatter',
 				mode: 'lines',
-				name: 'Dispersed (Pore-Filling)',
+				name: 'Dispersed (A–C)',
 				x: [A[0], C[0]],
 				y: [A[1], C[1]],
 				line: { color: '#0D9488', width: 2.0 },
@@ -2917,7 +3067,7 @@
 			traces.push({
 				type: 'scatter',
 				mode: 'lines',
-				name: 'Structural (Grain-Replacing)',
+				name: 'Structural (A–D)',
 				x: [A[0], D[0]],
 				y: [A[1], D[1]],
 				line: { color: '#DC2626', width: 2.0 },
@@ -2926,10 +3076,19 @@
 			traces.push({
 				type: 'scatter',
 				mode: 'lines',
-				name: 'Clay-Supported Envelope',
-				x: [C[0], B[0], 0],
-				y: [C[1], B[1], 0],
-				line: { color: '#475569', width: 1.4, dash: 'dash' },
+				name: 'Structural Envelope (D–B)',
+				x: [D[0], B[0]],
+				y: [D[1], B[1]],
+				line: { color: '#DC2626', width: 1.5, dash: 'dash' },
+				hoverinfo: 'skip'
+			});
+			traces.push({
+				type: 'scatter',
+				mode: 'lines',
+				name: 'Clay-Supported (C–B, Φe=0)',
+				x: [C[0], B[0]],
+				y: [C[1], B[1]],
+				line: { color: '#475569', width: 1.5, dash: 'dash' },
 				hoverinfo: 'skip'
 			});
 			traces.push({
@@ -2959,6 +3118,7 @@
 			baseLayout.yaxis.title = { text: 'Total Porosity PHIT (v/v)' };
 			baseLayout.yaxis.range = [0, Math.max(0.42, phiSand + (1 - phiSand) * phiShale + 0.08)];
 			baseLayout.shapes = shapes;
+			baseLayout.annotations = tsAnnotations;
 			return { traces, layout: baseLayout };
 		}
 
@@ -13544,8 +13704,14 @@
 			void wellData.curves['VCLAY'];
 			void wellData.curves['VSHALE'];
 			void wellData.curves['GR'];
+			void wellData.curves['VSH_LAM'];
+			void wellData.curves['VSH_DIS'];
+			void wellData.curves['VSH_STR'];
+			void wellData.curves['PHIT_SAND'];
+			void wellData.curves['TS_OOB_FLAG'];
 			void workbench.tsParams.drySandPoro;
 			void workbench.tsParams.dryShalePoro;
+			void showTsStructuralGrid;
 		} else if (mode === 'histogram') {
 			touchSampleFlagDeps();
 			const cName = workbench.selectedQaqcCurve || 'GR';
@@ -15896,7 +16062,7 @@
 				</button>
 			</div>
 		{:else if effectiveMode === 'thomas-stieber'}
-			<div class="flex items-center gap-1">
+			<div class="flex flex-wrap items-center gap-1">
 				<span class="text-[10px] text-[var(--text-muted)]">Pick Φ Endpoint:</span>
 				{#each [['ts-sand', 'Sand Φmax'], ['ts-shale', 'Shale Φsh']] as [key, lbl]}
 					<button
@@ -15911,6 +16077,16 @@
 						{lbl}
 					</button>
 				{/each}
+				<button
+					type="button"
+					onclick={() => (showTsStructuralGrid = !showTsStructuralGrid)}
+					title="Toggle structural triangle (A-B-D) isoline grid"
+					class="h-5 rounded-xs border px-1.5 text-[10px] font-medium transition-colors {showTsStructuralGrid
+						? 'border-rose-300 bg-rose-50 text-rose-800 hover:bg-rose-100'
+						: 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-slate-100'}"
+				>
+					Structural Grid: {showTsStructuralGrid ? 'On' : 'Off'}
+				</button>
 			</div>
 		{:else if effectiveMode === 'pickett'}
 			{@const hasRhobCurve = (wellData.curves['RHOB']?.length ?? 0) > 0}

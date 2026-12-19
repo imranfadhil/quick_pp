@@ -60,7 +60,7 @@
 		const ps = wellData.curves['PHIT_SAND'];
 		return thomasStieberAvailable(
 			workbench.lithoParams.model,
-			Boolean(workbench.tsParams.enabled || (ps && ps.some((v) => Number.isFinite(v))))
+			Boolean(workbench.tsParams.enabled && ps && ps.some((v) => Number.isFinite(v)))
 		);
 	});
 
@@ -410,7 +410,7 @@
 		return {
 			method: pp.method,
 			matrix_porosity_only: Boolean(pp.useMatrixPorosity),
-			use_thomas_stieber: Boolean(workbench.tsParams.useInPerm)
+			use_thomas_stieber: Boolean(hasTsAvailable && workbench.tsParams.useInPerm)
 		};
 	});
 

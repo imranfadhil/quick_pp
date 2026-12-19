@@ -982,7 +982,9 @@
 	);
 	let cpiUncertaintyActive = $derived(hasCpiUncertainty && workbench.logShowUncertainty);
 
-	let tsOverlayActive = $derived(workbench.tsParams.enabled && showTsOverlay && hasTsComputed);
+	let tsOverlayActive = $derived(
+		workbench.tsParams.enabled && workbench.tsParams.showOverlay && showTsOverlay && hasTsComputed
+	);
 	let mobilityData = $derived.by(() =>
 		buildMobilityPoints(wellData.pressureTests, (depth) =>
 			wellData.isDepthInActiveFilter(depth)
@@ -1089,7 +1091,7 @@
 		enhancedLogs: showEnhancedOverlay,
 		logBlocking: showLogBlocking,
 		cpiUncertainty: workbench.logShowUncertainty,
-		tsOverlay: showTsOverlay,
+		tsOverlay: showTsOverlay && workbench.tsParams.showOverlay,
 		contacts: workbench.logShowContacts,
 		fptContacts: showFptContacts,
 		coreTies: workbench.coreTiePick.showTieOverlay || workbench.coreTiePick.active,
@@ -1152,6 +1154,7 @@
 				break;
 			case 'tsOverlay':
 				showTsOverlay = next;
+				workbench.tsParams.showOverlay = next;
 				break;
 			case 'contacts':
 				workbench.logShowContacts = next;
@@ -1652,16 +1655,24 @@
 			}
 
 			// When Thomas-Stieber is estimated and active, split VCLAY fill into VSH_LAM + VSH_DIS + VSH_STR
+			// on rows where TS was computed, while falling back per-row to bulk VCLAY outside brushed/interval TS runs.
 			if (spec.mnemonic === 'VCLAY' && tsOverlayActive) {
 				const vlam = pick('VSH_LAM');
 				const vdis = pick('VSH_DIS');
 				const vstr = pick('VSH_STR');
+				const isTsRow = (i: number) =>
+					(vlam[i] !== null && Number.isFinite(vlam[i]!)) ||
+					(vdis[i] !== null && Number.isFinite(vdis[i]!)) ||
+					(vstr[i] !== null && Number.isFinite(vstr[i]!));
 				const hasLam = vlam.some((v) => v !== null && v > 1e-4);
 				const hasDis = vdis.some((v) => v !== null && v > 1e-4);
 				const hasStr = vstr.some((v) => v !== null && v > 1e-4);
 				if (hasLam || hasDis || hasStr) {
-					// Stack laminated (innermost) first, then dispersed, then structural so
-					// the fills sum back to the bulk VCLAY thickness
+					const vclayFallback = arr.map((v, i) => (isTsRow(i) ? 0 : v));
+					if (vclayFallback.some((v) => v !== null && v > 1e-4)) {
+						out.push({ spec, arr: vclayFallback });
+					}
+					// Stack structural, laminated, then dispersed so fills sum back to bulk VCLAY on TS rows
 					if (hasStr) {
 						out.push({
 							spec: {
@@ -2956,6 +2967,7 @@
 					y: svgDepth,
 					xaxis: 'x2',
 					yaxis: 'y',
+					connectgaps: false,
 					line: { color: PETRO_COLORS.rtMod, width: 1.65, dash: '4px,2px' },
 					hovertemplate: 'RT_MOD (Hagiwara TS): %{x:.2f} ohm.m<extra></extra>'
 				});
@@ -3931,6 +3943,7 @@
 					y: svgDepth,
 					xaxis: 'x5',
 					yaxis: 'y',
+					connectgaps: false,
 					line: { color: PETRO_COLORS.phitSand, width: 2.2, dash: '6px,3px' },
 					hovertemplate: 'PHIT_SAND (TS): %{customdata:.3f} v/v<extra></extra>'
 				});

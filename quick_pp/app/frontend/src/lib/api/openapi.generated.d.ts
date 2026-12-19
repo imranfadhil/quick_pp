@@ -18706,11 +18706,31 @@ export interface components {
         /** WorkspaceThomasStieberRequest */
         WorkspaceThomasStieberRequest: {
             /**
+             * Badhole Flag
+             * @description Optional client-side BADHOLE indicator (>=0.5 = badhole) aligned to client_depths
+             */
+            badhole_flag?: (number | null)[] | null;
+            /**
+             * Client Depths
+             * @description Optional depth grid aligning with client-side unsaved curve/flag overrides (phit, vclay, coal_flag, tight_flag, badhole_flag)
+             */
+            client_depths?: (number | null)[] | null;
+            /**
+             * Coal Flag
+             * @description Optional client-side COAL_FLAG/VCOAL indicator (>=0.5 = coal) aligned to client_depths
+             */
+            coal_flag?: (number | null)[] | null;
+            /**
              * Confidence Weighting
              * @description Blend GR/NPHI/RHOB/RT/DTC toward a local high-confidence trend by <LOG>_QC_CONF
              * @default true
              */
             confidence_weighting: boolean;
+            /**
+             * Depths
+             * @description Optional explicit depth sample list (e.g. brushed selection) constraining calculation, summary KPIs, and cache updates
+             */
+            depths?: number[] | null;
             /**
              * Dry Clay Point
              * @default [
@@ -18752,6 +18772,12 @@ export interface components {
              */
             estimate_structural_shale: boolean;
             /**
+             * Exclude Coal Badhole
+             * @description Exclude flagged tight and badhole rows from Thomas-Stieber calculation and summary metrics (coal rows are always nullified)
+             * @default true
+             */
+            exclude_coal_badhole: boolean;
+            /**
              * Fault Blocks
              * @description Optional fault block / compartment filter
              */
@@ -18777,6 +18803,11 @@ export interface components {
              * @description Minimum depth filter
              */
             min_depth?: number | null;
+            /**
+             * Phit
+             * @description Optional client-side PHIT array override aligned to client_depths
+             */
+            phit?: (number | null)[] | null;
             /**
              * Pressure Systems
              * @description Optional pressure system filter
@@ -18823,6 +18854,11 @@ export interface components {
              */
             theta: number;
             /**
+             * Tight Flag
+             * @description Optional client-side TIGHT_FLAG indicator (>=0.5 = tight) aligned to client_depths
+             */
+            tight_flag?: (number | null)[] | null;
+            /**
              * Use Enhanced Logs
              * @description Use resolution-enhanced NPHI_ENH/RHOB_ENH/GR_ENH curves when present
              * @default false
@@ -18864,6 +18900,11 @@ export interface components {
              * @default false
              */
             use_raw_ori_logs: boolean;
+            /**
+             * Vclay
+             * @description Optional client-side VCLAY/VSHALE array override aligned to client_depths
+             */
+            vclay?: (number | null)[] | null;
             /**
              * Zones
              * @description List of zone names to filter

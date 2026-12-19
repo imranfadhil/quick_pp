@@ -1006,7 +1006,7 @@
 		const ps = wellData.curves['PHIT_SAND'];
 		return thomasStieberAvailable(
 			workbench.lithoParams.model,
-			Boolean(workbench.tsParams.enabled || (ps && ps.some((v) => Number.isFinite(v))))
+			Boolean(workbench.tsParams.enabled && ps && ps.some((v) => Number.isFinite(v)))
 		);
 	});
 
