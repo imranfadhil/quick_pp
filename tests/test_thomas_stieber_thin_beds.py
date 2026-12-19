@@ -454,7 +454,10 @@ def test_clear_calculated_ts_preserves_unsaved_in_memory_flags(ts_workspace_clie
 
     # Inject an unsaved TIGHT_FLAG into backend cache (never persisted to DB)
     tight_df = pd.DataFrame(
-        {"DEPTH": depths, "TIGHT_FLAG": [1.0 if i == 6 else 0.0 for i in range(len(depths))]}
+        {
+            "DEPTH": depths,
+            "TIGHT_FLAG": [1.0 if i == 6 else 0.0 for i in range(len(depths))],
+        }
     )
     ws_service._update_in_memory_well_cache(pid, "Well-TS", tight_df)
 
@@ -463,7 +466,11 @@ def test_clear_calculated_ts_preserves_unsaved_in_memory_flags(ts_workspace_clie
     assert r1.status_code == 200, r1.text
     r_clr = client.post(
         f"{base}/clear_calculated",
-        json={"scope": "full", "curves": ["VSH_LAM", "PHIT_SAND", "RT_MOD"], "save": True},
+        json={
+            "scope": "full",
+            "curves": ["VSH_LAM", "PHIT_SAND", "RT_MOD"],
+            "save": True,
+        },
     )
     assert r_clr.status_code == 200, r_clr.text
 
@@ -472,4 +479,3 @@ def test_clear_calculated_ts_preserves_unsaved_in_memory_flags(ts_workspace_clie
     assert r2.status_code == 200, r2.text
     assert r2.json()["data"]["VSH_LAM"][6] is None
     assert r2.json()["summary"]["excluded_tight_count"] == 1
-

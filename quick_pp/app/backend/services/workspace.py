@@ -10518,12 +10518,20 @@ def _record_well_model_config(
             pass
 
 
+class BatchEvaluationStages(BaseModel):
+    """Selective execution toggles for the multi-well evaluation pipeline."""
+
+    litho_poro: bool = True
+    saturation: bool = True
+    permeability: bool = True
+
+
 class BatchEvaluationRequest(BaseModel):
     """Single-well model settings to preview for selected well/zone combinations.
 
-    Well and zone lists must each contain 1-100 non-blank names. Optional correction
-    and Thomas-Stieber settings are applied as part of the isolated evaluation chain;
-    parameter snapshots are persisted per zone only when a preview is applied.
+    Well and zone lists must each contain 1-100 non-blank names. Optional correction,
+    Thomas-Stieber, stage toggles, and per-zone overrides are applied independently
+    per well and zone; parameter snapshots are persisted per zone only when applied.
     """
 
     well_names: List[str] = Field(min_length=1, max_length=100)
@@ -10535,6 +10543,9 @@ class BatchEvaluationRequest(BaseModel):
     hc_correction: Optional[WorkspaceHCCorrectionRequest] = None
     den_correction: Optional[WorkspaceDenCorrectionRequest] = None
     thomas_stieber: Optional[WorkspaceThomasStieberRequest] = None
+    stages: BatchEvaluationStages = Field(default_factory=BatchEvaluationStages)
+    zone_overrides: Dict[str, Dict[str, Any]] = Field(default_factory=dict)
+    template_name: Optional[str] = Field(default=None, max_length=120)
     parameter_snapshots: Dict[str, Dict[str, Any]] = Field(default_factory=dict)
 
     @field_validator("well_names", "zones")
@@ -10543,6 +10554,26 @@ class BatchEvaluationRequest(BaseModel):
         if any(not name.strip() for name in names):
             raise ValueError("Well and zone names must not be blank")
         return [name.strip() for name in names]
+
+
+def _resolve_batch_zone_request(
+    req: BatchEvaluationRequest, zone: str
+) -> BatchEvaluationRequest:
+    """Apply optional per-zone parameter overrides onto the base batch request."""
+    override = req.zone_overrides.get(zone)
+    if not override or not isinstance(override, dict):
+        return req
+    updates: Dict[str, Any] = {}
+    for section_name in ("lithology", "porosity", "permeability", "saturation"):
+        section_override = override.get(section_name)
+        if not isinstance(section_override, dict) or not section_override:
+            continue
+        base_model = getattr(req, section_name)
+        merged = {**base_model.model_dump(), **section_override}
+        updates[section_name] = type(base_model).model_validate(merged)
+    if not updates:
+        return req
+    return req.model_copy(update=updates)
 
 
 class BatchEvaluationApplyRequest(BaseModel):
@@ -10631,63 +10662,102 @@ def _batch_evaluate_zone(
     Raises ValueError for unsupported settings, missing zone data, duplicate depths,
     or evaluations that do not produce valid comparison curves.
     """
+    effective_req = _resolve_batch_zone_request(req, zone)
+    stages = effective_req.stages
+    if not (stages.litho_poro or stages.saturation or stages.permeability):
+        raise ValueError("Enable at least one evaluation stage before previewing")
+
     baseline = _get_filtered_well_df(project_id, well_name, zones=[zone])
     if baseline["DEPTH"].duplicated().any():
         raise ValueError("Duplicate depths prevent reliable batch evaluation")
-    if req.hc_correction is not None and req.den_correction is not None:
+    if (
+        effective_req.hc_correction is not None
+        and effective_req.den_correction is not None
+    ):
         raise ValueError("Choose only one log correction")
     if (
-        req.hc_correction is not None
-        and req.hc_correction.correction_method == "invaded_zone_standard"
+        stages.litho_poro
+        and effective_req.hc_correction is not None
+        and effective_req.hc_correction.correction_method == "invaded_zone_standard"
     ):
         raise ValueError(
             "Invaded-zone correction requires per-well mud-filtrate metadata "
             "and is not supported in batch evaluation"
         )
-    if req.saturation.qv_method == "crossplot":
+    if stages.saturation and effective_req.saturation.qv_method == "crossplot":
         raise ValueError(
             "Crossplot Qv calibration must be validated per well "
             "and is not supported in batch evaluation"
         )
-    if req.porosity.method not in ("den", "neu_den"):
+    if stages.litho_poro and effective_req.porosity.method not in ("den", "neu_den"):
         raise ValueError(
             "Sonic and averaging porosity methods are supported only in single-well evaluation"
         )
-    use_corrected = req.hc_correction is not None or req.den_correction is not None
-    if (
-        req.lithology.use_hc_corrected != use_corrected
-        or req.porosity.use_hc_corrected != use_corrected
+    use_corrected = (
+        effective_req.hc_correction is not None
+        or effective_req.den_correction is not None
+    )
+    if stages.litho_poro and (
+        effective_req.lithology.use_hc_corrected != use_corrected
+        or effective_req.porosity.use_hc_corrected != use_corrected
     ):
         raise ValueError("Correction and lithology/porosity settings do not match")
     if (
-        req.permeability.use_thomas_stieber or req.saturation.use_thomas_stieber
-    ) and req.thomas_stieber is None:
+        (stages.permeability and effective_req.permeability.use_thomas_stieber)
+        or (stages.saturation and effective_req.saturation.use_thomas_stieber)
+    ) and effective_req.thomas_stieber is None:
         raise ValueError("Thomas-Stieber inputs require Thomas-Stieber evaluation")
 
     isolated = _IsolatedEvaluation(project_id, well_name, baseline.copy())
-    # A previous evaluation must never be treated as an output of the current run.
-    stale_cols = list(ALL_LITHOLOGY_VOL_COLS) + [
-        "PHIT",
-        "PHIE",
-        "PHID",
-        "PHIT_SH",
-        "RHOM",
-        "PHIT_SAND",
-        "VSH_LAM",
-        "VSH_DIS",
-        "VSH_STR",
-        "RSAND_TS",
-        "NPHI_HC",
-        "RHOB_HC",
-        "GR_ENH",
-        "NPHI_ENH",
-        "RHOB_ENH",
-        "GR_RECON",
-        "NPHI_RECON",
-        "RHOB_RECON",
-        "DECONV_WEIGHT",
-    ]
-    isolated.data = isolated.data.drop(columns=stale_cols, errors="ignore")
+    # Only drop previously computed outputs for stages being re-evaluated so disabled
+    # stages preserve existing curves cleanly as inputs to downstream stages.
+    stale_cols: List[str] = []
+    if stages.litho_poro:
+        stale_cols.extend(list(ALL_LITHOLOGY_VOL_COLS))
+        stale_cols.extend(
+            [
+                "PHIT",
+                "PHIE",
+                "PHID",
+                "PHIT_SH",
+                "RHOM",
+                "PHIT_SAND",
+                "VSH_LAM",
+                "VSH_DIS",
+                "VSH_STR",
+                "RSAND_TS",
+                "NPHI_HC",
+                "RHOB_HC",
+                "GR_ENH",
+                "NPHI_ENH",
+                "RHOB_ENH",
+                "GR_RECON",
+                "NPHI_RECON",
+                "RHOB_RECON",
+                "DECONV_WEIGHT",
+            ]
+        )
+    if stages.saturation:
+        stale_cols.extend(
+            [
+                "SWT",
+                "SWE",
+                "SWT_ARCHIE",
+                "SWT_WAXMAN",
+                "SWT_SIMANDOUX",
+                "SWT_INDONESIAN",
+                "SWT_DUAL_WATER",
+                "SWE_ARCHIE",
+                "SWE_WAXMAN",
+                "SWE_SIMANDOUX",
+                "SWE_INDONESIAN",
+                "SWE_DUAL_WATER",
+            ]
+        )
+    if stages.permeability:
+        stale_cols.append("PERM")
+    if stale_cols:
+        isolated.data = isolated.data.drop(columns=stale_cols, errors="ignore")
     token = _isolated_evaluation.set(isolated)
     stage = "preflight"
     try:
@@ -10703,136 +10773,145 @@ def _batch_evaluate_zone(
                 updates["manual_overrides"] = None
             return model.model_copy(update=updates)
 
-        if req.hc_correction is not None:
-            stage = "hydrocarbon correction"
-            workspace_hc_correction(project_id, well_name, scoped(req.hc_correction))
-        if req.den_correction is not None:
-            stage = "density correction"
-            workspace_den_correction(project_id, well_name, scoped(req.den_correction))
-        stage = "lithology"
-        lithology_result = workspace_lithology(
-            project_id, well_name, scoped(req.lithology)
-        )
-        lithology_data = lithology_result["data"]
-        extra_lithology = {
-            col: lithology_data[col]
-            for col in (
-                "PROJ_NPHI",
-                "PROJ_RHOB",
-                "PHIT_CONSTRUCTED",
-                "RHOB_DEN_CORR",
-                "RHOB_SYN",
-                "DEN_CORR_FLAG",
-                "NPHI_NEU_CORR",
-                "NPHI_SYN",
-                "NEU_CORR_FLAG",
+        if stages.litho_poro:
+            if effective_req.hc_correction is not None:
+                stage = "hydrocarbon correction"
+                workspace_hc_correction(
+                    project_id, well_name, scoped(effective_req.hc_correction)
+                )
+            if effective_req.den_correction is not None:
+                stage = "density correction"
+                workspace_den_correction(
+                    project_id, well_name, scoped(effective_req.den_correction)
+                )
+            stage = "lithology"
+            lithology_result = workspace_lithology(
+                project_id, well_name, scoped(effective_req.lithology)
             )
-            if col in lithology_data
-        }
-        if extra_lithology:
-            _update_in_memory_well_cache(
+            lithology_data = lithology_result["data"]
+            extra_lithology = {
+                col: lithology_data[col]
+                for col in (
+                    "PROJ_NPHI",
+                    "PROJ_RHOB",
+                    "PHIT_CONSTRUCTED",
+                    "RHOB_DEN_CORR",
+                    "RHOB_SYN",
+                    "DEN_CORR_FLAG",
+                    "NPHI_NEU_CORR",
+                    "NPHI_SYN",
+                    "NEU_CORR_FLAG",
+                )
+                if col in lithology_data
+            }
+            if extra_lithology:
+                _update_in_memory_well_cache(
+                    project_id,
+                    well_name,
+                    pd.DataFrame({"DEPTH": lithology_data["DEPTH"], **extra_lithology}),
+                )
+            stage = "porosity"
+            porosity_result = workspace_porosity(
+                project_id, well_name, scoped(effective_req.porosity)
+            )
+            porosity_data = porosity_result["data"]
+            if "PHIT_SH" in porosity_data:
+                _update_in_memory_well_cache(
+                    project_id,
+                    well_name,
+                    pd.DataFrame(
+                        {
+                            "DEPTH": porosity_data["DEPTH"],
+                            "PHIT_SH": porosity_data["PHIT_SH"],
+                        }
+                    ),
+                )
+            if effective_req.thomas_stieber is not None:
+                stage = "Thomas-Stieber"
+                workspace_thomas_stieber(
+                    project_id, well_name, scoped(effective_req.thomas_stieber)
+                )
+        if stages.saturation:
+            stage = "saturation"
+            saturation_result = workspace_saturation(
                 project_id,
                 well_name,
-                pd.DataFrame({"DEPTH": lithology_data["DEPTH"], **extra_lithology}),
+                scoped(effective_req.saturation).model_copy(
+                    update={
+                        "depths": None,
+                        "phit": None,
+                        "phie": None,
+                        "vclay": None,
+                        "phit_sand": None,
+                        "vsh_lam": None,
+                        "vsh_dis": None,
+                        "rsand_ts": None,
+                    }
+                ),
             )
-        stage = "porosity"
-        porosity_result = workspace_porosity(
-            project_id, well_name, scoped(req.porosity)
-        )
-        porosity_data = porosity_result["data"]
-        if "PHIT_SH" in porosity_data:
+            saturation_data = saturation_result["data"]
+            saturation_columns = (
+                "TEMP_GRAD",
+                "RW",
+                "B",
+                "QVN",
+                "M_STAR",
+                "M_CALC",
+                "N_CALC",
+                "A_CALC",
+                "SWT",
+                "SWE",
+                "GAS_FLAG",
+                "OIL_FLAG",
+                "FLUID_TYPE",
+                "SWT_ARCHIE",
+                "SWT_WAXMAN",
+                "SWT_SIMANDOUX",
+                "SWT_INDONESIAN",
+                "SWT_DUAL_WATER",
+                "SWE_ARCHIE",
+                "SWE_WAXMAN",
+                "SWE_SIMANDOUX",
+                "SWE_INDONESIAN",
+                "SWE_DUAL_WATER",
+                "VCL_OVER_PHI",
+                "CWA",
+            )
             _update_in_memory_well_cache(
                 project_id,
                 well_name,
                 pd.DataFrame(
                     {
-                        "DEPTH": porosity_data["DEPTH"],
-                        "PHIT_SH": porosity_data["PHIT_SH"],
+                        "DEPTH": saturation_data["DEPTH"],
+                        **{
+                            col: saturation_data[col]
+                            for col in saturation_columns
+                            if col in saturation_data
+                        },
                     }
                 ),
             )
-        if req.thomas_stieber is not None:
-            stage = "Thomas-Stieber"
-            workspace_thomas_stieber(project_id, well_name, scoped(req.thomas_stieber))
-        stage = "saturation"
-        saturation_result = workspace_saturation(
-            project_id,
-            well_name,
-            scoped(req.saturation).model_copy(
-                update={
-                    "depths": None,
-                    "phit": None,
-                    "phie": None,
-                    "vclay": None,
-                    "phit_sand": None,
-                    "vsh_lam": None,
-                    "vsh_dis": None,
-                    "rsand_ts": None,
-                }
-            ),
-        )
-        saturation_data = saturation_result["data"]
-        saturation_columns = (
-            "TEMP_GRAD",
-            "RW",
-            "B",
-            "QVN",
-            "M_STAR",
-            "M_CALC",
-            "N_CALC",
-            "A_CALC",
-            "SWT",
-            "SWE",
-            "GAS_FLAG",
-            "OIL_FLAG",
-            "FLUID_TYPE",
-            "SWT_ARCHIE",
-            "SWT_WAXMAN",
-            "SWT_SIMANDOUX",
-            "SWT_INDONESIAN",
-            "SWT_DUAL_WATER",
-            "SWE_ARCHIE",
-            "SWE_WAXMAN",
-            "SWE_SIMANDOUX",
-            "SWE_INDONESIAN",
-            "SWE_DUAL_WATER",
-            "VCL_OVER_PHI",
-            "CWA",
-        )
-        _update_in_memory_well_cache(
-            project_id,
-            well_name,
-            pd.DataFrame(
-                {
-                    "DEPTH": saturation_data["DEPTH"],
-                    **{
-                        col: saturation_data[col]
-                        for col in saturation_columns
-                        if col in saturation_data
-                    },
-                }
-            ),
-        )
-        stage = "permeability"
-        workspace_permeability(
-            project_id,
-            well_name,
-            scoped(req.permeability).model_copy(
-                update={
-                    "depths": None,
-                    "phit": None,
-                    "phie": None,
-                    "vclay": None,
-                    "vshale": None,
-                    "vsilt": None,
-                    "phit_sand": None,
-                    "vsh_lam": None,
-                    "vsh_dis": None,
-                    "vsh_str": None,
-                    "swirr_values": None,
-                }
-            ),
-        )
+        if stages.permeability:
+            stage = "permeability"
+            workspace_permeability(
+                project_id,
+                well_name,
+                scoped(effective_req.permeability).model_copy(
+                    update={
+                        "depths": None,
+                        "phit": None,
+                        "phie": None,
+                        "vclay": None,
+                        "vshale": None,
+                        "vsilt": None,
+                        "phit_sand": None,
+                        "vsh_lam": None,
+                        "vsh_dis": None,
+                        "vsh_str": None,
+                        "swirr_values": None,
+                    }
+                ),
+            )
     except HTTPException as exc:
         raise ValueError(f"{stage}: {exc.detail}") from exc
     finally:
@@ -10844,9 +10923,17 @@ def _batch_evaluate_zone(
     if computed.empty:
         raise ValueError("No computed rows were produced")
 
+    active_curves: List[str] = []
+    if stages.litho_poro:
+        active_curves.extend(["VCLAY", "PHIT"])
+    if stages.permeability:
+        active_curves.append("PERM")
+    if stages.saturation:
+        active_curves.append("SWT")
+
     metrics: Dict[str, Any] = {}
     base = baseline.set_index("DEPTH")
-    for curve in ("VCLAY", "PHIT", "PERM", "SWT"):
+    for curve in active_curves:
         if curve not in computed:
             raise ValueError(f"{stage}: missing computed {curve}")
         values = pd.to_numeric(
@@ -10878,6 +10965,7 @@ def _batch_evaluate_zone(
             raise ValueError(f"No valid {curve} values produced")
     # Compute Before vs After Core Parity when core plugs (CPORE / CPERM) overlap this zone
     core_parity: Optional[Dict[str, Any]] = None
+    core_parity_warning: Optional[str] = None
     try:
         from quick_pp.core_parity import (
             compute_perm_parity_stats,
@@ -10988,20 +11076,34 @@ def _batch_evaluate_zone(
                     }
         if cp_summary:
             core_parity = cp_summary
-    except Exception:
+    except Exception as exc:
+        logger.warning(
+            "Core parity calculation failed for well %s zone %s: %s",
+            well_name,
+            zone,
+            exc,
+        )
         core_parity = None
+        core_parity_warning = f"Core parity unavailable: {exc}"
 
-    fingerprint = _batch_fingerprint(project_id, well_name, zone, req, baseline)
+    fingerprint = _batch_fingerprint(
+        project_id, well_name, zone, effective_req, baseline
+    )
+    result_payload: Dict[str, Any] = {
+        "well_name": well_name,
+        "zone": zone,
+        "status": "ready",
+        "rows": len(baseline),
+        "metrics": metrics,
+        "core_parity": core_parity,
+        "fingerprint": fingerprint,
+        "stages": stages.model_dump(),
+        "has_zone_override": zone in req.zone_overrides,
+    }
+    if core_parity_warning:
+        result_payload["warning"] = core_parity_warning
     return (
-        {
-            "well_name": well_name,
-            "zone": zone,
-            "status": "ready",
-            "rows": len(baseline),
-            "metrics": metrics,
-            "core_parity": core_parity,
-            "fingerprint": fingerprint,
-        },
+        result_payload,
         computed,
         baseline,
     )
@@ -13346,9 +13448,7 @@ def workspace_thomas_stieber(
         # so Thomas-Stieber always honors the analyst's live Coal/Tight/Badhole flags even before Save.
         if req.client_depths:
             df_d_key = (
-                pd.to_numeric(df["DEPTH"], errors="coerce")
-                .fillna(-999999.0)
-                .round(4)
+                pd.to_numeric(df["DEPTH"], errors="coerce").fillna(-999999.0).round(4)
             )
             c_depths_s = pd.to_numeric(pd.Series(req.client_depths), errors="coerce")
             for arr_vals, col_name in (
@@ -13482,7 +13582,11 @@ def workspace_thomas_stieber(
             else 0
         )
         excluded_badhole_count = (
-            int((valid_mask & ~coal_flag_mask & ~tight_flag_mask & badhole_flag_mask).sum())
+            int(
+                (
+                    valid_mask & ~coal_flag_mask & ~tight_flag_mask & badhole_flag_mask
+                ).sum()
+            )
             if req.exclude_coal_badhole
             else 0
         )

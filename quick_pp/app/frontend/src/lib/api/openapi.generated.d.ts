@@ -44,6 +44,154 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/projects/{project_id}/batch-evaluation/apply": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Apply reviewed durable batch evaluation results
+         * @description Save checked previewed results after verifying input fingerprints remain current.
+         */
+        post: operations["apply_batch_evaluation_api_v1_projects__project_id__batch_evaluation_apply_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/projects/{project_id}/batch-evaluation/availability": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Well x Zone coverage matrix for batch evaluation
+         * @description Return sample counts and core plug presence for each requested well/zone pair.
+         */
+        get: operations["get_batch_availability_api_v1_projects__project_id__batch_evaluation_availability_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/projects/{project_id}/batch-evaluation/jobs/{preview_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Poll batch evaluation preview job status
+         * @description Return progress, status, warnings, and completed well/zone results.
+         */
+        get: operations["get_batch_evaluation_job_api_v1_projects__project_id__batch_evaluation_jobs__preview_id__get"];
+        put?: never;
+        post?: never;
+        /**
+         * Release durable batch preview
+         * @description Delete a durable preview directory and its Parquet artifacts.
+         */
+        delete: operations["delete_batch_evaluation_job_api_v1_projects__project_id__batch_evaluation_jobs__preview_id__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/projects/{project_id}/batch-evaluation/jobs/{preview_id}/cancel": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Cancel an in-flight preview job
+         * @description Request graceful cancellation for a running batch evaluation preview job.
+         */
+        post: operations["cancel_batch_evaluation_job_api_v1_projects__project_id__batch_evaluation_jobs__preview_id__cancel_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/projects/{project_id}/batch-evaluation/jobs/{preview_id}/profile": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Load full-resolution before/after profile from durable preview store
+         * @description Return full-resolution before/after profiles for one previewed well/zone.
+         */
+        get: operations["get_batch_evaluation_profile_api_v1_projects__project_id__batch_evaluation_jobs__preview_id__profile_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/projects/{project_id}/batch-evaluation/preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Start a durable batch evaluation preview job
+         * @description Create a durable Parquet-backed preview job and run evaluations.
+         */
+        post: operations["start_batch_evaluation_preview_api_v1_projects__project_id__batch_evaluation_preview_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/projects/{project_id}/batch-evaluation/templates": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List named batch evaluation parameter templates
+         * @description Return the latest append-only version of each named template in this project.
+         */
+        get: operations["list_batch_templates_api_v1_projects__project_id__batch_evaluation_templates_get"];
+        put?: never;
+        /**
+         * Save a named batch evaluation parameter template
+         * @description Append a new versioned project-level template to ``parameter_sets``.
+         */
+        post: operations["create_batch_template_api_v1_projects__project_id__batch_evaluation_templates_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/provenance/projects/{project_id}/runs": {
         parameters: {
             query?: never;
@@ -5860,9 +6008,9 @@ export interface components {
          * BatchEvaluationRequest
          * @description Single-well model settings to preview for selected well/zone combinations.
          *
-         *     Well and zone lists must each contain 1-100 non-blank names. Optional correction
-         *     and Thomas-Stieber settings are applied as part of the isolated evaluation chain;
-         *     parameter snapshots are persisted per zone only when a preview is applied.
+         *     Well and zone lists must each contain 1-100 non-blank names. Optional correction,
+         *     Thomas-Stieber, stage toggles, and per-zone overrides are applied independently
+         *     per well and zone; parameter snapshots are persisted per zone only when applied.
          */
         BatchEvaluationRequest: {
             den_correction?: components["schemas"]["WorkspaceDenCorrectionRequest"] | null;
@@ -5877,11 +6025,55 @@ export interface components {
             permeability: components["schemas"]["WorkspacePermeabilityRequest"];
             porosity: components["schemas"]["WorkspacePorosityRequest"];
             saturation: components["schemas"]["WorkspaceSaturationRequest"];
+            stages?: components["schemas"]["BatchEvaluationStages"];
+            /** Template Name */
+            template_name?: string | null;
             thomas_stieber?: components["schemas"]["WorkspaceThomasStieberRequest"] | null;
             /** Well Names */
             well_names: string[];
+            /** Zone Overrides */
+            zone_overrides?: {
+                [key: string]: {
+                    [key: string]: unknown;
+                };
+            };
             /** Zones */
             zones: string[];
+        };
+        /**
+         * BatchEvaluationStages
+         * @description Selective execution toggles for the multi-well evaluation pipeline.
+         */
+        BatchEvaluationStages: {
+            /**
+             * Litho Poro
+             * @default true
+             */
+            litho_poro: boolean;
+            /**
+             * Permeability
+             * @default true
+             */
+            permeability: boolean;
+            /**
+             * Saturation
+             * @default true
+             */
+            saturation: boolean;
+        };
+        /**
+         * BatchTemplateCreateRequest
+         * @description Create a new append-only version of a named batch parameter template.
+         */
+        BatchTemplateCreateRequest: {
+            /** Comment */
+            comment?: string | null;
+            /** Name */
+            name: string;
+            /** Payload */
+            payload?: {
+                [key: string]: unknown;
+            };
         };
         /** Body_commit_handover_package_endpoint_quick_pp_database_projects_import_handover_commit_post */
         Body_commit_handover_package_endpoint_quick_pp_database_projects_import_handover_commit_post: {
@@ -20164,6 +20356,337 @@ export interface operations {
                     "application/json": {
                         [key: string]: unknown;
                     };
+                };
+            };
+        };
+    };
+    apply_batch_evaluation_api_v1_projects__project_id__batch_evaluation_apply_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Target project ID */
+                project_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BatchEvaluationApplyRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_batch_availability_api_v1_projects__project_id__batch_evaluation_availability_get: {
+        parameters: {
+            query?: {
+                well_names?: string[];
+                zones?: string[];
+            };
+            header?: never;
+            path: {
+                /** @description Target project ID */
+                project_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_batch_evaluation_job_api_v1_projects__project_id__batch_evaluation_jobs__preview_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                preview_id: string;
+                /** @description Target project ID */
+                project_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    delete_batch_evaluation_job_api_v1_projects__project_id__batch_evaluation_jobs__preview_id__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                preview_id: string;
+                /** @description Target project ID */
+                project_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: string;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    cancel_batch_evaluation_job_api_v1_projects__project_id__batch_evaluation_jobs__preview_id__cancel_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                preview_id: string;
+                /** @description Target project ID */
+                project_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_batch_evaluation_profile_api_v1_projects__project_id__batch_evaluation_jobs__preview_id__profile_get: {
+        parameters: {
+            query: {
+                well_name: string;
+                zone: string;
+            };
+            header?: never;
+            path: {
+                preview_id: string;
+                /** @description Target project ID */
+                project_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    start_batch_evaluation_preview_api_v1_projects__project_id__batch_evaluation_preview_post: {
+        parameters: {
+            query?: {
+                /** @description When true, wait for completion before returning. */
+                sync?: boolean;
+            };
+            header?: never;
+            path: {
+                /** @description Target project ID */
+                project_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BatchEvaluationRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_batch_templates_api_v1_projects__project_id__batch_evaluation_templates_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Target project ID */
+                project_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    create_batch_template_api_v1_projects__project_id__batch_evaluation_templates_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Target project ID */
+                project_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BatchTemplateCreateRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };
