@@ -192,6 +192,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/projects/{project_id}/wells/{well_name}/workflow-basis": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get lightweight single-well Basis of Evaluation summary
+         * @description Return latest executed CalcRun per stage, DAG staleness, datum, core basis, and overrides.
+         */
+        get: operations["get_well_workflow_basis_v1"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/provenance/projects/{project_id}/runs": {
         parameters: {
             query?: never;
@@ -6200,6 +6220,28 @@ export interface components {
              */
             role: string;
         };
+        /**
+         * CoreBasisSummary
+         * @description API RP 40 core measurement & permeability basis homogeneity summary.
+         */
+        CoreBasisSummary: {
+            /** Drying Methods */
+            drying_methods?: string[];
+            /**
+             * Mixed Perm Basis Warning
+             * @default false
+             */
+            mixed_perm_basis_warning: boolean;
+            /** Perm Bases Detected */
+            perm_bases_detected?: string[];
+            /** Property Names */
+            property_names?: string[];
+            /**
+             * Total Samples
+             * @default 0
+             */
+            total_samples: number;
+        };
         /** CoreCorrectionsInput */
         CoreCorrectionsInput: {
             /**
@@ -6357,6 +6399,41 @@ export interface components {
              * @description Calibrated Vshale from Gamma Ray (fraction)
              */
             vsh_gr?: number | null;
+        };
+        /**
+         * DatumSummary
+         * @description Elevation datum & depth reference metadata for a well.
+         */
+        DatumSummary: {
+            /** Air Gap */
+            air_gap?: number | null;
+            /** Depth Reference */
+            depth_reference?: string | null;
+            /** Depth Uom */
+            depth_uom?: string | null;
+            /** Df Elev */
+            df_elev?: number | null;
+            /** Gl Elev */
+            gl_elev?: number | null;
+            /**
+             * Has Survey
+             * @default false
+             */
+            has_survey: boolean;
+            /** Kb Elev */
+            kb_elev?: number | null;
+            /**
+             * Missing Datum Warning
+             * @default false
+             */
+            missing_datum_warning: boolean;
+            /**
+             * Survey Point Count
+             * @default 0
+             */
+            survey_point_count: number;
+            /** Water Depth */
+            water_depth?: number | null;
         };
         /**
          * DeckValidationRequest
@@ -8458,6 +8535,30 @@ export interface components {
              */
             value?: number | null;
         };
+        /**
+         * ManualOverrideSummary
+         * @description Audited manual depth-interval curve override entry.
+         */
+        ManualOverrideSummary: {
+            /** Bottom Depth */
+            bottom_depth?: number | null;
+            /** Curve Names */
+            curve_names?: string[];
+            /** Override Metadata */
+            override_metadata?: {
+                [key: string]: unknown;
+            } | null;
+            /** Reason */
+            reason?: string | null;
+            /** Run Id */
+            run_id: string;
+            /** Top Depth */
+            top_depth?: number | null;
+            /** Triggered By */
+            triggered_by?: string | null;
+            /** Ts Utc */
+            ts_utc: string;
+        };
         /** MfaVerifyChallengeRequest */
         MfaVerifyChallengeRequest: {
             /**
@@ -10123,6 +10224,21 @@ export interface components {
              */
             zones?: string[];
         };
+        /**
+         * StaleSummary
+         * @description Aggregated DAG staleness metrics for the well.
+         */
+        StaleSummary: {
+            /**
+             * Stale Count
+             * @default 0
+             */
+            stale_count: number;
+            /** Stale Curve Names */
+            stale_curve_names?: string[];
+            /** Stale Stage Keys */
+            stale_stage_keys?: string[];
+        };
         /** StochasticReservoirSummaryInput */
         StochasticReservoirSummaryInput: {
             /**
@@ -10986,6 +11102,112 @@ export interface components {
             x_coord?: number | null;
             /** Y Coord */
             y_coord?: number | null;
+        };
+        /**
+         * WorkflowBasisCounts
+         * @description High-level execution counters for the single-well workflow.
+         */
+        WorkflowBasisCounts: {
+            /**
+             * Executed Stages
+             * @default 0
+             */
+            executed_stages: number;
+            /**
+             * Manual Override Count
+             * @default 0
+             */
+            manual_override_count: number;
+            /**
+             * Not Run Stages
+             * @default 0
+             */
+            not_run_stages: number;
+            /**
+             * Stale Stages
+             * @default 0
+             */
+            stale_stages: number;
+            /**
+             * Total Runs
+             * @default 0
+             */
+            total_runs: number;
+        };
+        /**
+         * WorkflowBasisResponse
+         * @description Lightweight single-well Basis of Evaluation summary payload.
+         */
+        WorkflowBasisResponse: {
+            core_basis: components["schemas"]["CoreBasisSummary"];
+            datum: components["schemas"]["DatumSummary"];
+            /** Generated At Utc */
+            generated_at_utc: string;
+            /** Manual Overrides */
+            manual_overrides: components["schemas"]["ManualOverrideSummary"][];
+            /** Project Id */
+            project_id: number;
+            /** Stages */
+            stages: components["schemas"]["WorkflowBasisStage"][];
+            stale_summary: components["schemas"]["StaleSummary"];
+            summary_counts: components["schemas"]["WorkflowBasisCounts"];
+            /** Uwi */
+            uwi: string;
+            /** Well Id */
+            well_id: number;
+            /** Well Name */
+            well_name: string;
+        };
+        /**
+         * WorkflowBasisStage
+         * @description Summary of the latest executed CalcRun for one single-well workflow stage.
+         */
+        WorkflowBasisStage: {
+            /** Group Label */
+            group_label: string;
+            /** Input Tiers */
+            input_tiers?: string[];
+            /** Label */
+            label: string;
+            /** Latest Run */
+            latest_run?: {
+                [key: string]: unknown;
+            } | null;
+            /** Param Origin */
+            param_origin?: string | null;
+            /** Param Set Version */
+            param_set_version?: number | null;
+            /** Previous Run */
+            previous_run?: {
+                [key: string]: unknown;
+            } | null;
+            /**
+             * Run Count
+             * @default 0
+             */
+            run_count: number;
+            /** Stage Key */
+            stage_key: string;
+            /** Stale Curves */
+            stale_curves?: string[];
+            /** Stale Reasons */
+            stale_reasons?: string[];
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "executed" | "stale" | "not_run";
+            /** Step Id */
+            step_id: string;
+            /** Step Num */
+            step_num: number;
+            /**
+             * Zone Override Count
+             * @default 0
+             */
+            zone_override_count: number;
+            /** Zone Override Keys */
+            zone_override_keys?: string[];
         };
         /** WorkspaceBadholeBrushRequest */
         WorkspaceBadholeBrushRequest: {
@@ -20757,6 +20979,40 @@ export interface operations {
                     "application/json": {
                         [key: string]: unknown;
                     };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_well_workflow_basis_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Target well name */
+                well_name: string;
+                /** @description Target project ID */
+                project_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkflowBasisResponse"];
                 };
             };
             /** @description Validation Error */

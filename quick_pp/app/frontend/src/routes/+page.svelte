@@ -33,6 +33,7 @@
 		type GridColumn
 	} from '$lib/components/workbench/CompactDataGrid.svelte';
 	import ParametersManagementPanel from '$lib/components/workbench/ParametersManagementPanel.svelte';
+	import WorkflowBasisSummary from '$lib/components/workbench/WorkflowBasisSummary.svelte';
 	import ReportPreviewCanvas from '$lib/components/workbench/ReportPreviewCanvas.svelte';
 
 	import InspectorQaqc from '$lib/components/modules/InspectorQaqc.svelte';
@@ -2074,6 +2075,19 @@
 											</span>
 										{/if}
 									</button>
+									{#if workbench.scope === 'single-well'}
+										<button
+											type="button"
+											onclick={() => (workbench.rightGridSubTab = 'basis')}
+											class="flex h-5.5 items-center gap-1 rounded-xs px-2 font-medium transition-colors {workbench.rightGridSubTab ===
+											'basis'
+												? 'bg-[var(--bg-surface)] font-semibold text-[var(--text-primary)] shadow-2xs'
+												: 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'}"
+										>
+											<span>📋</span>
+											<span>Basis</span>
+										</button>
+									{/if}
 								</div>
 							</div>
 							<div class="min-h-0 flex-1">
@@ -2086,6 +2100,8 @@
 											: 'none'}
 										onrowclick={handleRightGridRowClick}
 									/>
+								{:else if workbench.rightGridSubTab === 'basis' && workbench.scope === 'single-well'}
+									<WorkflowBasisSummary />
 								{:else}
 									<ParametersManagementPanel />
 								{/if}
@@ -2152,6 +2168,20 @@
 													</span>
 												{/if}
 											</button>
+											{#if workbench.scope === 'single-well'}
+												<button
+													type="button"
+													onclick={() =>
+														(workbench.rightGridSubTab = 'basis')}
+													class="flex h-5.5 items-center gap-1 rounded-xs px-2 font-medium transition-colors {workbench.rightGridSubTab ===
+													'basis'
+														? 'bg-[var(--bg-surface)] font-semibold text-[var(--text-primary)] shadow-2xs'
+														: 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'}"
+												>
+													<span>📋</span>
+													<span>Basis</span>
+												</button>
+											{/if}
 										</div>
 									</div>
 									<div class="min-h-0 flex-1">
@@ -2164,6 +2194,8 @@
 													: 'none'}
 												onrowclick={handleRightGridRowClick}
 											/>
+										{:else if workbench.rightGridSubTab === 'basis' && workbench.scope === 'single-well'}
+											<WorkflowBasisSummary />
 										{:else}
 											<ParametersManagementPanel />
 										{/if}

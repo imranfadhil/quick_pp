@@ -3558,9 +3558,29 @@ class WellDataState {
 			} else {
 				this.lastSavedMessage = `${finalLabel.replace(/\s*✓$/, '')} (curves saved; parameters failed)`;
 			}
-			// Persist any previewed CalculationProvenanceEnvelope for saved modules into CalcRun
+			// Persist any previewed CalculationProvenanceEnvelope for saved modules into CalcRun.
+			// Step 3 ('litho-poro') computes 'hc_correction', 'lithology', and 'porosity' envelopes;
+			// persist each separately so none is shadowed by porosity (e.g. den).
+			const provenanceModulesToPersist: string[] = [];
 			for (const mk of paramModules) {
 				const norm = normalizeProvenanceModuleKey(mk);
+				if (norm === 'litho-poro') {
+					if (this.latestProvenanceByModule['hc_correction']?.saved === false) {
+						provenanceModulesToPersist.push('hc_correction');
+					}
+					if (this.latestProvenanceByModule['lithology']?.saved === false) {
+						provenanceModulesToPersist.push('lithology');
+					}
+					if (this.latestProvenanceByModule['porosity']?.saved === false) {
+						provenanceModulesToPersist.push('porosity');
+					} else if (this.latestProvenanceByModule['litho-poro']?.saved === false) {
+						provenanceModulesToPersist.push('litho-poro');
+					}
+				} else {
+					provenanceModulesToPersist.push(norm);
+				}
+			}
+			for (const norm of Array.from(new Set(provenanceModulesToPersist))) {
 				const prevEnv = this.latestProvenanceByModule[norm];
 				if (prevEnv && prevEnv.saved === false) {
 					try {

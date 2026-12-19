@@ -17,7 +17,7 @@ This file is the authoritative instruction contract for AI coding agents, vibe c
 - **Elevation Datum (`TVDSS`):** Fluid pressure / gradient / FWL calculations (`fpt.py`) and overburden integration (`geomechanics.py`) require an explicit KB/DFE elevation datum (plus `water_depth_m` / `air_gap_m` offshore). Never substitute MD for TVDSS silently.
 - **Core Analysis & Depth Alignment:** Guard core tie-points against depth inversions (`DepthInversionError`) and excessive stretch/squeeze (`depth_alignment.py`). Enforce API RP 40 stress/permeability basis homogeneity (`InvalidCoreBasisError` / `MixedCoreBasisError`) — never silently mix ambient air permeability with NOBP Klinkenberg permeability.
 - **Uncertainty & Volumetrics:** Preserve parameter correlation (e.g., negative $\phi$–$S_w$ rank correlation via Iman-Conover in `uncertainty.py`) and distinguish oil STOIIP (`MMbbl`) vs gas GIIP (`Bscf`).
-- **Simulator Deliverables (`GATE-11`):** Every Eclipse/CMG ASCII table (`SWOF`, `SGOF`, `JFUNC`) must pass `validate_simulator_deck_ascii(...)` post-formatting for strict monotonicity, endpoint bounds, and no duplicate knots.
+- **Simulator Deliverables (`GATE-11`):** Every Eclipse/CMG ASCII table (`SWOF`, `SGOF`, `JFUNC`) must pass `validate_simulator_deck_ascii(...)` (`quick_pp/deliverables/validators.py`) post-formatting for strict monotonicity, endpoint bounds, and no duplicate knots.
 - **Multi-Well ML:** Multi-well training and conformal calibration (`train_pipeline.py`, `rock_type.py`) must use blind-well `GroupKFold` (`build_blind_well_groups`), never random row splits across wells.
 
 ---
@@ -36,6 +36,7 @@ This file is the authoritative instruction contract for AI coding agents, vibe c
   - Keep `ParameterSet` append-only, stamp `CalcRun` IDs on derived curves, and mark downstream curves stale via `quick_pp/core/lineage_dag.py`. AI/MCP mutations must remain preview-first and require explicit confirmation.
   - All HTTP API mutations (`POST`/`PUT`/`PATCH`/`DELETE` under `/api/v1/` and `/quick_pp/`) are automatically correlated with `X-Request-Id` and recorded to `audit_log` by `quick_pp/app/backend/api/v1/audit.py` (`mutation_audit_middleware`). Never disable or bypass this middleware.
 - **Docker / Nginx Proxy Paths:** `quick_pp/app/docker/nginx.conf` proxies both `/quick_pp` and `/api/v1`. Ensure any new route prefix is consistent with `nginx.conf` and `client.ts`.
+- **Backward Compatibility:** Preserve compatibility for persisted project data (DB schema migrations, `ParquetCurveStore` snapshots) and existing `/api/v1/` contracts unless a breaking change is explicitly requested.
 
 ---
 
@@ -62,7 +63,8 @@ CI (`openapi-contract` and `frontend` jobs, path-filtered to backend/API PRs) fa
 ## 6. Testing & Code Hygiene Rules
 - **Domain-named tests ONLY:** Never name test files, functions, or docstrings with `sprint*`, `phase*`, or `step*` milestone prefixes (e.g., use `test_units_and_las_hygiene.py`, never `test_sprint2.py`). Both filenames and function names are statically enforced by `tests/test_repository_guardrails.py`.
 - **Ruff & Security Lint Clean:** Zero unused imports (`F401`), unused locals (`F841`), redundant `sorted(list(...))` (`C414`), or Bandit/security findings (`--select S`) in `quick_pp/core/`, `quick_pp/constants.py`, `quick_pp/app/backend/api/v1/`, `quick_pp/app/backend/fastapi_mlflow/`, `json_sanitize.py`, and `parquet_store.py`.
-- **Required verification before finishing any task:**
+- **Verification honesty:** Never claim tests, checks, or standard compliance passed without actually running/verifying them; explicitly report anything skipped or blocked.
+- **Required verification before finishing any code change:**
   ```bash
   # Fast one-command guardrail check (Ruff + security + guardrails + Svelte zero-warning/a11y)
   make check          # Windows / no-make: python scripts/qpp_dev.py check
@@ -76,3 +78,13 @@ CI (`openapi-contract` and `frontend` jobs, path-filtered to backend/API PRs) fa
   # Full CI parity suite (all backend pytest + OpenAPI sync + frontend test/check/build)
   make test           # Windows / no-make: python scripts/qpp_dev.py test
   ```
+
+---
+
+## 7. Engineering Judgment & Critical Evaluation
+- **Evaluate against named standards, not hype:** For non-trivial changes, check for material gaps against applicable standards (e.g., API RP 40, Energistics UoM, SPE PRMS, SPWLA conventions, RFC 7807, OWASP, WCAG 2.1 AA) — only where relevant to the task.
+- **Be candid, not agreeable:** Do not over-boost or rubber-stamp proposals. If an idea conflicts with subsurface physics, adds unjustified complexity, or solves the wrong problem, say so directly with the trade-off and a simpler alternative.
+- **Gate scope pragmatically:** Include correctness, physics, and security fixes in-scope. Report optional or future improvements concisely as follow-ups rather than silently expanding the diff.
+- **Ask instead of guessing on ambiguous inputs:** When a required petrophysical input, datum, or standard basis is missing or ambiguous, stop and ask (or raise a typed domain error) rather than inventing a convenient default.
+- **Minimal-diff discipline:** Avoid drive-by refactors, speculative wrappers, or unrelated edits to legacy `services/*.py` files.
+- **Prefer evidence over opinion:** Back critiques and gap claims with code paths, test results, measurements, or specific standard requirements; distinguish hard defects from judgment calls.

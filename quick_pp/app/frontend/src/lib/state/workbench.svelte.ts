@@ -1407,11 +1407,18 @@ class WorkbenchState {
 	leftPaneCollapsed = $state<boolean>(false);
 	/** Whether the right Crossplot/Grid pane is collapsed to zero-width. */
 	rightPaneCollapsed = $state<boolean>(false);
-	/** Sub-tab within the right bottom data dock: 'data' (Step Data / QC) or 'params' (Parameters & Fits). */
-	rightGridSubTab = $state<'data' | 'params'>('data');
+	/** Sub-tab within the right bottom data dock: 'data' (Step Data / QC), 'params' (Parameters & Fits), or 'basis' (Basis of Evaluation). */
+	rightGridSubTab = $state<'data' | 'params' | 'basis'>('data');
 
 	openParametersTab() {
 		this.rightGridSubTab = 'params';
+		if (this.rightPaneTab === 'crossplot' || this.rightPaneTab === 'missing') {
+			this.rightPaneTab = 'split';
+		}
+	}
+
+	openBasisTab() {
+		this.rightGridSubTab = 'basis';
 		if (this.rightPaneTab === 'crossplot' || this.rightPaneTab === 'missing') {
 			this.rightPaneTab = 'split';
 		}

@@ -56,6 +56,7 @@ from quick_pp.app.backend.services.fluid_systems import (
 from quick_pp.app.backend.services.provenance import (
     build_scope_metadata,
     compute_qc_counts,
+    extract_provenance_params_from_request,
     record_project_calc_provenance,
     record_workspace_calc_provenance,
 )
@@ -8852,6 +8853,7 @@ def workspace_hc_correction(
                 "sw-step-3-litho-poro",
             ],
             params_used={
+                **extract_provenance_params_from_request(req),
                 "correction_method": {"value": req.correction_method, "origin": "user"},
                 "mean_corr_angle_deg": {
                     "value": round(mean_corr_angle, 2),
@@ -13760,6 +13762,7 @@ def workspace_lithology(
             ssot_anchor=litho_anchors[0],
             ssot_anchors=litho_anchors,
             params_used={
+                **extract_provenance_params_from_request(req),
                 "model": {"value": model, "origin": "user"},
                 "badhole_treatment": {"value": bh_mode, "origin": "user"},
                 "use_hc_corrected": {
@@ -13793,7 +13796,12 @@ def workspace_lithology(
             input_series=litho_inputs,
             output_series={c: out_df[c] for c in save_cols[:8] if c in out_df.columns},
             output_curve_names=list(save_cols),
-            units={"mm_success_rate_pct": "%"},
+            units={
+                "mm_success_rate_pct": "%",
+                "gr_clean": "gAPI",
+                "gr_clay": "gAPI",
+                "silt_line_angle": "deg",
+            },
             qc=litho_qc,
             warnings=litho_warnings,
             scope=build_scope_metadata(
@@ -16361,6 +16369,7 @@ def workspace_porosity(
             ssot_anchor=poro_anchors[0],
             ssot_anchors=poro_anchors,
             params_used={
+                **extract_provenance_params_from_request(req),
                 "method": {"value": req.method.lower(), "origin": "user"},
                 "phit_source": {
                     "value": phit_source_used,
