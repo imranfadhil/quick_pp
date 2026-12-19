@@ -1,6 +1,7 @@
 export type WellPlotLayerId =
 	| 'dualDepth'
 	| 'fptTrack'
+	| 'rockFlagTrack'
 	| 'mudGasTrack'
 	| 'bulkVolTrack'
 	| 'sp'
@@ -94,6 +95,16 @@ export const WELL_PLOT_LAYERS: readonly WellPlotLayerDef[] = [
 		trackHint: 'Track 6B',
 		description: 'Show or hide Formation Pressure Test (FPT) track next to Permeability/Mobility',
 		accent: 'blue'
+	},
+	{
+		id: 'rockFlagTrack',
+		label: 'Rock Flag',
+		shortLabel: 'Rock Flag',
+		category: 'tracks',
+		trackHint: 'Track 7',
+		description:
+			'Show or hide Discrete Rock Type (ROCK_FLAG / DRT) track between Permeability and Saturation',
+		accent: 'slate'
 	},
 	{
 		id: 'mudGasTrack',
@@ -291,6 +302,7 @@ export const WELL_PLOT_LAYER_MAP: Record<WellPlotLayerId, WellPlotLayerDef> = Ob
 export const DEFAULT_LAYER_VALUES: Record<WellPlotLayerId, boolean> = {
 	dualDepth: true,
 	fptTrack: true,
+	rockFlagTrack: true,
 	mudGasTrack: true,
 	bulkVolTrack: true,
 	sp: true,
@@ -320,6 +332,7 @@ export const WELL_PLOT_PRESETS: readonly WellPlotPresetDef[] = [
 		values: {
 			dualDepth: true,
 			fptTrack: false,
+			rockFlagTrack: true,
 			mudGasTrack: false,
 			bulkVolTrack: true,
 			sp: true,
@@ -348,6 +361,7 @@ export const WELL_PLOT_PRESETS: readonly WellPlotPresetDef[] = [
 		values: {
 			dualDepth: true,
 			fptTrack: false,
+			rockFlagTrack: true,
 			mudGasTrack: false,
 			bulkVolTrack: false,
 			sp: true,
@@ -376,6 +390,7 @@ export const WELL_PLOT_PRESETS: readonly WellPlotPresetDef[] = [
 		values: {
 			dualDepth: true,
 			fptTrack: true,
+			rockFlagTrack: true,
 			mudGasTrack: true,
 			bulkVolTrack: true,
 			sp: false,
@@ -404,6 +419,7 @@ export const WELL_PLOT_PRESETS: readonly WellPlotPresetDef[] = [
 		values: {
 			dualDepth: true,
 			fptTrack: false,
+			rockFlagTrack: true,
 			mudGasTrack: false,
 			bulkVolTrack: true,
 			sp: false,

@@ -447,3 +447,63 @@ def test_build_qc_weighting_exclude_mask_trusts_explicit_coal_flag_and_metric_ca
     )
     assert m_thick[10:18].all()
     assert d_thick["final_count"] == 8
+
+
+def test_disabling_coal_flagging_clears_persisted_coal_flag_and_vcoal():
+    """Toggling enable_coal_flagging=False must clear persisted COAL_FLAG_BASE,
+    COAL_FLAG, and VCOAL rather than retaining stale baseline coal rows.
+    """
+    from quick_pp.app.backend.services.workspace import (
+        WorkspaceLithologyRequest,
+        _isolated_evaluation,
+        _IsolatedEvaluation,
+        _resolve_baseline_coal_mask_with_diagnostics,
+        workspace_lithology,
+    )
+
+    depths = np.arange(10950.0, 10960.0, 0.5)
+    n = len(depths)
+    df = pd.DataFrame(
+        {
+            "DEPTH": depths,
+            "DEPT": depths,
+            "NPHI": np.full(n, 0.22),
+            "RHOB": np.full(n, 2.40),
+            "GR": np.full(n, 55.0),
+            "COAL_FLAG": np.zeros(n),
+            "COAL_FLAG_BASE": np.zeros(n),
+            "VCOAL": np.zeros(n),
+        }
+    )
+    # Simulate previously persisted coal seam at rows 6..9
+    df.loc[6:9, "COAL_FLAG"] = 1.0
+    df.loc[6:9, "COAL_FLAG_BASE"] = 1.0
+    df.loc[6:9, "VCOAL"] = 1.0
+
+    mask, diag = _resolve_baseline_coal_mask_with_diagnostics(
+        df, enable_coal_flagging=False
+    )
+    assert not mask.any()
+    assert diag is None
+
+    iso = _IsolatedEvaluation(project_id=9998, well_name="TEST_COAL_CLEAR", data=df)
+    token = _isolated_evaluation.set(iso)
+    try:
+        res = workspace_lithology(
+            9998,
+            "TEST_COAL_CLEAR",
+            WorkspaceLithologyRequest(
+                model="vsh_gr",
+                gr_clean=20.0,
+                gr_clay=120.0,
+                enable_coal_flagging=False,
+                save=False,
+            ),
+        )
+    finally:
+        _isolated_evaluation.reset(token)
+
+    data = res["data"]
+    assert all(v == 0.0 for v in data["COAL_FLAG"])
+    assert all(v == 0.0 for v in data["COAL_FLAG_BASE"])
+    assert all(v == 0.0 for v in data["VCOAL"])

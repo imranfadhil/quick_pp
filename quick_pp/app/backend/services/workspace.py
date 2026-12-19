@@ -2565,11 +2565,6 @@ def _resolve_baseline_coal_mask_with_diagnostics(
             coal_rt_contrast_min=coal_rt_contrast_min,
             coal_dtc_min=coal_dtc_min,
         )
-    for col in ("COAL_FLAG_BASE", "COAL_FLAG_RAW"):
-        if col in df.columns:
-            s = pd.to_numeric(df[col], errors="coerce")
-            if s.notna().any():
-                return (s.fillna(0.0) >= 0.5).astype(bool), None
     return pd.Series(False, index=df.index, dtype=bool), None
 
 
@@ -13106,9 +13101,18 @@ def workspace_lithology(
                 save_cols.append("VCOAL")
         elif "VCOAL" in out_df.columns:
             # When active_coal is not flagged or cleared, ensure VCOAL is zeroed
-            if model in ("ssc", "sand_shale", "vsh_nd", "vsh_gr", "carbonate"):
+            if model in (
+                "ssc",
+                "sand_shale",
+                "vsh_nd",
+                "vsh_gr",
+                "vsh_bulk",
+                "carbonate",
+            ):
                 out_df["VCOAL"] = pd.Series(0.0, index=df.index, dtype=float)
                 out_df.loc[~valid_mask, "VCOAL"] = np.nan
+                if "VCOAL" not in save_cols:
+                    save_cols.append("VCOAL")
 
         tight_flag_s = pd.Series(np.nan, index=df.index, dtype=float)
         tight_flag_s.loc[valid_mask] = np.where(

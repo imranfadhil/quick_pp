@@ -21,6 +21,7 @@ test('wellPlotLayers registers all expected layers including hcCorr and logBlock
 	assert.ok(ids.includes('envCorr'));
 	assert.ok(ids.includes('dualDepth'));
 	assert.ok(ids.includes('fptTrack'));
+	assert.ok(ids.includes('rockFlagTrack'));
 	assert.ok(ids.includes('mudGasTrack'));
 	assert.ok(ids.includes('coreTies'));
 	assert.ok(ids.includes('coreGhost'));

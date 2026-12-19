@@ -573,9 +573,16 @@
 	});
 	let hasBulkVolData = $derived(bulkVolumeAnalysis.hasValidData);
 	let bulkVolTrackVisible = $derived(showBulkVolTrack && hasBulkVolData);
+	let showRockFlagTrack = $state(true);
+	let rockFlagTrackVisible = $derived(showRockFlagTrack);
 
 	let trackLayout = $derived(
-		getTrackLayout(fptTrackVisible, mudGasTrackVisible, bulkVolTrackVisible)
+		getTrackLayout(
+			fptTrackVisible,
+			mudGasTrackVisible,
+			bulkVolTrackVisible,
+			rockFlagTrackVisible
+		)
 	);
 	let minCanvasWidthPx = $derived(
 		plotAreaLeft + plotAreaRight + computeMinTracksWidthPx(trackLayout)
@@ -1054,6 +1061,7 @@
 	let layerAvailable = $derived<Record<WellPlotLayerId, boolean>>({
 		dualDepth: hasTvdss,
 		fptTrack: hasFptInActiveZone || (fptOverlayScope === 'field' && fptOverlayLoading),
+		rockFlagTrack: true,
 		mudGasTrack: hasAnyMudGas,
 		bulkVolTrack: hasBulkVolData,
 		sp: hasSp,
@@ -1078,6 +1086,7 @@
 	let layerValues = $derived<Record<WellPlotLayerId, boolean>>({
 		dualDepth: showTvdssTrack,
 		fptTrack: showFptTrack,
+		rockFlagTrack: showRockFlagTrack,
 		mudGasTrack: showMudGasTrack,
 		bulkVolTrack: showBulkVolTrack,
 		sp: showSp,
@@ -1110,6 +1119,9 @@
 				break;
 			case 'fptTrack':
 				showFptTrack = next;
+				break;
+			case 'rockFlagTrack':
+				showRockFlagTrack = next;
 				break;
 			case 'mudGasTrack':
 				showMudGasTrack = next;
@@ -4264,7 +4276,7 @@
 		// and improves it with zero-bleed stepped ('hv') rectangular blocks, unified ROCK_TYPE_PALETTE colors,
 		// a stepped reservoir-quality staircase curve, and rich DRT + indicator (FZI / R35 / RFN) hover tooltips.
 		const rtInfo = activeRockTypeInfo;
-		if (rtInfo.uniqueFlags.length > 0 || rtInfo.hasZero) {
+		if (rockFlagTrackVisible && (rtInfo.uniqueFlags.length > 0 || rtInfo.hasZero)) {
 			const sampleFlagAt = (sIdx: number): number => {
 				const g = sampleGrid[sIdx];
 				if (!g || g.visIdx < 0) return -1;
@@ -5085,13 +5097,17 @@
 					gridwidth: 1
 				}
 			},
-			xaxis7: {
-				...axisCommon,
-				domain: trackLayout.drt.domain,
-				range: [0, 1],
-				showgrid: false,
-				zeroline: false
-			},
+			...(rockFlagTrackVisible && trackLayout.drt
+				? {
+						xaxis7: {
+							...axisCommon,
+							domain: trackLayout.drt.domain,
+							range: [0, 1],
+							showgrid: false,
+							zeroline: false
+						}
+					}
+				: {}),
 			xaxis8: {
 				...axisCommon,
 				domain: trackLayout.sat.domain,
@@ -5319,6 +5335,7 @@
 			showMobility,
 			mobilityData,
 			fptTrackVisible,
+			rockFlagTrackVisible,
 			hasFptContactsInActiveZone,
 			fptOverlayResult,
 			fptTrackMode,
@@ -7835,6 +7852,7 @@
 			{/if}
 
 			<!-- Track 7: ROCK_FLAG / DRT (Compact Rock Type Track between PERM and SW) -->
+			{#if rockFlagTrackVisible && trackLayout.drt}
 			<div
 				style="left: {trackLayout.drt.left}%; width: {trackLayout.drt.width}%;"
 				class="absolute inset-y-0 flex flex-col justify-between overflow-hidden border-x border-slate-200/70 bg-slate-50/40 px-0.5 py-0.5"
@@ -7891,6 +7909,7 @@
 					<div class="h-0.5 w-full rounded-full bg-slate-300"></div>
 				{/if}
 			</div>
+			{/if}
 
 			<!-- Track 8: SW (1.0 <- 0.0 v/v), Fluid Types & Pay / Override Flags -->
 			<div
@@ -9748,6 +9767,7 @@
 					{/if}
 
 					<!-- Track 7: Discrete Rock Type (DRT / ROCK_FLAG) -->
+					{#if rockFlagTrackVisible && trackLayout.drt}
 					<div
 						style="left: {trackLayout.drt.left}%; width: {trackLayout.drt.width}%;"
 						class="absolute {isAbove
@@ -9772,6 +9792,7 @@
 							<span class="mt-0.5 text-[7.5px] text-slate-600">—</span>
 						{/if}
 					</div>
+					{/if}
 
 					<!-- Track 8: Water Saturation & Pay -->
 					<div
