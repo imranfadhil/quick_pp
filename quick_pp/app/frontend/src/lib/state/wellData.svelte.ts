@@ -2690,8 +2690,8 @@ class WellDataState {
 			workbench.saturationParams.bqvTopDepth = null;
 			workbench.saturationParams.bqvBottomDepth = null;
 			workbench.saturationParams.bqvSelectedZone = null;
-			const savedTsEnabled = (this.config as Record<string, any> | undefined)
-				?.thomas_stieber_enabled;
+			const tsCfg = (this.config as Record<string, any> | undefined) ?? {};
+			const savedTsEnabled = tsCfg.thomas_stieber_enabled;
 			const hasLoadedTsCurves = Boolean(
 				this.curves['PHIT_SAND']?.some((v) => typeof v === 'number' && Number.isFinite(v)) ||
 					this.curves['VSH_LAM']?.some((v) => typeof v === 'number' && Number.isFinite(v))
@@ -2701,6 +2701,32 @@ class WellDataState {
 					? savedTsEnabled && hasLoadedTsCurves
 					: hasLoadedTsCurves;
 			workbench.tsParams.showOverlay = true;
+			const rawZoneParams = tsCfg.thomas_stieber_zone_params;
+			if (rawZoneParams && typeof rawZoneParams === 'object' && !Array.isArray(rawZoneParams)) {
+				const restored: Record<string, any> = {};
+				for (const [zName, zVal] of Object.entries(rawZoneParams as Record<string, any>)) {
+					if (!zVal || typeof zVal !== 'object') continue;
+					restored[zName] = {
+						enabled: zVal.enabled !== false,
+						drySandPoro: Number(zVal.dry_sand_poro ?? zVal.drySandPoro ?? 0.32),
+						dryShalePoro: Number(zVal.dry_shale_poro ?? zVal.dryShalePoro ?? 0.1),
+						rsand: Number(zVal.rsand ?? 20.0),
+						rvShale: Number(zVal.rv_shale ?? zVal.rvShale ?? 4.0),
+						rhShale: Number(zVal.rh_shale ?? zVal.rhShale ?? 1.5),
+						theta: Number(zVal.theta ?? 0.0)
+					};
+				}
+				workbench.tsParams.zoneParams = restored;
+				workbench.tsParams.mode =
+					tsCfg.thomas_stieber_zone_mode && Object.keys(restored).length > 0
+						? 'by_zone'
+						: 'single';
+				workbench.tsParams.activeZone = Object.keys(restored)[0] ?? null;
+			} else {
+				workbench.tsParams.zoneParams = {};
+				workbench.tsParams.mode = 'single';
+				workbench.tsParams.activeZone = null;
+			}
 			const restoredSatOv = extractWellManualOverrides(this.config, 'saturation');
 			if (restoredSatOv.found) {
 				workbench.saturationParams.manualOverrides = restoredSatOv.overrides;

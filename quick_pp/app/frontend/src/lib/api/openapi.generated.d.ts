@@ -18908,6 +18908,11 @@ export interface components {
              */
             client_depths?: (number | null)[] | null;
             /**
+             * Client Zones
+             * @description Optional client-side zone labels aligned to client_depths for zone-by-zone Thomas-Stieber evaluation
+             */
+            client_zones?: (string | null)[] | null;
+            /**
              * Coal Flag
              * @description Optional client-side COAL_FLAG/VCOAL indicator (>=0.5 = coal) aligned to client_depths
              */
@@ -19098,10 +19103,62 @@ export interface components {
              */
             vclay?: (number | null)[] | null;
             /**
+             * Zone Params
+             * @description Optional zone-specific Thomas-Stieber and Hagiwara parameters keyed by zone name; disabled zones are nullified
+             */
+            zone_params?: {
+                [key: string]: components["schemas"]["WorkspaceThomasStieberZoneParams"];
+            } | null;
+            /**
              * Zones
              * @description List of zone names to filter
              */
             zones?: string[] | null;
+        };
+        /** WorkspaceThomasStieberZoneParams */
+        WorkspaceThomasStieberZoneParams: {
+            /**
+             * Dry Sand Poro
+             * @description Clean sand endpoint porosity (v/v)
+             * @default 0.28
+             */
+            dry_sand_poro: number;
+            /**
+             * Dry Shale Poro
+             * @description Pure shale endpoint porosity (v/v)
+             * @default 0.1
+             */
+            dry_shale_poro: number;
+            /**
+             * Enabled
+             * @description Whether Thomas-Stieber is active in this zone (False nullifies TS curves in this zone)
+             * @default true
+             */
+            enabled: boolean;
+            /**
+             * Rh Shale
+             * @description Hagiwara horizontal shale resistivity Rh_shale (ohm.m)
+             * @default 1.5
+             */
+            rh_shale: number;
+            /**
+             * Rsand
+             * @description Hagiwara sand lamina resistivity Rsand (ohm.m)
+             * @default 20
+             */
+            rsand: number;
+            /**
+             * Rv Shale
+             * @description Hagiwara vertical shale resistivity Rv_shale (ohm.m)
+             * @default 4
+             */
+            rv_shale: number;
+            /**
+             * Theta
+             * @description Relative dip / wellbore deviation angle theta (degrees)
+             * @default 0
+             */
+            theta: number;
         };
         /** WorkspaceWellConfigRequest */
         WorkspaceWellConfigRequest: {

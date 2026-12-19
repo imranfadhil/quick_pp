@@ -5100,6 +5100,29 @@ class WorkspacePorosityRequest(
     )
 
 
+class WorkspaceThomasStieberZoneParams(BaseModel):
+    enabled: bool = Field(
+        True,
+        description="Whether Thomas-Stieber is active in this zone (False nullifies TS curves in this zone)",
+    )
+    dry_sand_poro: float = Field(0.28, description="Clean sand endpoint porosity (v/v)")
+    dry_shale_poro: float = Field(
+        0.10, description="Pure shale endpoint porosity (v/v)"
+    )
+    rsand: float = Field(
+        20.0, description="Hagiwara sand lamina resistivity Rsand (ohm.m)"
+    )
+    rv_shale: float = Field(
+        4.0, description="Hagiwara vertical shale resistivity Rv_shale (ohm.m)"
+    )
+    rh_shale: float = Field(
+        1.5, description="Hagiwara horizontal shale resistivity Rh_shale (ohm.m)"
+    )
+    theta: float = Field(
+        0.0, description="Relative dip / wellbore deviation angle theta (degrees)"
+    )
+
+
 class WorkspaceThomasStieberRequest(WorkspaceFilterBase, QcWeightedInputsMixin):
     use_hc_corrected: bool = Field(
         True, description="Use NPHI_HC and RHOB_HC curves if present"
@@ -5166,6 +5189,14 @@ class WorkspaceThomasStieberRequest(WorkspaceFilterBase, QcWeightedInputsMixin):
     badhole_flag: Optional[List[Optional[float]]] = Field(
         None,
         description="Optional client-side BADHOLE indicator (>=0.5 = badhole) aligned to client_depths",
+    )
+    client_zones: Optional[List[Optional[str]]] = Field(
+        None,
+        description="Optional client-side zone labels aligned to client_depths for zone-by-zone Thomas-Stieber evaluation",
+    )
+    zone_params: Optional[Dict[str, WorkspaceThomasStieberZoneParams]] = Field(
+        None,
+        description="Optional zone-specific Thomas-Stieber and Hagiwara parameters keyed by zone name; disabled zones are nullified",
     )
 
 
@@ -13475,6 +13506,32 @@ def workspace_thomas_stieber(
                             df[col_name] = mapped.where(mapped.notna(), existing)
                         else:
                             df[col_name] = mapped
+            if req.client_zones is not None and len(req.client_zones) == len(
+                req.client_depths
+            ):
+                valid_c = c_depths_s.notna()
+                if valid_c.any():
+                    z_lookup = {
+                        float(d): (
+                            str(z).strip()
+                            if z is not None
+                            and str(z).strip() not in ("", "nan", "None")
+                            else ""
+                        )
+                        for d, z in zip(
+                            c_depths_s.loc[valid_c].round(4).to_numpy(dtype=float),
+                            [req.client_zones[i] for i in np.where(valid_c)[0]],
+                            strict=False,
+                        )
+                    }
+                    mapped_z = df_d_key.map(z_lookup)
+                    if "ZONES" in df.columns:
+                        existing_z = df["ZONES"].fillna("").astype(str).str.strip()
+                        df["ZONES"] = mapped_z.where(
+                            mapped_z.notna() & (mapped_z != ""), existing_z
+                        )
+                    else:
+                        df["ZONES"] = mapped_z.fillna("")
 
         scoped_to_selection = False
         if req.depths:
@@ -13604,158 +13661,12 @@ def workspace_thomas_stieber(
                 )
             valid_mask = non_flagged_valid
 
-        phit_v = np.clip(phit_s.loc[valid_mask].to_numpy(dtype=float), 0.0, 0.55)
-        vclay_bulk_v = np.clip(
-            vclay_bulk_s.loc[valid_mask].to_numpy(dtype=float), 0.0, 1.0
-        )
-
-        vsh_ts_v = vclay_bulk_v
-
-        (
-            vsh_lam_raw,
-            vsh_dis_raw,
-            vsand_dis_raw,
-            phit_sand_raw,
-            vsh_str_raw,
-            phisand_ts_raw,
-            phie_ts_raw,
-        ) = tb.litho_poro_fraction(phit_v, vsh_ts_v)
-        vsh_lam_raw = np.asarray(vsh_lam_raw, dtype=float)
-        vsh_dis_raw = np.asarray(vsh_dis_raw, dtype=float)
-        vsand_dis_raw = np.asarray(vsand_dis_raw, dtype=float)
-        phit_sand_raw = np.asarray(phit_sand_raw, dtype=float)
-        vsh_str_raw = np.asarray(vsh_str_raw, dtype=float)
-        phie_ts_raw = np.asarray(phie_ts_raw, dtype=float)
-
-        if not req.estimate_structural_shale:
-            vsh_str_raw = np.zeros_like(vsh_str_raw)
-
-        # Partition bulk VCLAY into VSH_LAM + VSH_DIS + VSH_STR == VCLAY so
-        # Track 4 mineral stacking stays exact across the three-way split
-        vsh_lam_norm = np.clip(vsh_lam_raw, 0.0, vsh_ts_v)
-        vsh_str_norm = np.clip(
-            vsh_str_raw, 0.0, np.maximum(vsh_ts_v - vsh_lam_norm, 0.0)
-        )
-        lam_fraction = np.where(
-            vsh_ts_v > 1e-5,
-            np.clip(vsh_lam_norm / vsh_ts_v, 0.0, 1.0),
-            0.0,
-        )
-        str_fraction = np.where(
-            vsh_ts_v > 1e-5,
-            np.clip(vsh_str_norm / vsh_ts_v, 0.0, 1.0),
-            0.0,
-        )
-        str_fraction = np.clip(str_fraction, 0.0, np.maximum(1.0 - lam_fraction, 0.0))
-        vsh_lam_bulk = np.clip(vclay_bulk_v * lam_fraction, 0.0, vclay_bulk_v)
-        vsh_str_bulk = np.clip(
-            vclay_bulk_v * str_fraction,
-            0.0,
-            np.maximum(vclay_bulk_v - vsh_lam_bulk, 0.0),
-        )
-        vsh_dis_bulk = np.clip(
-            vclay_bulk_v - vsh_lam_bulk - vsh_str_bulk, 0.0, vclay_bulk_v
-        )
-        vsand_dis_clamped = np.clip(vsand_dis_raw, 0.0, 1.0)
-        phit_sand_clamped = np.clip(
-            np.where(np.isfinite(phit_sand_raw), phit_sand_raw, phit_v),
-            0.0,
-            max(dry_sand_poro * 1.15, 0.45),
-        )
-        # In pure shale (Vsh > 0.95), intrinsic sand lamina porosity tapers to shale porosity
-        phit_sand_clamped = np.where(
-            vsh_ts_v > 0.95, phit_v, np.maximum(phit_sand_clamped, phit_v)
-        )
-        phit_sand_clamped = np.where(phit_v <= 1e-6, 0.0, phit_sand_clamped)
-        phisand_ts_clamped = phit_sand_clamped
-        phit_ts_clamped = np.clip(phit_v, 0.0, 0.55)
-        phie_ts_clamped = np.clip(
-            np.where(np.isfinite(phie_ts_raw), phie_ts_raw, phit_v),
-            0.0,
-            phit_ts_clamped,
-        )
-        phie_ts_clamped = np.where(phit_v <= 1e-6, 0.0, phie_ts_clamped)
-
-        # Hagiwara (1995) anisotropic thin-bed resistivity forward model
-        rsand = max(0.05, float(req.rsand))
-        rv_shale = max(0.05, float(req.rv_shale))
-        rh_shale = max(0.05, float(req.rh_shale))
-        theta = max(0.0, min(float(req.theta), 89.9))
-
-        rt_mod_v = np.asarray(
-            tb.resistivity_modelling(
-                vsh_lam_norm,
-                rsand=rsand,
-                rv_shale=rv_shale,
-                rh_shale=rh_shale,
-                theta=theta,
-            ),
-            dtype=float,
-        )
-        rt_mod_v = np.clip(rt_mod_v, 0.05, 5000.0)
-
-        # Exact dip-aware Hagiwara (1995) inverse for true sand-lamina resistivity RSAND_TS
-        rsand_ts_v = np.full_like(rt_mod_v, np.nan)
-        ts_singularity_v = np.zeros(len(rt_mod_v), dtype=float)
-        if tb.last_laminar_singularity_flag is not None:
-            ts_singularity_v = np.maximum(
-                ts_singularity_v,
-                np.asarray(tb.last_laminar_singularity_flag, dtype=float),
-            )
+        # Resolve measured deep resistivity once for Hagiwara inversion & fit RMSE
+        rt_meas_full = pd.Series(np.nan, index=df.index, dtype=float)
         for rt_alias in ("RT", "RD", "RDEP", "RDEEP", "LLD", "RILD"):
             if rt_alias in df.columns:
-                rt_m = pd.to_numeric(
-                    df.loc[valid_mask, rt_alias], errors="coerce"
-                ).to_numpy(dtype=float)
-                r_inv, sing_rt = tb.invert_sand_resistivity(
-                    rt_m,
-                    vsh_lam_norm,
-                    rh_shale=rh_shale,
-                    rv_shale=rv_shale,
-                    theta=theta,
-                    max_rsand=max(rsand * 5.0, 1000.0),
-                )
-                rsand_ts_v = r_inv
-                ts_singularity_v = np.maximum(
-                    ts_singularity_v, np.asarray(sing_rt, dtype=float)
-                )
+                rt_meas_full = pd.to_numeric(df[rt_alias], errors="coerce")
                 break
-
-        ts_oob_v = (
-            np.asarray(tb.last_lrlc_oob_flag, dtype=float)
-            if tb.last_lrlc_oob_flag is not None
-            else np.zeros(len(rt_mod_v), dtype=float)
-        )
-        ts_oob_below_v = (
-            np.asarray(tb.last_oob_below_flag, dtype=float)
-            if tb.last_oob_below_flag is not None
-            else np.zeros(len(rt_mod_v), dtype=float)
-        )
-        ts_oob_above_v = (
-            np.asarray(tb.last_oob_above_flag, dtype=float)
-            if tb.last_oob_above_flag is not None
-            else np.zeros(len(rt_mod_v), dtype=float)
-        )
-
-        out_df = pd.DataFrame({"DEPTH": df["DEPTH"]})
-        for col_name, arr_vals in (
-            ("VSH_LAM", vsh_lam_bulk),
-            ("VSH_DIS", vsh_dis_bulk),
-            ("VSH_STR", vsh_str_bulk),
-            ("VSAND_DIS", vsand_dis_clamped),
-            ("PHIT_SAND", phit_sand_clamped),
-            ("PHISAND_TS", phisand_ts_clamped),
-            ("PHIT_TS", phit_ts_clamped),
-            ("PHIE_TS", phie_ts_clamped),
-            ("RT_MOD", rt_mod_v),
-            ("RSAND_TS", rsand_ts_v),
-            ("VSH_TS", vsh_ts_v),
-            ("TS_OOB_FLAG", ts_oob_v),
-            ("TS_SINGULARITY_FLAG", ts_singularity_v),
-        ):
-            s_col = pd.Series(np.nan, index=df.index, dtype=float)
-            s_col.loc[valid_mask] = arr_vals
-            out_df[col_name] = s_col
 
         save_cols = [
             "VSH_LAM",
@@ -13772,6 +13683,322 @@ def workspace_thomas_stieber(
             "TS_OOB_FLAG",
             "TS_SINGULARITY_FLAG",
         ]
+        out_df = pd.DataFrame({"DEPTH": df["DEPTH"]})
+        for col_name in save_cols:
+            out_df[col_name] = pd.Series(np.nan, index=df.index, dtype=float)
+
+        oob_below_full = pd.Series(0.0, index=df.index, dtype=float)
+        oob_above_full = pd.Series(0.0, index=df.index, dtype=float)
+        evaluated_mask = pd.Series(False, index=df.index, dtype=bool)
+
+        def _pct(cnt: int, denom: int) -> float:
+            return round(100.0 * cnt / max(denom, 1), 1)
+
+        def _eval_ts_segment(
+            seg_mask: pd.Series,
+            p_sand: float,
+            p_shale: float,
+            p_rsand: float,
+            p_rv_sh: float,
+            p_rh_sh: float,
+            p_theta: float,
+        ) -> Dict[str, Any]:
+            seg_sand_poro = max(0.05, min(float(p_sand), 0.50))
+            seg_shale_poro = max(0.01, min(float(p_shale), seg_sand_poro - 0.02, 0.45))
+            seg_tb = ThinBeds(
+                dry_sand_poro=seg_sand_poro,
+                dry_shale_poro=seg_shale_poro,
+                dry_sand_point=req.dry_sand_point,
+                dry_clay_point=req.dry_clay_point,
+                fluid_point=req.fluid_point,
+            )
+            phit_v = np.clip(phit_s.loc[seg_mask].to_numpy(dtype=float), 0.0, 0.55)
+            vclay_bulk_v = np.clip(
+                vclay_bulk_s.loc[seg_mask].to_numpy(dtype=float), 0.0, 1.0
+            )
+            vsh_ts_v = vclay_bulk_v
+
+            (
+                vsh_lam_raw,
+                vsh_dis_raw,
+                vsand_dis_raw,
+                phit_sand_raw,
+                vsh_str_raw,
+                _phisand_ts_raw,
+                phie_ts_raw,
+            ) = seg_tb.litho_poro_fraction(phit_v, vsh_ts_v)
+            vsh_lam_raw = np.asarray(vsh_lam_raw, dtype=float)
+            vsh_dis_raw = np.asarray(vsh_dis_raw, dtype=float)
+            vsand_dis_raw = np.asarray(vsand_dis_raw, dtype=float)
+            phit_sand_raw = np.asarray(phit_sand_raw, dtype=float)
+            vsh_str_raw = np.asarray(vsh_str_raw, dtype=float)
+            phie_ts_raw = np.asarray(phie_ts_raw, dtype=float)
+
+            if not req.estimate_structural_shale:
+                vsh_str_raw = np.zeros_like(vsh_str_raw)
+
+            vsh_lam_norm = np.clip(vsh_lam_raw, 0.0, vsh_ts_v)
+            vsh_str_norm = np.clip(
+                vsh_str_raw, 0.0, np.maximum(vsh_ts_v - vsh_lam_norm, 0.0)
+            )
+            safe_vsh = np.where(vsh_ts_v > 1e-5, vsh_ts_v, 1.0)
+            lam_fraction = np.where(
+                vsh_ts_v > 1e-5,
+                np.clip(vsh_lam_norm / safe_vsh, 0.0, 1.0),
+                0.0,
+            )
+            str_fraction = np.where(
+                vsh_ts_v > 1e-5,
+                np.clip(vsh_str_norm / safe_vsh, 0.0, 1.0),
+                0.0,
+            )
+            str_fraction = np.clip(
+                str_fraction, 0.0, np.maximum(1.0 - lam_fraction, 0.0)
+            )
+            vsh_lam_bulk = np.clip(vclay_bulk_v * lam_fraction, 0.0, vclay_bulk_v)
+            vsh_str_bulk = np.clip(
+                vclay_bulk_v * str_fraction,
+                0.0,
+                np.maximum(vclay_bulk_v - vsh_lam_bulk, 0.0),
+            )
+            vsh_dis_bulk = np.clip(
+                vclay_bulk_v - vsh_lam_bulk - vsh_str_bulk, 0.0, vclay_bulk_v
+            )
+            vsand_dis_clamped = np.clip(vsand_dis_raw, 0.0, 1.0)
+            phit_sand_clamped = np.clip(
+                np.where(np.isfinite(phit_sand_raw), phit_sand_raw, phit_v),
+                0.0,
+                max(seg_sand_poro * 1.15, 0.45),
+            )
+            phit_sand_clamped = np.where(
+                vsh_ts_v > 0.95, phit_v, np.maximum(phit_sand_clamped, phit_v)
+            )
+            phit_sand_clamped = np.where(phit_v <= 1e-6, 0.0, phit_sand_clamped)
+            phisand_ts_clamped = phit_sand_clamped
+            phit_ts_clamped = np.clip(phit_v, 0.0, 0.55)
+            phie_ts_clamped = np.clip(
+                np.where(np.isfinite(phie_ts_raw), phie_ts_raw, phit_v),
+                0.0,
+                phit_ts_clamped,
+            )
+            phie_ts_clamped = np.where(phit_v <= 1e-6, 0.0, phie_ts_clamped)
+
+            rsand_v = max(0.05, float(p_rsand))
+            rv_sh_v = max(0.05, float(p_rv_sh))
+            rh_sh_v = max(0.05, float(p_rh_sh))
+            theta_v = max(0.0, min(float(p_theta), 89.9))
+
+            rt_mod_v = np.asarray(
+                seg_tb.resistivity_modelling(
+                    vsh_lam_norm,
+                    rsand=rsand_v,
+                    rv_shale=rv_sh_v,
+                    rh_shale=rh_sh_v,
+                    theta=theta_v,
+                ),
+                dtype=float,
+            )
+            rt_mod_v = np.clip(rt_mod_v, 0.05, 5000.0)
+
+            rsand_ts_v = np.full_like(rt_mod_v, np.nan)
+            ts_singularity_v = np.zeros(len(rt_mod_v), dtype=float)
+            if seg_tb.last_laminar_singularity_flag is not None:
+                ts_singularity_v = np.maximum(
+                    ts_singularity_v,
+                    np.asarray(seg_tb.last_laminar_singularity_flag, dtype=float),
+                )
+            rt_m = rt_meas_full.loc[seg_mask].to_numpy(dtype=float)
+            if np.isfinite(rt_m).any():
+                r_inv, sing_rt = seg_tb.invert_sand_resistivity(
+                    rt_m,
+                    vsh_lam_norm,
+                    rh_shale=rh_sh_v,
+                    rv_shale=rv_sh_v,
+                    theta=theta_v,
+                    max_rsand=max(rsand_v * 5.0, 1000.0),
+                )
+                rsand_ts_v = r_inv
+                ts_singularity_v = np.maximum(
+                    ts_singularity_v, np.asarray(sing_rt, dtype=float)
+                )
+
+            ts_oob_v = (
+                np.asarray(seg_tb.last_lrlc_oob_flag, dtype=float)
+                if seg_tb.last_lrlc_oob_flag is not None
+                else np.zeros(len(rt_mod_v), dtype=float)
+            )
+            ts_oob_below_v = (
+                np.asarray(seg_tb.last_oob_below_flag, dtype=float)
+                if seg_tb.last_oob_below_flag is not None
+                else np.zeros(len(rt_mod_v), dtype=float)
+            )
+            ts_oob_above_v = (
+                np.asarray(seg_tb.last_oob_above_flag, dtype=float)
+                if seg_tb.last_oob_above_flag is not None
+                else np.zeros(len(rt_mod_v), dtype=float)
+            )
+
+            for col_name, arr_vals in (
+                ("VSH_LAM", vsh_lam_bulk),
+                ("VSH_DIS", vsh_dis_bulk),
+                ("VSH_STR", vsh_str_bulk),
+                ("VSAND_DIS", vsand_dis_clamped),
+                ("PHIT_SAND", phit_sand_clamped),
+                ("PHISAND_TS", phisand_ts_clamped),
+                ("PHIT_TS", phit_ts_clamped),
+                ("PHIE_TS", phie_ts_clamped),
+                ("RT_MOD", rt_mod_v),
+                ("RSAND_TS", rsand_ts_v),
+                ("VSH_TS", vsh_ts_v),
+                ("TS_OOB_FLAG", ts_oob_v),
+                ("TS_SINGULARITY_FLAG", ts_singularity_v),
+            ):
+                out_df.loc[seg_mask, col_name] = arr_vals
+            oob_below_full.loc[seg_mask] = ts_oob_below_v
+            oob_above_full.loc[seg_mask] = ts_oob_above_v
+            evaluated_mask.loc[seg_mask] = True
+
+            seg_rt_rmse: Optional[float] = None
+            valid_rt = (
+                np.isfinite(rt_m) & (rt_m > 0) & np.isfinite(rt_mod_v) & (rt_mod_v > 0)
+            )
+            if valid_rt.any():
+                diff_log = np.log10(rt_mod_v[valid_rt]) - np.log10(rt_m[valid_rt])
+                seg_rt_rmse = round(float(np.sqrt(np.mean(diff_log**2))), 4)
+
+            seg_n = int(seg_mask.sum())
+            sand_mask = vsh_ts_v < 0.65
+            seg_uplift = (
+                round(
+                    float(np.nanmean(phit_sand_clamped[sand_mask] - phit_v[sand_mask])),
+                    4,
+                )
+                if sand_mask.any()
+                else 0.0
+            )
+            oob_cnt = int(np.sum(ts_oob_v > 0.5))
+            oob_below_cnt = int(np.sum(ts_oob_below_v > 0.5))
+            oob_above_cnt = int(np.sum(ts_oob_above_v > 0.5))
+            sing_cnt = int(np.sum(ts_singularity_v > 0.5))
+            return {
+                "enabled": True,
+                "valid_count": seg_n,
+                "mean_vsh_lam": round(float(np.nanmean(vsh_lam_bulk)), 4),
+                "mean_vsh_dis": round(float(np.nanmean(vsh_dis_bulk)), 4),
+                "mean_vsh_str": round(float(np.nanmean(vsh_str_bulk)), 4),
+                "mean_phit_sand": round(float(np.nanmean(phit_sand_clamped)), 4),
+                "mean_phie_ts": round(float(np.nanmean(phie_ts_clamped)), 4),
+                "mean_porosity_uplift_vv": seg_uplift,
+                "rt_rmse_decade": seg_rt_rmse,
+                "oob_count": oob_cnt,
+                "oob_pct": _pct(oob_cnt, seg_n),
+                "oob_below_pct": _pct(oob_below_cnt, seg_n),
+                "oob_above_pct": _pct(oob_above_cnt, seg_n),
+                "singularity_count": sing_cnt,
+                "singularity_pct": _pct(sing_cnt, seg_n),
+                "dry_sand_poro": round(seg_sand_poro, 4),
+                "dry_shale_poro": round(seg_shale_poro, 4),
+            }
+
+        by_zone_summary: Dict[str, Dict[str, Any]] = {}
+        by_zone_mode = bool(req.zone_params)
+
+        if by_zone_mode and req.zone_params is not None:
+            # Resolve per-row zone names (from client_zones / ZONES / formation_tops fallback)
+            zone_s = (
+                df["ZONES"].fillna("").astype(str).str.strip()
+                if "ZONES" in df.columns
+                else pd.Series("", index=df.index, dtype=str)
+            )
+            if not (zone_s != "").any() and "DEPTH" in df.columns:
+                try:
+                    db_name = resolve_db_well_name(project_id, well_name)
+                    with get_db() as session:
+                        proj = db_objects.Project.load(session, project_id=project_id)
+                        well_obj = proj.get_well(db_name)
+                        tops_df = well_obj.get_formation_tops()
+                        if tops_df is not None and not tops_df.empty:
+                            tops_sorted = tops_df.sort_values("depth").reset_index(
+                                drop=True
+                            )
+                            d_num = pd.to_numeric(df["DEPTH"], errors="coerce")
+                            for idx_t, trow in tops_sorted.iterrows():
+                                tname = str(trow.get("name") or "").strip()
+                                if not tname:
+                                    continue
+                                top_d = float(trow["depth"])
+                                bot_d = (
+                                    float(tops_sorted.iloc[idx_t + 1]["depth"])
+                                    if idx_t + 1 < len(tops_sorted)
+                                    else float("inf")
+                                )
+                                in_top = (
+                                    d_num.notna() & (d_num >= top_d) & (d_num < bot_d)
+                                )
+                                zone_s.loc[in_top] = tname
+                except Exception as exc:
+                    logger.debug(
+                        "Thomas-Stieber formation_tops lookup skipped: %s", exc
+                    )
+
+            zp_lookup: Dict[str, Tuple[str, WorkspaceThomasStieberZoneParams]] = {
+                str(k).strip().upper(): (str(k).strip(), v)
+                for k, v in req.zone_params.items()
+                if str(k).strip()
+            }
+            seen_zones = list(
+                dict.fromkeys([z for z in zone_s.tolist() if z and z.lower() != "nan"])
+            )
+            for z_raw in seen_zones:
+                z_key = z_raw.upper()
+                z_row_mask = zone_s.str.upper() == z_key
+                entry = zp_lookup.get(z_key)
+                if entry is None:
+                    by_zone_summary[z_raw] = {
+                        "enabled": False,
+                        "valid_count": 0,
+                        "oob_pct": None,
+                        "rt_rmse_decade": None,
+                    }
+                    continue
+                z_label, zp = entry
+                if not zp.enabled:
+                    by_zone_summary[z_label] = {
+                        "enabled": False,
+                        "valid_count": 0,
+                        "oob_pct": None,
+                        "rt_rmse_decade": None,
+                    }
+                    continue
+                z_valid_mask = valid_mask & z_row_mask
+                if not z_valid_mask.any():
+                    by_zone_summary[z_label] = {
+                        "enabled": True,
+                        "valid_count": 0,
+                        "oob_pct": None,
+                        "rt_rmse_decade": None,
+                    }
+                    continue
+                by_zone_summary[z_label] = _eval_ts_segment(
+                    z_valid_mask,
+                    zp.dry_sand_poro,
+                    zp.dry_shale_poro,
+                    zp.rsand,
+                    zp.rv_shale,
+                    zp.rh_shale,
+                    zp.theta,
+                )
+        else:
+            _eval_ts_segment(
+                valid_mask,
+                dry_sand_poro,
+                dry_shale_poro,
+                req.rsand,
+                req.rv_shale,
+                req.rh_shale,
+                req.theta,
+            )
+
         saved_rows = 0
         save_df = out_df[["DEPTH"] + save_cols]
         if req.save:
@@ -13781,47 +14008,93 @@ def workspace_thomas_stieber(
         else:
             _update_in_memory_well_cache(project_id, well_name, save_df)
 
-        # Compute summary & resistivity fit metrics against measured RT if present
+        # Compute overall summary across all evaluated rows
+        n_valid = int(evaluated_mask.sum())
         rt_rmse_decade: Optional[float] = None
-        for rt_alias in ("RT", "RD", "RDEP", "RDEEP", "LLD", "RILD"):
-            if rt_alias in df.columns:
-                rt_meas = pd.to_numeric(
-                    df.loc[valid_mask, rt_alias], errors="coerce"
-                ).to_numpy(dtype=float)
-                valid_rt = (
-                    np.isfinite(rt_meas)
-                    & (rt_meas > 0)
-                    & np.isfinite(rt_mod_v)
-                    & (rt_mod_v > 0)
-                )
-                if valid_rt.any():
-                    diff_log = np.log10(rt_mod_v[valid_rt]) - np.log10(
-                        rt_meas[valid_rt]
-                    )
-                    rt_rmse_decade = round(float(np.sqrt(np.mean(diff_log**2))), 4)
-                break
-
-        sand_mask = vsh_ts_v < 0.65
-        mean_uplift = (
-            round(
-                float(np.nanmean(phit_sand_clamped[sand_mask] - phit_v[sand_mask])), 4
+        if n_valid > 0:
+            rt_m_all = rt_meas_full.loc[evaluated_mask].to_numpy(dtype=float)
+            rt_mod_all = out_df.loc[evaluated_mask, "RT_MOD"].to_numpy(dtype=float)
+            valid_rt_all = (
+                np.isfinite(rt_m_all)
+                & (rt_m_all > 0)
+                & np.isfinite(rt_mod_all)
+                & (rt_mod_all > 0)
             )
-            if sand_mask.any()
-            else 0.0
-        )
-        n_valid = int(valid_mask.sum())
-        oob_count = int(np.sum(ts_oob_v > 0.5))
-        oob_below_count = int(np.sum(ts_oob_below_v > 0.5))
-        oob_above_count = int(np.sum(ts_oob_above_v > 0.5))
-        singularity_count = int(np.sum(ts_singularity_v > 0.5))
+            if valid_rt_all.any():
+                diff_log = np.log10(rt_mod_all[valid_rt_all]) - np.log10(
+                    rt_m_all[valid_rt_all]
+                )
+                rt_rmse_decade = round(float(np.sqrt(np.mean(diff_log**2))), 4)
 
-        def _pct(cnt: int) -> float:
-            return round(100.0 * cnt / max(n_valid, 1), 1)
+            vsh_all = out_df.loc[evaluated_mask, "VSH_TS"].to_numpy(dtype=float)
+            phit_all = out_df.loc[evaluated_mask, "PHIT_TS"].to_numpy(dtype=float)
+            phit_sand_all = out_df.loc[evaluated_mask, "PHIT_SAND"].to_numpy(
+                dtype=float
+            )
+            sand_mask_all = vsh_all < 0.65
+            mean_uplift = (
+                round(
+                    float(
+                        np.nanmean(
+                            phit_sand_all[sand_mask_all] - phit_all[sand_mask_all]
+                        )
+                    ),
+                    4,
+                )
+                if sand_mask_all.any()
+                else 0.0
+            )
+            mean_vsh_lam = round(
+                float(np.nanmean(out_df.loc[evaluated_mask, "VSH_LAM"])), 4
+            )
+            mean_vsh_dis = round(
+                float(np.nanmean(out_df.loc[evaluated_mask, "VSH_DIS"])), 4
+            )
+            mean_vsh_str = round(
+                float(np.nanmean(out_df.loc[evaluated_mask, "VSH_STR"])), 4
+            )
+            mean_phit_sand = round(float(np.nanmean(phit_sand_all)), 4)
+            mean_phie_ts = round(
+                float(np.nanmean(out_df.loc[evaluated_mask, "PHIE_TS"])), 4
+            )
+            oob_count = int(
+                np.sum(out_df.loc[evaluated_mask, "TS_OOB_FLAG"].to_numpy() > 0.5)
+            )
+            oob_below_count = int(
+                np.sum(oob_below_full.loc[evaluated_mask].to_numpy() > 0.5)
+            )
+            oob_above_count = int(
+                np.sum(oob_above_full.loc[evaluated_mask].to_numpy() > 0.5)
+            )
+            singularity_count = int(
+                np.sum(
+                    out_df.loc[evaluated_mask, "TS_SINGULARITY_FLAG"].to_numpy() > 0.5
+                )
+            )
+        else:
+            mean_uplift = 0.0
+            mean_vsh_lam = 0.0
+            mean_vsh_dis = 0.0
+            mean_vsh_str = 0.0
+            mean_phit_sand = 0.0
+            mean_phie_ts = 0.0
+            oob_count = 0
+            oob_below_count = 0
+            oob_above_count = 0
+            singularity_count = 0
 
+        cfg_patch: Dict[str, Any] = {
+            "thomas_stieber_enabled": bool(n_valid > 0),
+            "thomas_stieber_zone_mode": by_zone_mode,
+        }
+        if by_zone_mode and req.zone_params is not None:
+            cfg_patch["thomas_stieber_zone_params"] = {
+                k: v.model_dump() for k, v in req.zone_params.items()
+            }
         _record_well_model_config(
             project_id,
             well_name,
-            {"thomas_stieber_enabled": True},
+            cfg_patch,
             persist_db=bool(req.save),
         )
         stats = {col: _curve_summary_stats(out_df[col]) for col in save_cols}
@@ -13830,11 +14103,11 @@ def workspace_thomas_stieber(
             "saved": req.save,
             "saved_rows": saved_rows,
             "summary": {
-                "mean_vsh_lam": round(float(np.nanmean(vsh_lam_bulk)), 4),
-                "mean_vsh_dis": round(float(np.nanmean(vsh_dis_bulk)), 4),
-                "mean_vsh_str": round(float(np.nanmean(vsh_str_bulk)), 4),
-                "mean_phit_sand": round(float(np.nanmean(phit_sand_clamped)), 4),
-                "mean_phie_ts": round(float(np.nanmean(phie_ts_clamped)), 4),
+                "mean_vsh_lam": mean_vsh_lam,
+                "mean_vsh_dis": mean_vsh_dis,
+                "mean_vsh_str": mean_vsh_str,
+                "mean_phit_sand": mean_phit_sand,
+                "mean_phie_ts": mean_phie_ts,
                 "mean_porosity_uplift_vv": mean_uplift,
                 "rt_rmse_decade": rt_rmse_decade,
                 "valid_count": n_valid,
@@ -13843,12 +14116,14 @@ def workspace_thomas_stieber(
                 "excluded_tight_count": excluded_tight_count,
                 "excluded_badhole_count": excluded_badhole_count,
                 "scoped_to_selection": scoped_to_selection,
+                "by_zone_mode": by_zone_mode,
+                "by_zone": by_zone_summary if by_zone_mode else None,
                 "oob_count": oob_count,
-                "oob_pct": _pct(oob_count),
-                "oob_below_pct": _pct(oob_below_count),
-                "oob_above_pct": _pct(oob_above_count),
+                "oob_pct": _pct(oob_count, n_valid),
+                "oob_below_pct": _pct(oob_below_count, n_valid),
+                "oob_above_pct": _pct(oob_above_count, n_valid),
                 "singularity_count": singularity_count,
-                "singularity_pct": _pct(singularity_count),
+                "singularity_pct": _pct(singularity_count, n_valid),
                 "lower_vertex_vsh": round(dry_sand_poro, 4),
                 "lower_vertex_phit": round(dry_sand_poro * dry_shale_poro, 4),
                 "upper_vertex_vsh": round(1.0 - dry_sand_poro, 4),

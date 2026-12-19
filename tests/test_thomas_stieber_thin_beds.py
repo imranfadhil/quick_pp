@@ -479,3 +479,93 @@ def test_clear_calculated_ts_preserves_unsaved_in_memory_flags(ts_workspace_clie
     assert r2.status_code == 200, r2.text
     assert r2.json()["data"]["VSH_LAM"][6] is None
     assert r2.json()["summary"]["excluded_tight_count"] == 1
+
+
+def test_workspace_thomas_stieber_by_zone_params_and_disabled_zone_nullification(
+    ts_workspace_client,
+):
+    """By-zone TS runs must apply per-zone endpoints, nullify disabled zones, and return by_zone KPIs."""
+    client, pid, _ = ts_workspace_client
+    base = f"/quick_pp/workspace/projects/{pid}/wells/Well-TS"
+
+    # 1. Enable Zone-A, disable Zone-B -> Zone-B must be completely nullified
+    r_partial = client.post(
+        f"{base}/thomas_stieber",
+        json={
+            "use_existing_phit_vsh": True,
+            "zone_params": {
+                "Zone-A": {
+                    "enabled": True,
+                    "dry_sand_poro": 0.30,
+                    "dry_shale_poro": 0.10,
+                    "rsand": 20.0,
+                    "rv_shale": 4.0,
+                    "rh_shale": 1.5,
+                    "theta": 0.0,
+                },
+                "Zone-B": {
+                    "enabled": False,
+                    "dry_sand_poro": 0.24,
+                    "dry_shale_poro": 0.12,
+                    "rsand": 15.0,
+                    "rv_shale": 5.0,
+                    "rh_shale": 2.0,
+                    "theta": 10.0,
+                },
+            },
+            "save": False,
+        },
+    )
+    assert r_partial.status_code == 200, r_partial.text
+    body = r_partial.json()
+    assert body["summary"]["by_zone_mode"] is True
+    assert body["summary"]["by_zone"]["Zone-A"]["enabled"] is True
+    assert (
+        body["summary"]["by_zone"]["Zone-A"]["valid_count"] == 8
+    )  # 10 rows minus coal(0) & bh(1)
+    assert body["summary"]["by_zone"]["Zone-B"]["enabled"] is False
+    assert body["summary"]["by_zone"]["Zone-B"]["valid_count"] == 0
+    # Zone-B rows (indices 10..19) must all be None
+    assert all(v is None for v in body["data"]["VSH_LAM"][10:])
+    assert all(v is None for v in body["data"]["PHIT_SAND"][10:])
+    # Zone-A valid rows (indices 2..9) must be finite
+    assert all(v is not None for v in body["data"]["VSH_LAM"][2:10])
+
+    # 2. Enable both zones with distinct endpoints
+    r_both = client.post(
+        f"{base}/thomas_stieber",
+        json={
+            "use_existing_phit_vsh": True,
+            "zone_params": {
+                "Zone-A": {
+                    "enabled": True,
+                    "dry_sand_poro": 0.32,
+                    "dry_shale_poro": 0.09,
+                    "rsand": 22.0,
+                    "rv_shale": 4.0,
+                    "rh_shale": 1.5,
+                    "theta": 0.0,
+                },
+                "Zone-B": {
+                    "enabled": True,
+                    "dry_sand_poro": 0.25,
+                    "dry_shale_poro": 0.11,
+                    "rsand": 12.0,
+                    "rv_shale": 6.0,
+                    "rh_shale": 2.5,
+                    "theta": 15.0,
+                },
+            },
+            "save": False,
+        },
+    )
+    assert r_both.status_code == 200, r_both.text
+    both_summary = r_both.json()["summary"]
+    assert both_summary["by_zone"]["Zone-A"]["dry_sand_poro"] == pytest.approx(
+        0.32, abs=1e-4
+    )
+    assert both_summary["by_zone"]["Zone-B"]["dry_sand_poro"] == pytest.approx(
+        0.25, abs=1e-4
+    )
+    assert both_summary["by_zone"]["Zone-B"]["valid_count"] == 10
+    assert both_summary["valid_count"] == 18

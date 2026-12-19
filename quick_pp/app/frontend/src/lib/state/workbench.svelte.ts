@@ -12,6 +12,7 @@ import type { DepthAlignViewMode } from '../utils/depthAlignmentQc';
 import type { PressureDisplayUnit, TempDisplayUnit } from '../utils/tempPressureProfile';
 import { normalizeAndSortOverrides } from '../utils/manualOverrides';
 import type { ContinuousMModel } from '../utils/continuousM';
+import type { ThomasStieberZoneEntry } from '../utils/thomasStieberZones';
 import type { ExportProfileId } from '../api/client';
 import type {
 	DepthIndexKind,
@@ -410,8 +411,16 @@ export interface LithoQuickFlagRequest {
 	clearSelectionAfter?: boolean;
 }
 
+export type TsMode = 'single' | 'by_zone';
+export type TsXplotColorBy = 'gr' | 'rt' | 'zone';
+
 export interface ThomasStieberParams {
 	enabled: boolean;
+	mode: TsMode;
+	activeZone: string | null;
+	zoneParams: Record<string, ThomasStieberZoneEntry>;
+	showContextZones: boolean;
+	xplotColorBy: TsXplotColorBy;
 	showOverlay: boolean;
 	excludeCoalBadhole: boolean;
 	useInPerm: boolean;
@@ -1844,6 +1853,11 @@ class WorkbenchState {
 
 	tsParams = $state<ThomasStieberParams>({
 		enabled: false,
+		mode: 'single',
+		activeZone: null,
+		zoneParams: {},
+		showContextZones: true,
+		xplotColorBy: 'gr',
 		showOverlay: true,
 		excludeCoalBadhole: true,
 		useInPerm: true,
