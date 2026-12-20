@@ -120,14 +120,16 @@ def brine_apparent_density(
     """Density-tool apparent bulk density of NaCl brine from electron density.
 
     Compton-scattering density tools are calibrated in freshwater-filled
-    limestone using ``rho_b = 1.0704 * rho_e - 0.1883``, where
-    ``rho_e = 2 * (Z/A) * rho_true``. For NaCl brine with salt weight fraction
-    ``S``, ``2 * (Z/A) = 1.1101 * (1 - S) + 0.958 * S = 1.1101 - 0.152 * S``,
+    limestone using $\\rho_b=1.0704\\rho_e-0.1883$, where
+    $\\rho_e=2(Z/A)\\rho_{true}$. For NaCl brine with salt weight fraction
+    $S$, $2(Z/A)=1.1101(1-S)+0.958S=1.1101-0.152S$,
     yielding:
 
-        rho_w,app = (1.188 - 0.163 * S) * rho_w - 0.1883
+    $$
+    \\rho_{w,app}=(1.188-0.163S)\\rho_w-0.1883.
+    $$
 
-    At ``rho_w = 1.00 g/cc, S = 0``, ``rho_w,app = 1.000 g/cc``.
+    At $\\rho_w=1.00$ g/cc and $S=0$, $\\rho_{w,app}=1.000$ g/cc.
 
     Args:
         rho_w: True brine density in g/cc.
@@ -152,10 +154,10 @@ def brine_apparent_density(
 def gas_hydrogen_mass_fraction(gas_gravity: np.ndarray | float) -> np.ndarray:
     """Stoichiometric hydrogen mass fraction of alkane natural gas (C_n H_{2n+2}).
 
-    For an alkane series with molecular weight ``M = 28.9647 * gamma_g``, the
-    hydrogen weight fraction follows ``w_H = 1/7 + (12/7) / M``, calibrated so
-    that pure methane (``gamma_g = 0.554``) reproduces the Schlumberger
-    benchmark ``HI_g / rho_g = 9 * w_H = 2.25``.
+    For an alkane series with molecular weight $M=28.9647\\gamma_g$, the
+    hydrogen weight fraction follows $w_H=1/7+(12/7)/M$, calibrated so
+    that pure methane ($\\gamma_g=0.554$) reproduces the Schlumberger
+    benchmark $HI_g/\\rho_g=9w_H=2.25$.
 
     Args:
         gas_gravity: Gas specific gravity relative to air (dimensionless, > 0).
@@ -220,11 +222,13 @@ def hydrocarbon_apparent_density(
 ) -> np.ndarray:
     """Density-tool apparent bulk density of hydrocarbon from electron density.
 
-    For any C_x H_y hydrocarbon with hydrogen mass fraction ``w_H``,
-    ``2 * (Z/A) = 1 + w_H`` (since ``2*Z/A = 1.000`` for carbon and ``1.984``
+    For any $C_xH_y$ hydrocarbon with hydrogen mass fraction $w_H$,
+    $2(Z/A)=1+w_H$ (since $2Z/A=1.000$ for carbon and $1.984$
     for hydrogen), giving the Schlumberger density-tool response:
 
-        rho_h,app = 1.0704 * (1 + w_H) * rho_hc - 0.1883
+    $$
+    \\rho_{h,app}=1.0704(1+w_H)\\rho_{hc}-0.1883.
+    $$
 
     Unlike naive floored approximations, ``rho_h,app`` is NOT clamped at 0.0:
     low-pressure gas (``rho_g < 0.14 g/cc``) legitimately produces negative
@@ -233,9 +237,9 @@ def hydrocarbon_apparent_density(
     Args:
         rho_hc: True in-situ hydrocarbon density in g/cc.
         w_h: Optional hydrogen mass fraction (dimensionless). If None, defaults
-            to 0.250 for gas (``1.338 * rho - 0.1883``) and 0.140 for oil
-            (``1.220 * rho - 0.1883``), selected via ``fluid_type``.
-        fluid_type: ``"auto"`` (gas when ``rho_hc <= 0.25``), ``"gas"``, or ``"oil"``.
+            to 0.250 for gas ($1.338\\rho-0.1883$) and 0.140 for oil
+            ($1.220\\rho-0.1883$), selected via ``fluid_type``.
+        fluid_type: ``"auto"`` (gas when $\\rho_{hc}\\leq0.25$), ``"gas"``, or ``"oil"``.
 
     Returns:
         np.ndarray: Apparent density-tool reading in g/cc.
@@ -279,7 +283,7 @@ def estimate_fluid_properties(
     gas Z-factor and density (Eqs. 10-11), and live-oil bubble-point GOR,
     formation volume factor, and density (Eqs. 18-21). Apparent electron
     densities follow Ellis & Singer (2007) / Schlumberger (1989)
-    ``rho_b,app = 1.0704 * 2(Z/A) * rho - 0.1883`` consistently across brine,
+    $\\rho_{b,app}=1.0704\\,2(Z/A)\\rho-0.1883$ consistently across brine,
     oil, and gas. Hydrogen indices follow Gaymard & Poupon (1968) and
     Kleinberg & Vinegar (1996).
 
@@ -671,16 +675,20 @@ def gas_composition_analysis(
 
     Hydrocarbon type flag (``HC_TYPE_FLAG``) categories:
     0: Non Representative Sample (below ``min_total_gas``, missing data, or ambiguous)
-    1: Non Productive Dry Gas (``Wh < 0.5`` or ``Bh > 100``)
-    2: Potentially Productive Gas (``0.5 <= Wh <= 17.5`` and ``Wh <= Bh <= 100``)
-    3: Potentially Productive High GOR Oil (``0.5 <= Wh <= 17.5``, ``Wh > Bh``, ``Ch >= 0.5``)
-    4: Potentially Productive Condensate (``0.5 <= Wh <= 17.5``, ``Wh > Bh``, ``Ch < 0.5``)
-    5: Potentially Productive Oil (``17.5 < Wh <= 40`` and ``Wh > Bh``)
-    6: Residual / Heavy Oil (``Wh > 40``)
+    1: Non Productive Dry Gas ($W_h<0.5$ or $B_h>100$)
+    2: Potentially Productive Gas ($0.5\\leq W_h\\leq17.5$ and $W_h\\leq B_h\\leq100$)
+    3: Potentially Productive High GOR Oil ($0.5\\leq W_h\\leq17.5$, $W_h>B_h$, $C_h\\geq0.5$)
+    4: Potentially Productive Condensate ($0.5\\leq W_h\\leq17.5$, $W_h>B_h$, $C_h<0.5$)
+    5: Potentially Productive Oil ($17.5<W_h\\leq40$ and $W_h>B_h$)
+    6: Residual / Heavy Oil ($W_h>40$)
 
     Gas quality flag (``GQ_FLAG``) requires an independent Total Gas (``tg``) channel:
-    ``GQR = TG / (C1 + 2*C2 + 3*C3 + 4*C4 + 5*C5)``.
-    ``1`` when ``0.8 <= GQR <= 1.2``, ``0`` when out of range, and ``NaN`` when ``tg`` is not provided.
+    $$
+    GQR=\\frac{TG}{C_1+2C_2+3C_3+4C_4+5C_5}.
+    $$
+
+    The quality flag is $1$ when $0.8\\leq GQR\\leq1.2$, $0$ when outside
+    that range, and NaN when ``tg`` is not provided.
 
     Args:
         c1 (array-like or scalar): Methane concentration (ppm or consistent units).
@@ -1505,7 +1513,13 @@ def gradient_to_density(
 ) -> float:
     """Convert a pressure gradient (`pressure_unit / depth_unit`) to in-situ fluid density (`g/cc`).
 
-    Equivalent to: `psi/ft / 0.433527`, `psi/m / 1.42233`, `bar/m / 0.0980665`, `kPa/m / 9.80665`.
+    For common unit pairs, the equivalent density in g/cc is
+    $$
+    \\rho=\\frac{G_{psi/ft}}{0.433527}
+    =\\frac{G_{psi/m}}{1.42233}
+    =\\frac{G_{bar/m}}{0.0980665}
+    =\\frac{G_{kPa/m}}{9.80665}.
+    $$
 
     Args:
         gradient (float): Pressure gradient value in `pressure_unit / depth_unit`.
@@ -1564,7 +1578,7 @@ def _norm_quality(v: Any) -> str:
 
 @dataclass
 class FluidGradientResult:
-    """Linear fluid gradient P = gradient * TVDSS + intercept for one fluid phase."""
+    """Linear fluid gradient, $P=m\\,\\mathrm{TVDSS}+c$, for one fluid phase."""
 
     fluid_type: str
     gradient: float  # dP/dz (pressure_unit / depth_unit)
@@ -1583,7 +1597,7 @@ class FluidGradientResult:
     warnings: List[str] = field(default_factory=list)
 
     def pressure_at(self, tvdss: Any) -> Any:
-        """Evaluate fluid pressure `P = gradient * TVDSS + intercept` at one or more TVDSS depths.
+        """Evaluate fluid pressure $P=m\\,\\mathrm{TVDSS}+c$ at TVDSS depths.
 
         Args:
             tvdss (Any): Scalar or array-like True Vertical Depth Sub-Sea values.
@@ -2475,7 +2489,7 @@ class FormationPressureAnalyzer:
         datum_tvdss: Optional[float] = None,
         datum_pressure: Optional[float] = None,
     ) -> pd.Series:
-        """P_excess(z) = P_measured(z) - [P_datum + m_ref * (z - z_datum)]."""
+        """Calculate excess pressure, $P_{excess}(z)=P_{measured}(z)-[P_{datum}+m_{ref}(z-z_{datum})]$."""
         m_ref, z0, p0 = self.reference_line(
             ref_water_gradient, datum_tvdss, datum_pressure
         )

@@ -49,6 +49,7 @@ __all__ = [
 DEFAULT_SHALE_PERM_FLOOR_MD: float = 1e-5
 
 
+# provenance: exempt
 def verify_hcpv_conservation(
     fine_df: pd.DataFrame,
     upscaled_df: pd.DataFrame,
@@ -202,6 +203,16 @@ def arith_upscale(
 
     Returns:
         float: Thickness-weighted arithmetic mean, or `np.nan` if no valid samples exist.
+
+    Assumptions:
+        - Appropriate for extensive additive scalar properties (e.g., porosity,
+          mineral/shale volumes, bulk density) and parallel-to-bedding flow (``k_h``).
+        - Non-finite values and weights ``h <= 0`` are excluded; returns ``np.nan``
+          if no valid samples remain.
+
+    References:
+        Cardwell, W.T., Jr. and Parsons, R.L. (1945). Average Permeabilities of
+        Heterogeneous Oil Sands. Transactions of the AIME, 160(1), 34-42.
     """
     v = np.asarray(values, dtype=float)
     w = (
@@ -235,6 +246,16 @@ def pore_volume_upscale(
 
     Returns:
         float: Pore-volume weighted average saturation, or `np.nan` if no valid samples exist.
+
+    Assumptions:
+        - ``sw`` and ``phi`` share the same basis (total: ``PHIT``/``SWT``; or
+          effective: ``PHIE``/``SWE``) in fraction (`v/v`), with ``phi >= 0``.
+        - Strict HCPV conservation holds when cell porosity is upscaled with
+          thickness-weighted arithmetic averaging over the same sample domain.
+
+    References:
+        Cannon, S. (2016). Petrophysics: A Practical Guide. Wiley-Blackwell
+        (standard pore-volume weighted saturation averaging).
     """
     s = np.asarray(sw, dtype=float)
     p = np.asarray(phi, dtype=float)
@@ -273,6 +294,18 @@ def geom_upscale(
 
     Returns:
         float: Thickness-weighted geometric mean.
+
+    Assumptions:
+        - Proxy for effective permeability of spatially uncorrelated 2D isotropic
+          heterogeneous media (Matheron, 1967) with log-normal permeability.
+        - Permeability values must be positive (``k > 0``) unless ``min_perm > 0``
+          is supplied; returns ``0.0`` when valid samples exist but none are positive.
+
+    References:
+        Cardwell, W.T., Jr. and Parsons, R.L. (1945). Average Permeabilities of
+        Heterogeneous Oil Sands. Transactions of the AIME, 160(1), 34-42.
+        Matheron, G. (1967). Elements pour une Theorie des Milieux Poreux.
+        Masson, Paris.
     """
     k = np.asarray(perm, dtype=float)
     w = (
@@ -314,6 +347,16 @@ def harm_upscale(
 
     Returns:
         float: Thickness-weighted harmonic mean.
+
+    Assumptions:
+        - Exact effective permeability for 1D series flow perpendicular to
+          homogeneous, laterally continuous beds (lower Cardwell-Parsons bound).
+        - Requires ``k > 0`` (or a positive ``min_perm`` floor); a single zero-mD
+          tight streak collapses harmonic permeability to ``0.0`` if unfloored.
+
+    References:
+        Cardwell, W.T., Jr. and Parsons, R.L. (1945). Average Permeabilities of
+        Heterogeneous Oil Sands. Transactions of the AIME, 160(1), 34-42.
     """
     k = np.asarray(perm, dtype=float)
     w = (
@@ -366,6 +409,20 @@ def power_law_upscale(
 
     Returns:
         float: Thickness-weighted power-law average permeability.
+
+    Assumptions:
+        - Single-phase steady-state effective permeability proxy for ``omega``
+          in ``[-1, 1]``; exact only for idealized flow geometries (``omega = 1``
+          parallel, ``omega = -1`` series, ``omega -> 0`` 2D random, ``omega = 1/3``
+          3D isotropic).
+        - Not a substitute for full flow-based (pressure-solver) upscaling in
+          strongly correlated, fractured, or cross-bedded reservoirs.
+
+    References:
+        Cardwell, W.T., Jr. and Parsons, R.L. (1945). Average Permeabilities of
+        Heterogeneous Oil Sands. Transactions of the AIME, 160(1), 34-42.
+        Matheron, G. (1967). Elements pour une Theorie des Milieux Poreux.
+        Masson, Paris.
     """
     omega_val = float(omega)
     if abs(omega_val) < 1e-6:
@@ -426,6 +483,16 @@ def cardwell_parsons_bounds(
 
     Returns:
         dict: `{"k_harm": float, "k_geom": float, "k_power": float, "k_arith": float, "kv_kh_ratio": float}`
+
+    Assumptions:
+        - Assumes steady-state single-phase flow across layered heterogeneity;
+          harmonic (``k_v``) and arithmetic (``k_h``) means bound effective
+          permeability from below and above respectively.
+        - ``kv_kh_ratio`` is ``np.nan`` when ``k_arith <= 0`` or non-finite.
+
+    References:
+        Cardwell, W.T., Jr. and Parsons, R.L. (1945). Average Permeabilities of
+        Heterogeneous Oil Sands. Transactions of the AIME, 160(1), 34-42.
     """
     k_arith = arith_upscale(perm, h=h)
     k_geom = geom_upscale(perm, h=h, min_perm=min_perm)
@@ -464,6 +531,15 @@ def upscale_permeability(
 
     Returns:
         float: Upscaled permeability value.
+
+    Assumptions:
+        - Analytical averaging proxy dispatched to arithmetic, geometric,
+          harmonic, or power-law averaging; valid for single-phase permeability
+          in consistent units (e.g., mD).
+
+    References:
+        Cardwell, W.T., Jr. and Parsons, R.L. (1945). Average Permeabilities of
+        Heterogeneous Oil Sands. Transactions of the AIME, 160(1), 34-42.
     """
     m = method.strip().lower()
     if m in ("arithmetic", "arith", "am", "kh"):
@@ -492,6 +568,15 @@ def majority_upscale(
 
     Returns:
         The category/value with the largest cumulative thickness in the block, or `np.nan` if empty.
+
+    Assumptions:
+        - Categorical/discrete log values where averaging is physically
+          meaningless; ties are resolved by first-seen category order.
+        - Missing/NaN entries and non-positive thickness weights are ignored.
+
+    References:
+        Deutsch, C.V. (2002). Geostatistical Reservoir Modeling. Oxford
+        University Press (standard modal/majority-vote facies blocking).
     """
     s = pd.Series(values)
     w = np.ones(len(s), dtype=float) if h is None else np.asarray(h, dtype=float)
@@ -604,6 +689,21 @@ def upscale_logs(
 
     Returns:
         pd.DataFrame: Blocked cellular DataFrame (one row per grid cell) or fine-scale step DataFrame if `return_step_log=True`.
+
+    Assumptions:
+        - Depth increments inferred from ``depth_col`` are capped at
+          ``1.5 * median_step`` across unlogged run gaps to avoid inflating
+          gross/net thickness or HCPV.
+        - Porosity and saturation averaging follow the selected basis (total or
+          effective) consistently so cell-level HCPV is conserved.
+        - Permeability outputs are analytical Cardwell-Parsons proxies rather
+          than flow-based numerical upscaling.
+
+    References:
+        Cardwell, W.T., Jr. and Parsons, R.L. (1945). Average Permeabilities of
+        Heterogeneous Oil Sands. Transactions of the AIME, 160(1), 34-42.
+        Matheron, G. (1967). Elements pour une Theorie des Milieux Poreux.
+        Masson, Paris.
     """
     if df is None or df.empty:
         return pd.DataFrame()
@@ -1099,6 +1199,7 @@ def upscale_logs(
 block_logs = upscale_logs
 
 
+# provenance: exempt
 def expand_blocked_logs(
     fine_df: pd.DataFrame,
     blocked_df: pd.DataFrame,
@@ -1312,6 +1413,7 @@ def plot_upscaled_logs(
     return fig
 
 
+# provenance: exempt
 def compute_upscaling_bias_qc(
     fine_df: pd.DataFrame,
     blocked_df: pd.DataFrame,

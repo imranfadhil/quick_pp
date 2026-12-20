@@ -98,10 +98,16 @@ def _project_bounded_simplex_batch(
     target_sum: float = 1.0,
     n_iter: int = 25,
 ) -> np.ndarray:
-    """Vectorized projection of rows of V onto {v : sum(v) = target_sum, lower <= v <= upper}.
+    """Vectorized projection of rows of $V$ onto a bounded simplex.
 
-    Uses vectorized bisection on the Lagrange multiplier tau such that
-    sum_j clip(V_{i,j} - tau_i, lower_j, upper_j) = target_sum.
+    Uses bisection on the Lagrange multiplier $\\tau_i$ such that
+
+    $$
+    V'_{ij}=\\operatorname{clip}(V_{ij}-\\tau_i,l_j,u_j),\\qquad
+    \\sum_jV'_{ij}=s
+    $$
+
+    where $s$ is ``target_sum`` and $l_j,u_j$ are the supplied bounds.
     """
     V_arr = np.asarray(V, dtype=float)
     squeeze = V_arr.ndim == 1
@@ -128,6 +134,7 @@ def _project_bounded_simplex_batch(
     return projected[0] if squeeze else projected
 
 
+# provenance: exempt
 def solve_bounded_least_squares_batch(
     Cw: np.ndarray,
     Yw: np.ndarray,
@@ -139,9 +146,20 @@ def solve_bounded_least_squares_batch(
 ) -> Tuple[np.ndarray, np.ndarray]:
     """Vectorized primal-dual Active-Set Bounded Least Squares solver on the simplex.
 
-    Solves for all N depth samples simultaneously:
-        min_V  0.5 * ||Cw @ V - y_i||_2^2 + 0.5 * eps * ||V - V0_i||_2^2
-        s.t.   sum(V) = 1.0,  lower <= V <= upper
+    Solves for all $N$ depth samples simultaneously:
+
+    $$
+    \\begin{aligned}
+    \\min_{V_i}\\quad&
+    \\frac{1}{2}\\lVert C_wV_i-y_i\\rVert_2^2
+    +\\frac{\\epsilon}{2}\\lVert V_i-V_{0,i}\\rVert_2^2,\\\\
+    \\text{s.t.}\\quad&
+    \\sum_jV_{ij}=1,\\qquad l_j\\leq V_{ij}\\leq u_j.
+    \\end{aligned}
+    $$
+
+    Here $C_w$ and $y_i$ are the weighted response matrix and observation
+    vector; $\\epsilon$ is scaled from ``reg``.
 
     Args:
         Cw (np.ndarray): Weighted response matrix of shape (m, p) or (N, m, p).
@@ -337,7 +355,17 @@ def sandsiltclay_waxman_smits_conductivity(
 ) -> Union[float, np.ndarray]:
     """Calculate reconstructed formation conductivity Ct [S/m] using the Waxman-Smits model.
 
-    Evaluates ``Ct = (phit^m / a) * (swt^n / rw + B * Qv * swt^(n - 1))``.
+    Evaluates
+
+    $$
+    C_t=\\frac{\\phi_t^m}{a}
+    \\left(\\frac{S_{wt}^n}{R_w}+BQ_vS_{wt}^{n-1}\\right)
+    $$
+
+    When not supplied, this implementation estimates
+    $Q_v=V_{clay}\\rho_{clay}CEC/\\phi_t$ and uses an implementation-specific
+    empirical $B(R_w)$ approximation; those defaults are not universal
+    calibration coefficients.
 
     Args:
         phit (float or np.ndarray): Total porosity [fraction].
@@ -356,6 +384,18 @@ def sandsiltclay_waxman_smits_conductivity(
 
     Returns:
         float or np.ndarray: Reconstructed formation conductivity ``Ct`` [S/m].
+
+    Assumptions:
+        - Shaly sandstone formation with dispersed clay; total porosity in
+          fraction (``v/v``), resistivities in ``ohm.m``, ``Qv`` in ``meq/cm³``,
+          ``B`` in ``S·m²/meq``, output conductivity ``Ct`` in ``S/m``.
+        - Requires intrinsic clean-rock exponents (``m*``, ``n*``), not
+          apparent Archie exponents inverted from a shaly water leg.
+
+    References:
+        Waxman, M.H., and Smits, L.J.M. (1968). Electrical Conductivities in
+        Oil-Bearing Shaly Sands. Society of Petroleum Engineers Journal, 8(2),
+        107-122.
     """
     phit_safe = np.clip(phit, 1e-4, 1.0)
     swt_safe = np.clip(swt, 1e-4, 1.0)
@@ -388,7 +428,18 @@ def dual_water_conductivity(
 ) -> Union[float, np.ndarray]:
     """Calculate reconstructed formation conductivity Ct [S/m] using the Dual Water model.
 
-    Evaluates ``Ct = (phit^m * swt^n / a) * (1 / rw + (swb / swt) * (1 / rwb - 1 / rw))``.
+    The bound-water saturation and total conductivity are
+
+    $$
+    S_{wb}=\\operatorname{clip}\\!\\left(
+       \\frac{V_{clay}\\phi_{N,sh}}{\\phi_t},0,S_{wt}\\right),\\qquad
+    C_t=\\frac{\\phi_t^m}{a}
+    \\left[
+      \\frac{S_{wt}^n}{R_w}
+      +S_{wb}S_{wt}^{n-1}
+       \\left(\\frac{1}{R_{wb}}-\\frac{1}{R_w}\\right)
+    \\right]
+    $$
 
     Args:
         phit (float or np.ndarray): Total porosity [fraction].
@@ -404,6 +455,18 @@ def dual_water_conductivity(
 
     Returns:
         float or np.ndarray: Reconstructed formation conductivity ``Ct`` [S/m].
+
+    Assumptions:
+        - Parallel conductivity of free water (``Rw``) and clay-bound water
+          (``Rwb``) in total porosity (``v/v``); resistivities in ``ohm.m``,
+          output conductivity ``Ct`` in ``S/m``.
+        - Bound-water saturation ``Swb`` is clipped to ``[0, 1]`` and assumes
+          consistent ``m0`` and ``Rwb`` calibration from adjacent wet shale.
+
+    References:
+        Clavier, C., Coates, G., and Dumanoir, J. (1984). The Theoretical and
+        Experimental Bases for the "Dual Water" Model for the Interpretation
+        of Shaly Sands. Society of Petroleum Engineers Journal, 24(2), 153-168.
     """
     phit_safe = np.clip(phit, 1e-4, 1.0)
     swt_safe = np.clip(swt, 1e-4, 1.0)
@@ -423,12 +486,12 @@ class MultiMineral:
     """Optimization-based multi-mineral model for lithology estimation with fluid volumes.
 
     Uses a fast vectorized Active-Set Bounded Least Squares solver for the linear
-    mineral/fluid system (quadratic objective with linear closure sum(V_i) = 1 and
-    box bounds 0 <= V_i <= 1), and reserves SLSQP only when non-linear conductivity
+    mineral/fluid system (quadratic objective with linear closure
+    $\\sum_iV_i=1$ and box bounds $0\\leq V_i\\leq1$), and reserves SLSQP only when non-linear conductivity
     (sandsiltclay_waxman_smits / dual_water) is enabled or explicitly requested.
 
     Supports dynamic log channel ingestion (including Spectral GR and geochemical curves),
-    exact volumetric photoelectric cross-section linearization (U = PEF * RHOB),
+    exact volumetric photoelectric cross-section linearization ($U=PEF\\,\\rho_b$),
     depth-dependent environmental / bad hole weighting, and custom mineral bounds.
     """
 
@@ -467,8 +530,9 @@ class MultiMineral:
                                         Config.MINERALS_LOG_VALUE.
             mineral_bounds (dict, optional): Custom (min, max) bounds per mineral name (e.g. {'GLAUCONITE': (0, 0.25)}).
             fluid_bounds (dict, optional): Custom (min, max) bounds per fluid name (e.g. {'GAS': (0, 0.4)}).
-            linearize_pef (bool, optional): If True, linearizes Photoelectric Factor via volumetric cross-section
-                                            U = PEF * RHOB (barns/cm^3) to ensure exact physical volumetric superposition.
+            linearize_pef (bool, optional): If True, linearizes Photoelectric Factor via volumetric
+                cross-section $U=PEF\\,\\rho_b$ (barns/cm$^3$) to ensure exact physical volumetric
+                superposition.
                                             Defaults to False.
             fluids (list, optional): List of fluid names. Defaults to ['OIL', 'GAS', 'WATER'].
             two_stage (bool, optional): If True, runs decoupled two-stage solver (Stage 1 linear lithology + total
@@ -1195,7 +1259,8 @@ class MultiMineral:
             bad_hole_channel_weights (dict, optional): Per-curve bad-hole multipliers that override the
                 defaults ``{RHOB, PEF, U: bad_hole_weight, NPHI: 0.30, DTC: 0.50}``. Set a curve to
                 1.0 to leave it untouched in bad hole.
-            linearize_pef (bool, optional): Override for PEF linearization (U = PEF * RHOB).
+            linearize_pef (bool, optional): Override for PEF linearization
+                ($U=PEF\\,\\rho_b$).
             phit (np.ndarray, optional): Pre-computed or core porosity guide curve used as a Gaussian prior.
             phit_uncertainty (float, optional): Uncertainty on the phit guide curve. Defaults to 0.02.
             phi_max (float, optional): Maximum physical porosity ceiling for the simplex. Defaults to self.phi_max.
@@ -2047,7 +2112,7 @@ class Optim(MultiMineral):
     """Multi-mineral optimizer supporting both matrix-vector (A, b) and log-based optimization.
 
     Provides vectorized Bounded Least Squares / Active-Set optimization for linear mineral
-    systems (sum(V_i) = 1, 0 <= V_i <= 1) and reserves SLSQP only when non-linear
+    systems ($\\sum_iV_i=1$, $0\\leq V_i\\leq1$) and reserves SLSQP only when non-linear
     conductivity (sandsiltclay_waxman_smits / dual_water) is enabled.
     """
 

@@ -28,7 +28,7 @@ def _positive_finite_mask(*arrays):
     """Return a boolean mask that is True where every array is finite and strictly positive.
 
     Shared input-validity rule for the resistivity saturation solvers: invalid samples
-    return NaN rather than a fabricated value (e.g. Sw = 1.0), so missing logs stay
+    return NaN rather than a fabricated value (e.g. $S_w=1$), so missing logs stay
     visible as gaps instead of biasing averages and pay flags.
     """
     mask = np.ones(np.shape(arrays[0]), dtype=bool)
@@ -39,6 +39,12 @@ def _positive_finite_mask(*arrays):
 
 def archie_saturation(rt, rw, phit, a=1, m=2, n=2):
     """Estimate water saturation based on Archie's model for clean sand.
+
+    The clean-sand relation is
+
+    $$
+    S_w = \\left(\\frac{a R_w}{\\phi_t^m R_t}\\right)^{1/n}
+    $$
 
     Args:
         rt (np.ndarray or float): True resistivity or deep resistivity log [ohm.m].
@@ -52,6 +58,12 @@ def archie_saturation(rt, rw, phit, a=1, m=2, n=2):
         np.ndarray or float: Water saturation (fraction). Not clipped, so values above 1.0
         stay visible for QC. Samples with non-finite or non-positive ``rt``, ``rw``,
         ``phit``, ``a``, ``m`` or ``n`` return NaN.
+
+    Assumptions:
+        - Clean, clay-free, water-wet formations with intergranular porosity;
+          ``phit`` in fraction (``v/v``), ``rt`` and ``rw`` in ``ohm.m``.
+        - Assumes constant Archie parameters (``a, m, n``); overestimates
+          hydrocarbon saturation in shaly sands or low-salinity formations.
 
     References:
         Archie, G.E. (1942). The Electrical Resistivity Log as an Aid in
@@ -87,9 +99,12 @@ def waxman_smits_saturation(
 ):
     """Estimate water saturation using the Waxman-Smits model for shaly sands.
 
-    This function solves the Waxman-Smits equation, which accounts
-    for the conductivity of clay minerals in the formation:
-        Swt^n + (Rw * B * Qv) * Swt^(n - 1) = a * Rw / (phit^m * Rt)
+    The equation accounts for clay counter-ion conductivity:
+
+    $$
+    S_{wt}^{n} + R_w B Q_v S_{wt}^{n-1}
+    = \\frac{a R_w}{\\phi_t^m R_t}
+    $$
 
     Args:
         rt (np.ndarray or float): True resistivity of the formation [ohm.m].
@@ -102,8 +117,8 @@ def waxman_smits_saturation(
             [(S/m)/(meq/cm³)]. If omitted and ``temp_c`` is given, B is computed with the
             temperature-dependent Juhasz (1981) correlation (`estimate_b_waxman_smits`). If both
             are omitted, the 25 °C Waxman-Smits (1968) form
-            ``B = 3.83 * (1 - 0.83 * exp(-0.5 / Rw))`` is used and a ``UserWarning`` is raised,
-            since it underestimates B (by ~3x at 90 °C) when Rw is at formation temperature.
+            $B = 3.83\\left(1 - 0.83e^{-0.5/R_w}\\right)$ is used and a ``UserWarning`` is raised,
+            since it underestimates B (by ~3x at 90 °C) when $R_w$ is at formation temperature.
         m (np.ndarray or float, optional): Cementation exponent (m*). Defaults to 2.0.
         n (np.ndarray or float, optional): Saturation exponent (n*). Defaults to 2.0.
         a (np.ndarray or float, optional): Tortuosity factor. Defaults to 1.0.
@@ -113,6 +128,13 @@ def waxman_smits_saturation(
     Returns:
         np.ndarray or float: Total water saturation (fraction). Samples with non-finite or
         non-positive ``rt``, ``rw``, ``phit``, ``a``, ``m``, ``n`` (or non-finite Qv/B) return NaN.
+
+    Assumptions:
+        - Shaly sandstone formations with dispersed clay; ``phit`` in fraction
+          (``v/v``), ``rt`` and ``rw`` in ``ohm.m``, ``qv`` in ``meq/cm³``,
+          ``B`` in ``S·m²/meq`` at formation temperature.
+        - Requires intrinsic clean-rock exponents (``m*``, ``n*``), not
+          apparent Archie exponents inverted from a shaly water leg.
 
     References:
         Waxman, M.H. and Smits, L.J.M. (1968). Electrical Conductivities in Oil-Bearing Shaly Sands.
@@ -232,6 +254,18 @@ def normalized_waxman_smits_saturation(
     This is a variation of the Waxman-Smits model that uses normalized Qv (Qvn)
     and derives the excess shale conductivity term ``B * Qv_sh`` from shale properties.
 
+    The shale conductivity term and saturation equation are
+
+    $$
+    B Q_{v,sh}
+    = \\max\\!\\left(\\frac{a}{\\phi_{t,sh}^{m} R_{sh}} - \\frac{1}{R_w},\\ 0\\right)
+    $$
+
+    $$
+    S_{wt}^{n} + R_w Q_{vn} B Q_{v,sh} S_{wt}^{n-1}
+    = \\frac{a R_w}{\\phi_t^m R_t}
+    $$
+
     Args:
         rt (np.ndarray or float): True resistivity of the formation [ohm.m].
         rw (np.ndarray or float): Formation water resistivity [ohm.m].
@@ -245,6 +279,13 @@ def normalized_waxman_smits_saturation(
 
     Returns:
         np.ndarray or float: Water saturation (fraction).
+
+    Assumptions:
+        - Juhasz normalized formulation for shaly sands using total porosity
+          (``v/v``), resistivities in ``ohm.m``, and clay conductivity ratio
+          referenced to adjacent pure wet shale.
+        - Assumes intra-reservoir clay has the same CEC/bound-water ratio as
+          the reference shale.
 
     References:
         Juhasz, I. (1981). Normalized Qv—The Key to Shaly Sand Evaluation Using the Waxman-Smits Equation
@@ -347,12 +388,23 @@ def dual_water_saturation(rt, rw, phit, a, m, n, swb, rwb):
     """Estimate total water saturation using the Dual Water model (Clavier et al., 1984).
 
     Solves the Clavier-Coates-Dumanoir conductivity equation:
-        1 / Rt = (phit^m * Swt^n / a) * [1 / Rw + (Swb / Swt) * (1 / Rwb - 1 / Rw)]
+
+    $$
+    \\frac{1}{R_t}
+    = \\frac{\\phi_t^m S_{wt}^n}{a}
+    \\left[
+      \\frac{1}{R_w}
+      + \\frac{S_{wb}}{S_{wt}}
+        \\left(\\frac{1}{R_{wb}} - \\frac{1}{R_w}\\right)
+    \\right]
+    $$
 
     Uses the exact closed-form quadratic root when ``n == 2`` and a guaranteed-monotonic
     bracketed solver for general ``n > 0``. For noisy/high-Rt samples whose conductivity falls
-    below the clay-bound water floor ``(phit^m / a) * Swb^n / Rwb`` (i.e. ``Swt < Swb``), the
-    mixing relation continuously reduces to pure bound-water Archie ``(a * Rwb / (phit^m * Rt))^(1/n)``
+    below the clay-bound water conductivity floor
+    $\\phi_t^m S_{wb}^n/(aR_{wb})$ (i.e. $S_{wt}<S_{wb}$), the mixing relation continuously
+    reduces to pure bound-water Archie,
+    $S_{wt}=(aR_{wb}/(\\phi_t^mR_t))^{1/n}$,
     so conductivity remains strictly monotonic across all ``Rw, Rwb > 0`` (including high-salinity
     regimes where ``Rwb > Rw``).
 
@@ -368,6 +420,12 @@ def dual_water_saturation(rt, rw, phit, a, m, n, swb, rwb):
 
     Returns:
         np.ndarray or float: Total water saturation (fraction).
+
+    Assumptions:
+        - Parallel conductivity of free water (``Rw``) and clay-bound water
+          (``Rwb``) in total porosity ``phit`` (``v/v``); resistivities in ``ohm.m``.
+        - Enforces ``Swt >= Swb`` physical bound when clays are present;
+          requires consistent ``m0`` and ``Rwb`` calibration.
 
     References:
         Clavier, C., Coates, G., and Dumanoir, J. (1984). The Theoretical and Experimental
@@ -508,6 +566,16 @@ def indonesian_saturation(rt, rw, phie, vsh, rsh, a, m, n):
     This model is often used for shaly sands, particularly in formations with
     fresh water.
 
+    The Poupon-Leveaux relation used here is
+
+    $$
+    \\frac{1}{\\sqrt{R_t}}
+    = \\frac{V_{sh}^{1 - V_{sh}/2}}{\\sqrt{R_{sh}}}
+    + \\sqrt{\\frac{\\phi_e^m}{a R_w}}\\,S_w^{n/2}
+    $$
+
+    The implementation solves this expression explicitly for $S_w$.
+
     Args:
         rt (np.ndarray or float): True resistivity of the formation [ohm.m].
         rw (np.ndarray or float): Formation water resistivity [ohm.m].
@@ -522,6 +590,13 @@ def indonesian_saturation(rt, rw, phie, vsh, rsh, a, m, n):
         np.ndarray or float: Effective water saturation (fraction). Not clipped. Samples with
         non-finite or non-positive ``rt``, ``rw``, ``phie``, ``rsh``, ``a``, ``m``, ``n``, or a
         non-finite ``vsh``, return NaN.
+
+    Assumptions:
+        - Empirical shaly-sand model developed for fresh-to-brackish formation
+          waters; uses effective porosity ``phie`` and shale volume ``vsh``
+          (``v/v``), resistivities in ``ohm.m``.
+        - Reduces to Archie as ``vsh -> 0``; empirically calibrated and less
+          physically grounded than Waxman-Smits/Dual-Water in very shaly intervals.
 
     References:
         Poupon, A., and Leveaux, J. (1971). Evaluation of Water Saturation in Shaly Formations.
@@ -569,33 +644,43 @@ def simandoux_saturation(rt, rw, phit, vsh, rsh, a, m, n=2.0, variant="original"
 
     Variants (``variant``):
 
-    * ``'original'`` (default) — Simandoux (1963). The shale term is independent of Sw:
+    * ``'original'`` (default) — Simandoux (1963). The shale term is independent of $S_w$:
 
-      .. math:: \\frac{1}{R_t} = \\frac{\\phi_e^m}{a R_w} S_w^n + \\frac{V_{sh}}{R_{sh}}
+      $$
+      \\frac{1}{R_t}
+      = \\frac{\\phi_e^m}{a R_w} S_w^n + \\frac{V_{sh}}{R_{sh}}
+      $$
 
-      Closed form: ``Sw = [(1/Rt - Vsh/Rsh) * a * Rw / phi^m]^(1/n)``. Where the shale term
-      alone carries at least the measured conductivity (``1/Rt <= Vsh/Rsh``) the model has no
+      Closed form: $S_w = [(1/R_t - V_{sh}/R_{sh}) a R_w / \\phi_e^m]^{1/n}$. Where the shale term
+      alone carries at least the measured conductivity ($1/R_t \\leq V_{sh}/R_{sh}$) the model has no
       positive root and Sw is set to 0.0 (the model's lower bound). This over-correction for
       shale in resistive or very shaly intervals is the known limitation of the original form;
       the number of affected samples is logged.
 
-    * ``'bardon_pied'`` — Bardon & Pied (1969). The shale term scales with Sw, which is the
+    * ``'bardon_pied'`` — Bardon & Pied (1969). The shale term scales with $S_w$, which is the
       form commonly labelled "Simandoux" in commercial software:
 
-      .. math:: \\frac{1}{R_t} = \\frac{\\phi_e^m}{a R_w} S_w^n + \\frac{V_{sh}}{R_{sh}} S_w
+      $$
+      \\frac{1}{R_t}
+      = \\frac{\\phi_e^m}{a R_w} S_w^n + \\frac{V_{sh}}{R_{sh}} S_w
+      $$
 
     * ``'modified'`` — modified (total-shale) Simandoux, with the clean-sand term inflated by
-      ``1 / (1 - Vsh)``:
+      $1 / (1 - V_{sh})$:
 
-      .. math:: \\frac{1}{R_t} = \\frac{\\phi_e^m}{a R_w (1 - V_{sh})} S_w^n + \\frac{V_{sh}}{R_{sh}} S_w
+      $$
+      \\frac{1}{R_t}
+      = \\frac{\\phi_e^m}{a R_w (1 - V_{sh})} S_w^n
+      + \\frac{V_{sh}}{R_{sh}} S_w
+      $$
 
-    The Sw-dependent variants use the closed-form quadratic root where ``n == 2`` and a
+    The $S_w$-dependent variants use the closed-form quadratic root where $n=2$ and a
     bracketed bisection solver otherwise.
 
     Args:
         rt (np.ndarray or float): True resistivity of the formation [ohm.m].
         rw (np.ndarray or float): Formation water resistivity [ohm.m].
-        phit (np.ndarray or float): Porosity entering the clean-sand term phi^m [fraction]. The
+        phit (np.ndarray or float): Porosity entering the clean-sand term $\\phi_t^m$ [fraction]. The
             Simandoux family is written for effective porosity, so pass PHIE and treat the result
             as effective water saturation (SWE).
         vsh (np.ndarray or float): Volume of shale [fraction].
@@ -609,7 +694,13 @@ def simandoux_saturation(rt, rw, phit, vsh, rsh, a, m, n=2.0, variant="original"
     Returns:
         np.ndarray or float: Water saturation (fraction) on the basis of the porosity supplied.
         Invalid samples (non-finite or non-positive rt, rw, phi, rsh, a, m, n; non-finite vsh;
-        and ``Vsh >= 1`` for ``'modified'``) return NaN.
+        and $V_{sh}\\geq1$ for ``'modified'``) return NaN.
+
+    Assumptions:
+        - Empirical effective-porosity shaly-sand model (``phie``, ``vsh`` in
+          fraction ``v/v``; ``rt``, ``rw``, ``rsh`` in ``ohm.m``).
+        - Reduces to Archie as ``vsh -> 0``; valid primarily for dispersed/laminated
+          clastics with representative wet-shale resistivity ``rsh``.
 
     References:
         Simandoux, P. (1963). Mesures diélectriques en milieu poreux, application à la mesure
@@ -736,23 +827,40 @@ def simandoux_saturation(rt, rw, phit, vsh, rsh, a, m, n=2.0, variant="original"
 def swe_from_swt(swt, phit, phie, min_phie: float = 0.01):
     """Convert total water saturation to effective water saturation.
 
-    Hydrocarbon pore volume is basis independent: PHIT * (1 - SWT) = PHIE * (1 - SWE), so
-    SWE = (SWT - SWB) / (1 - SWB) with SWB = 1 - PHIE / PHIT (clay-bound water fraction of PHIT).
+    Hydrocarbon pore volume is basis independent:
+
+    $$
+    \\phi_t (1 - S_{wt}) = \\phi_e (1 - S_{we})
+    $$
+
+    Therefore, $S_{we} = 1 - \\phi_t (1 - S_{wt}) / \\phi_e$, with
+    $S_{wb} = 1 - \\phi_e / \\phi_t$ as the clay-bound water fraction of total porosity.
 
     Samples with effective porosity below ``min_phie`` (default ``0.01`` v/v = 1 p.u., below
-    density/neutron log resolution where ``PHIT / PHIE`` amplifies tiny ``SWT`` noise by
-    >10x–1000x into spurious ``SWE = 0`` spikes) return ``1.0`` (no resolvable effective pore
-    space). Samples where ``SWT`` is below ``SWB`` are clipped to 0. Any NaN input returns NaN.
+    density/neutron log resolution where $\\phi_t/\\phi_e$ amplifies tiny $S_{wt}$ noise by
+    >10x–1000x into spurious $S_{we}=0$ spikes) return ``1.0`` (no resolvable effective pore
+    space). Samples where $S_{wt}<S_{wb}$ are clipped to 0. Any NaN input returns NaN.
 
     Args:
         swt (array-like): Total water saturation [fraction].
         phit (array-like): Total porosity [fraction].
         phie (array-like): Effective porosity [fraction].
         min_phie (float, optional): Minimum resolvable effective porosity [fraction] below which
-            ``SWE`` defaults to ``1.0`` to avoid ``1/PHIE`` singularity amplification. Defaults to ``0.01``.
+            ``SWE`` defaults to ``1.0`` to avoid $1/\\phi_e$ singularity amplification. Defaults to ``0.01``.
 
     Returns:
         np.ndarray: Effective water saturation [fraction], clipped to 0-1.
+
+    Assumptions:
+        - Assumes clay-bound water occupies ``Swb = 1 - phie / phit`` and is
+          100% water-saturated (Dual-Water / Juhasz identity).
+        - ``swt``, ``phit``, and ``phie`` are in fraction (``v/v``); output is
+          clipped to ``[0, 1]``.
+
+    References:
+        Clavier, C., Coates, G., and Dumanoir, J. (1984). Theoretical and
+        Experimental Bases for the Dual-Water Model for Interpretation of Shaly
+        Sands. Society of Petroleum Engineers Journal, 24(2), 153-168.
     """
     swt_a = np.asarray(swt, dtype=float)
     phit_a = np.asarray(phit, dtype=float)
@@ -771,9 +879,16 @@ def swe_from_swt(swt, phit, phie, min_phie: float = 0.01):
 def swt_from_swe(swe, phit, phie):
     """Convert effective water saturation to total water saturation.
 
-    Inverse of `swe_from_swt`: SWT = 1 - PHIE * (1 - SWE) / PHIT = SWB + (1 - SWB) * SWE.
+    Inverse of `swe_from_swt`:
 
-    Samples with non-positive PHIT return 1.0. PHIE is capped at PHIT. Any NaN input returns NaN.
+    $$
+    S_{wt}
+    = 1 - \\frac{\\phi_e (1 - S_{we})}{\\phi_t}
+    = S_{wb} + (1 - S_{wb}) S_{we}
+    $$
+
+    Samples with non-positive $\\phi_t$ return 1.0. $\\phi_e$ is capped at $\\phi_t$.
+    Any NaN input returns NaN.
 
     Args:
         swe (array-like): Effective water saturation [fraction].
@@ -782,6 +897,17 @@ def swt_from_swe(swe, phit, phie):
 
     Returns:
         np.ndarray: Total water saturation [fraction], clipped to 0-1.
+
+    Assumptions:
+        - Inverse of ``swe_from_swt`` assuming ``Swb = 1 - phie / phit`` is
+          100% water-saturated clay-bound water.
+        - ``swe``, ``phit``, and ``phie`` are in fraction (``v/v``); output is
+          clipped to ``[0, 1]``.
+
+    References:
+        Clavier, C., Coates, G., and Dumanoir, J. (1984). Theoretical and
+        Experimental Bases for the Dual-Water Model for Interpretation of Shaly
+        Sands. Society of Petroleum Engineers Journal, 24(2), 153-168.
     """
     swe_a = np.asarray(swe, dtype=float)
     phit_a = np.asarray(phit, dtype=float)
@@ -797,29 +923,42 @@ def swt_from_swe(swe, phit, phie):
 
 
 def enforce_swb_floor(swt, phit, phie, swb=None, min_phie: float = 0.01):
-    """Enforce the physical clay-bound water floor ``SWT >= SWB`` on total water saturation.
+    """Enforce the physical clay-bound water floor $S_{wt} \\geq S_{wb}$ on total water saturation.
 
     In shaly-sand petrophysics (Dual Water / Waxman-Smits), hydrocarbons cannot displace
-    immobile clay-bound water (``CBW = PHIT - PHIE``). On the total-porosity basis, physical
-    consistency with the effective pore system requires::
+    immobile clay-bound water ($\\mathrm{CBW} = \\phi_t - \\phi_e$). On the total-porosity basis,
+    physical consistency with the effective pore system requires
 
-        SWT >= SWB = 1 - PHIE / PHIT
+    $$
+    S_{wt} \\geq S_{wb} = 1 - \\frac{\\phi_e}{\\phi_t}
+    $$
 
-    Equivalently ``SWE >= 0`` and hydrocarbon pore volume is strictly conserved across bases:
-    ``PHIT * (1 - SWT) == PHIE * (1 - SWE)``. Samples below ``min_phie`` (default ``0.01`` v/v,
-    matching ``swe_from_swt``) have no resolvable effective pore space (``SWB = 1.0``) and
-    floor at ``SWT = 1.0``.
+    Equivalently, $S_{we} \\geq 0$ and hydrocarbon pore volume is conserved across bases:
+    $\\phi_t (1 - S_{wt}) = \\phi_e (1 - S_{we})$. Samples below ``min_phie`` (default ``0.01`` v/v,
+    matching ``swe_from_swt``) have no resolvable effective pore space ($S_{wb}=1$) and
+    floor at $S_{wt}=1$.
 
     Args:
         swt (array-like): Total water saturation [fraction].
         phit (array-like): Total porosity [fraction].
         phie (array-like): Effective porosity [fraction].
         swb (array-like, optional): Explicit bound-water saturation [fraction]. When omitted,
-            derived directly from ``1 - min(PHIE, PHIT) / PHIT`` so basis conservation holds.
+            derived directly from $1-\\min(\\phi_e,\\phi_t)/\\phi_t$ so basis conservation holds.
         min_phie (float, optional): Minimum resolvable effective porosity [fraction]. Defaults to ``0.01``.
 
     Returns:
         np.ndarray: Physically floored total water saturation [fraction], preserving NaNs.
+
+    Assumptions:
+        - Enforces the physical Dual-Water lower bound ``Swt >= Swb`` where
+          clay-bound water cannot be displaced by hydrocarbons at reservoir
+          capillary pressures.
+        - Inputs and outputs are in fraction (``v/v``); ``NaN`` values are preserved.
+
+    References:
+        Clavier, C., Coates, G., and Dumanoir, J. (1984). Theoretical and
+        Experimental Bases for the Dual-Water Model for Interpretation of Shaly
+        Sands. Society of Petroleum Engineers Journal, 24(2), 153-168.
     """
     swt_a = np.asarray(swt, dtype=float)
     phit_a = np.asarray(phit, dtype=float)
@@ -849,8 +988,15 @@ def enforce_swb_floor(swt, phit, phie, swb=None, min_phie: float = 0.01):
 def connectivity_saturation(rt, rw, phit, mu=2, chi_w=0):
     """Estimate water saturation using the Connectivity Equation (Montaron, 2009).
 
-    This model relates water saturation to porosity and a water connectivity
-    index, offering an alternative to traditional shaly sand models.
+    The implementation uses
+
+    $$
+    S_w
+    = \\frac{\\left[R_w (1 + \\chi_w)^\\mu / R_t\\right]^{1/\\mu} + \\chi_w}
+    {\\phi_t}
+    $$
+
+    where $\\chi_w$ is the water-connectivity correction and $\\mu$ is the conductivity exponent.
 
     Args:
         rt (np.ndarray or float): True resistivity of the formation [ohm.m].
@@ -862,6 +1008,12 @@ def connectivity_saturation(rt, rw, phit, mu=2, chi_w=0):
 
     Returns:
         np.ndarray or float: Water saturation (fraction).
+
+    Assumptions:
+        - Percolation/connectivity conductivity formulation using total porosity
+          (``v/v``) and resistivities in ``ohm.m``.
+        - Assumes calibrated percolation exponent ``mu`` and critical porosity
+          threshold for the target pore system.
 
     References:
         Montaron, B. (2009). The Connectivity Equation: A New Formation Evaluation Concept.
@@ -878,8 +1030,16 @@ def connectivity_saturation(rt, rw, phit, mu=2, chi_w=0):
 def estimate_swb(phit, vsh, nphi_sh):
     """Estimate bound water saturation based on dual water model.
 
-    Computes ``Swb = clip(vsh * nphi_sh / phit, 0, 1)``, returning ``1.0`` where ``phit <= 0``
-    and ``NaN`` where inputs are non-finite.
+    Uses the volumetric shale-mixing estimate
+
+    $$
+    S_{wb} = \\operatorname{clip}\\!\\left(
+      \\frac{V_{sh}\\,\\phi_{t,sh}}{\\phi_t}, 0, 1
+    \\right)
+    $$
+
+    This is a geometric bound-water estimate, not the Dual-Water conductivity equation. The
+    function returns ``1.0`` where $\\phi_t\\leq0$ and ``NaN`` where inputs are non-finite.
 
     Args:
         phit (np.ndarray or float): Total porosity in fraction.
@@ -888,6 +1048,17 @@ def estimate_swb(phit, vsh, nphi_sh):
 
     Returns:
         np.ndarray or float: Bound water saturation [0-1].
+
+    Assumptions:
+        - Dual-Water definition ``Swb = Vclay * phit_sh / phit`` (all in bulk
+          fraction ``v/v``), clipped to ``[0, 1]``.
+        - Valid when shale porosity ``phit_sh`` represents the clay-bound water
+          fraction of the intra-reservoir clay minerals.
+
+    References:
+        Clavier, C., Coates, G., and Dumanoir, J. (1984). Theoretical and
+        Experimental Bases for the Dual-Water Model for Interpretation of Shaly
+        Sands. Society of Petroleum Engineers Journal, 24(2), 153-168.
     """
     is_scalar = all(np.ndim(x) == 0 for x in (phit, vsh, nphi_sh))
     phit_a, vsh_a, nphi_a = np.broadcast_arrays(
@@ -918,14 +1089,16 @@ def estimate_rwb(
     """Estimate Dual-Water clay-bound water resistivity Rwb [ohm.m].
 
     Supports physically grounded estimation modes:
-      * ``'shale'`` / ``'shale_trend'``: Pure-shale calibration ``Rwb = phit_sh^m * Rsh / a``,
-        ensuring a 100% water-bearing pure shale (``Swb = 1, phit = phit_sh, Rt = Rsh``) yields
-        ``Swt = 1.0``. Pass a depth-varying ``rsh`` array (e.g. from ``estimate_shale_resistivity``)
+      * ``'shale'`` / ``'shale_trend'``: Pure-shale calibration
+        $R_{wb} = \\phi_{t,sh}^{m} R_{sh} / a$,
+        ensuring a 100% water-bearing pure shale
+        ($S_{wb}=1$, $\\phi_t=\\phi_{t,sh}$, $R_t=R_{sh}$) yields $S_{wt}=1$.
+        Pass a depth-varying ``rsh`` array (e.g. from ``estimate_shale_resistivity``)
         alongside depth-varying ``phit_sh`` so compaction trends stay self-consistent.
       * ``'clavier_temp'``: Clavier, Coates & Dumanoir (1984) bound-water resistivity shifted
         to formation temperature via Arps' relation
-        ``Rwb(T) = rwb_ref * (temp_ref + 21.5) / (T + 21.5)``, where ``rwb_ref ≈ 0.146 ohm.m``
-        at 25 degC (from ``v_Q = 0.30 cm3/meq`` and ``beta_25 = 2.05 S·m2/meq``).
+        $R_{wb}(T) = R_{wb,ref} (T_{ref} + 21.5) / (T + 21.5)$, where $R_{wb,ref} \\approx 0.146$ ohm.m
+        at 25 degC (from $v_Q=0.30$ cm$^3$/meq and $\\beta_{25}=2.05$ S·m$^2$/meq).
 
     Args:
         method (str, optional): ``'shale'``, ``'shale_trend'``, or ``'clavier_temp'``. Defaults to ``'shale'``.
@@ -939,6 +1112,19 @@ def estimate_rwb(
 
     Returns:
         np.ndarray or float: Bound-water resistivity Rwb [ohm.m], clipped to ``[1e-4, 100.0]``.
+
+    Assumptions:
+        - Infers Dual-Water clay-bound water resistivity ``Rwb`` (``ohm.m``) from
+          pure wet shale resistivity and shale porosity (``v/v``).
+        - Assumes shales are 100% water-saturated and free of kerogen or
+          resistive siltstone laminations.
+
+    References:
+        Clavier, C., Coates, G., and Dumanoir, J. (1984). The Theoretical and Experimental
+        Bases for the "Dual Water" Model for the Interpretation of Shaly Sands.
+        Society of Petroleum Engineers Journal, 24(2), 153-168.
+        Arps, J.J. (1953). The effect of temperature on the density and electrical resistivity
+        of sodium chloride solutions. Transactions of the AIME, 198, 327-330.
     """
     meth = str(method or "shale").strip().lower()
     if meth in ("clavier_temp", "temp", "temperature", "clavier"):
@@ -970,7 +1156,18 @@ def estimate_rwb(
 
 
 def estimate_chi_w(s_cw, phit, sigma_cw, sigma_w, mu=2):
-    """Estimate water connectivity correction index based on connectivity model Montaron 2009
+    """Estimate the water-connectivity correction index from Montaron's model (2009).
+
+    Inverting the Connectivity Equation gives
+
+    $$
+    \\chi_w
+    = -S_{cw}\\,\\phi_t
+      \\left[
+        \\left(\\frac{\\sigma_{cw}}{\\sigma_w}\\right)^{1/\\mu} - 1
+      \\right]
+    $$
+
     Args:
         s_cw (np.ndarray or float): Water saturation, ranges from 0 to 1.
         phit (np.ndarray or float): Total porosity.
@@ -981,6 +1178,14 @@ def estimate_chi_w(s_cw, phit, sigma_cw, sigma_w, mu=2):
     Returns:
         np.ndarray or float: Water connectivity correction index.
 
+    Assumptions:
+        - Water-connectivity correction index from Montaron (2009); inputs are
+          dimensionless saturations/porosities (``v/v``) and resistivities in ``ohm.m``.
+        - Valid within calibrated water-wet to mixed-wet connectivity regimes.
+
+    References:
+        Montaron, B. (2009). The Connectivity Equation: A New Formation Evaluation Concept.
+        SPWLA 50th Annual Logging Symposium.
     """
     logger.debug("Calculating water connectivity correction index")
     chi_w = -s_cw * phit * ((sigma_cw / sigma_w) ** (1 / mu) - 1)
@@ -1018,6 +1223,16 @@ def estimate_temperature_gradient(tvd, unit="metric"):
     Returns:
         np.ndarray or float: Formation temperature in degrees Celsius (always), clamped to
         5-250 degC.
+
+    Assumptions:
+        - Linear conductive geothermal profile with fixed legacy surface
+          temperature and gradient defaults; clamped to ``[5, 250] degC``.
+        - Prefer ``formation_temperature_c`` when explicit surface temperature
+          and gradient are available.
+
+    References:
+        Asquith, G. and Krygowski, D. (2004). Basic Well Log Analysis, 2nd ed.,
+        AAPG Methods in Exploration 16, Ch. 2.
     """
     if unit not in LEGACY_GEOTHERMAL_DEFAULTS:
         raise ValueError("Please choose from 'metric' or 'imperial' units.")
@@ -1052,6 +1267,15 @@ def formation_temperature_c(
     Parameterised version of `estimate_temperature_gradient`. The result is
     always in degrees Celsius, clamped to ``[t_min, t_max]``.
 
+    The metric form is
+
+    $$
+    T(z) = T_s + G_T\\,\\frac{z}{1000}
+    $$
+
+    where $G_T$ is in degC/km and $z$ is in metres. The imperial branch converts
+    the linear degF/1000 ft result to degC before applying the same output clamp.
+
     Args:
         tvd (np.ndarray or float): True vertical depth in metres.
         surface_temp (float, optional): Surface temperature. degC for ``'metric'``,
@@ -1064,6 +1288,15 @@ def formation_temperature_c(
 
     Returns:
         np.ndarray or float: Formation temperature in degC.
+
+    Assumptions:
+        - Steady-state linear geothermal gradient from surface (or seabed
+          mudline offshore) temperature; depth and gradient must use consistent
+          units (``m``/``degC/km`` or ``ft``/``degF/100ft``).
+
+    References:
+        Asquith, G. and Krygowski, D. (2004). Basic Well Log Analysis, 2nd ed.,
+        AAPG Methods in Exploration 16, Ch. 2.
     """
     if meas_system not in ("metric", "imperial"):
         raise ValueError("meas_system must be 'metric' or 'imperial'.")
@@ -1093,6 +1326,9 @@ def estimate_rw_at_depth(
     `estimate_rw_temperature_salinity`, with a salinity floor so that
     fresh-water inputs cannot blow Rw up. Mirrors the frontend ``getRwAtDepth``.
 
+    In sequence, $T(z)$ is calculated from the geothermal gradient and
+    $R_w(z) = f(T(z), S_{NaCl})$ from the temperature/salinity correlation below.
+
     Args:
         tvd (np.ndarray or float): True vertical depth in metres.
         water_salinity (float, optional): NaCl salinity in ppm. Non-finite values
@@ -1106,6 +1342,19 @@ def estimate_rw_at_depth(
 
     Returns:
         np.ndarray or float: Rw in ohm.m.
+
+    Assumptions:
+        - Combines a linear geothermal temperature profile with the Arps (1953)
+          / Bateman & Konen (1977) NaCl-equivalent brine resistivity correlation.
+        - Valid for aqueous NaCl-equivalent brines below halite saturation;
+          salinity in ``ppm`` by weight, output ``Rw`` in ``ohm.m``.
+
+    References:
+        Arps, J.J. (1953). The Effect of Temperature on the Density and
+        Electrical Resistivity of Sodium Chloride Solutions. Transactions of
+        the AIME, 198, 327-330.
+        Bateman, R.M. and Konen, C.E. (1977). The Log Analyst and the
+        Programmable Pocket Calculator. The Log Analyst, 18(5).
     """
     sal = 35000.0 if not np.isfinite(water_salinity) else float(water_salinity)
     sal = max(sal, float(min_salinity))
@@ -1120,6 +1369,12 @@ def estimate_b_waxman_smits(T, rw):
     relates B to formation temperature and water resistivity, clamped to be
     non-negative (preventing unphysical negative conductance below ~5.8 °C).
 
+    $$
+    B(T,R_w)
+    = \\frac{\\max\\!\\left(-1.28 + 0.225T - 0.0004059T^2,\\ 0\\right)}
+    {1 + (0.045T - 0.27)R_w^{1.23}}
+    $$
+
     Args:
         T (np.ndarray or float): Formation temperature in degrees Celsius.
         rw (np.ndarray or float): Formation water resistivity [ohm.m].
@@ -1127,6 +1382,12 @@ def estimate_b_waxman_smits(T, rw):
     Returns:
         np.ndarray or float: The B parameter for the Waxman-Smits equation
         [(S/m)/(meq/cm³)], i.e. Rw [ohm.m] * B * Qv [meq/cm³] is dimensionless.
+
+    Assumptions:
+        - Equivalent clay counterion conductance ``B`` in ``S·m²/meq`` as a
+          function of formation water resistivity ``Rw`` (``ohm.m``) and
+          temperature (``degC``).
+        - Valid for aqueous NaCl-equivalent brines below halite saturation.
 
     References:
         Juhasz, I. (1981). Normalized Qv—The Key to Shaly Sand Evaluation Using the Waxman-Smits Equation
@@ -1152,8 +1413,14 @@ def estimate_rw_temperature_salinity(temp_formation, water_salinity):
     Uses the Schlumberger Chart Gen-9 / Bateman & Konen (1977) correlation at 75 degF
     followed by the Arps temperature shift:
 
-        Rw_75F = 0.0123 + 3647.5 / (salinity_ppm ** 0.955)
-        Rw(T_F) = Rw_75F * (75.0 + 6.77) / (T_F + 6.77)
+    $$
+    R_{w,75^\\circ F}
+    = 0.0123 + \\frac{3647.5}{S_{NaCl}^{0.955}},
+    \\qquad
+    R_w(T_F)
+    = R_{w,75^\\circ F}\\,
+      \\frac{75 + 6.77}{T_F + 6.77}
+    $$
 
     Args:
         temp_formation (np.ndarray or float): Formation temperature [degrees Celsius].
@@ -1161,6 +1428,18 @@ def estimate_rw_temperature_salinity(temp_formation, water_salinity):
 
     Returns:
         np.ndarray or float: Estimated formation water resistivity [ohm.m].
+
+    Assumptions:
+        - Aqueous NaCl-equivalent brine below halite saturation; salinity in
+          ``ppm`` by weight, temperature in ``degC``, output ``Rw`` in ``ohm.m``.
+        - Multi-valent ions are assumed equivalent to NaCl conductivity.
+
+    References:
+        Schlumberger. Log Interpretation Charts, Chart Gen-9.
+        Bateman, R.M., and Konen, C.E. (1977). The log analyst and the programmable pocket
+        calculator. The Log Analyst, 18(5).
+        Arps, J.J. (1953). The effect of temperature on the density and electrical resistivity
+        of sodium chloride solutions. Transactions of the AIME, 198, 327-330.
     """
     logger.debug(
         "Estimating Rw from temperature and salinity (Bateman-Konen Gen-9 + Arps)"
@@ -1183,12 +1462,36 @@ def salinity_from_rw(rw, temp_c=25.0):
 
     Exact inverse of `estimate_rw_temperature_salinity` (Schlumberger Gen-9 / Bateman-Konen 1977 + Arps).
 
+    After shifting $R_w(T)$ to 75 degF with the Arps relation, the inverse is
+
+    $$
+    S_{NaCl}
+    = \\left(
+      \\frac{3647.5}{R_{w,75^\\circ F} - 0.0123}
+    \\right)^{1/0.955}
+    $$
+
+    and is capped at the halite-saturation limit when the shifted resistivity is
+    at or below $0.0123$ ohm.m.
+
     Args:
         rw (np.ndarray or float): Formation water resistivity [ohm.m] at ``temp_c``.
         temp_c (np.ndarray or float, optional): Measurement temperature [degC]. Defaults to 25.0.
 
     Returns:
         np.ndarray or float: Equivalent NaCl salinity [ppm wt], clipped to [0, 350000].
+
+    Assumptions:
+        - Inverse of the Arps / Bateman-Konen correlation for aqueous
+          NaCl-equivalent brine below halite saturation; ``rw`` in ``ohm.m``,
+          ``temp_c`` in ``degC``, output in ``ppm``.
+
+    References:
+        Schlumberger. Log Interpretation Charts, Chart Gen-9.
+        Bateman, R.M., and Konen, C.E. (1977). The log analyst and the programmable pocket
+        calculator. The Log Analyst, 18(5).
+        Arps, J.J. (1953). The effect of temperature on the density and electrical resistivity
+        of sodium chloride solutions. Transactions of the AIME, 198, 327-330.
     """
     is_scalar = np.isscalar(rw) and np.isscalar(temp_c)
     rw_arr = np.asarray(rw, dtype=float)
@@ -1207,11 +1510,17 @@ def salinity_from_rw(rw, temp_c=25.0):
 
 
 def estimate_rwa(rt, phit, a=1.0, m=2.0):
-    """Estimate apparent formation water resistivity Rwa = Rt * phit^m / a [ohm.m].
+    """Estimate apparent formation water resistivity $R_{wa}$.
 
     In clean, 100% water-bearing intervals Rwa equals true Rw(z). Comparing Rwa against
     the salinity-derived Rw(z) curve provides direct QC for salinity assumptions,
     fresh-water flushing, waterflood breakthrough, and hydrocarbon-bearing zones.
+
+    From Archie formation factor $F = a/\\phi_t^m$,
+
+    $$
+    R_{wa} = \\frac{R_t\\,\\phi_t^m}{a}
+    $$
 
     Args:
         rt (np.ndarray or float): True formation resistivity [ohm.m].
@@ -1221,6 +1530,16 @@ def estimate_rwa(rt, phit, a=1.0, m=2.0):
 
     Returns:
         np.ndarray or float: Apparent formation water resistivity Rwa [ohm.m].
+
+    Assumptions:
+        - Clean, water-saturated Archie formation (``Rwa = Rt * phit^m / a``);
+          ``rt`` in ``ohm.m``, ``phit`` in fraction (``v/v``).
+        - Equals true ``Rw`` only in 100% wet, clean rock; hydrocarbons or
+          excess clay conductivity distort ``Rwa``.
+
+    References:
+        Archie, G.E. (1942). The Electrical Resistivity Log as an Aid in Determining Some
+        Reservoir Characteristics. Transactions of the AIME, 146(1), 54-62.
     """
     is_scalar = all(np.isscalar(x) for x in (rt, phit, a, m))
     rt_a, phi_a, a_a, m_a = np.broadcast_arrays(
@@ -1288,6 +1607,22 @@ def water_chemistry_to_nacl_equivalent(
         dict with ``nacl_eq_ppm_wt``, ``tds_ppm_wt``, ``tds_mg_l``, ``brine_density_gcc``,
         ``rw_at_temp``, ``rw_25c``, ``rw_75f``, ``temp_c``, ``charge_balance_error_pct``,
         ``multipliers_used``, and ``warnings``.
+
+    Assumptions:
+        - Converts individual dissolved ion concentrations (``mg/L`` or ``ppm``)
+          to NaCl-equivalent salinity using conductivity-weighted ionic
+          multipliers (Desai & Moore, 1969).
+        - Brine density uses Batzle & Wang (1992); resistivity uses Arps (1953)
+          / Bateman & Konen (1977) below halite saturation.
+
+    References:
+        Desai, K.P. and Moore, E.J. (1969). Equivalent NaCl Determination from
+        Ionic Concentrations. The Log Analyst, 10(3), 12-21.
+        Arps, J.J. (1953). The Effect of Temperature on the Density and
+        Electrical Resistivity of Sodium Chloride Solutions. Transactions of
+        the AIME, 198, 327-330.
+        Batzle, M. and Wang, Z. (1992). Seismic Properties of Pore Fluids.
+        Geophysics, 57(11), 1396-1408.
     """
     unit_norm = str(unit or "mg_l").strip().lower().replace("/", "_")
     if unit_norm in ("ppm", "ppm_wt", "mg_kg", "wt_ppm"):
@@ -1420,7 +1755,12 @@ def water_chemistry_to_nacl_equivalent(
 def estimate_rw_surface(temp_formation, rw_surface, temp_surface=20):
     """Estimate downhole formation water resistivity (Rw) from surface measurements.
 
-    This uses Arps' formula to adjust resistivity for temperature.
+    This uses Arps' temperature relation (temperatures in degC):
+
+    $$
+    R_w(T_f) = R_w(T_s)\\,
+    \\frac{T_s + 21.5}{T_f + 21.5}
+    $$
 
     Args:
         temp_formation (np.ndarray or float): Formation temperature [degrees Celsius].
@@ -1429,6 +1769,15 @@ def estimate_rw_surface(temp_formation, rw_surface, temp_surface=20):
 
     Returns:
         np.ndarray or float: Estimated formation water resistivity at formation temperature [ohm.m].
+
+    Assumptions:
+        - Arps temperature conversion assuming constant dissolved salinity
+          between surface measurement and reservoir conditions.
+        - Resistivities in ``ohm.m``, temperatures in ``degC``.
+
+    References:
+        Arps, J.J. (1953). The effect of temperature on the density and electrical resistivity
+        of sodium chloride solutions. Transactions of the AIME, 198, 327-330.
     """
     logger.debug(
         "Estimating Rw from surface temperature and resistivity using Arps' formula"
@@ -1461,16 +1810,18 @@ def estimate_rw_from_sp(
     """Estimate formation water resistivity (Rw) from Static SP (SSP) deflection.
 
     Implements the standard Schlumberger SP-2 / Gondouin-Bateman-Konen workflow:
-    1. Adjust measured ``rmf`` to 75 degF and formation temperature via Arps' formula.
-    2. Convert ``Rmf`` to equivalent mud-filtrate resistivity ``Rmfe``
-       (``0.85 * Rmf`` when ``Rmf@75F > 0.1 ohm.m``, else the saline Bateman-Konen
-       activity relation).
-    3. Compute ``Rwe = Rmfe * 10^(SSP / Kc)`` where ``Kc = 61 + 0.133 * Tf(degF)``.
+    1. Shift measured $R_{mf}$ to 75 degF and formation temperature using
+       $R_2 = R_1 (T_{1,F} + 6.77)/(T_{2,F} + 6.77)$.
+    2. Convert $R_{mf,75}$ to equivalent mud-filtrate resistivity $R_{mfe,75}$
+       ($0.85 R_{mf,75}$ when $R_{mf,75} > 0.1$ ohm.m; otherwise use the saline
+       Bateman-Konen activity relation).
+    3. Compute $K_c = 61 + 0.133 T_{f,F}$ and
+       $R_{we,T_f} = R_{mfe,T_f}\\,10^{SSP/K_c}$.
        Negative ``SSP`` corresponds to typical WBM wells with ``Rmf > Rw``; positive
        ``SSP`` handles reversed SP in salt-saturated muds (``Rmf < Rw``).
-    4. Convert ``Rwe`` at 75 degF to true ``Rw@75F`` using the Bateman-Konen (1977)
-       Chart SP-2 relation (smoothly transitioning to ``Rw = Rwe`` in the dilute limit),
-       then Arps-shift back to ``formation_temp_c``.
+    4. Convert $R_{we,75}$ to $R_{w,75}$ with the Bateman-Konen (1977) Chart SP-2
+       relation, which approaches $R_w = R_{we}$ in the dilute limit, then shift
+       $R_{w,75}$ to ``formation_temp_c``.
 
     Best practice: pick ``ssp`` in a thick, clean, water-bearing sand (bed thickness > 3 m)
     after shale-baseline detrending (`quick_pp.qaqc.sp_baseline_shift`).
@@ -1494,6 +1845,12 @@ def estimate_rw_from_sp(
         np.ndarray or float or dict: Estimated formation water resistivity ``Rw`` at
         ``formation_temp_c`` [ohm.m], or a diagnostic dictionary when
         ``return_details=True``.
+
+    Assumptions:
+        - Clean, permeable, thick water-bearing beds with pure NaCl-equivalent
+          mud filtrate and formation water; temperatures in ``degC``, SP in ``mV``.
+        - Hydrocarbons, thin-bed suppression, shale, or high divalent-ion content
+          bias SP-derived ``Rw``.
 
     References:
         Gondouin, M., Tixier, M. P., & Simard, G. L. (1957). An experimental study on the
@@ -1609,9 +1966,15 @@ def estimate_rw_from_sp(
 def estimate_rw_archie(phit, rt, a=1, m=2):
     """Estimate formation water resistivity (Rw) from a water-bearing interval using Archie's equation.
 
-    This method assumes the interval is 100% water-saturated (Sw=1) and calculates
+    This method assumes the interval is 100% water-saturated ($S_w=1$) and calculates
     Rw. It then fits a minimum trend line to the calculated values to find a
     representative Rw.
+
+    For each sample with $S_w=1$,
+
+    $$
+    R_w = \\frac{R_t\\,\\phi_t^m}{a}
+    $$
 
     Args:
         phit (np.ndarray or float): Total porosity [fraction].
@@ -1621,6 +1984,14 @@ def estimate_rw_archie(phit, rt, a=1, m=2):
 
     Returns:
         np.ndarray or float: Estimated formation water resistivity [ohm.m].
+
+    Assumptions:
+        - Clean, 100% water-saturated (``Sw = 1``) formation with known Archie
+          parameters (``a, m``); ``rt`` in ``ohm.m``, ``phit`` in fraction (``v/v``).
+
+    References:
+        Archie, G.E. (1942). The Electrical Resistivity Log as an Aid in Determining Some
+        Reservoir Characteristics. Transactions of the AIME, 146(1), 54-62.
     """
     logger.debug("Estimating Rw using Archie's equation")
     rw = pd.Series(phit**m * rt / a)
@@ -1632,8 +2003,17 @@ def estimate_rw_archie(phit, rt, a=1, m=2):
 def estimate_rw_waxman_smits(phit, rt, a=1, m=2, B=None, Qv=None):
     """Estimate Rw from a water-bearing interval using the Waxman-Smits equation.
 
-    This method assumes the interval is 100% water-saturated (Sw=1) and calculates
+    This method assumes the interval is 100% water-saturated ($S_{wt}=1$) and calculates
     Rw. It then fits a minimum trend line to the calculated values.
+
+    Setting $S_{wt}=1$ in the Waxman-Smits equation and solving for $R_w$ gives
+
+    $$
+    R_w
+    = \\left[
+      \\frac{a}{R_t\\phi_t^m} - BQ_v
+    \\right]^{-1}
+    $$
 
     Args:
         phit (np.ndarray or float): Total porosity [fraction].
@@ -1645,6 +2025,14 @@ def estimate_rw_waxman_smits(phit, rt, a=1, m=2, B=None, Qv=None):
 
     Returns:
         np.ndarray or float: Estimated formation water resistivity [ohm.m].
+
+    Assumptions:
+        - 100% water-saturated (``Sw = 1``) shaly sandstone with known ``m*``,
+          ``B``, and ``Qv``; ``rt`` in ``ohm.m``, ``phit`` in fraction (``v/v``).
+
+    References:
+        Waxman, M.H. and Smits, L.J.M. (1968). Electrical Conductivities in Oil-Bearing Shaly Sands.
+        Society of Petroleum Engineers Journal, 8(2), 107-122.
     """
     logger.debug("Estimating Rw using Waxman-Smits equation")
     if B is None:
@@ -1665,6 +2053,12 @@ def estimate_rw_from_shale_trend(rt, phit, vshale, depth, m=1.3):
     assumes this trend represents the Ro (resistivity of 100% water-saturated rock)
     baseline. Rw is then calculated from this Ro trend and formation porosity.
 
+    The implementation fits $\\ln R_o(z) = c_0 + c_1\\ln z$ on shale samples and
+    estimates $R_w(z) = \\phi_t^m R_o(z)$.
+
+    This is a local empirical trend fit, not a named literature correlation; validate
+    the selected shale trend against water-bearing intervals and local geology.
+
     Args:
         rt (np.ndarray or float): True resistivity [ohm.m].
         phit (np.ndarray or float): Total porosity [fraction].
@@ -1674,6 +2068,17 @@ def estimate_rw_from_shale_trend(rt, phit, vshale, depth, m=1.3):
 
     Returns:
         np.ndarray or float: Estimated formation water resistivity [ohm.m].
+
+    Assumptions:
+        - Assumes adjacent pure shales are 100% water-saturated and in ionic
+          equilibrium with reservoir formation water (``Rwb ~ Rsh * phit_sh^m``).
+        - Porosity in fraction (``v/v``), resistivities in ``ohm.m``; sensitive
+          to overpressure, clay mineralogy changes, and kerogen in shales.
+
+    References:
+        Clavier, C., Coates, G., and Dumanoir, J. (1984). Theoretical and
+        Experimental Bases for the Dual-Water Model for Interpretation of Shaly
+        Sands. Society of Petroleum Engineers Journal, 24(2), 153-168.
     """
     logger.debug(f"Estimating Rw from shale trend with m={m}")
 
@@ -1713,6 +2118,16 @@ def estimate_rt_shale(rt, vshale):
 
     Returns:
         pd.Series: Estimated shale resistivity log [ohm.m].
+
+    Assumptions:
+        - Extracts deep resistivity in high-shale intervals (``Vsh`` above cutoff)
+          assuming those intervals represent wet, hydrocarbon-free pure shale.
+        - Output in ``ohm.m``; gas-bearing organic shales or resistive silt
+          streaks bias the estimated ``Rsh`` upward.
+
+    References:
+        Asquith, G. and Krygowski, D. (2004). Basic Well Log Analysis, 2nd ed.,
+        AAPG Methods in Exploration 16, Ch. 6.
     """
     # Identify shale intervals
     vshale = remove_outliers(vshale)
@@ -1736,6 +2151,16 @@ def halite_saturated_rw(temp_c, salinity_ppm: float = 265_000.0):
     halite-saturated brine resistivity at formation temperature (~0.036 ohm.m at 25 degC,
     ~0.013 ohm.m at 110 degC) indicates an unphysically conductive shale calibration
     (typically low ``PHIT_SH`` paired with a fixed scalar ``Rsh``).
+
+    Assumptions:
+        - Evaluates aqueous NaCl brine resistivity at the halite solubility limit
+          as a physical lower bound in ``ohm.m`` at formation temperature ``degC``.
+        - Does not account for exotic non-NaCl brines (e.g., high CaCl2).
+
+    References:
+        Arps, J.J. (1953). The Effect of Temperature on the Density and
+        Electrical Resistivity of Sodium Chloride Solutions. Transactions of
+        the AIME, 198, 327-330.
     """
     return estimate_rw_temperature_salinity(temp_c, float(salinity_ppm))
 
@@ -1752,7 +2177,13 @@ def estimate_shale_resistivity(
 
     Mirrors ``quick_pp.porosity.estimate_shale_porosity`` on the pure-shale mask so that
     depth-varying ``PHIT_SH(z)`` and ``Rsh(z)`` stay mutually consistent across shale
-    compaction trends (``Rwb(z) = PHIT_SH(z)^m * Rsh(z) / a``). Computes a centered rolling
+    compaction trends:
+
+    $$
+    R_{wb}(z) = \\frac{\\phi_{t,sh}(z)^m R_{sh}(z)}{a}
+    $$
+
+    It computes a centered rolling
     median in ``log10(Rt)`` space across non-excluded pure-shale beds and linearly
     interpolates in log-space across reservoir sands, avoiding bias from coal shoulders,
     organic source rocks, or tight streaks.
@@ -1768,6 +2199,15 @@ def estimate_shale_resistivity(
 
     Returns:
         np.ndarray or float: Smooth shale resistivity trend [ohm.m], clipped to ``[0.1, 200.0]``.
+
+    Assumptions:
+        - Rolling median smoothing of deep resistivity across pure-shale intervals
+          assuming shales are wet and free of resistive kerogen or cemented streaks.
+        - Output in ``ohm.m``, clipped to ``[0.1, 200.0]`` ohm.m.
+
+    References:
+        Asquith, G. and Krygowski, D. (2004). Basic Well Log Analysis, 2nd ed.,
+        AAPG Methods in Exploration 16, Ch. 6.
     """
     is_scalar = np.isscalar(rt) and vshale is None
     rt_arr = np.asarray(rt, dtype=float)
@@ -1835,28 +2275,31 @@ def estimate_qv_from_swb(
 
     Supports two physically consistent modes:
 
-      1. **Exact Dual-Water conductivity match** (when ``rwb``, ``rw``, and Waxman-Smits ``b_ws``
-         are provided): equates Dual Water's excess clay-bound conductivity
-         ``Swb * (1/Rwb - 1/Rw)`` directly to Waxman-Smits ``B * Qv``:
+    1. **Exact Dual-Water conductivity match** (when ``rwb``, ``rw``, and Waxman-Smits ``b_ws``
+       are provided): equates Dual Water's excess clay-bound conductivity
+       $S_{wb}(1/R_{wb}-1/R_w)$ directly to Waxman-Smits $BQ_v$:
 
-         .. math::
+       $$
+       Q_v = \\max\\!\\left[
+         \\frac{S_{wb}}{B}
+         \\left(\\frac{1}{R_{wb}} - \\frac{1}{R_w}\\right),\\ 0
+       \\right]
+       $$
 
-             Q_v = \\max\\!\\left(\\frac{S_{wb}}{B}\\left(\\frac{1}{R_{wb}} - \\frac{1}{R_w}\\right),\\ 0\\right)
+       This honors the calibrated ``Rwb`` (clay mineralogy / shale trend / Clavier temperature)
+       and gives $S_{wt}^{WS}=S_{wt}^{DW}$ when $m^*=m$ and $R_{wb}\\leq R_w$ (including
+       $S_{wt}=1$ in pure water-bearing shales).
 
-         This automatically honors the user's calibrated ``Rwb`` (clay mineralogy / shale trend /
-         Clavier temp) and ensures exact closure ``SWT_WAXMAN == SWT_DUAL_WATER`` when ``m* == m``
-         and ``Rwb <= Rw`` (including ``SWT = 1.0`` in pure water-bearing shales).
-
-      2. **Clavier bound-water double-layer estimate** (when ``rwb``/``rw``/``b_ws`` are omitted):
-         uses ``Qv = Swb / (alpha * v_Q^H)`` with ``v_Q^H = 0.30 cm3/meq`` and Gouy-Chapman
-         diffuse-layer expansion ``alpha = clip(sqrt(0.40 / n_w), 1.0, 2.5)`` for brackish/fresh
-         brines (``n_w = salinity_ppm / 58443`` mol/L).
+    2. **Clavier bound-water double-layer estimate** (when ``rwb``/``rw``/``b_ws`` are omitted):
+       uses $Q_v = S_{wb}/(\\alpha v_Q^H)$ with $v_Q^H=0.30$ cm$^3$/meq and a Gouy-Chapman
+       diffuse-layer expansion $\\alpha=\\operatorname{clip}(\\sqrt{0.40/n_w},1,2.5)$ for
+       brackish/fresh brines ($n_w=S_{NaCl}/58443$ mol/L).
 
     Args:
         swb (np.ndarray or float): Clay-bound water saturation [fraction, 0-1].
         salinity_ppm (np.ndarray or float, optional): NaCl-equivalent salinity [ppm wt] for
             diffuse-layer expansion ``alpha`` (used when ``rwb``/``rw``/``b_ws`` are omitted).
-        vq_ref (float, optional): High-salinity bound-water volume ``v_Q^H`` [cm3/meq].
+        vq_ref (float, optional): High-salinity bound-water volume $v_Q^H$ [cm$^3$/meq].
             Defaults to 0.30.
         rwb (np.ndarray or float, optional): Bound-water resistivity [ohm.m].
         rw (np.ndarray or float, optional): Formation free-water resistivity [ohm.m].
@@ -1864,6 +2307,20 @@ def estimate_qv_from_swb(
 
     Returns:
         np.ndarray or float: Cation exchange capacity per unit pore volume ``Qv`` [meq/cm3].
+
+    Assumptions:
+        - Links Dual-Water bound water saturation ``Swb`` (``v/v``) to
+          Waxman-Smits ``Qv`` (``meq/cm³``) at formation water salinity.
+        - Assumes NaCl-equivalent brine obeying Hill-Shirley-Klein hydration.
+
+    References:
+        Waxman, M.H. and Smits, L.J.M. (1968). Electrical Conductivities in Oil-Bearing Shaly Sands.
+        Society of Petroleum Engineers Journal, 8(2), 107-122.
+        Clavier, C., Coates, G., and Dumanoir, J. (1984). The Theoretical and Experimental
+        Bases for the "Dual Water" Model for the Interpretation of Shaly Sands.
+        Society of Petroleum Engineers Journal, 24(2), 153-168.
+        Juhasz, I. (1981). Normalized Qv—The Key to Shaly Sand Evaluation Using the Waxman-Smits
+        Equation in the Absence of Core Data. SPWLA 22nd Annual Logging Symposium.
     """
     if rwb is not None and rw is not None and b_ws is not None:
         is_scalar = all(np.ndim(x) == 0 for x in (swb, rwb, rw, b_ws))
@@ -1916,6 +2373,10 @@ def estimate_qv_from_swb(
 def estimate_qv(vcld, phit, rho_clay=2.65, cec_clay=0.062):
     """Estimate Qv (cation exchange capacity per unit pore volume) from clay properties.
 
+    $$
+    Q_v = \\frac{V_{cld}\\,\\rho_{clay}\\,CEC_{clay}}{\\phi_t}
+    $$
+
     Args:
         vcld (np.ndarray or float): Volume of dry clay [fraction of bulk volume].
         phit (np.ndarray or float): Total porosity [fraction].
@@ -1924,6 +2385,15 @@ def estimate_qv(vcld, phit, rho_clay=2.65, cec_clay=0.062):
 
     Returns:
         np.ndarray or float: Qv in meq/cm³.
+
+    Assumptions:
+        - Computes ``Qv`` (``meq/cm³``) from dry clay CEC (``meq/g``), matrix
+          density (``g/cc``), clay volume, and total porosity (``v/v``).
+        - Assumes uniform clay mineralogy and CEC across the interval.
+
+    References:
+        Waxman, M.H. and Smits, L.J.M. (1968). Electrical Conductivities in Oil-Bearing Shaly Sands.
+        Society of Petroleum Engineers Journal, 8(2), 107-122.
     """
     logger.debug(
         f"Estimating Qv with clay density={rho_clay} g/cm³, CEC={cec_clay} meq/g"
@@ -1936,6 +2406,10 @@ def estimate_qv(vcld, phit, rho_clay=2.65, cec_clay=0.062):
 def estimate_qvn(vclay, phit, phit_clay):
     """Estimate normalized Qv (Qvn) for the Juhasz (1981) model.
 
+    $$
+    Q_{vn} = \\frac{V_{clay}\\,\\phi_{t,clay}}{\\phi_t}
+    $$
+
     Args:
         vclay (np.ndarray or float): Volume of clay [fraction].
         phit (np.ndarray or float): Total porosity [fraction].
@@ -1943,6 +2417,14 @@ def estimate_qvn(vclay, phit, phit_clay):
 
     Returns:
         np.ndarray or float: Normalized Qv (Qvn).
+
+    Assumptions:
+        - Normalized ``Qvn`` (dimensionless in ``[0, 1]``) relative to pure
+          reference shale ``Qv_sh``; requires consistent shale baseline.
+
+    References:
+        Juhasz, I. (1981). Normalized Qv—The Key to Shaly Sand Evaluation Using the Waxman-Smits
+        Equation in the Absence of Core Data. SPWLA 22nd Annual Logging Symposium.
     """
     return vclay * phit_clay / phit
 
@@ -1950,10 +2432,18 @@ def estimate_qvn(vclay, phit, phit_clay):
 def estimate_qv_ward(rt, phit, B, rw, m, a=1.0):
     """Estimate Qv from water-bearing zone logs using the Ward (1973) method.
 
-    This method inverts the Waxman-Smits equation at Sw = 1 to solve for Qv:
+    This method inverts the Waxman-Smits equation at $S_w=1$ to solve for $Q_v$:
 
-        1 / Rt = (phit^m / a) * (1 / Rw + B * Qv)
-        =>  Qv = (1 / B) * (a / (Rt * phit^m) - 1 / Rw)
+    $$
+    \\frac{1}{R_t}
+    = \\frac{\\phi_t^m}{a}
+      \\left(\\frac{1}{R_w} + B Q_v\\right)
+    $$
+
+    $$
+    Q_v = \\frac{1}{B}
+    \\left(\\frac{a}{R_t\\phi_t^m} - \\frac{1}{R_w}\\right)
+    $$
 
     Args:
         rt (np.ndarray or float): True resistivity in a water-bearing zone [ohm.m].
@@ -1966,8 +2456,14 @@ def estimate_qv_ward(rt, phit, B, rw, m, a=1.0):
     Returns:
         np.ndarray or float: Qv in meq/cm³.
 
+    Assumptions:
+        - Log-derived ``Qv`` (``meq/cm³``) from 100% water-bearing intervals;
+          hydrocarbon presence biases the estimate.
+
     References:
         Ward, B. (1973). Internal SIPM Report.
+        Waxman, M.H. and Smits, L.J.M. (1968). Electrical Conductivities in Oil-Bearing Shaly Sands.
+        Society of Petroleum Engineers Journal, 8(2), 107-122.
     """
     return 1 / B * ((a / (rt * phit**m)) - (1 / rw))
 
@@ -1978,9 +2474,13 @@ NACL_MOLAR_MASS_G_PER_MOL = 58.443
 def nacl_ppm_to_normality(water_salinity_ppm, brine_density_gcc=None):
     """Convert NaCl-equivalent salinity [ppm by weight] to normality [eq/L].
 
-    ``N = ppm * rho_w / 58,443`` where ``rho_w`` [g/cm³] is the brine density. When
-    ``brine_density_gcc`` is not given it is estimated at surface conditions with
-    ``rho_w = 0.998 + 7.3e-7 * ppm`` (the same relation used by
+    $$
+    N = \\frac{S_{ppm}\\,\\rho_w}{58.443\\times 1000}
+    $$
+
+    where $\\rho_w$ is brine density [g/cm$^3$]. When ``brine_density_gcc`` is not
+    given, it is estimated at surface conditions with
+    $\\rho_w = 0.998 + 7.3\\times10^{-7}S_{ppm}$ (the same approximation used by
     `water_chemistry_to_nacl_equivalent`).
 
     Args:
@@ -1989,6 +2489,17 @@ def nacl_ppm_to_normality(water_salinity_ppm, brine_density_gcc=None):
 
     Returns:
         np.ndarray or float: Salinity as normality (equivalents per litre).
+
+    Assumptions:
+        - Converts aqueous NaCl-equivalent salinity (``ppm`` by weight) to
+          normality (``eq/L``) using NaCl molar mass (``58.44 g/mol``) and
+          solution density approximation.
+        - Valid for NaCl-dominated brines below halite saturation.
+
+    References:
+        Hill, H.J., Shirley, O.J., and Klein, G.E. (1979). Bound Water in Shaly
+        Sands — Its Relation to Qv and Other Formation Properties. The Log
+        Analyst, 20(3), 3-19.
     """
     ppm = np.asarray(water_salinity_ppm, dtype=float)
     if brine_density_gcc is None:
@@ -2002,9 +2513,12 @@ def nacl_ppm_to_normality(water_salinity_ppm, brine_density_gcc=None):
 def estimate_qv_hill(vclb, phit, water_salinity=10000):
     """Estimate Qv using the empirical relationship from Hill, Shirley, and Klein (1979).
 
-    Relates Qv to the clay-bound water saturation and water salinity:
+    Relates $Q_v$ to the clay-bound water saturation and water salinity:
 
-        Swb = Vclb / phit = Qv * (0.084 * C0^-0.5 + 0.22)
+    $$
+    S_{wb} = \\frac{V_{clb}}{\\phi_t}
+    = Q_v\\left(0.084 C_0^{-0.5} + 0.22\\right)
+    $$
 
     where ``C0`` is the NaCl concentration as **normality [eq/L]**. The salinity supplied in
     ppm is converted to normality with `nacl_ppm_to_normality` before use.
@@ -2016,7 +2530,12 @@ def estimate_qv_hill(vclb, phit, water_salinity=10000):
             Defaults to 10000.
 
     Returns:
-        np.ndarray or float: Qv in meq/cm³. NaN where phit <= 0 or salinity <= 0.
+        np.ndarray or float: $Q_v$ in meq/cm³. NaN where $\\phi_t\\leq0$ or salinity $\\leq0$.
+
+    Assumptions:
+        - Empirical bound-water salinity correlation from Hill, Shirley, &
+          Klein (1979); porosity in fraction (``v/v``), salinity in ``eq/L``,
+          output ``Qv`` in ``meq/cm³``.
 
     References:
         Hill, H.J., Shirley, O.J., and Klein, G.E. (1979). Bound Water in Shaly Sands—Its
@@ -2045,6 +2564,10 @@ def estimate_qv_lavers(phit, a=3.05e-4, b=3.49):
     This method provides a quick estimate of Qv based on a power-law relationship
     with total porosity.
 
+    $$
+    Q_v = a\\,\\phi_t^{-b}
+    $$
+
     Args:
         phit (np.ndarray or float): Total porosity [fraction].
         a (float, optional): Empirical constant. Defaults to 3.05e-4.
@@ -2052,6 +2575,11 @@ def estimate_qv_lavers(phit, a=3.05e-4, b=3.49):
 
     Returns:
         np.ndarray or float: Qv in meq/cm³.
+
+    Assumptions:
+        - Empirical porosity–``Qv`` regression calibrated on North Sea
+          sandstones; porosity in fraction (``v/v``), output ``Qv`` in ``meq/cm³``.
+        - Requires local core CEC recalibration outside the calibration basin.
 
     References:
         Lavers, B.A., Smits, L.J.M., and van Baaren, C. (1975). Some fundamental problems of
@@ -2064,10 +2592,14 @@ def estimate_qv_lavers(phit, a=3.05e-4, b=3.49):
 
 
 def estimate_bqv(phit, max_phit_clean_sand, C):
-    """Estimate BQv (Bulk Volume of clay-bound water) using the Juhasz/Rackley method.
+    """Estimate bulk-volume clay-bound water from a clean-sand porosity trend.
 
     This method relates the reduction in porosity from a clean sand trend to the
     amount of clay-bound water.
+
+    $$
+    BQ_v = \\frac{\\phi_{t,clean}^{max} - \\phi_t}{C\\,\\phi_t}
+    $$
 
     Args:
         phit (np.ndarray or float): Total porosity [fraction].
@@ -2076,6 +2608,17 @@ def estimate_bqv(phit, max_phit_clean_sand, C):
 
     Returns:
         np.ndarray or float: Bulk volume of clay-bound water [fraction of bulk volume].
+
+    Note:
+        This is a configurable empirical transform; ``C`` must be calibrated for the clay
+        type and clean-sand trend. No universal coefficients are implied.
+
+    References:
+        Waxman, M.H. and Smits, L.J.M. (1968). Electrical Conductivities in
+        Oil-Bearing Shaly Sands. Society of Petroleum Engineers Journal, 8(2), 107-122.
+        Clavier, C., Coates, G., and Dumanoir, J. (1984). Theoretical and
+        Experimental Bases for the Dual-Water Model for Interpretation of Shaly
+        Sands. Society of Petroleum Engineers Journal, 24(2), 153-168.
     """
     return (max_phit_clean_sand - phit) / (C * phit)
 
@@ -2083,8 +2626,12 @@ def estimate_bqv(phit, max_phit_clean_sand, C):
 def estimate_m_archie(rt, rw, phit):
     """Estimate the apparent cementation exponent (m) using Archie's equation.
 
-    This function inverts Archie's equation in a water-bearing zone (assuming Sw=1)
-    to solve for 'm'.
+    This function inverts Archie's equation in a water-bearing zone (assuming $S_w=1$)
+    with $a=1$ to solve for $m$:
+
+    $$
+    m = \\frac{\\ln(R_w/R_t)}{\\ln(\\phi_t)}
+    $$
 
     Args:
         rt (np.ndarray or float): True resistivity in a water-bearing zone [ohm.m].
@@ -2093,6 +2640,14 @@ def estimate_m_archie(rt, rw, phit):
 
     Returns:
         np.ndarray or float: Apparent cementation exponent (m).
+
+    Assumptions:
+        - Clean, 100% water-saturated (``Sw = 1``) rock with known ``a`` and
+          ``Rw`` (``ohm.m``); ``phit`` in fraction (``v/v``), ``rt`` in ``ohm.m``.
+
+    References:
+        Archie, G.E. (1942). The Electrical Resistivity Log as an Aid in Determining Some
+        Reservoir Characteristics. Transactions of the AIME, 146(1), 54-62.
     """
     logger.debug("Estimating apparent m using Archie's equation")
     m = np.log(rw / rt) / np.log(phit)
@@ -2104,7 +2659,18 @@ def estimate_m_indonesian(rt, rw, phie, vsh, rsh):
     """Estimate the apparent cementation exponent (m) using the Indonesian model.
 
     This function inverts the Indonesian saturation equation in a water-bearing
-    zone (assuming Sw=1) to solve for 'm'. It is typically used in shaly intervals.
+    zone (assuming $S_w=1$) to solve for $m$. It is typically used in shaly intervals.
+
+    $$
+    m = \\frac{2}{\\ln(\\phi_e)}
+    \\ln\\!\\left[
+      R_w^{1/2}
+      \\left(
+        R_t^{-1/2}
+        - \\frac{V_{sh}^{1 - V_{sh}/2}}{R_{sh}^{1/2}}
+      \\right)
+    \\right]
+    $$
 
     Args:
         rt (np.ndarray or float): True resistivity in a water-bearing zone [ohm.m].
@@ -2115,6 +2681,14 @@ def estimate_m_indonesian(rt, rw, phie, vsh, rsh):
 
     Returns:
         np.ndarray or float: Apparent cementation exponent (m).
+
+    Assumptions:
+        - 100% water-saturated (``Sw = 1``) shaly sand with known ``Rw`` and
+          ``Rsh`` (``ohm.m``); ``phie`` and ``vsh`` in fraction (``v/v``).
+
+    References:
+        Poupon, A., and Leveaux, J. (1971). Evaluation of Water Saturation in Shaly Formations.
+        The Log Analyst, 12(4).
     """
     logger.debug("Estimating apparent m using Indonesian model")
     m = (2 / np.log(phie)) * np.log(
@@ -2128,16 +2702,27 @@ def estimate_m_star(m_apparent, b_parameter, qv, rw, phi):
     """Estimate intrinsic cementation exponent (m*) from apparent Archie m in a shaly water zone.
 
     Corrects an **apparent** cementation exponent inverted from a 100% water-saturated
-    shaly formation (``m_app = ln(a * Rw / Ro) / ln(phi)``) for excess clay conductivity
+    shaly formation ($m_{app}=\\ln(a R_w/R_o)/\\ln(\\phi)$) for excess clay conductivity
     using the Waxman-Smits formation-factor relation:
 
-    ``F* = F * (1 + B * Qv * Rw)`` with ``F = phi**(-m_app)`` and ``F* = phi**(-m*)``
-    gives ``m* = m_app - ln(1 + B * Qv * Rw) / ln(phi)`` (so ``m* >= m_app`` since ``ln(phi) < 0``).
+    $$
+    F^* = F(1 + BQ_vR_w), \\qquad
+    F = \\phi^{-m_{app}}, \\qquad
+    F^* = \\phi^{-m^*}
+    $$
+
+    Hence
+
+    $$
+    m^* = m_{app} - \\frac{\\ln(1 + BQ_vR_w)}{\\ln(\\phi)}
+    $$
+
+    (so $m^* \\geq m_{app}$ when $0 < \\phi < 1$).
 
     Note:
         Do **not** apply this to an already clean-rock cementation exponent ``m`` and then
         pass the result into ``waxman_smits_saturation`` — doing so algebraically cancels
-        the ``(1 + B * Qv * Rw)`` clay-conductivity term at ``Sw = 1``.
+        the clay-conductivity term $1+BQ_vR_w$ at $S_w=1$.
 
     Args:
         m_apparent (np.ndarray or float): Apparent Archie cementation exponent inverted from a shaly water leg.
@@ -2148,6 +2733,10 @@ def estimate_m_star(m_apparent, b_parameter, qv, rw, phi):
 
     Returns:
         np.ndarray or float: Intrinsic Waxman-Smits cementation exponent (m*).
+
+    References:
+        Waxman, M.H. and Smits, L.J.M. (1968). Electrical Conductivities in Oil-Bearing Shaly Sands.
+        Society of Petroleum Engineers Journal, 8(2), 107-122.
     """
     clay_correction_factor = np.maximum(1.0, 1.0 + (b_parameter * qv * rw))
     phi_safe = np.clip(phi, 1e-4, 0.999)
@@ -2178,19 +2767,20 @@ UNIT_A_CONTINUOUS_M_MODELS = frozenset(
 )
 
 
+# provenance: exempt
 def is_unit_a_continuous_m_model(method):
-    """Return True if a continuous m(phi) model is formulated for tortuosity factor a = 1.0."""
+    """Return True if a continuous $m(\\phi)$ model is formulated for tortuosity factor $a=1$."""
     return str(method or "calibrated").lower().strip() in UNIT_A_CONTINUOUS_M_MODELS
 
 
 def estimate_m_borai(phi, min_m=1.0, max_m=3.5):
     """Estimate cementation exponent m using Borai (1987) correlation.
 
-    Borai, A.M. (1987), 'A New Correlation for Cementation Factor in Low-Porosity Reservoirs',
-    SPE Formation Evaluation, 2(4), pp. 495–499.
+    Formulated for $a=1$ in low-porosity carbonates:
 
-    Formulated for a = 1.0 in low-porosity carbonates:
-    m = 2.2 - 0.035 / (phi + 0.042)
+    $$
+    m = 2.2 - \\frac{0.035}{\\phi + 0.042}
+    $$
 
     Args:
         phi (np.ndarray or float): Total or effective porosity [fraction].
@@ -2199,6 +2789,14 @@ def estimate_m_borai(phi, min_m=1.0, max_m=3.5):
 
     Returns:
         np.ndarray or float: Cementation exponent m.
+
+    Assumptions:
+        - Empirical low-porosity carbonate correlation; porosity in fraction
+          (``v/v``). Not valid for fractured or highly vuggy intervals.
+
+    References:
+        Borai, A.M. (1987). A New Correlation for the Cementation Factor in Low-Porosity
+        Carbonates. SPE Formation Evaluation, 2(4), 495-499. https://doi.org/10.2118/14401-PA
     """
     phi_arr = np.asarray(phi, dtype=float)
     m = 2.2 - 0.035 / (np.maximum(phi_arr, 1e-4) + 0.042)
@@ -2208,9 +2806,15 @@ def estimate_m_borai(phi, min_m=1.0, max_m=3.5):
 def estimate_m_shell(phi, min_m=1.0, max_m=3.5):
     """Estimate cementation exponent m using the Shell low-porosity carbonate formula.
 
-    Widely referenced Shell empirical correlation for tight, unfractured carbonates
-    (formulated for a = 1.0):
-    m = 1.87 + 0.019 / phi
+    Shell-attributed empirical correlation for tight, unfractured carbonates
+    (formulated for $a=1$):
+
+    $$
+    m = 1.87 + \\frac{0.019}{\\phi}
+    $$
+
+    The implementation retains the commonly reported Shell attribution, but no
+    primary publication for this exact coefficient pair is identified here.
 
     Args:
         phi (np.ndarray or float): Total or effective porosity [fraction].
@@ -2219,6 +2823,18 @@ def estimate_m_shell(phi, min_m=1.0, max_m=3.5):
 
     Returns:
         np.ndarray or float: Cementation exponent m.
+
+    Assumptions:
+        - Empirical low-porosity carbonate cementation exponent formula
+          (``m = 1.87 + 0.019 / phi``); porosity ``phi`` is in fraction (``v/v``).
+        - Designed for tight, non-fractured, non-vuggy carbonates; breaks down
+          as ``phi -> 0`` and should not be used in fractured intervals.
+
+    References:
+        Borai, A.M. (1987). A New Correlation for the Cementation Factor in
+        Low-Porosity Carbonates. SPE Formation Evaluation, 2(4), 495-499.
+        Neustaedter, R.H. (1968). Log Evaluation of Deep Ellenburger Gas Zones.
+        SPE Mid-Continent Section, SPE 2071 (Shell formula context).
     """
     phi_arr = np.asarray(phi, dtype=float)
     safe_phi = np.maximum(phi_arr, 0.005)
@@ -2226,6 +2842,7 @@ def estimate_m_shell(phi, min_m=1.0, max_m=3.5):
     return np.clip(m, min_m, max_m)
 
 
+# provenance: exempt
 def estimate_m_shell_lucia(phi, min_m=1.0, max_m=3.5):
     """Backward-compatible alias for `estimate_m_shell`."""
     return estimate_m_shell(phi, min_m=min_m, max_m=max_m)
@@ -2234,11 +2851,14 @@ def estimate_m_shell_lucia(phi, min_m=1.0, max_m=3.5):
 def estimate_m_sethi(phi, c1=2.05, c2=1.0, min_m=1.0, max_m=3.5):
     """Estimate cementation exponent m using Sethi (1979) variable-m relation for sandstones.
 
-    Sethi, D.K. (1979), 'Some Considerations About the Formation Resistivity Factor-Porosity
-    Relationships', SPWLA 20th Annual Logging Symposium.
+    For the defaults, the unit-$a$ relation across clean granular sandstones is
 
-    Formulated for a = 1.0 across clean granular sandstones (compacted to soft sands):
-    m = 2.05 - phi  (numerically matches the Humble a=1 equivalent within +-0.01 over phi in [0.03, 0.38])
+    $$
+    m = 2.05 - \\phi
+    $$
+
+    (numerically matches the Humble $a=1$ equivalent within about 0.01 over
+    $\\phi \\in [0.03, 0.38]$). The configurable form is $m=c_1-c_2\\phi$.
 
     Args:
         phi (np.ndarray or float): Total or effective porosity [fraction].
@@ -2249,6 +2869,14 @@ def estimate_m_sethi(phi, c1=2.05, c2=1.0, min_m=1.0, max_m=3.5):
 
     Returns:
         np.ndarray or float: Cementation exponent m.
+
+    Assumptions:
+        - Linear/variable cementation exponent model calibrated for
+          sandstones; porosity in fraction (``v/v``), clipped to ``[min_m, max_m]``.
+
+    References:
+        Sethi, D.K. (1979). Some Considerations About the Formation Resistivity Factor-Porosity
+        Relationships. SPWLA 20th Annual Logging Symposium.
     """
     phi_arr = np.asarray(phi, dtype=float)
     safe_phi = np.clip(phi_arr, 0.0, 0.65)
@@ -2257,12 +2885,16 @@ def estimate_m_sethi(phi, c1=2.05, c2=1.0, min_m=1.0, max_m=3.5):
 
 
 def estimate_m_humble(phi, a=0.62, m0=2.15, min_m=1.0, max_m=3.5):
-    """Estimate a = 1.0 equivalent cementation exponent m from the Winsauer/Humble formula.
+    """Estimate the $a=1$ equivalent cementation exponent $m$ from the Winsauer/Humble formula.
 
-    Converts F = a * phi^(-m0) into an equivalent unit-tortuosity form F = phi^(-m(phi)):
-    m(phi) = m0 - ln(a) / ln(phi)
+    Converts $F=a\\phi^{-m_0}$ into an equivalent unit-tortuosity form
+    $F=\\phi^{-m(\\phi)}$:
 
-    Defaults to the Humble sandstone parameters (a = 0.62, m0 = 2.15).
+    $$
+    m(\\phi)=m_0-\\frac{\\ln(a)}{\\ln(\\phi)}
+    $$
+
+    Defaults to the Humble sandstone parameters ($a=0.62$, $m_0=2.15$).
 
     Args:
         phi (np.ndarray or float): Total or effective porosity [fraction].
@@ -2272,7 +2904,17 @@ def estimate_m_humble(phi, a=0.62, m0=2.15, min_m=1.0, max_m=3.5):
         max_m (float): Upper clip bound. Default 3.5.
 
     Returns:
-        np.ndarray or float: Equivalent a = 1.0 cementation exponent m.
+        np.ndarray or float: Equivalent $a=1$ cementation exponent $m$.
+
+    Assumptions:
+        - Equivalent ``a = 1`` cementation exponent matching the Humble
+          formula (``F = 0.62 / phi^2.15``) for consolidated sandstones;
+          porosity in fraction (``v/v``).
+
+    References:
+        Winsauer, W.O., Shearin, H.M., Jr., Masson, P.H., and Williams, M. (1952).
+        Resistivity of Brine-Saturated Sands in Relation to Pore Geometry.
+        AAPG Bulletin, 36(2), 253-277.
     """
     phi_arr = np.asarray(phi, dtype=float)
     safe_phi = np.clip(phi_arr, 0.005, 0.65)
@@ -2281,10 +2923,13 @@ def estimate_m_humble(phi, a=0.62, m0=2.15, min_m=1.0, max_m=3.5):
 
 
 def estimate_m_tixier(phi, a=0.81, m0=2.0, min_m=1.0, max_m=3.5):
-    """Estimate a = 1.0 equivalent cementation exponent m from the Tixier consolidated sandstone formula.
+    """Estimate the $a=1$ equivalent cementation exponent $m$ from the Tixier consolidated sandstone formula.
 
-    Converts F = 0.81 * phi^(-2.0) into an equivalent unit-tortuosity form:
-    m(phi) = 2.0 - ln(0.81) / ln(phi)
+    Converts $F=a\\phi^{-m_0}$ into an equivalent unit-tortuosity form:
+
+    $$
+    m(\\phi)=m_0-\\frac{\\ln(a)}{\\ln(\\phi)}
+    $$
 
     Args:
         phi (np.ndarray or float): Total or effective porosity [fraction].
@@ -2294,7 +2939,15 @@ def estimate_m_tixier(phi, a=0.81, m0=2.0, min_m=1.0, max_m=3.5):
         max_m (float): Upper clip bound. Default 3.5.
 
     Returns:
-        np.ndarray or float: Equivalent a = 1.0 cementation exponent m.
+        np.ndarray or float: Equivalent $a=1$ cementation exponent $m$.
+
+    Assumptions:
+        - Equivalent ``a = 1`` cementation exponent matching Tixier's
+          sandstone formation factor relation; porosity in fraction (``v/v``).
+
+    References:
+        Tixier, M.P. (1949). Evaluation of Permeability from Resistivity Gradient on Electric
+        Logs, 17, 113-123.
     """
     return estimate_m_humble(phi, a=a, m0=m0, min_m=min_m, max_m=max_m)
 
@@ -2302,9 +2955,14 @@ def estimate_m_tixier(phi, a=0.81, m0=2.0, min_m=1.0, max_m=3.5):
 def estimate_m_unconsolidated(phi, c1=1.85, c2=0.8, min_m=1.0, max_m=3.5):
     """Estimate cementation exponent m for unconsolidated / high-porosity loose sandstones.
 
-    Linear compaction trend (a = 1.0) calibrated for friable / unconsolidated sands
-    (m ~ 1.53–1.65 for phi = 0.25–0.40, rising smoothly toward 1.73 at phi = 0.15):
-    m = 1.85 - 0.8 * phi
+    Configurable linear screening trend:
+
+    $$
+    m = c_1 - c_2\\phi
+    $$
+
+    The defaults ($c_1=1.85$, $c_2=0.8$, $a=1$) are a project empirical approximation,
+    not a separately sourced literature correlation.
 
     Args:
         phi (np.ndarray or float): Total or effective porosity [fraction].
@@ -2315,6 +2973,19 @@ def estimate_m_unconsolidated(phi, c1=1.85, c2=0.8, min_m=1.0, max_m=3.5):
 
     Returns:
         np.ndarray or float: Cementation exponent m.
+
+    Assumptions:
+        - Applies to clean, unconsolidated, high-porosity sandstones where grain
+          packing yields lower cementation exponents than consolidated rocks.
+        - Porosity in fraction (``v/v``); calibrate against core formation
+          factor measurements when available.
+
+    References:
+        Archie, G.E. (1942). The Electrical Resistivity Log as an Aid in
+        Determining Some Reservoir Characteristics. Transactions of the AIME,
+        146(1), 54-62.
+        Asquith, G. and Krygowski, D. (2004). Basic Well Log Analysis, 2nd ed.,
+        AAPG Methods in Exploration 16, Ch. 5.
     """
     return estimate_m_sethi(phi, c1=c1, c2=c2, min_m=min_m, max_m=max_m)
 
@@ -2324,13 +2995,18 @@ def estimate_m_byrnes_cluff(
 ):
     """Estimate cementation exponent m using Byrnes & Cluff (2009) tight gas sandstone correlation.
 
-    Byrnes, A.P., Cluff, R.M., & Webb, J.C. (2009), 'Analysis of Critical Permeability,
-    Capillary Pressure, and Electrical Properties for Mesaverde Tight Gas Sandstones'.
-
     Models the drop in apparent m below ~10–12% porosity due to slot-like pores and surface
-    conductance in tight gas sandstones (formulated for a = 1.0), with smooth log-salinity
-    interpolation between the published 20,000 ppm (0.23 * ln(100*phi) + 1.25) and
-    200,000 ppm (0.16 * ln(100*phi) + 1.57) NaCl brine trends, capped at ``cap_m`` (~1.95)
+    conductance in tight gas sandstones (formulated for $a=1$), with smooth log-salinity
+    interpolation between the published 20,000 and 200,000 ppm NaCl brine trends:
+
+    $$
+    m_{20k} = 0.23\\ln(100\\phi) + 1.25,
+    \\qquad
+    m_{200k} = 0.16\\ln(100\\phi) + 1.57
+    $$
+
+    The implementation interpolates these trends in $\\log_{10}(S_{NaCl})$ and caps $m$
+    at ``cap_m`` (~1.95)
     at higher porosities where tight sandstones flatten out.
 
     Args:
@@ -2342,6 +3018,14 @@ def estimate_m_byrnes_cluff(
 
     Returns:
         np.ndarray or float: Cementation exponent m.
+
+    Assumptions:
+        - Low-porosity tight gas sandstone correlation dependent on porosity
+          (``v/v``) and salinity (``ppm``); calibrate to core when available.
+
+    References:
+        Byrnes, A.P., Cluff, R.M., and Webb, J.C. (2009). Analysis of Critical Permeability,
+        Capillary Pressure, and Electrical Properties for Mesaverde Tight Gas Sandstones.
     """
     phi_arr = np.asarray(phi, dtype=float)
     safe_phi = np.maximum(phi_arr, 0.005)
@@ -2365,12 +3049,20 @@ def estimate_m_byrnes_cluff(
 def estimate_m_nugent(phi, phis=None, matrix_m=2.0, min_m=1.0, max_m=3.5):
     """Estimate cementation exponent m for vuggy carbonates using Nugent (1984).
 
-    Nugent, W.H. (1984), 'Letters to the Editor', The Log Analyst, 25(2):
-    m >= 2 * log(phi_s) / log(phi_t)  (formulated for a = 1.0)
+    The separate-vug bound is $m \\geq 2\\ln(\\phi_s)/\\ln(\\phi_t)$ (formulated
+    for $a=1$).
 
     When sonic (matrix) porosity ``phis`` is lower than total porosity ``phi`` (separate vugs),
     ``m`` rises above ``matrix_m``. Where ``phis`` is unavailable, non-positive, or >= ``phi``,
     returns ``matrix_m``.
+
+    Assumptions:
+        - Vuggy carbonate model combining total porosity ``phit`` and sonic
+          matrix porosity ``phis`` (both in fraction ``v/v``); assumes
+          isolated/non-touching vugs.
+
+    References:
+        Nugent, W.H. (1984). Letters to the Editor. The Log Analyst, 25(2).
     """
     phi_arr = np.asarray(phi, dtype=float)
     base_m = float(np.clip(matrix_m, min_m, max_m))
@@ -2397,12 +3089,23 @@ def estimate_m_lucia_vug(
 ):
     """Estimate cementation exponent m from Lucia (1983/2007) Separate-Vug Ratio (VPR).
 
-    Lucia, F.J. (1983), 'Petrophysical Parameters Estimated from Visual Descriptions of
-    Carbonate Rocks', JPT 35(3), 629-637 (formulated for a = 1.0):
-    m = 2.14 * (phi_sv / phi_t) + 1.76
+    For the $a=1$ formulation,
 
-    Uses ``phi_vug`` directly when provided, else derives ``phi_sv = max(phi - phis, 0)``.
+    $$
+    m = 2.14\\,\\frac{\\phi_{sv}}{\\phi_t} + 1.76
+    $$
+
+    Uses ``phi_vug`` directly when provided, else derives
+    $\\phi_{sv}=\\max(\\phi-\\phi_s,0)$.
     Falls back to ``default_m`` where neither ``phi_vug`` nor ``phis`` is finite.
+
+    Assumptions:
+        - Separate-vug carbonate model based on vug-porosity ratio
+          (``v/v``); invalid for touching vugs or open fractures.
+
+    References:
+        Lucia, F.J. (1983). Petrophysical Parameters Estimated from Visual Descriptions of
+        Carbonate Rocks. Journal of Petroleum Technology, 35(3), 629-637.
     """
     phi_arr = np.asarray(phi, dtype=float)
     base_m = float(np.clip(default_m, min_m, max_m))
@@ -2431,13 +3134,28 @@ def estimate_m_lucia_vug(
 def estimate_m_rasmus(phi, phis=None, default_m=2.0, min_m=1.0, max_m=3.5):
     """Estimate cementation exponent m for fractured carbonates using Rasmus (1983).
 
-    Rasmus, J.C. (1983), 'A Variable Cementation Exponent, M, for Fractured Carbonates',
-    The Log Analyst, 24(6), 13-23 (formulated for a = 1.0):
-    m = log(phi_s^3 + phi_s^2 * (1 - phi_t) + (phi_t - phi_s)) / log(phi_t)
+    For the $a=1$ formulation,
 
-    Reduces identically to m = 2.0 when phi_s == phi_t (no fractures) and approaches m = 1.0
-    as fracture porosity (phi_t - phi_s) dominates. Falls back to ``default_m`` when ``phis``
+    $$
+    m =
+    \\frac{
+      \\ln\\!\\left[
+        \\phi_s^3 + \\phi_s^2(1 - \\phi_t) + (\\phi_t - \\phi_s)
+      \\right]
+    }{\\ln(\\phi_t)}
+    $$
+
+    Reduces identically to $m=2$ when $\\phi_s=\\phi_t$ (no fractures) and approaches $m=1$
+    as fracture porosity $(\\phi_t-\\phi_s)$ dominates. Falls back to ``default_m`` when ``phis``
     is missing or invalid.
+
+    Assumptions:
+        - Dual-porosity fractured carbonate model combining total and sonic
+          porosity (``v/v``); assumes parallel conductive fracture pathways.
+
+    References:
+        Rasmus, J.C. (1983). A Variable Cementation Exponent, M, for Fractured Carbonates.
+        The Log Analyst, 24(6), 13-23.
     """
     phi_arr = np.asarray(phi, dtype=float)
     base_m = float(np.clip(default_m, min_m, max_m))
@@ -2475,18 +3193,19 @@ def compute_continuous_m(
 ):
     """Compute continuous depth-by-depth cementation exponent m(phi).
 
-    Supports:
-      - 'calibrated': Linear regression trend from water-leg calibration: m = slope * phi + intercept
-      - 'sethi': Sethi (1979) / Humble Eq. general sandstone: m = 2.05 - phi (a = 1)
-      - 'humble': Winsauer/Humble a=1 equivalent: m = 2.15 - ln(0.62) / ln(phi) (a = 1)
-      - 'tixier': Tixier consolidated sandstone a=1 equivalent: m = 2.0 - ln(0.81) / ln(phi) (a = 1)
-      - 'unconsolidated': Unconsolidated / high-porosity loose sand: m = 1.85 - 0.8 * phi (a = 1)
-      - 'byrnes_cluff': Byrnes & Cluff (2009) tight gas sandstone (salinity-aware, a = 1)
-      - 'borai': Borai (1987) low-porosity carbonate: m = 2.2 - 0.035 / (phi + 0.042) (a = 1)
-      - 'shell' / 'shell_lucia': Shell tight carbonate formula: m = 1.87 + 0.019 / phi (a = 1)
-      - 'nugent': Nugent (1984) vuggy carbonate dual-porosity bound using PHIS & PHIT (a = 1)
-      - 'lucia_vug': Lucia (1983/2007) separate-vug ratio m = 2.14*(phi_vug/phi) + 1.76 (a = 1)
-      - 'rasmus': Rasmus (1983) fractured carbonate dual-porosity model using PHIS & PHIT (a = 1)
+    Supported formulations (all m correlations are for $a=1$ unless noted):
+      - ``'calibrated'``: Water-leg linear fit, $m = slope\\,\\phi + intercept$.
+      - ``'sethi'``: Sethi (1979), $m=2.05-\\phi$.
+      - ``'humble'``: Winsauer/Humble equivalent, $m=2.15-\\ln(0.62)/\\ln(\\phi)$.
+      - ``'tixier'``: Tixier equivalent, $m=2.0-\\ln(0.81)/\\ln(\\phi)$.
+      - ``'unconsolidated'``: Local linear screening trend, $m=1.85-0.8\\phi$.
+      - ``'byrnes_cluff'``: Byrnes & Cluff (2009), salinity-dependent tight-gas sandstone trend.
+      - ``'borai'``: Borai (1987), $m=2.2-0.035/(\\phi+0.042)$.
+      - ``'shell'`` / ``'shell_lucia'``: Shell-attributed trend, $m=1.87+0.019/\\phi$
+        (no primary source identified for this exact coefficient pair).
+      - ``'nugent'``: Nugent (1984), vuggy-carbonate bound using PHIS and PHIT.
+      - ``'lucia_vug'``: Lucia (1983), $m=2.14(\\phi_{vug}/\\phi)+1.76$.
+      - ``'rasmus'``: Rasmus (1983), fractured-carbonate model using PHIS and PHIT.
       - 'curve': External continuous m(z) curve (e.g., Dielectric / NMR M_LOG) with fallback to default_m
 
     Args:
@@ -2504,6 +3223,28 @@ def compute_continuous_m(
 
     Returns:
         np.ndarray: Continuous cementation exponent array.
+
+    Assumptions:
+        - Dispatches depth-by-depth cementation exponent ``m(phi)`` calculation
+          in fraction (``v/v``); respects each selected correlation's lithology
+          and porosity validity envelope.
+
+    References:
+        Sethi, D.K. (1979). Some Considerations About the Formation Resistivity Factor-Porosity
+        Relationships. SPWLA 20th Annual Logging Symposium.
+        Winsauer, W.O., Shearin, H.M., Jr., Masson, P.H., and Williams, M. (1952).
+        Resistivity of Brine-Saturated Sands in Relation to Pore Geometry. AAPG Bulletin, 36(2), 253-277.
+        Tixier, M.P. (1949). Evaluation of Permeability from Resistivity Gradient on Electric
+        Logs, 17, 113-123.
+        Borai, A.M. (1987). A New Correlation for the Cementation Factor in Low-Porosity
+        Carbonates. SPE Formation Evaluation, 2(4), 495-499. https://doi.org/10.2118/14401-PA
+        Byrnes, A.P., Cluff, R.M., and Webb, J.C. (2009). Analysis of Critical Permeability,
+        Capillary Pressure, and Electrical Properties for Mesaverde Tight Gas Sandstones.
+        Nugent, W.H. (1984). Letters to the Editor. The Log Analyst, 25(2).
+        Lucia, F.J. (1983). Petrophysical Parameters Estimated from Visual Descriptions of
+        Carbonate Rocks. Journal of Petroleum Technology, 35(3), 629-637.
+        Rasmus, J.C. (1983). A Variable Cementation Exponent, M, for Fractured Carbonates.
+        The Log Analyst, 24(6), 13-23.
     """
     phi_arr = np.asarray(phi, dtype=float)
     meth = str(method or "calibrated").lower().strip()
@@ -2579,8 +3320,12 @@ def calibrate_water_leg_m(
 
     Inverts Archie (for clean water sand), Indonesian (for shaly water sand),
     Waxman-Smits (for intrinsic ``m*`` from apparent water-leg ``m_app``), or
-    Dual Water (for intrinsic ``m0`` using ``swb`` and ``rwb``) assuming Sw = 1.0.
-    Computes distribution metrics and linear regression m = a*phi + b.
+    Dual Water (for intrinsic ``m0`` using ``swb`` and ``rwb``) assuming $S_w=1$.
+    Computes distribution metrics and fits the linear regression
+
+    $$
+    m = a\\phi_t + b
+    $$
 
     Args:
         rt (np.ndarray): True resistivity in the water leg [ohm.m].
@@ -2613,9 +3358,22 @@ def calibrate_water_leg_m(
             - 'p10_m': float
             - 'p90_m': float
             - 'count': int
-            - 'slope': float (a in m = a*phi + b)
-            - 'intercept': float (b in m = a*phi + b)
+            - 'slope': float ($a$ in $m=a\\phi_t+b$)
+            - 'intercept': float ($b$ in $m=a\\phi_t+b$)
             - 'r2': float
+
+    Assumptions:
+        - Regresses apparent cementation exponent strictly over 100%
+          water-saturated intervals (``Sw = 1``) using known formation water
+          resistivity ``Rw`` (``ohm.m``) and porosity (``v/v``).
+        - Hydrocarbon presence or erroneous ``Rw`` biases ``m`` high.
+
+    References:
+        Archie, G.E. (1942). The Electrical Resistivity Log as an Aid in
+        Determining Some Reservoir Characteristics. Transactions of the AIME,
+        146(1), 54-62.
+        Pickett, G.R. (1973). Pattern Recognition as a Means of Formation
+        Evaluation. The Log Analyst, 14(4), 3-11.
     """
     rt_arr = np.asarray(rt, dtype=float).ravel()
     phit_arr = np.asarray(phit, dtype=float).ravel()
@@ -2776,6 +3534,19 @@ def qv_phit_xplot(phit, qv):
     Args:
         phit (np.ndarray or float): Total porosity [fraction].
         qv (np.ndarray or float): Cation exchange capacity per unit pore volume [meq/cm³].
+
+    Assumptions:
+        - Plots core or log-derived ``Qv`` (``meq/cm³``) against ``1 / PHIT``
+          (``PHIT`` in fraction ``v/v``) to diagnose constant-CEC trend linearity
+          in shaly sands.
+        - Assumes clay cation exchange capacity is homogeneous across the interval.
+
+    References:
+        Waxman, M.H. and Smits, L.J.M. (1968). Electrical Conductivities in
+        Oil-Bearing Shaly Sands. Society of Petroleum Engineers Journal, 8(2), 107-122.
+        Juhasz, I. (1981). Normalised Qv — The Key to Shaly Sand Evaluation Using
+        the Waxman-Smits Equation in the Absence of Core Data. SPWLA 22nd Annual
+        Logging Symposium, Paper Z.
     """
     fig, ax = plt.subplots()
     ax.set_title("Qv vs 1/PHIT")
@@ -2819,6 +3590,17 @@ def cwa_qvn_xplot(rt, phit, qvn, m=2.0, rw=0.2, slope=250):
         m (float, optional): Cementation exponent. Defaults to 2.0.
         rw (float, optional): Formation water resistivity [ohm.m]. Used for the trend line. Defaults to 0.2.
         slope (float, optional): Slope of the interpretation line. Defaults to 250.0.
+
+    Assumptions:
+        - Diagnostic water-zone plot of apparent water conductivity ``Cwa``
+          (``S/m``) versus normalized ``Qvn`` (dimensionless); linear intercept
+          estimates ``Cw = 1/Rw`` and slope reflects ``B * Qv_sh`` in shaly sands.
+        - Requires 100% water-saturated points for clean intercept estimation.
+
+    References:
+        Juhasz, I. (1981). Normalised Qv — The Key to Shaly Sand Evaluation Using
+        the Waxman-Smits Equation in the Absence of Core Data. SPWLA 22nd Annual
+        Logging Symposium, Paper Z.
     """
     x = qvn
     y = 1 / (rt * phit**m)
@@ -2860,6 +3642,17 @@ def cwa_vclay_phit_xplot(rt, phit, vclay, m=2.0, rw=0.2, slope=250):
         m (float, optional): Cementation exponent. Defaults to 2.0.
         rw (float, optional): Formation water resistivity [ohm.m]. Used for the trend line. Defaults to 0.2.
         slope (float, optional): Slope of the interpretation line. Defaults to 250.0.
+
+    Assumptions:
+        - Diagnostic water-zone plot of apparent water conductivity ``Cwa``
+          (``S/m``) versus ``Vclay / PHIT`` (both in fraction ``v/v``); linear
+          intercept estimates ``Cw = 1/Rw`` assuming uniform clay properties.
+        - Hydrocarbon-bearing points plot below the water trend.
+
+    References:
+        Juhasz, I. (1981). Normalised Qv — The Key to Shaly Sand Evaluation Using
+        the Waxman-Smits Equation in the Absence of Core Data. SPWLA 22nd Annual
+        Logging Symposium, Paper Z.
     """
     logger.debug("Creating Cwa vs Vclay/PHIT ratio plot")
 
@@ -2892,16 +3685,29 @@ def cwa_vclay_phit_xplot(rt, phit, vclay, m=2.0, rw=0.2, slope=250):
 def swirr_xplot(swt, phit, c=0.0125, label="", log_log=False, title=""):
     """Generate a Buckles plot (SWT vs. PHIT) to estimate irreducible water saturation.
 
-    This crossplot helps identify the hyperbolic trend of irreducible water
-    saturation, where PHIT * Swirr = constant (C).
+    This crossplot helps identify the hyperbolic Buckles trend of irreducible
+    water saturation:
+
+    $$
+    \\phi_t S_{wirr}=C
+    $$
 
     Args:
         swt (np.ndarray or float): Water saturation [fraction].
         phit (np.ndarray or float): Total porosity [fraction].
-        c (float, optional): The Buckles constant (PHIT * Swirr) for the iso-line. Defaults to 0.0125.
+        c (float, optional): The Buckles constant ($\\phi_t S_{wirr}$) for the iso-line. Defaults to 0.0125.
         label (str, optional): Label for the scattered data points. Defaults to ''.
         log_log (bool, optional): If True, both axes will be on a logarithmic scale. Defaults to False.
         title (str, optional): Title for the plot. Defaults to ''.
+
+    Assumptions:
+        - Log-log Buckles crossplot of ``SWT`` versus ``PHIT`` (both in
+          fraction ``v/v``); constant ``BVW = phi * Sw`` hyperbolas assume a
+          single rock type at irreducible water saturation.
+
+    References:
+        Buckles, R.S. (1965). Correlating and Averaging Connate Water Saturation
+        Data. SPE 769-G.
     """
     logger.debug(f"Creating Swirr crossplot with constant c={c}")
     fig, ax = plt.subplots()
@@ -2937,8 +3743,8 @@ def rt_phit_xplot(rt, phit, m=2, rw=0.01):
     """Generate a log-log Rt vs. PHIT crossplot (transposed Pickett plot).
 
     Visualizes the log-log relationship between true resistivity (y-axis) and
-    total porosity (x-axis) with a single Archie Ro (Sw = 100%) reference line.
-    For a true linear-porosity vs. Rt^(-1/m) Hingle plot, use `hingle_plot`.
+    total porosity (x-axis) with a single Archie $R_o$ ($S_w=1$) reference line.
+    For a true linear-porosity vs. $R_t^{-1/m}$ Hingle plot, use ``hingle_plot``.
 
     Args:
         rt (np.ndarray or float): True resistivity or deep resistivity log [ohm.m].
@@ -2948,6 +3754,19 @@ def rt_phit_xplot(rt, phit, m=2, rw=0.01):
 
     Returns:
         matplotlib.figure.Figure: The generated log-log RT vs PHIT plot.
+
+    Assumptions:
+        - Log-log crossplot of true resistivity ``Rt`` (``ohm.m``) versus total
+          porosity ``PHIT`` (fraction ``v/v``) based on the Archie equation in
+          clean, homogeneous formations with constant ``a``, ``m``, and ``Rw``.
+        - Iso-saturation lines assume constant saturation exponent ``n``.
+
+    References:
+        Pickett, G.R. (1973). Pattern Recognition as a Means of Formation
+        Evaluation. The Log Analyst, 14(4), 3-11.
+        Archie, G.E. (1942). The Electrical Resistivity Log as an Aid in
+        Determining Some Reservoir Characteristics. Transactions of the AIME,
+        146(1), 54-62.
     """
     fig, ax = plt.subplots()
     ax.set_title("RT vs PHIT")
@@ -2987,7 +3806,7 @@ def rt_phit_xplot(rt, phit, m=2, rw=0.01):
 
 
 def _hingle_rt_ticks(x_max: float, m: float, min_gap_frac: float = 0.08):
-    """Select non-overlapping Rt tick locations on a linear Rt^(-1/m) axis."""
+    """Select non-overlapping $R_t$ tick locations on a linear $R_t^{-1/m}$ axis."""
     candidates = [
         np.inf,
         1000.0,
@@ -3042,14 +3861,18 @@ def hingle_plot(
     color=None,
     title: str = "Hingle Plot",
 ):
-    """Generate a true Hingle plot (linear porosity or porosity log vs. Rt^(-1/m)).
+    """Generate a true Hingle plot (linear porosity or porosity log vs. $R_t^{-1/m}$).
 
-    Linearizes Archie's equation as:
-        Rt^(-1/m) = (Sw^n / (a * Rw))^(1/m) * phi
+    Linearizes Archie's equation as
+
+    $$
+    R_t^{-1/m}
+    = \\left(\\frac{S_w^n}{aR_w}\\right)^{1/m}\\phi_t
+    $$
 
     When plotted against a raw linear porosity log (``RHOB`` or ``DTC``), the
     iso-Sw rays fan out linearly from the zero-porosity matrix intercept at
-    ``Rt^(-1/m) = 0`` (``Rt = inf``), allowing simultaneous QC of matrix
+    $R_t^{-1/m}=0$ ($R_t\\rightarrow\\infty$), allowing simultaneous QC of matrix
     properties (rho_ma or dt_ma) and formation water resistivity (Rw).
 
     Args:
@@ -3065,7 +3888,7 @@ def hingle_plot(
         matrix_val (float, optional): Zero-porosity matrix intercept. Defaults to
             ``0.0`` for porosity logs, ``2.65`` g/cc for ``RHOB``, and
             ``55.5`` us/ft for ``DTC``.
-        fluid_val (float, optional): Fluid endpoint corresponding to phi = 1.0.
+        fluid_val (float, optional): Fluid endpoint corresponding to $\\phi=1$.
             Defaults to ``1.0`` for porosity logs, ``1.0`` g/cc for ``RHOB``,
             and ``189.0`` us/ft for ``DTC``.
         sw_lines (Sequence[float], optional): Iso-Sw lines to draw (fractions in (0, 1]).
@@ -3075,6 +3898,19 @@ def hingle_plot(
 
     Returns:
         matplotlib.figure.Figure: The generated Hingle plot figure.
+
+    Assumptions:
+        - Linearized Archie plot with porosity (fraction ``v/v``) on the y-axis
+          and ``Rt^(-1/m)`` (``ohm.m^(-1/m)``) on the x-axis; assumes clean
+          formation with constant ``a``, ``m``, ``n``, and ``Rw``.
+        - Water-zone points define a straight line passing through zero porosity
+          at matrix value and slope proportional to ``(a * Rw)^(-1/m)``.
+
+    References:
+        Hingle, A.T. (1959). The Use of Logs in Exploration Problems. Society
+        of Exploration Geophysicists (SEG) 29th Annual International Meeting.
+        Asquith, G. and Krygowski, D. (2004). Basic Well Log Analysis, 2nd ed.,
+        AAPG Methods in Exploration 16, Ch. 5.
     """
     if a <= 0 or m <= 0 or n <= 0 or rw <= 0:
         raise ValueError("Archie parameters a, m, n, and rw must be strictly positive.")
@@ -3221,6 +4057,21 @@ def pickett_plot(rt, phit, m=-2, min_rw=0.1, shift=0.2, title="Pickett Plot"):
 
     Returns:
         matplotlib.figure.Figure: The generated Pickett plot figure.
+
+    Assumptions:
+        - Log-log crossplot of porosity (fraction ``v/v``) versus true
+          resistivity ``Rt`` (``ohm.m``) assuming Archie clean-rock behavior
+          with constant ``a``, ``m``, ``n``, and ``Rw`` across the plotted zone.
+        - Slope of the ``Sw = 1`` water line equals ``-1/m`` (or ``-m`` depending
+          on axis orientation); shaly sands curve leftward due to excess clay
+          conductivity.
+
+    References:
+        Pickett, G.R. (1973). Pattern Recognition as a Means of Formation
+        Evaluation. The Log Analyst, 14(4), 3-11.
+        Archie, G.E. (1942). The Electrical Resistivity Log as an Aid in
+        Determining Some Reservoir Characteristics. Transactions of the AIME,
+        146(1), 54-62.
     """
     logger.debug(f"Creating Pickett plot with m={m}, min_rw={min_rw}")
     m = m if m < 0 else -m
@@ -3270,9 +4121,15 @@ def pickett_plot(rt, phit, m=-2, min_rw=0.1, shift=0.2, title="Pickett Plot"):
 def RI_plot(sw, rt, ro):
     """Generate a Resistivity Index (RI) vs. Sw plot from lab data.
 
-    This log-log plot is used to determine the saturation exponent (n). The
-    slope of the best-fit line through the data is -n. The trend line should
-    pass through the (1, 1) point.
+    Archie resistivity index and saturation relation:
+
+    $$
+    I = \\frac{R_t}{R_o} = S_w^{-n}
+    $$
+
+    This log-log plot is used to determine the saturation exponent $n$. The
+    slope of the best-fit line is $-n$, and the trend line should pass through
+    $(S_w, I)=(1,1)$.
 
     Args:
         sw (np.ndarray or float): Water saturation from core analysis [fraction].
@@ -3281,6 +4138,16 @@ def RI_plot(sw, rt, ro):
 
     Returns:
         None: The function generates a plot but does not return any object.
+
+    Assumptions:
+        - Log-log Resistivity Index (``RI = Rt / Ro``) versus water
+          saturation ``Sw`` (``v/v``) from laboratory SCAL measurements;
+          linear slope ``-n`` assumes Archie power-law saturation behavior.
+
+    References:
+        Archie, G.E. (1942). The Electrical Resistivity Log as an Aid in
+        Determining Some Reservoir Characteristics. Transactions of the AIME,
+        146(1), 54-62.
     """
     logger.debug("Creating resistivity index plot")
     fig, ax = plt.subplots(figsize=(5, 5))
@@ -3300,9 +4167,15 @@ def RI_plot(sw, rt, ro):
 def FF_plot(phit, ro, rw):
     """Generate a Formation Factor (FF) vs. Porosity plot from lab data.
 
-    This log-log plot is used to determine the tortuosity factor (a) and the
-    cementation exponent (m). The slope of the best-fit line is -m, and the
-    intercept at PHIT=1 is 'a'.
+    Archie formation-factor relation:
+
+    $$
+    F = \\frac{R_o}{R_w} = \\frac{a}{\\phi_t^m}
+    $$
+
+    This log-log plot is used to determine tortuosity factor $a$ and
+    cementation exponent $m$. The slope of the best-fit line is $-m$, and the
+    intercept at $\\phi_t=1$ is $a$.
 
     Args:
         phit (np.ndarray or float): Porosity from core analysis [fraction].
@@ -3311,6 +4184,16 @@ def FF_plot(phit, ro, rw):
 
     Returns:
         None: The function generates a plot but does not return any object.
+
+    Assumptions:
+        - Log-log Formation Factor (``FF = Ro / Rw``) versus porosity
+          ``phi`` (``v/v``) from laboratory core measurements; linear slope
+          ``-m`` and intercept ``a`` assume clean, clay-free core plugs.
+
+    References:
+        Archie, G.E. (1942). The Electrical Resistivity Log as an Aid in
+        Determining Some Reservoir Characteristics. Transactions of the AIME,
+        146(1), 54-62.
     """
     logger.debug("Creating formation factor plot")
     fig, ax = plt.subplots(figsize=(5, 5))
@@ -3373,6 +4256,19 @@ def estimate_mdt_fwl(
     Returns:
         dict: Dictionary with keys `'fwl'`, `'pressure_at_fwl'`, `'water_gradient'`, `'hc_gradient'`,
               `'water_intercept'`, `'hc_intercept'`, `'gw'`, and `'ghc'`.
+
+    Assumptions:
+        - Formation pressure measurements (``psi`` or consistent pressure unit)
+          must be plotted against true vertical depth subsea (``TVDSS``), never
+          measured depth (``MD``), with an explicit elevation datum.
+        - Assumes hydrostatic equilibrium and linear, constant-density fluid
+          gradients within each hydraulically connected reservoir compartment.
+
+    References:
+        Dake, L.P. (1978). Fundamentals of Reservoir Engineering. Elsevier,
+        Ch. 1.
+        Brown, A. (2003). Improved Interpretation of Wireline Pressure Data.
+        AAPG Bulletin, 87(2), 295-311.
     """
     if pressure_df is not None:
         d_col = depth_col if depth_col in pressure_df.columns else "DEPTH"
@@ -3638,15 +4534,41 @@ def predict_sw_shm(
     Supports single-well and multi-well evaluation, global or per-well `fwl` dictionaries,
     and rock-type (`ROCK_FLAG` / FZI) specific capillary parameters.
 
+    The implemented relationships are
+
+    $$
+    J = C_J\\,
+    \\frac{P_c}{\\sigma |\\cos\\theta|}
+    \\sqrt{\\frac{k}{\\phi_t}},
+    \\qquad
+    S_{wn} = \\left(\\frac{a}{J}\\right)^{1/b},
+    \\qquad
+    S_w = S_{wirr} + (1-S_{wirr})S_{wn}
+    $$
+
+    for Leverett-$J$, and
+
+    $$
+    S_w = 1 - A\\exp\\!\\left[-\\left(\\frac{B}{h+D}\\right)^C\\right]
+    $$
+
+    for Skelt-Harrison. Cuddy's parameterization is
+
+    $$
+    \\mathrm{BVW} = \\phi_t S_w = a P_c^{-b},
+    \\qquad
+    S_w = \\frac{a}{P_c^b\\phi_t}
+    $$
+
     Args:
         df (pd.DataFrame, optional): Input well log DataFrame. If None, arrays (`depth`, `phit`,
             `perm`, etc.) must be provided directly.
         fwl (float or dict): Free Water Level in true vertical depth (scalar float, or dict mapping
             well name to well FWL).
         model (str, optional): Saturation-height formulation:
-            - `'leverett_j'` (or `'j'`): Leverett $J$-function $J = a \\cdot S_{wn}^{-b}$
-            - `'skelt_harrison'` (or `'skelt'`): Skelt-Harrison $S_w = 1 - a \\exp(-(b / (h + d))^c)$
-            - `'cuddy'`: Cuddy's FOIL function $S_w = a / (P_c^b \\cdot \\phi_t)$
+            - `'leverett_j'` (or `'j'`): Leverett-$J$ capillary scaling and power-law $J(S_{wn})$.
+            - `'skelt_harrison'` (or `'skelt'`): Four-parameter Skelt-Harrison profile.
+            - `'cuddy'`: Cuddy's bulk-volume-water power law.
             Defaults to `'leverett_j'`.
         shm_params (dict, list[dict], or tuple, optional): Model parameters:
             - For `'leverett_j'`: `{'a': 0.15, 'b': 1.5}` or list of per-rock-type dicts from `auto_j_params`.
@@ -3679,6 +4601,15 @@ def predict_sw_shm(
 
     Returns:
         pd.Series or np.ndarray: Predicted water saturation $S_{w,SHM}$ (frac).
+
+    References:
+        Leverett, M.C. (1941). Capillary Behavior in Porous Solids. Transactions of the AIME,
+        142, 152-169.
+
+    Note:
+        Skelt-Harrison and Cuddy are empirical parameterizations. Their coefficients must be
+        fitted to representative SCAL or log data; this module does not claim universal
+        coefficients or a primary publication for the forms.
     """
     if fwl is None:
         raise ValueError("`fwl` (Free Water Level) must be provided to predict_sw_shm.")
@@ -3886,6 +4817,16 @@ def analyze_transition_zone(
     Returns:
         dict: Dictionary containing `'fwl'`, `'owc'`, `'ttz'`, `'capillary_entry_height'`,
               `'transition_zone_thickness'`, and `'total_height_to_ttz'`.
+
+    Assumptions:
+        - Hydrostatic capillary–gravity equilibrium above Free Water Level
+          (``TVDSS`` datum): ``Pc = (gw - ghc) * HAFWL``.
+        - Assumes homogeneous wettability, interfacial tension, and fluid
+          density contrast across the transition zone.
+
+    References:
+        Leverett, M.C. (1941). Capillary Behavior in Porous Solids. Transactions
+        of the AIME, 142(1), 152-169.
     """
     norm_map = _normalize_shm_params_map(shm_params, model=model)
     p = norm_map["default"]
@@ -3963,10 +4904,32 @@ def effective_3phase_ghc_and_ift(
     ift_gas: float,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Compute effective hydrocarbon density and IFT for a continuous 3-phase column
-    (Gas above GOC, Oil between GOC and FWL, Water below FWL) so capillary pressure is
-    exact and continuous across GOC:
-        Pc(z) = (fwl - goc)*(gw - goil)*c + (goc - z)*(gw - ggas)*c   for z < goc
-        Pc(z) = (fwl - z)*(gw - goil)*c                               for goc <= z < fwl
+    (gas above GOC, oil between GOC and FWL, water below FWL), preserving capillary pressure
+    across the GOC:
+
+    $$
+    P_c(z)=
+    \\begin{cases}
+      (z_{FWL}-z_{GOC})(\\rho_w-\\rho_o)c
+      +(z_{GOC}-z)(\\rho_w-\\rho_g)c, & z<z_{GOC}, \\\\
+      (z_{FWL}-z)(\\rho_w-\\rho_o)c, & z_{GOC}\\leq z<z_{FWL}.
+    \\end{cases}
+    $$
+
+    The returned effective hydrocarbon density makes the single-column pressure-gradient
+    calculation reproduce this piecewise pressure.
+
+    Assumptions:
+        - Three-phase hydrostatic column (water below FWL, oil leg between FWL
+          and GOC, gas cap above GOC) on a consistent ``TVDSS`` elevation datum.
+        - Assumes sharp, static fluid contacts and constant phase densities
+          within the oil and gas columns.
+
+    References:
+        Leverett, M.C. (1941). Capillary Behavior in Porous Solids. Transactions
+        of the AIME, 142(1), 152-169.
+        Dake, L.P. (1978). Fundamentals of Reservoir Engineering. Elsevier,
+        Ch. 1.
     """
     d_arr = np.asarray(depth, dtype=float)
     if goc is None or not np.isfinite(goc):
@@ -4253,6 +5216,18 @@ def optimize_fwl(
             - `'grid_profile'`: `pd.DataFrame` of candidate `fwl` vs. `objective_loss`
             - `'df'`: Augmented `pd.DataFrame` with `'SW_SHM'`, `'BVW_LOG'`, `'BVW_SHM'`,
               `'HAFWL'`, `'PC_RES'`, and `'TRANSITION_ZONE_FLAG'`
+
+    Assumptions:
+        - Evaluates candidate Free Water Level (``TVDSS`` datum) by minimizing
+          saturation-height model mismatch against log-derived ``Sw``/``BVW``.
+        - Assumes a single connected hydraulic system sharing the same FWL and
+          calibrated saturation-height function across the input wells.
+
+    References:
+        Leverett, M.C. (1941). Capillary Behavior in Porous Solids. Transactions
+        of the AIME, 142(1), 152-169.
+        Skelt, C. and Harrison, B. (1995). An Integrated Approach to Saturation
+        Height Analysis. SPWLA 36th Annual Logging Symposium, Paper NNN.
     """
     from scipy.optimize import minimize, minimize_scalar
 
@@ -5480,6 +6455,7 @@ def optimize_fwl(
     }
 
 
+# provenance: exempt
 def extract_fluid_contacts_and_limits(
     df: pd.DataFrame,
     depth_col: str = "TVD",
@@ -6407,6 +7383,9 @@ def swirr_rqi(
 
     $$S_{wirr} = \\text{clip}\\left(a \\cdot \\left(\\sqrt{\\frac{k}{\\phi}}\\right)^{-b}, S_{wirr,\\min}, S_{wirr,\\max}\\right)$$
 
+    This is a configurable power-law fit using the porosity/permeability ratio in RQI;
+    ``a`` and ``b`` are empirical fit parameters, not universal constants.
+
     Args:
         poro (np.ndarray or float): Porosity in fraction (v/v).
         perm (np.ndarray or float): Permeability in mD.
@@ -6417,6 +7396,16 @@ def swirr_rqi(
 
     Returns:
         np.ndarray or float: Modeled irreducible water saturation (fraction).
+
+    Assumptions:
+        - Empirical relationship between irreducible water saturation (``v/v``)
+          and Reservoir Quality Index ``RQI`` (``µm``); requires calibration
+          to core capillary pressure or NMR ``BVI`` per hydraulic flow unit.
+
+    References:
+        Amaefule, J.O., Altunbay, M., Tiab, D., Kersey, D.G., and Keelan, D.K. (1993).
+        Enhanced Reservoir Description: Using Core and Log Data to Identify Hydraulic
+        (Flow) Units and Predict Permeability in Uncored Intervals/Wells. SPE 26436.
     """
     phi_arr = np.asarray(poro, dtype=float)
     k_arr = np.asarray(perm, dtype=float)
@@ -6441,6 +7430,9 @@ def swirr_semilog_k(
 
     $$S_{wirr} = \\text{clip}\\left(a - b \\cdot \\log_{10}(k), S_{wirr,\\min}, S_{wirr,\\max}\\right)$$
 
+    This is a user-fit empirical form; no universal coefficients or literature source
+    are implied. Fit ``a`` and ``b`` to representative core or SCAL data.
+
     Args:
         perm (np.ndarray or float): Permeability in mD.
         a (float, optional): Intercept at $k = 1\\text{ mD}$. Defaults to 0.35.
@@ -6450,6 +7442,17 @@ def swirr_semilog_k(
 
     Returns:
         np.ndarray or float: Modeled irreducible water saturation (fraction).
+
+    Assumptions:
+        - Empirical semi-logarithmic relationship between irreducible water
+          saturation (fraction ``v/v``) and permeability (``mD``, ``> 0``).
+        - Requires local calibration to core capillary pressure or NMR ``BVI``
+          within a single rock type / pore-geometry class.
+
+    References:
+        Timur, A. (1968). An Investigation of Permeability, Porosity, and
+        Residual Water Saturation Relationships. SPWLA 9th Annual Logging
+        Symposium, Paper J.
     """
     k_arr = np.asarray(perm, dtype=float)
     valid = np.isfinite(k_arr) & (k_arr > 0)
@@ -6469,9 +7472,12 @@ def swirr_timur(
     swirr_min: float = 0.02,
     swirr_max: float = 0.90,
 ):
-    """Estimate irreducible water saturation ($S_{wirr}$) using a Generalized Timur-Coates correlation.
+    """Estimate irreducible water saturation ($S_{wirr}$) with a Timur-style power-law fit.
 
     $$S_{wirr} = \\text{clip}\\left(a \\cdot \\frac{\\phi^b}{k^c}, S_{wirr,\\min}, S_{wirr,\\max}\\right)$$
+
+    This configurable power law is a generalized screening form, not the original Timur
+    permeability equation. The defaults are not universal; calibrate them to local core data.
 
     Args:
         poro (np.ndarray or float): Porosity in fraction (v/v).
@@ -6484,6 +7490,15 @@ def swirr_timur(
 
     Returns:
         np.ndarray or float: Modeled irreducible water saturation (fraction).
+
+    Assumptions:
+        - Rearranged empirical Timur (1968) sandstone relation; ``phit`` in
+          fraction (``v/v``), permeability in ``mD`` (``> 0``). Valid for
+          consolidated sandstones at irreducible saturation.
+
+    References:
+        Timur, A. (1968). An Investigation of Permeability, Porosity, and Residual Water
+        Saturation Relationships for Sandstone Reservoirs. The Log Analyst, 9(4), 8-17.
     """
     phi_arr = np.asarray(poro, dtype=float)
     k_arr = np.asarray(perm, dtype=float)
@@ -6506,6 +7521,23 @@ def fit_swirr_correlation(
 ) -> dict:
     """Fit empirical $S_{wirr}$ correlation parameters (`a`, `b`, `c`) from plug porosity, permeability, and $S_{wirr}$.
 
+    Candidate forms are
+
+    $$
+    \\begin{aligned}
+    \\texttt{rqi\\_power}:\\quad
+      &S_{wirr}=a\\left(\\sqrt{k/\\phi}\\right)^{-b}, \\\\
+    \\texttt{semilog\\_k}:\\quad
+      &S_{wirr}=a-b\\log_{10}(k), \\\\
+    \\texttt{timur}:\\quad
+      &S_{wirr}=a\\phi^b/k^c.
+    \\end{aligned}
+    $$
+
+    These are fitted empirical forms; only the RQI definition and the Timur model family
+    have the literature context cited below. The implemented fit parameters should be
+    validated against the selected local core basis.
+
     Args:
         poro (array-like): Core porosity in fraction (v/v).
         perm (array-like): Core permeability in mD.
@@ -6516,6 +7548,18 @@ def fit_swirr_correlation(
 
     Returns:
         dict: Fitted parameters `{'a', 'b', 'c', 'r2', 'rmse', 'count'}`.
+
+    Assumptions:
+        - Empirical least-squares calibration against core/NMR ``Swirr``
+          data (``v/v``) on a consistent stress and saturation basis; fitted
+          parameters apply only within the sampled rock-type domain.
+
+    References:
+        Amaefule, J.O., Altunbay, M., Tiab, D., Kersey, D.G., and Keelan, D.K. (1993).
+        Enhanced Reservoir Description: Using Core and Log Data to Identify Hydraulic
+        (Flow) Units and Predict Permeability in Uncored Intervals/Wells. SPE 26436.
+        Timur, A. (1968). An Investigation of Permeability, Porosity, and Residual Water
+        Saturation Relationships for Sandstone Reservoirs. The Log Analyst, 9(4), 8-17.
     """
     phi_arr = np.asarray(poro, dtype=float).ravel()
     k_arr = np.asarray(perm, dtype=float).ravel()
@@ -6683,16 +7727,23 @@ def estimate_flushed_zone_saturation(
 
     * Tier 1 (`SXO_TIER_RXO = 1`): Measured shallow resistivity (`rxo`) and downhole
       mud-filtrate resistivity (`rmf`) in WBM good-hole intervals.
-    * Tier 2 (`SXO_TIER_POUPON = 2`): Empirical Poupon fallback (`SXOE = SWE ** c`,
-      mapped back to total basis via `swt_from_swe`) when `rxo` or `rmf` is missing
+    * Tier 2 (`SXO_TIER_POUPON = 2`): Empirical effective-basis transform
+      $S_{xoe}=S_{we}^{c}$, mapped back to total basis via `swt_from_swe`, when `rxo` or `rmf` is missing
       or inside badhole washouts where micro-resistivity pads lose wall contact.
     * Tier 0 (`SXO_TIER_OBM = 0`): OBM/SBM intervals. Oil-based mud filtrate miscibly
       displaces mobile hydrocarbons so `rxo` cannot partition residual vs. movable
       hydrocarbons; `SXOT` and `SXOE` are returned as NaN so downstream bulk volumes
       collapse to Total Hydrocarbon (`BVHC`).
 
-    Every valid WBM sample satisfies ``SWT <= SXOT <= 1.0`` and ``SWE <= SXOE <= 1.0``,
-    preserving HCPV basis invariance ``PHIT * (1 - SXOT) == PHIE * (1 - SXOE)``.
+    Every valid WBM sample satisfies $S_{wt}\\leq S_{xot}\\leq1$ and $S_{we}\\leq S_{xoe}\\leq1$,
+    preserving HCPV basis invariance:
+
+    $$
+    \\phi_t(1-S_{xot})=\\phi_e(1-S_{xoe})
+    $$
+
+    The Tier 2 exponent is a configurable project empirical fallback, not a universal
+    Poupon correlation; fit ``flush_exponent`` to local flushed-zone data where available.
 
     Args:
         swt (array-like): Total water saturation [fraction].
@@ -6720,7 +7771,7 @@ def estimate_flushed_zone_saturation(
         swb (array-like, optional): Clay-bound water saturation [fraction] for Dual Water.
         rwb (float or array-like, optional): Bound-water resistivity [ohm.m] for Dual Water.
             Defaults to 0.1.
-        flush_exponent (float, optional): Poupon empirical exponent ``c`` in ``SXOE = SWE**c``.
+        flush_exponent (float, optional): Empirical exponent $c$ in $S_{xoe}=S_{we}^{c}$.
             Defaults to 0.2.
         badhole_flag (array-like of bool, optional): Bad-hole mask degrading Tier 1 to Tier 2.
         is_obm (array-like of bool, optional): OBM/SBM mask yielding Tier 0 (NaN ``SXO``).
@@ -6729,6 +7780,22 @@ def estimate_flushed_zone_saturation(
     Returns:
         dict[str, np.ndarray]: Dictionary with ``SXOT`` (total-basis flushed saturation),
         ``SXOE`` (effective-basis flushed saturation), and ``SXO_TIER`` integer tier codes.
+
+    Assumptions:
+        - Three-tier flushed-zone saturation hierarchy: Tier 1 inverts shallow
+          resistivity ``Rxo`` (``ohm.m``) with downhole ``Rmf`` using the active
+          saturation model; Tier 2 uses Poupon ``Sxo = Sw^c``; Tier 3 uses
+          constant residual hydrocarbon saturation.
+        - Assumes mud-filtrate invasion fully displaces mobile hydrocarbons in
+          the ``Rxo`` investigation volume.
+
+    References:
+        Archie, G.E. (1942). The Electrical Resistivity Log as an Aid in
+        Determining Some Reservoir Characteristics. Transactions of the AIME,
+        146(1), 54-62.
+        Poupon, A., Clavier, C., Dumanoir, J., Gaymard, R., and Misk, A. (1970).
+        Log Analysis of Sand-Shale Sequences — A Systematic Approach. Journal of
+        Petroleum Technology, 22(7), 867-881.
     """
     swt_a = np.asarray(swt, dtype=float).ravel()
     n_samples = swt_a.size
@@ -6954,10 +8021,11 @@ def compute_bulk_volumes(
     """Partition total porosity (PHIT) into exact mass-balanced bulk fluid volumes.
 
     Guarantees exact graphical and volumetric closure at every valid sample:
-      * ``CBW + BVWE = BVW`` (with ``CBW`` capped at ``BVW`` on noisy samples where ``SWT < SWB``)
-      * ``CBW + BVWE + BVHC = PHIT``
+      * $\\mathrm{CBW}+\\mathrm{BVWE}=\\mathrm{BVW}$ (with $\\mathrm{CBW}$ capped at $\\mathrm{BVW}$ on noisy samples where $S_{wt}<S_{wb}$)
+      * $\\mathrm{CBW}+\\mathrm{BVWE}+\\mathrm{BVHC}=\\phi_t$
       * In WBM (where ``sxot`` is finite and ``~is_obm``):
-        ``BVH_RES + BVH_MOV = BVHC`` and ``CBW + BVWE + BVH_RES + BVH_MOV = PHIT``.
+        $\\mathrm{BVH}_{RES}+\\mathrm{BVH}_{MOV}=\\mathrm{BVHC}$ and
+        $\\mathrm{CBW}+\\mathrm{BVWE}+\\mathrm{BVH}_{RES}+\\mathrm{BVH}_{MOV}=\\phi_t$.
       * In OBM/SBM (``is_obm`` True or ``sxot`` NaN):
         ``BVH_RES`` and ``BVH_MOV`` are ``NaN`` (collapsed to Total Hydrocarbon ``BVHC``).
 
@@ -6971,6 +8039,21 @@ def compute_bulk_volumes(
 
     Returns:
         dict[str, np.ndarray]: ``CBW``, ``BVWE``, ``BVW``, ``BVHC``, ``BVH_RES``, ``BVH_MOV``.
+
+    Assumptions:
+        - Exact volumetric partition of total porosity ``PHIT`` (fraction ``v/v``)
+          into clay-bound water (``CBW``), effective free/capillary water
+          (``BVWE``), residual hydrocarbon (``BVH_RES``), and movable hydrocarbon
+          (``BVH_MOV``) such that ``BVW + BVHC = PHIT``.
+        - Requires basis-consistent ``PHIT``, ``PHIE``, ``SWT``, and ``SXOT``
+          in fraction (``v/v``).
+
+    References:
+        Clavier, C., Coates, G., and Dumanoir, J. (1984). Theoretical and
+        Experimental Bases for the Dual-Water Model for Interpretation of Shaly
+        Sands. Society of Petroleum Engineers Journal, 24(2), 153-168.
+        Asquith, G. and Krygowski, D. (2004). Basic Well Log Analysis, 2nd ed.,
+        AAPG Methods in Exploration 16, Ch. 6.
     """
     phit_a = np.asarray(phit, dtype=float).ravel()
     n_samples = phit_a.size

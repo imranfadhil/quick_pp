@@ -431,7 +431,10 @@ def compute_grain_density_parity_stats(
     """Compare Core Grain Density (CGD) against model matrix density (RHO_MA).
 
     Quantifies the implied density-porosity bias in porosity units (p.u.):
-    ``delta_phi ≈ (rho_ma - cgd) / (rho_ma - rho_fluid)``.
+    $$
+    \\Delta\\phi\\approx
+    \\frac{\\rho_{ma}-\\rho_{cgd}}{\\rho_{ma}-\\rho_{fluid}}.
+    $$
     """
     cx = np.asarray(cgd_vals, dtype=float)
     ly = np.asarray(rho_ma_vals, dtype=float)

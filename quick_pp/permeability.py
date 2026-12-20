@@ -51,16 +51,20 @@ def choo_permeability(
 
     $$k = \\frac{A \\cdot \\phi_t^B}{10^{c_{clay} V_{clay} + c_{silt} V_{silt}}}$$
 
-    When ``B`` is None, it is computed from cementation exponent ``m`` (scalar or
-    depth-varying array, e.g. ``M_CALC``) and Choo pore-geometry constant ``C``
-    as ``B = m * ((2 / C) + 1) + 2``.
+    When $B$ is None, it is computed from cementation exponent $m$ (scalar or
+    depth-varying array, e.g. ``M_CALC``) and Choo pore-geometry constant $C$:
+
+    $$
+    B=m\\left(\\frac{2}{C}+1\\right)+2.
+    $$
 
     Args:
         vclay (np.ndarray or float): Volume of clay in fraction.
         vsilt (np.ndarray or float): Volume of silt in fraction.
         phit (np.ndarray or float): Total porosity in fraction.
         B (np.ndarray or float, optional): Porosity exponent. If None, calculated from ``m`` and ``C``.
-        A (float, optional): Prefactor constant based on ``0.125 * rg**2 / 10``. Defaults to 1.65e7.
+        A (float, optional): Prefactor constant based on
+            $0.125\\,r_g^2/10$. Defaults to 1.65e7.
         C (float, optional): Choo pore-geometry constant used when ``B`` is None. Defaults to 1.78.
         m (np.ndarray or float, optional): Cementation exponent (scalar or continuous array) used when
             ``B`` is None. Defaults to 2.0.
@@ -69,6 +73,20 @@ def choo_permeability(
 
     Returns:
         np.ndarray or float: Choo's permeability in mD.
+
+    Assumptions:
+        - Shaly sandstone formations; porosity ``phit`` and volume fractions
+          ``vclay``, ``vsilt`` are in fraction (`v/v`) with ``phit > 0``.
+        - ``C > 0``; when ``B`` is omitted, ``m`` is a clean- or continuous-rock
+          cementation exponent (dimensionless).
+        - Clay and silt attenuation coefficients (``c_clay``, ``c_silt``) are
+          empirical and should be calibrated to core permeability in the target field.
+        - Non-finite inputs or ``phit <= 0`` propagate as ``np.nan``.
+
+    References:
+        Choo (2010) empirical shaly-sand permeability correlation (see
+        ``docs/workflows/methods/permeability_and_dst.md``). Full bibliographic
+        details should be verified against the original source if cited externally.
     """
     A_val = 1.65e7 if A is None else float(A)
     C_val = 1.78 if C is None else float(C)
@@ -130,6 +148,21 @@ def kozeny_carman_permeability(phit, S: float = 0.01):
 
     Returns:
         np.ndarray or float: Permeability in mD.
+
+    Assumptions:
+        - Clean, unconsolidated, well-sorted granular media with negligible clay
+          and laminar flow (low Reynolds number) through interconnected pores.
+        - Porosity ``phit`` is in fraction (`v/v`) with ``0 < phit < 1``.
+        - Specific surface area factor ``S > 0`` is expressed in units consistent
+          with producing permeability in mD (requires core calibration for rocks
+          with complex pore geometry or cementation).
+        - Inputs outside ``0 < phit < 1`` or non-finite values propagate as ``np.nan``.
+
+    References:
+        Kozeny, J. (1927). Ueber kapillare Leitung des Wassers im Boden.
+        Sitzungsberichte der Akademie der Wissenschaften in Wien, 136(2a), 271-306.
+        Carman, P.C. (1937). Fluid flow through granular beds. Transactions of
+        the Institution of Chemical Engineers, 15, 150-166.
     """
     S_val = float(S)
     if not np.isfinite(S_val) or S_val <= 0.0:
@@ -155,7 +188,10 @@ def timur_permeability(
     established on 155 sandstone samples from 3 different oil fields in North
     America. Best suited for sandstones.
 
-    In percent units: ``k = a * phi_pct**b / Swirr_pct**c``.
+    In percent units:
+    $$
+    k=a\\frac{\\phi_{pct}^{b}}{S_{wirr,pct}^{c}}.
+    $$
     Classic Timur (1968) defaults: ``a=0.136, b=4.4, c=2.0``.
 
     Args:
@@ -167,6 +203,21 @@ def timur_permeability(
 
     Returns:
         np.ndarray or float: Permeability in mD.
+
+    Assumptions:
+        - Empirical correlation derived from 155 North American sandstone core
+          samples; best suited for consolidated sandstones at irreducible water
+          saturation (``Swirr``).
+        - Inputs ``phit`` and ``Swirr`` are in fraction (`v/v`) and converted
+          internally to percent; ``Swirr`` is floored at ``1e-4`` when valid.
+        - Not valid in mobile-water zones (where ``Sw > Swirr``), fractured
+          carbonates, or vuggy pore systems without local recalibration.
+        - Non-finite inputs or non-positive ``phit``/``Swirr`` return ``np.nan``.
+
+    References:
+        Timur, A. (1968). An Investigation of Permeability, Porosity, and
+        Residual Water Saturation Relationships. SPWLA 9th Annual Logging
+        Symposium, Paper J.
     """
     logger.debug(f"Calculating Timur permeability (a={a}, b={b}, c={c})")
     phi = np.asarray(phit, dtype=float)
@@ -196,7 +247,12 @@ def coates_permeability(
     Suitable for sandstones, including shaly formations.
 
     For fraction (v/v) inputs:
-    ``k = ((C * phie**b / a) * max(1 - Swirr, 0) / Swirr)**c``.
+    $$
+    k=\\left[
+      \\frac{C\\phi_e^b}{a}
+      \\frac{\\max(1-S_{wirr},0)}{S_{wirr}}
+    \\right]^c.
+    $$
     Classic Coates (1974) defaults: ``a=1.0, C=100.0, b=2.0, c=2.0``.
 
     Args:
@@ -209,6 +265,19 @@ def coates_permeability(
 
     Returns:
         np.ndarray or float: Coates permeability in mD.
+
+    Assumptions:
+        - Sandstone reservoirs (including shaly sands) at irreducible water
+          saturation; uses effective porosity ``phie`` (`v/v`) and ``Swirr`` (`v/v`).
+        - ``a > 0``; valid ``Swirr`` is clipped to ``[1e-4, 1.0]`` so the
+          free-fluid ratio ``(1 - Swirr) / Swirr`` remains non-negative and finite.
+        - Breaks down in zones with mobile water (``Sw > Swirr``), carbonates,
+          or dual-porosity/fractured rocks unless recalibrated to core data.
+        - Non-finite inputs or non-positive ``phie``/``Swirr`` return ``np.nan``.
+
+    References:
+        Coates, G.R. and Dumanoir, J.L. (1974). A New Approach to Improved
+        Log-Derived Permeability. The Log Analyst, 15(1), 17-31.
     """
     a_val = float(a)
     if not np.isfinite(a_val) or a_val <= 0.0:
@@ -238,8 +307,13 @@ def tixier_permeability(
     """Estimate permeability based on Tixier (1949). Suitable for clean formations
     at irreducible water saturation.
 
-    For fraction (v/v) inputs: ``k = (C * phit**b / Swirr)**c``.
-    Classic Tixier (1949) defaults: ``C=250.0, b=3.0, c=2.0`` (``62500 * phit**6 / Swirr**2``).
+    For fraction (v/v) inputs:
+    $$
+    k=\\left(\\frac{C\\phi_t^b}{S_{wirr}}\\right)^c.
+    $$
+
+    Classic Tixier (1949) defaults are $C=250$, $b=3$, and $c=2$, giving
+    $k=62{,}500\\phi_t^6/S_{wirr}^2$.
 
     Args:
         phit (np.ndarray or float): Porosity in fraction (v/v).
@@ -250,6 +324,17 @@ def tixier_permeability(
 
     Returns:
         np.ndarray or float: Permeability in mD.
+
+    Assumptions:
+        - Clean, intergranular formations at irreducible water saturation
+          (``Swirr``); porosity ``phit`` and ``Swirr`` are in fraction (`v/v`).
+        - Default constants (``C=250, b=3, c=2``) assume medium-gravity oil;
+          gas or heavy-oil reservoirs require adjusting ``C`` (see Morris & Biggs, 1967).
+        - Non-finite inputs or non-positive ``phit``/``Swirr`` return ``np.nan``.
+
+    References:
+        Tixier, M.P. (1949). Evaluation of Permeability from Electric-Log
+        Resistivity Gradients. Oil and Gas Journal, 48(6), 113-122.
     """
     logger.debug(f"Calculating Tixier permeability (C={C}, b={b}, c={c})")
     phi = np.asarray(phit, dtype=float)
@@ -284,6 +369,19 @@ def morris_biggs_permeability(
 
     Returns:
         np.ndarray or float: Permeability in mD.
+
+    Assumptions:
+        - Clean-to-moderately shaly sandstone reservoirs at irreducible water
+          saturation; ``phit`` and ``Swirr`` are in fraction (`v/v`).
+        - Constant ``C`` depends on hydrocarbon fluid type (typically ``250`` for
+          medium oil and ``79``–``80`` for dry gas); must be ``> 0``.
+        - Invalid in transition zones or water legs where ``Sw > Swirr`` without
+          independent ``Swirr`` estimation.
+        - Non-finite or non-positive inputs return ``np.nan``.
+
+    References:
+        Morris, R.L. and Biggs, W.P. (1967). Using Log-Derived Values of Water
+        Saturation and Porosity. SPWLA 8th Annual Logging Symposium, Paper X.
     """
     logger.debug(f"Calculating Morris-Biggs permeability with C={C}, b={b}, c={c}")
     phi = np.asarray(phit, dtype=float)
@@ -320,6 +418,19 @@ def morris_biggs_modified_permeability(phit, phie, Vbwi, C: float = 100.0):
 
     Returns:
         np.ndarray or float: Permeability in mD.
+
+    Assumptions:
+        - Shaly sandstone reservoirs at irreducible water saturation; ``phit``,
+          ``phie``, and ``Vbwi`` are all in bulk fraction (`v/v`).
+        - Mobile pore volume is clamped via ``max(phit - Vbwi, 0)`` so negative
+          mobile porosity cannot occur when bound water exceeds total porosity.
+        - Non-finite or non-positive inputs return ``np.nan``.
+
+    References:
+        Morris, R.L. and Biggs, W.P. (1967). Using Log-Derived Values of Water
+        Saturation and Porosity. SPWLA 8th Annual Logging Symposium, Paper X.
+        Coates, G.R. and Denoo, S. (1981). The Producibility Answer Product.
+        The Technical Review (Schlumberger), 29(2), 55-63.
     """
     logger.debug(f"Calculating modified Morris-Biggs permeability (C={C})")
     pt = np.asarray(phit, dtype=float)
@@ -361,6 +472,19 @@ def buckles_swirr(
 
     Returns:
         np.ndarray or float: Modeled Swirr in fraction (v/v).
+
+    Assumptions:
+        - Assumes the reservoir is in a single rock type / pore-geometry class
+          characterized by constant bulk volume irreducible water ``BVW_irr > 0`` (`v/v`).
+        - Porosity ``phi`` is in fraction (`v/v`) on the same basis (total or
+          effective) as ``bvw_irr``; outputs are clipped to ``[swirr_min, swirr_max]``.
+        - Breaks down across varying capillary rock types or within transition zones
+          unless calibrated per rock type.
+        - Non-finite inputs or ``phi <= 0`` return ``np.nan``.
+
+    References:
+        Buckles, R.S. (1965). Correlating and Averaging Connate Water Saturation
+        Data. Journal of Canadian Petroleum Technology, 4(1), 42-52.
     """
     bvw_val = float(bvw_irr)
     if not np.isfinite(bvw_val) or bvw_val <= 0.0:
@@ -399,6 +523,22 @@ def convert_swirr_basis(
 
     Returns:
         np.ndarray or float: Converted Swirr in target basis.
+
+    Assumptions:
+        - Clay-bound water is fully water-saturated and excluded from effective
+          porosity such that ``Swb = 1 - phie / phit`` (clipped to ``[0, 0.95]``).
+        - ``swirr``, ``phit``, and ``phie`` are in fraction (`v/v`); converted
+          values are clipped to ``[swirr_min, swirr_max]``.
+        - When ``phit`` or ``phie`` is missing/invalid, the input ``swirr`` is
+          returned unchanged; when ``from_basis == to_basis`` no transform is applied.
+
+    References:
+        Juhasz, I. (1981). Normalised Qv — The Key to Shaly Sand Evaluation Using
+        the Waxman-Smits Equation in the Absence of Core Data. SPWLA 22nd Annual
+        Logging Symposium, Paper Z.
+        Clavier, C., Coates, G., and Dumanoir, J. (1984). Theoretical and
+        Experimental Bases for the Dual-Water Model for Interpretation of Shaly
+        Sands. Society of Petroleum Engineers Journal, 24(2), 153-168.
     """
     fb = str(from_basis or "").strip().lower()
     tb = str(to_basis or "").strip().lower()
@@ -430,6 +570,7 @@ def convert_swirr_basis(
     return _return_like(out, swirr, phit, phie)
 
 
+# provenance: exempt
 def calibrate_empirical_permeability(
     method: str,
     cperm,
@@ -811,6 +952,16 @@ def estimate_krw(swt, swirr):
 
     Returns:
         np.ndarray or float: Water relative permeability.
+
+    Assumptions:
+        - Two-phase oil–water system using Corey-type cubic water relative
+          permeability normalized to irreducible water saturation ``swirr`` (`v/v`).
+        - ``swt`` and ``swirr`` are in fraction (`v/v`) with ``swirr < 1``;
+          inputs outside ``[swirr, 1]`` are not internally clipped.
+
+    References:
+        Jones, P.J. (1945). Mechanics of Production: Oil, Condensate, and Natural
+        Gas. Oil and Gas Journal (empirical relative permeability correlations).
     """
     logger.debug("Calculating water relative permeability (Park Jones 1945)")
     krw = ((swt - swirr) / (1 - swirr)) ** 3
@@ -826,6 +977,16 @@ def estimate_kro(swt, swirr):
         swirr (np.ndarray or float): Irreducible water saturation.
     Returns:
         np.ndarray or float: Oil relative permeability.
+
+    Assumptions:
+        - Two-phase oil–water system with fixed residual oil saturation
+          ``Sor = 0.10`` (hence the ``0.9`` ceiling).
+        - ``swt`` and ``swirr`` are in fraction (`v/v`) with ``swirr < 0.9``;
+          inputs outside ``[swirr, 0.9]`` are not internally clipped.
+
+    References:
+        Jones, P.J. (1945). Mechanics of Production: Oil, Condensate, and Natural
+        Gas. Oil and Gas Journal (empirical relative permeability correlations).
     """
     logger.debug("Calculating oil relative permeability (Park Jones 1945)")
     kro = ((0.9 - swt) / (0.9 - swirr)) ** 2
@@ -845,6 +1006,16 @@ def estimate_wor(krw, kro, A=2):
             Heavy oil: > 50
     Returns:
         np.ndarray or float: Water Oil Ratio.
+
+    Assumptions:
+        - Steady-state two-phase fractional flow approximation assuming constant
+          fluid viscosity/formation-volume-factor ratio lumped into ``A``
+          (dimensionless; default ``2`` for light oil).
+        - ``krw`` and ``kro`` are dimensionless relative permeabilities with ``kro > 0``.
+
+    References:
+        Pirson, S.J. (1950). Elements of Oil Reservoir Engineering. McGraw-Hill,
+        New York.
     """
     logger.debug(f"Calculating Water Oil Ratio with constant A={A}")
     wor = (krw / kro) * A
@@ -859,6 +1030,15 @@ def estimate_wc(wor):
         wor (np.ndarray or float): Water Oil Ratio.
     Returns:
         np.ndarray or float: Water Cut.
+
+    Assumptions:
+        - Derived from the mass/volume balance definition ``WC = q_w / (q_w + q_o)
+          = WOR / (1 + WOR)`` where ``wor >= 0`` is dimensionless water-oil ratio.
+        - Returns fractional water cut in ``[0, 1)`` for finite non-negative ``wor``.
+
+    References:
+        Craft, B.C. and Hawkins, M.F. (1991). Applied Petroleum Reservoir
+        Engineering, 2nd ed., Prentice Hall, Ch. 6 (Fractional Flow & Water Cut).
     """
     logger.debug("Calculating Water Cut from Water Oil Ratio")
     wc = wor / (1 + wor)

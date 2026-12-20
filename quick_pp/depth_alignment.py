@@ -366,6 +366,7 @@ def _discover_target_curves(df: pd.DataFrame, ref_curve: str) -> List[str]:
     return found
 
 
+# provenance: exempt
 def evaluate_depth_alignment(
     df: pd.DataFrame,
     ref_curve: str = "GR",
@@ -783,6 +784,7 @@ def _build_monotonic_shift_profile(
     return warped - depths
 
 
+# provenance: exempt
 def apply_depth_alignment(
     df: pd.DataFrame,
     alignment_report: Dict[str, Any],
@@ -912,6 +914,7 @@ class DepthInversionError(ValueError):
         }
 
 
+# provenance: exempt
 def analyze_tie_point_segments(
     tie_points: Sequence[Tuple[float, float]],
     *,
@@ -986,6 +989,7 @@ def analyze_tie_point_segments(
     return out
 
 
+# provenance: exempt
 def validate_core_tie_points(
     tie_points: Sequence[Tuple[float, float]],
     *,

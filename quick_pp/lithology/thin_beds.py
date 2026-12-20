@@ -68,10 +68,22 @@ class ThinBeds:
     def validate_vertices(self, eps: float = 1e-4) -> float:
         """Validate Thomas-Stieber triangle vertex non-degeneracy.
 
-        Checks the signed area / determinant of the dispersed Thomas-Stieber triangle
-        with vertices ``A=(0, phi_sd)``, ``B=(1, phi_sh)``, ``C=(phi_sd, phi_sd*phi_sh)``:
-        ``det = (B_x - A_x)*(C_y - A_y) - (B_y - A_y)*(C_x - A_x) = -phi_sd*(1 - phi_sd)``.
-        Raises ``ValueError`` if ``phi_sd`` / ``phi_sh`` produce a degenerate simplex.
+        Checks the signed area / determinant of the dispersed Thomas-Stieber
+        triangle with vertices
+        $A=(0,\\phi_{sd})$, $B=(1,\\phi_{sh})$, and
+        $C=(\\phi_{sd},\\phi_{sd}\\phi_{sh})$:
+
+        $$
+        \\det(B-A,C-A)
+        =(B_x-A_x)(C_y-A_y)-(B_y-A_y)(C_x-A_x)
+        =-\\phi_{sd}(1-\\phi_{sd})
+        $$
+
+        Raises ``ValueError`` if $\\phi_{sd}$ / $\\phi_{sh}$ produce a degenerate simplex.
+
+        References:
+            Thomas, E.C., and Stieber, S.J. (1975). The Distribution of Shale
+            in Sandstone Reservoirs and Its Effect upon Porosity. SPE 4735.
         """
         phi_sd = float(self.dry_sand_poro)
         phi_sh = float(self.dry_shale_poro)
@@ -240,22 +252,32 @@ class ThinBeds:
     def litho_poro_fraction(self, phit, vshale):
         """Estimate laminated, dispersed, and structural shale and sand porosity.
 
-        Follows the analytical Thomas-Stieber (1975) model (Mavko, Rock Physics
-        Handbook, Figs 5.3.2/5.3.5) with vertices A=(0, Phi_sd) clean sand,
-        B=(1, Phi_sh) pure shale, C=(Phi_sd, Phi_sd*Phi_sh) dispersed, and
-        D=(1-Phi_sd, Phi_sd + (1-Phi_sd)*Phi_sh) structural:
-        - Dispersed (pore-filling) line A->C: Phi = Phi_sd - Vsh * (1 - Phi_sh)
-        - Structural (grain-replacing) line A->D: Phi = Phi_sd + Vsh * Phi_sh
-        - Laminated line A->B: Phi = Phi_sd + (Phi_sh - Phi_sd) * Vsh
+        The Thomas-Stieber endpoint construction uses clean-sand porosity
+        $\\phi_{sd}$, shale porosity $\\phi_{sh}$, total porosity $\\phi_t$, and
+        shale fraction $V_{sh}$. The dispersed, structural, and laminated
+        boundaries are
 
-        Points below the laminated line lie in the dispersed triangle A-B-C and
-        their shale is split into laminated + dispersed; points above it lie in
-        the structural triangle A-B-D and split into laminated + structural:
-        - Dispersed branch: Vlam = (Phi - Phi_dis) / (1 - Phi_sd)
-        - Structural branch: Vlam = (Phi_sd + Vsh*Phi_sh - Phi) / Phi_sd
+        $$
+        \\phi_{dis}=\\phi_{sd}-V_{sh}(1-\\phi_{sh}),\\qquad
+        \\phi_{str}=\\phi_{sd}+V_{sh}\\phi_{sh},\\qquad
+        \\phi_{lam}=\\phi_{sd}+(\\phi_{sh}-\\phi_{sd})V_{sh}.
+        $$
 
-        In both branches Vlam + Vdis + Vstr = Vsh and the intrinsic sand-lamina
-        porosity Phi_sand = (Phi - Vlam*Phi_sh) / (1 - Vlam).
+        Points below the laminated boundary use the dispersed branch; points
+        above it use the structural branch:
+
+        $$
+        V_{lam}^{dis}=\\frac{\\phi_t-\\phi_{dis}}{1-\\phi_{sd}},\\qquad
+        V_{lam}^{str}=\\frac{\\phi_{sd}+V_{sh}\\phi_{sh}-\\phi_t}{\\phi_{sd}}.
+        $$
+
+        Component closure and intrinsic sand-lamina/effective porosity are
+
+        $$
+        V_{lam}+V_{dis}+V_{str}=V_{sh},\\qquad
+        \\phi_{sand}=\\frac{\\phi_t-V_{lam}\\phi_{sh}}{1-V_{lam}},\\qquad
+        \\phi_e=\\phi_t-(V_{lam}+V_{dis}+V_{str})\\phi_{sh}.
+        $$
 
         Args:
             phit (np.ndarray or float): Total porosity [v/v].
@@ -266,6 +288,12 @@ class ThinBeds:
                    vsh_str, phisand_ts, phie_ts), where vsh_str is structural
                    shale volume, phisand_ts mirrors phit_sand, and phie_ts is
                    the effective (non-clay-bound) porosity estimate.
+
+        References:
+            Thomas, E.C., and Stieber, S.J. (1975). The Distribution of Shale
+            in Sandstone Reservoirs and Its Effect upon Porosity. SPE 4735.
+            Mavko, G., Mukerji, T., and Dvorkin, J. (2009). The Rock Physics
+            Handbook, 2nd ed. Cambridge University Press, Figs. 5.3.2 and 5.3.5.
         """
         logger.debug(
             "Calculating lithology-porosity fractions for thin beds using Thomas-Stieber model"
@@ -365,6 +393,19 @@ class ThinBeds:
     def resistivity_modelling(self, vsh_lam, rsand, rv_shale, rh_shale, theta):
         """Calculate the apparent resistivity of laminated sand-shale based on Hagiwara (1995).
 
+        Horizontal layers combine in parallel conductivity, and vertical layers
+        in series resistivity. The apparent response at relative dip $\\theta$ is
+
+        $$
+        R_h=\\left(\\frac{V_{lam}}{R_{h,sh}}+
+                   \\frac{1-V_{lam}}{R_{sand}}\\right)^{-1},\\qquad
+        R_v=V_{lam}R_{v,sh}+(1-V_{lam})R_{sand},
+        $$
+        $$
+        R_a=\\frac{R_h}{\\sqrt{\\cos^2\\theta+
+                    (R_h/R_v)\\sin^2\\theta}}.
+        $$
+
         Args:
             vsh_lam (np.ndarray or float): Fraction of laminated shale.
             rsand (np.ndarray or float): Resistivity of the sand layers [Ohm.m].
@@ -374,6 +415,14 @@ class ThinBeds:
 
         Returns:
             np.ndarray or float: The modeled apparent resistivity of the formation [Ohm.m].
+
+        References:
+            Moran, J.H., and Gianzero, S. (1979). Effects of formation
+            anisotropy on resistivity-logging measurements. Geophysics, 44(7),
+            1266-1286. https://doi.org/10.1190/1.1441006
+            Hagiwara, T. (1995). Induction Log Analysis of Thinly Laminated
+            Sand/Shale Formation. SPE Formation Evaluation, 10(2), 86-90.
+            https://doi.org/10.2118/25361-PA
         """
         logger.debug(
             f"Calculating resistivity using Hagiwara (1995) model with theta={theta}°"
@@ -418,19 +467,37 @@ class ThinBeds:
     ) -> tuple[np.ndarray, np.ndarray]:
         """Invert true sand-lamina resistivity ``Rsand`` from measured apparent resistivity ``Rt``.
 
-        Inverts the exact Hagiwara (1995) / Moran & Gianzero (1979) anisotropic forward model:
-            ``C_h = Vlam / Rh_shale + (1 - Vlam) / Rsand``
-            ``R_v = Vlam * Rv_shale + (1 - Vlam) * Rsand``
-            ``R_a = R_h / sqrt(cos^2(theta) + (R_h / R_v) * sin^2(theta))``
+        Inverts the exact Hagiwara (1995) / Moran and Gianzero (1979)
+        anisotropic forward model:
 
-        Unlike heuristic conductivity damping or ``max(r_inv, rt)`` floors, this solver:
-        - Preserves exact parallel-conductivity inversion at ``theta = 0`` (including saline
-          wet sands where ``Rsand < Rt < Rh_shale``).
-        - Accounts for relative dip angle ``theta`` and vertical shale resistivity ``Rv_shale``
-          via monotonic log-space bracketed Newton-bisection when ``theta > 0``.
-        - Flags and masks laminar singularities (``1 - Vlam < min_sand_frac`` or measured ``Rt``
-          at/above the asymptotic laminated-shale limit ``Rh_shale / (Vlam * cos(theta))``) as
-          ``NaN`` instead of silently injecting an arbitrary hydrocarbon prior.
+        $$
+        C_h=\\frac{V_{lam}}{R_{h,sh}}+
+            \\frac{1-V_{lam}}{R_{sand}},\\qquad
+        R_h=C_h^{-1},\\qquad
+        R_v=V_{lam}R_{v,sh}+(1-V_{lam})R_{sand},
+        $$
+        $$
+        R_a=\\frac{R_h}{\\sqrt{\\cos^2\\theta+
+                    (R_h/R_v)\\sin^2\\theta}}.
+        $$
+
+        Unlike heuristic conductivity damping or $\\max(R_{inv},R_t)$ floors, this solver:
+        - Preserves exact parallel-conductivity inversion at $\\theta=0$ (including saline
+          wet sands where $R_{sand}<R_t<R_{h,sh}$).
+        - Accounts for relative dip angle $\\theta$ and vertical shale resistivity
+          $R_{v,sh}$ via monotonic log-space bracketed Newton-bisection when $\\theta>0$.
+        - Flags and masks laminar singularities
+          ($1-V_{lam}<f_{sand,min}$ or measured $R_t$ at/above
+          $R_{h,sh}/(V_{lam}\\cos\\theta)$) as NaN rather than silently injecting
+          an arbitrary hydrocarbon prior.
+
+        References:
+            Moran, J.H., and Gianzero, S. (1979). Effects of formation
+            anisotropy on resistivity-logging measurements. Geophysics, 44(7),
+            1266-1286. https://doi.org/10.1190/1.1441006
+            Hagiwara, T. (1995). Induction Log Analysis of Thinly Laminated
+            Sand/Shale Formation. SPE Formation Evaluation, 10(2), 86-90.
+            https://doi.org/10.2118/25361-PA
 
         Returns:
             ``(rsand_inv, singularity_flag)`` arrays matching the broadcast shape of ``rt`` and ``vsh_lam``.
@@ -529,6 +596,11 @@ class ThinBeds:
     def apparent_resistivity(self, rv, rh, theta):
         """Calculate the apparent resistivity based on Hagiwara (1997) / Moran & Gianzero (1979).
 
+        $$
+        R_a=\\frac{R_h}{\\sqrt{\\cos^2\\theta+
+                    (R_h/R_v)\\sin^2\\theta}}
+        $$
+
         Args:
             rv (np.ndarray or float): Vertical resistivity of the formation [Ohm.m].
             rh (np.ndarray or float): Horizontal resistivity of the formation [Ohm.m].
@@ -536,6 +608,14 @@ class ThinBeds:
 
         Returns:
             np.ndarray or float: The apparent resistivity [Ohm.m].
+
+        References:
+            Moran, J.H., and Gianzero, S. (1979). Effects of formation
+            anisotropy on resistivity-logging measurements. Geophysics, 44(7),
+            1266-1286. https://doi.org/10.1190/1.1441006
+            Hagiwara, T. (1997). "Macroscopic Anisotropy" Approach to Analysis
+            of Thinly Laminated Sand/Shale Sequences. SPE 38669-MS.
+            https://doi.org/10.2118/38669-MS
         """
         logger.debug(
             f"Calculating apparent resistivity using Hagiwara (1997) with theta={theta}°"
@@ -560,10 +640,18 @@ class ThinBeds:
         """Calculate the macroscopic resistivity of the sand layers based on Hagiwara (1997).
 
         In a macroscopically anisotropic laminated medium:
-            Rv = (1 - Vlam)*Rsand + Vlam*Rshale
-            1/Rh = (1 - Vlam)/Rsand + Vlam/Rshale
-        Solving for Rsand:
-            Rsand = Rh * (Rv - Rshale) / (Rh - Rshale)
+
+        $$
+        R_v=(1-V_{lam})R_{sand}+V_{lam}R_{sh},\\qquad
+        \\frac{1}{R_h}=\\frac{1-V_{lam}}{R_{sand}}+
+                       \\frac{V_{lam}}{R_{sh}}.
+        $$
+
+        Eliminating $V_{lam}$ gives
+
+        $$
+        R_{sand}=R_h\\frac{R_v-R_{sh}}{R_h-R_{sh}}.
+        $$
 
         Args:
             rv (np.ndarray or float): Vertical resistivity of the formation [Ohm.m].
@@ -572,6 +660,11 @@ class ThinBeds:
 
         Returns:
             np.ndarray or float: The macroscopic resistivity of the sand layers [Ohm.m].
+
+        References:
+            Hagiwara, T. (1997). "Macroscopic Anisotropy" Approach to Analysis
+            of Thinly Laminated Sand/Shale Sequences. SPE 38669-MS.
+            https://doi.org/10.2118/38669-MS
         """
         logger.debug("Calculating macroscopic sand resistivity")
         rv_arr = np.asarray(rv, dtype=float)
@@ -594,13 +687,21 @@ class ThinBeds:
         """Calculate the microscopic anisotropy resistivity of the sand based on Hagiwara (1997).
 
         Accounts for intrinsic shale microscopic anisotropy (Rv_shale != Rh_shale) by
-        solving the coupled laminated sand-shale tensor equations exactly:
-            1 / Rh = Vlam / Rh_shale + (1 - Vlam) / Rsand
-            Rv     = Vlam * Rv_shale + (1 - Vlam) * Rsand
+        solving the coupled laminated sand-shale tensor equations
 
-        Eliminating Vlam yields:
-            (1 - Rh_shale / Rh) * Rsand^2 - (Rv - (Rh_shale / Rh) * Rv_shale) * Rsand
-            + Rh_shale * (Rv - Rv_shale) = 0
+        $$
+        \\frac{1}{R_h}=\\frac{V_{lam}}{R_{h,sh}}+
+                     \\frac{1-V_{lam}}{R_{sand}},\\qquad
+        R_v=V_{lam}R_{v,sh}+(1-V_{lam})R_{sand}.
+        $$
+
+        Eliminating $V_{lam}$ yields
+
+        $$
+        \\left(1-\\frac{R_{h,sh}}{R_h}\\right)R_{sand}^2
+        -\\left(R_v-\\frac{R_{h,sh}}{R_h}R_{v,sh}\\right)R_{sand}
+        +R_{h,sh}(R_v-R_{v,sh})=0.
+        $$
 
         Args:
             rv (np.ndarray or float): Vertical resistivity of the formation [Ohm.m].
@@ -610,6 +711,11 @@ class ThinBeds:
 
         Returns:
             np.ndarray or float: The microscopic resistivity of the sand layers [Ohm.m].
+
+        References:
+            Hagiwara, T. (1997). "Macroscopic Anisotropy" Approach to Analysis
+            of Thinly Laminated Sand/Shale Sequences. SPE 38669-MS.
+            https://doi.org/10.2118/38669-MS
         """
         logger.debug("Calculating microscopic sand resistivity")
         rv_arr = np.asarray(rv, dtype=float)
@@ -653,12 +759,31 @@ class ThinBeds:
         with an explicit ``(1 - Vlam) < min_sand_frac`` singularity guard.
 
         From parallel horizontal conductivity:
-            ``1 / Rt = Vlam / Rsh + (1 - Vlam) / Rt_sand``
-            ``=> Rt_sand = (1 - Vlam) / (1 / Rt - Vlam / Rsh)``
+
+        $$
+        \\frac{1}{R_t}=\\frac{V_{lam}}{R_{sh}}+
+                      \\frac{1-V_{lam}}{R_{t,sand}},\\qquad
+        R_{t,sand}=\\frac{1-V_{lam}}{1/R_t-V_{lam}/R_{sh}}.
+        $$
+
+        The derived water saturation follows Archie:
+
+        $$
+        S_{w,sand}=\\left(
+        \\frac{aR_w}{\\phi_{sand}^mR_{t,sand}}\\right)^{1/n}.
+        $$
 
         Samples with ``1 - Vlam < 0.02`` (pure shale limit) or non-positive sand conductivity
         are masked to ``NaN`` and flagged in ``laminar_singularity_flag`` instead of dividing
         by near-zero.
+
+        References:
+            Archie, G.E. (1942). The Electrical Resistivity Log as an Aid in
+            Determining Some Reservoir Characteristics. Transactions of the
+            AIME, 146(1), 54-62.
+            Hagiwara, T. (1995). Induction Log Analysis of Thinly Laminated
+            Sand/Shale Formation. SPE Formation Evaluation, 10(2), 86-90.
+            https://doi.org/10.2118/25361-PA
         """
         rt_arr = np.atleast_1d(np.asarray(rt, dtype=float))
         vlam = np.atleast_1d(np.asarray(vsh_lam, dtype=float))

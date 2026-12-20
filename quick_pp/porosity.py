@@ -14,8 +14,17 @@ from quick_pp.config import Config
 from quick_pp.utils import nd_triangle_coords
 
 
+# provenance: exempt
 def normalize_volumetric(phit, **volumetrics):
     """Normalize lithology given total porosity.
+
+    Converts matrix-relative solid volumes to bulk-volume fractions using the
+    solid fraction of the rock:
+
+    $$
+    V_{matrix}=1-\\phi_t,\\qquad
+    V_{i,bulk}=V_{i,matrix}(1-\\phi_t)
+    $$
 
     Args:
         phit (np.ndarray or float): Total porosity in fraction (v/v).
@@ -34,11 +43,16 @@ def normalize_volumetric(phit, **volumetrics):
     return normalized_volumetrics
 
 
+# provenance: exempt
 def unnormalize_volumetric(phit, **normalized_volumetrics):
     """Unnormalize lithology given total porosity.
 
     This is the reverse of normalize_volumetric. It calculates the matrix-relative
     volumetrics from bulk-relative (normalized) volumetrics.
+
+    $$
+    V_{i,matrix}=\\frac{V_{i,bulk}}{1-\\phi_t}
+    $$
 
     Args:
         phit (np.ndarray or float): Total porosity in fraction (v/v).
@@ -62,6 +76,7 @@ def unnormalize_volumetric(phit, **normalized_volumetrics):
     return unnormalized_volumetrics
 
 
+# provenance: exempt
 def get_volumetric_dict(df):
     """Given dataframe, return a dictionary of the key and values of lithology metrics in the data.
 
@@ -82,6 +97,10 @@ def get_volumetric_dict(df):
 def effective_porosity(phit, phi_shale, vshale):
     """Compute effective porosity from total porosity, shale porosity, and shale volume.
 
+    $$
+    \\phi_e=\\phi_t-V_{sh}\\phi_{sh}
+    $$
+
     Args:
         phit (np.ndarray or float): Total porosity [fraction].
         phi_shale (np.ndarray or float): Total porosity of shale [fraction].
@@ -89,6 +108,20 @@ def effective_porosity(phit, phi_shale, vshale):
 
     Returns:
         np.ndarray or float: Effective porosity [fraction].
+
+    Assumptions:
+        - Assumes total porosity ``phit`` and shale total porosity ``phi_shale``
+          are in bulk fraction (``v/v``) and ``vshale`` is wet-shale fraction (``v/v``).
+        - Treats clay-bound water (``vshale * phi_shale``) as non-effective pore
+          space; invalid or negative results reflect uncalibrated ``phi_shale`` or
+          ``vshale`` endpoints.
+
+    References:
+        Asquith, G. and Krygowski, D. (2004). Basic Well Log Analysis, 2nd ed.,
+        AAPG Methods in Exploration 16, Ch. 6.
+        Clavier, C., Coates, G., and Dumanoir, J. (1984). Theoretical and
+        Experimental Bases for the Dual-Water Model for Interpretation of Shaly
+        Sands. Society of Petroleum Engineers Journal, 24(2), 153-168.
     """
     logger.debug(
         f"Calculating effective porosity with mean shale porosity: {float(np.nanmean(phi_shale)):.3f}"
@@ -105,6 +138,13 @@ def estimate_shale_porosity_trend(
 ):
     """Calculate clay porosity given bulk density of wet clay line.
 
+    From the two-component dry-clay/fluid density balance:
+
+    $$
+    \\phi_{clay}=\\frac{\\rho_{dry,clay}-\\rho_{wet,clay}}
+                       {\\rho_{dry,clay}-\\rho_{fl}}
+    $$
+
     Args:
         rho_clw (np.ndarray or float): Bulk density of wet clay line.
         rho_dry_clay (float, optional): Bulk density of dry clay. Defaults to 2.72.
@@ -112,6 +152,15 @@ def estimate_shale_porosity_trend(
 
     Returns:
         np.ndarray or float: Clay porosity.
+
+    Assumptions:
+        - Two-component dry-clay / pore-fluid density mixing balance in ``g/cc``.
+        - Valid when ``rho_dry_clay > rho_fluid`` and no gas or heavy minerals
+          (e.g., pyrite, siderite) bias the wet-clay bulk density trend.
+
+    References:
+        Asquith, G. and Krygowski, D. (2004). Basic Well Log Analysis, 2nd ed.,
+        AAPG Methods in Exploration 16, Ch. 6.
     """
     logger.debug(
         f"Calculating clay porosity with dry clay density: {rho_dry_clay} g/cm³"
@@ -137,19 +186,21 @@ def estimate_shale_porosity(
 ):
     """Estimate smooth shale total porosity (PHIT_SH) from shale intervals or wet-clay endpoint.
 
-    Uses a three-tier petrophysical hierarchy to avoid the discontinuities and Vclay^2
+    Uses a three-tier petrophysical hierarchy to avoid the discontinuities and $V_{clay}^2$
     double-counting of point-by-point ``NPHI - PHID``:
 
     1. **Shale-interval compaction trend** (when ``vshale`` is provided and shale beds exist):
        Takes a centered rolling median of ``phit`` across high-Vshale samples
-       (``vshale >= shale_vsh_cutoff``, relaxing to ``max(0.50, Q80(vshale))`` if sparse)
+       ($V_{sh}\\geq V_{sh,cutoff}$, relaxing to $\\max(0.50,Q_{80}(V_{sh}))$ if sparse)
        and linearly interpolates across sand/reservoir gaps.
     2. **Wet-clay density endpoint** (when ``rho_dry_clay`` and ``rho_wet_clay`` are provided,
        or when a filtered interval contains no shale beds):
-       ``(rho_dry_clay - rho_wet_clay) / (rho_dry_clay - rho_fluid)``.
+       $\\phi_{sh}=(\\rho_{dry,clay}-\\rho_{wet,clay})/
+       (\\rho_{dry,clay}-\\rho_{fl})$.
     3. **Neutron–density shale-bed fallback** (legacy 2-arg call without ``vshale`` or clay
        densities): identifies shale beds from high positive ``NPHI - PHIT`` separation
-       (``>= max(0.05, Q75)`` with ``NPHI >= 0.15``) and interpolates their smoothed ``PHIT``;
+       ($\\mathrm{NPHI}-\\phi_t\\geq\\max(0.05,Q_{75})$ with
+       $\\mathrm{NPHI}\\geq0.15$) and interpolates their smoothed $\\phi_t$;
        falls back to ``0.15`` for clean-only intervals or clipped ``phit`` for tiny (<5) inputs.
 
     Args:
@@ -164,6 +215,18 @@ def estimate_shale_porosity(
 
     Returns:
         np.ndarray or float: Smooth shale porosity [fraction], clipped to ``[0.02, 0.50]``.
+
+    Assumptions:
+        - Porosities and ``vshale`` are in fraction (``v/v``); densities are in ``g/cc``.
+        - Assumes adjacent shale beds share the same compaction state and clay
+          mineralogy as the intra-reservoir dispersed/laminated shale.
+        - Output is clipped to ``[0.02, 0.50]`` to preserve physical bounds.
+
+    References:
+        Asquith, G. and Krygowski, D. (2004). Basic Well Log Analysis, 2nd ed.,
+        AAPG Methods in Exploration 16, Ch. 6.
+        Bateman, R.M. (2012). Openhole Log Analysis and Formation Evaluation,
+        2nd ed., SPE.
     """
     is_scalar = np.isscalar(nphi) and np.isscalar(phit) and vshale is None
     phit_arr = np.asarray(phit, dtype=float)
@@ -262,6 +325,13 @@ def estimate_shale_porosity(
 def rho_matrix(**volumetrics):
     """Estimate average matrix density based on mineral volumes and their densities from Config.
 
+    The implementation sums each supplied mineral fraction times its configured
+    grain density:
+
+    $$
+    \\rho_{ma}=\\sum_i V_i\\rho_i
+    $$
+
     Args:
         **volumetrics: Keyword arguments where keys are mineral volume names
                        (e.g., vsand, vclay) and values are their volume fractions.
@@ -269,6 +339,17 @@ def rho_matrix(**volumetrics):
 
     Returns:
         np.ndarray or float: Matrix density in g/cc.
+
+    Assumptions:
+        - Linear volumetric mixing rule assuming solid mineral fractions sum to
+          ``1.0`` (``v/v``) with pure mineral grain densities in ``g/cc`` from
+          ``quick_pp.constants`` / ``Config``.
+        - Does not account for pore fluid density; apply to matrix-relative
+          solid volumes before computing porosity.
+
+    References:
+        Asquith, G. and Krygowski, D. (2004). Basic Well Log Analysis, 2nd ed.,
+        AAPG Methods in Exploration 16, Ch. 6.
     """
     logger.debug("Calculating matrix density from mineral volumes")
     rho_ma = 0.0
@@ -298,6 +379,12 @@ def rho_matrix(**volumetrics):
 def density_porosity(rhob, rho_matrix, rho_fluid: float = 1.0):
     """Computes density porosity from bulk, matrix and fluid densities
 
+    Density-porosity equation:
+
+    $$
+    \\phi_D=\\frac{\\rho_{ma}-\\rho_b}{\\rho_{ma}-\\rho_{fl}}
+    $$
+
     Args:
         rhob (np.ndarray or float): Bulk density log in g/cc.
         rho_matrix (np.ndarray or float): Matrix density in g/cc.
@@ -305,6 +392,16 @@ def density_porosity(rhob, rho_matrix, rho_fluid: float = 1.0):
 
     Returns:
         np.ndarray or float: Density porosity [fraction]
+
+    Assumptions:
+        - Linear two-component (matrix + single fluid) density balance; densities
+          are in ``g/cc`` with ``rho_matrix > rho_fluid``.
+        - Gas, heavy minerals, or kerogen require explicit matrix/fluid density
+          corrections; assumes tool bulk density reflects electron density.
+
+    References:
+        Asquith, G. and Krygowski, D. (2004). Basic Well Log Analysis, 2nd ed.,
+        AAPG Methods in Exploration 16, Ch. 6.
     """
     logger.debug("Calculating density porosity with fluid density")
     phi_d = (rho_matrix - rhob) / (rho_matrix - rho_fluid)
@@ -322,13 +419,15 @@ def shale_corrected_density_porosity(
     Removes the shale contribution from the bulk density before converting to porosity,
     treating shale as a separate component of density ``rho_shale``:
 
-    .. math::
+    $$
+    \\phi_{e,D} =
+    \\frac{(\\rho_{ma}-\\rho_b)-V_{sh}(\\rho_{ma}-\\rho_{sh})}
+         {\\rho_{ma}-\\rho_{fl}}
+    $$
 
-        \\phi_{e,D} = \\frac{(\\rho_{ma} - \\rho_b) - V_{sh}(\\rho_{ma} - \\rho_{sh})}{\\rho_{ma} - \\rho_{fl}}
-
-    Equivalent to ``phi_D - Vsh * phi_D,sh`` with
-    ``phi_D,sh = (rho_ma - rho_sh) / (rho_ma - rho_fl)`` (the apparent density porosity of
-    shale). The result is an effective porosity; it is not clipped, so negative values remain
+    Equivalent to $\\phi_D-V_{sh}\\phi_{D,sh}$ with
+    $\\phi_{D,sh}=(\\rho_{ma}-\\rho_{sh})/(\\rho_{ma}-\\rho_{fl})$
+    (the apparent density porosity of shale). The result is an effective porosity; it is not clipped, so negative values remain
     visible for QC.
 
     Args:
@@ -341,6 +440,15 @@ def shale_corrected_density_porosity(
     Returns:
         np.ndarray or float: Shale-corrected density porosity [fraction]. NaN where
         ``rho_matrix == rho_fluid``.
+
+    Returns:
+        np.ndarray or float: Effective density porosity [fraction].
+
+    Assumptions:
+        - Linear bulk-density mixing of clean matrix, wet shale, and pore fluid
+          (all densities in ``g/cc``; ``vshale`` and porosity in fraction ``v/v``).
+        - Assumes constant shale density ``rho_shale`` representative of adjacent
+          shales and water/filtrate-saturated pore space unless ``rho_fluid`` is adjusted.
 
     References:
         Asquith, G. and Krygowski, D. (2004). Basic Well Log Analysis, 2nd ed., AAPG Methods
@@ -370,17 +478,21 @@ def kerogen_corrected_density_porosity(
     Solves the exact bulk-volume density balance treating solid kerogen (``vkero``, bulk v/v)
     as part of the solid rock matrix rather than pore space:
 
-    .. math::
-
-        \\rho_b = (1 - \\phi_t - V_{ker}) \\rho_{ma,inorg} + V_{ker} \\rho_{ker} + \\phi_t \\rho_{fl}
+    $$
+    \\rho_b=(1-\\phi_t-V_{ker})\\rho_{ma,inorg}
+           +V_{ker}\\rho_{ker}+\\phi_t\\rho_{fl}
+    $$
 
     giving closed-form total porosity and solid-matrix-normalized effective grain density:
 
-    .. math::
-
-        \\phi_t = \\frac{\\rho_{ma,inorg} - \\rho_b - V_{ker}(\\rho_{ma,inorg} - \\rho_{ker})}{\\rho_{ma,inorg} - \\rho_{fl}},
-        \\qquad
-        \\rho_{ma,eff} = \\rho_{ma,inorg} - \\frac{V_{ker}}{1 - \\phi_t}(\\rho_{ma,inorg} - \\rho_{ker})
+    $$
+    \\phi_t=
+    \\frac{\\rho_{ma,inorg}-\\rho_b-V_{ker}(\\rho_{ma,inorg}-\\rho_{ker})}
+         {\\rho_{ma,inorg}-\\rho_{fl}},
+    \\qquad
+    \\rho_{ma,eff}=\\rho_{ma,inorg}
+    -\\frac{V_{ker}}{1-\\phi_t}(\\rho_{ma,inorg}-\\rho_{ker})
+    $$
 
     Args:
         rhob (np.ndarray or float): Bulk density log (g/cc).
@@ -391,6 +503,20 @@ def kerogen_corrected_density_porosity(
 
     Returns:
         tuple[np.ndarray, np.ndarray]: ``(phi_d_corr, rho_ma_eff)``.
+
+    Assumptions:
+        - Three-component linear bulk-density mixing of inorganic matrix, solid
+          kerogen, and pore fluid (densities in ``g/cc``; ``vkero`` in bulk ``v/v``).
+        - Assumes solid kerogen grain density ``rho_kerogen`` is constant across
+          the source-rock interval and kerogen contributes no free pore space.
+
+    References:
+        Schmoker, J.W. (1979). Determination of Organic Content of Appalachian
+        Devonian Shales from Formation-Density Logs. AAPG Bulletin, 63(9),
+        1504-1537.
+        Passey, Q.R., Creaney, S., Kulla, J.B., Moretti, F.J., and Stroud, J.D.
+        (1990). A Practical Model for Organic Richness from Porosity and
+        Resistivity Logs. AAPG Bulletin, 74(12), 1777-1794.
     """
     rhob_a = np.asarray(rhob, dtype=float)
     rho_ma_a = np.asarray(rho_ma_inorg, dtype=float)
@@ -419,11 +545,12 @@ def kerogen_strip_logs(
 
     Maps bulk ``(RHOB, NPHI)`` to kerogen-free inorganic-plus-pore rock space:
 
-    .. math::
-
-        \\rho_{b,inorg} = \\frac{\\rho_b - V_{ker} \\rho_{ker}}{1 - V_{ker}},
-        \\qquad
-        \\text{NPHI}_{inorg} = \\frac{\\text{NPHI} - V_{ker} \\text{NPHI}_{ker}}{1 - V_{ker}}
+    $$
+    \\rho_{b,inorg}=\\frac{\\rho_b-V_{ker}\\rho_{ker}}{1-V_{ker}},
+    \\qquad
+    \\mathrm{NPHI}_{inorg}
+    =\\frac{\\mathrm{NPHI}-V_{ker}\\mathrm{NPHI}_{ker}}{1-V_{ker}}
+    $$
 
     Multiplying any porosity computed in the stripped space by ``(1 - V_{ker})``
     recovers the exact bulk-volume-conserved total porosity across ``den``,
@@ -438,7 +565,18 @@ def kerogen_strip_logs(
 
     Returns:
         tuple[np.ndarray, np.ndarray, np.ndarray]: ``(rhob_inorg, nphi_inorg, rock_scale)``
-        where ``rock_scale = 1.0 - vkero_clipped``.
+        where $rock\\_scale=1-V_{ker,clipped}$.
+
+    Assumptions:
+        - Linear volumetric response for both bulk density (``g/cc``) and neutron
+          hydrogen index (``v/v``); ``vkero`` is bulk solid kerogen fraction (``v/v``).
+        - Valid when kerogen endpoints (``rho_kerogen``, ``nphi_kerogen``) match
+          thermal maturity of the organic matter.
+
+    References:
+        Passey, Q.R., Creaney, S., Kulla, J.B., Moretti, F.J., and Stroud, J.D.
+        (1990). A Practical Model for Organic Richness from Porosity and
+        Resistivity Logs. AAPG Bulletin, 74(12), 1777-1794.
     """
     rhob_a = np.asarray(rhob, dtype=float)
     nphi_a = np.asarray(nphi, dtype=float)
@@ -470,6 +608,12 @@ def dt_matrix(
     """Estimate average matrix sonic transit time based on dry sand, dry silt dry calcite and
     dry dolomite volume and transit time of each.
 
+    $$
+    \\Delta t_{ma}=V_{sand}\\Delta t_{sand}+V_{clay}\\Delta t_{clay}
+    +V_{calc}\\Delta t_{calc}+V_{dolo}\\Delta t_{dolo}
+    +V_{heavy}\\Delta t_{heavy}
+    $$
+
     Args:
         vsand (np.ndarray or float, optional): Volume of sand. Defaults to 0.
         vclay (np.ndarray or float, optional): Volume of clay. Defaults to 0.
@@ -485,6 +629,16 @@ def dt_matrix(
 
     Returns:
         np.ndarray or float: Matrix sonic transit time in us/ft.
+
+    Assumptions:
+        - Linear volumetric slowness mixing (Wyllie time-average basis) assuming
+          mineral fractions sum to ``1.0`` (``v/v``) and transit times are in ``us/ft``.
+        - Neglects pore-aspect-ratio and elastic-modulus effects (e.g., Hashin-Shtrikman
+          bounds) in stiff carbonates or micro-cracked shales.
+
+    References:
+        Wyllie, M.R.J., Gregory, A.R., and Gardner, L.W. (1956). Elastic Wave
+        Velocities in Heterogeneous and Porous Media. Geophysics, 21(1), 41-70.
     """
     logger.debug("Calculating matrix sonic transit time from mineral volumes")
     minerals_log_value = Config.MINERALS_LOG_VALUE
@@ -509,6 +663,11 @@ def dt_matrix(
 def sonic_porosity_wyllie(dt, dt_matrix, dt_fluid):
     """Compute sonic porosity using Wyllie's time-average equation.
 
+    $$
+    \\phi_s=\\frac{\\Delta t-\\Delta t_{ma}}
+                 {\\Delta t_{fl}-\\Delta t_{ma}}
+    $$
+
     Args:
         dt (np.ndarray or float): Interval transit time [us/ft].
         dt_matrix (np.ndarray or float): Matrix transit time [us/ft] (Sandstone: 51–55,
@@ -517,6 +676,16 @@ def sonic_porosity_wyllie(dt, dt_matrix, dt_fluid):
 
     Returns:
         np.ndarray or float: Sonic porosity [fraction].
+
+    Assumptions:
+        - Clean, consolidated, liquid-saturated formations with uniform
+          intergranular porosity; transit times in ``us/ft`` (consistent units).
+        - Overestimates porosity in unconsolidated sands (requires compaction
+          correction ``Cp``) and underestimates in vuggy/fractured carbonates.
+
+    References:
+        Wyllie, M.R.J., Gregory, A.R., and Gardner, L.W. (1956). Elastic wave
+        velocities in heterogeneous and porous media. Geophysics, 21(1), 41-70.
     """
     logger.debug(
         f"Calculating Wyllie sonic porosity with fluid transit time: {dt_fluid} us/ft"
@@ -531,6 +700,13 @@ def sonic_porosity_wyllie(dt, dt_matrix, dt_fluid):
 def sonic_porosity_hunt_raymer(dt, dt_matrix, dt_fluid):
     """Compute sonic porosity using the Raymer-Hunt-Gardner equation.
 
+    With $c=\\Delta t_{ma}/(2\\Delta t_{fl})-1$, the implemented positive-root
+    form is
+
+    $$
+    \\phi_s=-c-\\sqrt{c^2+\\frac{\\Delta t_{ma}}{\\Delta t}-1}
+    $$
+
     Args:
         dt (np.ndarray or float): Interval transit time [us/ft].
         dt_matrix (np.ndarray or float): Matrix transit time [us/ft] (Sandstone: 51–55,
@@ -539,6 +715,16 @@ def sonic_porosity_hunt_raymer(dt, dt_matrix, dt_fluid):
 
     Returns:
         np.ndarray or float: Sonic porosity [fraction].
+
+    Assumptions:
+        - Empirical compressional transit-time transform for consolidated
+          intergranular sandstones and carbonates; transit times in ``us/ft``.
+        - Recommended over Wyllie for unconsolidated formations without compaction
+          correction; insensitive to isolated secondary/vuggy porosity.
+
+    References:
+        Raymer, L.L., Hunt, E.R., and Gardner, J.S. (1980). An improved sonic
+        transit time-to-porosity transform.
     """
     logger.debug(
         f"Calculating Hunt-Raymer sonic porosity with fluid transit time: {dt_fluid} us/ft"
@@ -583,6 +769,13 @@ def neu_den_xplot_poro_pt(
 
     Returns:
         float: Signed total porosity for the given data point (v/v).
+
+    Assumptions:
+        - Linear interpolation on the Neutron–Density crossplot between the
+          configured dry-mineral and fluid endpoints (``NPHI`` in ``v/v``,
+          ``RHOB`` in ``g/cc``).
+        - Preserves signed values (outside ``[0, 1]``) for diagnostic visibility
+          of gas effect, badhole, or miscalibrated endpoints.
     """
     logger.debug(f"Calculating neutron-density crossplot porosity with model: {model}")
     assert model in ["ssc", "ss", "carb"], (
@@ -619,7 +812,7 @@ def neu_den_xplot_poro(
 ):
     """Calculate signed neutron-density crossplot porosity for log arrays.
 
-    Solves ``P = A + phi * (D - A) + v * (M - A)`` in signed barycentric
+    Solves $P=A+\\phi(D-A)+v(M-A)$ in signed barycentric
     coordinates (`nd_triangle_coords`) for each mineral-fluid triangle so that
     tight/dense intervals below the zero-porosity rock line return ``phi <= 0``
     rather than folding to positive Euclidean lengths, and gas-crossover points
@@ -642,6 +835,13 @@ def neu_den_xplot_poro(
 
     Returns:
         np.ndarray or float: Signed total porosity log (v/v).
+
+    Assumptions:
+        - Linear interpolation on the Neutron–Density crossplot between the
+          configured dry-mineral and fluid endpoints (``NPHI`` in ``v/v``,
+          ``RHOB`` in ``g/cc``).
+        - Preserves signed values (outside ``[0, 1]``) for diagnostic visibility
+          of gas effect, badhole, or miscalibrated endpoints.
     """
     logger.debug(
         f"Calculating neutron-density crossplot porosity for {len(nphi)} points with model: {model}"
@@ -677,11 +877,17 @@ def neu_den_xplot_poro(
 def porosity_correction_averaging(
     nphi, rhob, rho_ma: float | np.ndarray = 2.65, method="weighted", rho_fluid=1.0
 ):
-    """Correct porosity using averaging method.
-    Weighted average: (2 * dphi + nphi) / 3
-    Arithmetic average: (dphi + nphi) / 2
-    Gaymard average: sqrt((dphi**2 + nphi**2) / 2)
-    Gas average: sqrt((dphi**2 + nphi**2) / 2)
+    """Correct porosity using the selected neutron-density averaging method.
+
+    The implemented averages are
+
+    $$
+    \\phi_{weighted}=\\frac{2\\phi_D+\\phi_N}{3},\\qquad
+    \\phi_{arithmetic}=\\frac{\\phi_D+\\phi_N}{2},\\qquad
+    \\phi_{RMS}=\\sqrt{\\frac{\\phi_D^2+\\phi_N^2}{2}}
+    $$
+
+    The ``gaymard`` and ``gas`` choices both use the same RMS expression here.
 
     Args:
         nphi (np.ndarray or float): Neutron porosity.
@@ -693,6 +899,18 @@ def porosity_correction_averaging(
 
     Returns:
         np.ndarray or float: Corrected porosity.
+
+    Assumptions:
+        - Empirical Neutron–Density averaging transforms used to mitigate gas
+          effect (``weighted`` / ``gaymard`` RMS average) or lithology bias
+          (``arithmetic``).
+        - ``nphi`` and ``phid`` must share the same lithology matrix scale
+          (fraction ``v/v``); ``rho_fluid`` in ``g/cc``.
+
+    References:
+        Gaymard, R. and Poupon, A. (1968). Response of Neutron and Formation
+        Density Logs in Hydrocarbon Bearing Formations. The Log Analyst, 9(5),
+        3-12.
     """
     logger.debug(f"Correcting porosity using {method} averaging method")
     assert method in ["weighted", "arithmetic", "gaymard", "gas"], (
@@ -718,7 +936,8 @@ def porosity_correction_averaging(
 def porosity_trend(tvdss, unit="ft"):
     """Carbonate porosity-depth compaction trend (Schmoker & Halley, 1982).
 
-    ``phi = 0.4173 * exp(-z / 8197)`` with z in ft (``exp(-z / 2498)`` with z in m). The
+    $\\phi_t=0.4173\\exp(-z/8197)$ for $z$ in ft, or
+    $\\phi_t=0.4173\\exp(-z/2498)$ for $z$ in m. The
     correlation was derived for South Florida carbonates; use it as a regional compaction
     reference for carbonates, not as a general sandstone trend.
 
@@ -728,6 +947,12 @@ def porosity_trend(tvdss, unit="ft"):
 
     Returns:
         np.ndarray or float: Porosity trend [fraction v/v].
+
+    Assumptions:
+        - Exponential depth-compaction trend calibrated empirically to South
+          Florida carbonates; local calibration of ``a`` and ``b`` is required
+          for other basins or overpressured regimes.
+        - Depth units must match the calibration units of exponent ``b``.
 
     References:
         Schmoker, J.W. and Halley, R.B. (1982). Carbonate Porosity Versus Depth: A Predictable
@@ -748,11 +973,12 @@ def nmr_bin_porosities(t2_dist, t2_bins, cbw_cutoff=3.0, bvi_cutoff=33.0):
     Each amplitude in ``t2_dist`` is the incremental porosity of its T2 bin. Bins are assigned
     by bin T2 value:
 
-    * ``MCBW`` (clay-bound water): T2 < ``cbw_cutoff``
-    * ``MBVI`` (capillary-bound / irreducible water): ``cbw_cutoff`` <= T2 < ``bvi_cutoff``
-    * ``MFFI`` (free fluid index): T2 >= ``bvi_cutoff``
-    * ``TCMR`` (total NMR porosity) = MCBW + MBVI + MFFI
-    * ``MPHI`` (effective NMR porosity) = MBVI + MFFI = TCMR - MCBW
+    * ``MCBW`` (clay-bound water): $T_2<T_{2,CBW}$
+    * ``MBVI`` (capillary-bound / irreducible water):
+      $T_{2,CBW}\\leq T_2<T_{2,BVI}$
+    * ``MFFI`` (free fluid index): $T_2\\geq T_{2,BVI}$
+    * $\\mathrm{TCMR}=\\mathrm{MCBW}+\\mathrm{MBVI}+\\mathrm{MFFI}$
+    * $\\mathrm{MPHI}=\\mathrm{MBVI}+\\mathrm{MFFI}=\\mathrm{TCMR}-\\mathrm{MCBW}$
 
     Typical cutoffs are 3 ms for CBW, and 33 ms (sandstone) or ~92 ms (carbonate) for BVI.
 
@@ -766,6 +992,14 @@ def nmr_bin_porosities(t2_dist, t2_bins, cbw_cutoff=3.0, bvi_cutoff=33.0):
     Returns:
         dict: ``TCMR``, ``MCBW``, ``MBVI``, ``MFFI``, ``MPHI`` (floats for 1-D input, arrays
         of length ``n_depths`` for 2-D input).
+
+    Assumptions:
+        - Water-wet rocks in the fast-diffusion limit; fixed ``T2`` cutoffs
+          (default ``3 ms`` clay-bound, ``33 ms`` capillary-bound) are sandstone
+          defaults and must be raised (e.g., ``~92 ms``) in carbonates.
+        - Assumes adequate wait time (``TW``) for full polarization; heavy oil
+          or gas may under-report ``TCMR`` due to incomplete polarization or
+          hydrogen-index deficit.
 
     References:
         Coates, G.R., Xiao, L. and Prammer, M.G. (1999). NMR Logging: Principles and
@@ -804,6 +1038,11 @@ def nmr_porosity(t2_dist, t2_bins, cbw_cutoff=3.0):
     clay-bound water, i.e. the bins with T2 below ``cbw_cutoff`` (default 3 ms). For the
     BVI / FFI split use `nmr_bin_porosities`.
 
+    $$
+    \\phi_t=\\sum_j A_j,\\qquad
+    \\phi_e=\\sum_{j:T_{2,j}\\geq T_{2,cutoff}}A_j
+    $$
+
     Args:
         t2_dist (array-like): Incremental porosity per bin [v/v]. 1-D (one sample) or 2-D
             ``(n_depths, n_bins)``; bins are summed along the last axis.
@@ -812,6 +1051,16 @@ def nmr_porosity(t2_dist, t2_bins, cbw_cutoff=3.0):
 
     Returns:
         tuple: ``(phit, phie)`` — total (TCMR) and effective (MPHI) porosity.
+
+    Assumptions:
+        - Fast-diffusion, water-wet regime with ``T2`` cutoff partitioning
+          clay-bound water (``MCBW``) from effective porosity (``MPHI``).
+        - Sandstone default cutoffs require adjustment for carbonates or
+          hydrocarbon-bearing intervals with short/long relaxation components.
+
+    References:
+        Coates, G.R., Xiao, L. and Prammer, M.G. (1999). NMR Logging:
+        Principles and Applications. Halliburton Energy Services, Ch. 3.
     """
     logger.debug(f"Calculating NMR porosity with CBW cutoff: {cbw_cutoff} ms")
     dist = np.asarray(t2_dist, dtype=float)
@@ -830,9 +1079,23 @@ def nmr_porosity(t2_dist, t2_bins, cbw_cutoff=3.0):
 def calc_secondary_porosity(phit, phis):
     """Calculate secondary (vuggy/fracture) porosity and interparticle porosity from total and sonic porosity.
 
-    Based on Lucia (1995, 1999) carbonate rock fabric petrophysics:
-        phi_sec = max(0, phi_T - phi_sonic)
-        phi_ip = clip(phi_T - phi_sec, 0.001, phi_T)
+    Uses the project partition:
+
+    $$
+    \\phi_{sec}=\\max(0,\\phi_t-\\phi_s),\\qquad
+    \\phi_{ip}=\\operatorname{clip}(\\phi_t-\\phi_{sec},0.001,\\phi_t)
+    $$
+
+    This is a project implementation informed by Lucia's carbonate rock-fabric
+    framework; the clipping limits are implementation safeguards.
+
+    References:
+        Lucia, F.J. (1995). Rock-Fabric/Petrophysical Classification of
+        Carbonate Pore Space for Reservoir Characterization. AAPG Bulletin,
+        79(9), 1275-1300. https://doi.org/10.1306/7834d4a4-1721-11d7-8645000102c1865d
+        Lucia, F.J. (1999). Rock-Fabric, Petrophysical Parameters, and
+        Classification. In Carbonate Reservoir Characterization, pp. 23-57.
+        https://doi.org/10.1007/978-3-662-03985-4_2
 
     Where `phis` is NaN, `phi_sec` is NaN and `phi_ip` falls back to `phit`.
 
@@ -842,6 +1105,13 @@ def calc_secondary_porosity(phit, phis):
 
     Returns:
         tuple: (phi_sec, phi_ip) as numpy arrays.
+
+    Assumptions:
+        - Interprets the difference between total (nuclear) porosity ``phit`` and
+          sonic porosity ``phis`` (both in fraction ``v/v``) as isolated vuggy or
+          secondary porosity (Lucia, 2007).
+        - Requires accurate matrix slowness, gas correction, and borehole quality;
+          uncorrected gas effect or washouts produce spurious positive ``phi_sec``.
     """
     logger.debug(
         "Calculating secondary and interparticle porosity from total and sonic porosity"
@@ -890,9 +1160,23 @@ DEFAULT_WBM_SALINE_SALINITY_PPM = 150_000.0
 def salinity_from_rmf(rmf: float, temp_c: float = 25.0) -> float:
     """Back-calculate NaCl-equivalent salinity (ppm) from a mud-filtrate resistivity.
 
-    The measured ``Rmf`` is first corrected to 75 degF with the Arps/Bateman-Konen
-    temperature relation, then inverted through the Bateman-Konen salinity
-    correlation.
+    First correct measured $R_{mf}$ to 75 degF, then invert the Bateman-Konen
+    salinity correlation:
+
+    $$
+    T_F=\\frac{9}{5}T_C+32,\\qquad
+    R_{mf,75}=R_{mf,T}\\frac{T_F+6.77}{75+6.77},\\qquad
+    S_{NaCl}=10^{[3.562-\\log_{10}(R_{mf,75}-0.0123)]/0.955}
+    $$
+
+    The returned salinity is clipped to the implementation range.
+
+    References:
+        Arps, J.J. (1953). The effect of temperature on the density and
+        electrical resistivity of sodium chloride solutions. Transactions of
+        the AIME, 198, 327-330.
+        Bateman, R.M., and Konen, C.E. (1977). The log analyst and the
+        programmable pocket calculator. The Log Analyst, 18(5).
 
     Args:
         rmf (float): Mud-filtrate resistivity in ohm.m at ``temp_c``.
@@ -901,6 +1185,19 @@ def salinity_from_rmf(rmf: float, temp_c: float = 25.0) -> float:
 
     Returns:
         float: NaCl-equivalent salinity in ppm, clipped to [0, 350000].
+
+    Assumptions:
+        - Aqueous NaCl-equivalent brine below halite saturation; ``rmf`` in
+          ``ohm.m`` measured at ``temp_c`` in degrees Celsius.
+        - Multi-valent ions (e.g., Ca2+, Mg2+) are represented as NaCl equivalent.
+        - Clipped to ``[0, 350000]`` ppm.
+
+    References:
+        Arps, J.J. (1953). The effect of temperature on the density and
+        electrical resistivity of sodium chloride solutions. Transactions of
+        the AIME, 198, 327-330.
+        Bateman, R.M., and Konen, C.E. (1977). The log analyst and the
+        programmable pocket calculator. The Log Analyst, 18(5).
     """
     if not np.isfinite(rmf) or rmf <= 0:
         raise ValueError("rmf must be a positive finite value.")
@@ -965,15 +1262,21 @@ def solve_continuous_rho_fluid_and_phid(
 ) -> dict[str, np.ndarray]:
     """Vectorized fixed-point solver for continuous apparent fluid density and PHID.
 
-    At every depth the flushed-zone apparent fluid density is
-    ``rho_fl = Sxo * rho_mf + (1 - Sxo) * rho_h_app`` and density porosity is
-    ``phid = (rhoma - rhob) / (rhoma - rho_fl)``. Because ``Sxo`` depends on
-    ``phid``, the pair is solved by fixed-point iteration.
+    At every depth, the flushed-zone apparent fluid density and density
+    porosity are
+
+    $$
+    \\rho_{fl}=S_{xo}\\rho_{mf}+(1-S_{xo})\\rho_{h,app},\\qquad
+    \\phi_D=\\frac{\\rho_{ma}-\\rho_b}{\\rho_{ma}-\\rho_{fl}}.
+    $$
+
+    Since $S_{xo}$ depends on $\\phi_D$, the pair is solved by fixed-point
+    iteration.
 
     The solver auto-degrades per depth sample:
 
     * Tier 1 - ``Rxo`` shallow resistivity with a valid ``Rmf`` (WBM only).
-    * Tier 2 - ``Sxo = Sw ** flush_exponent`` from deep ``Rt`` (Poupon coupling).
+    * Tier 2 - $S_{xo}=S_w^c$ from deep $R_t$ (Poupon coupling).
     * Tier 3 - zonal constant residual hydrocarbon saturation.
 
     OBM/SBM filtrate miscibly displaces mobile hydrocarbons, so the flushed zone
@@ -996,7 +1299,7 @@ def solve_continuous_rho_fluid_and_phid(
         a: Archie tortuosity factor.
         m: Cementation exponent.
         n: Saturation exponent.
-        flush_exponent: Poupon exponent ``c`` in ``Sxo = Sw ** c``.
+        flush_exponent: Poupon exponent $c$ in $S_{xo}=S_w^c$.
         default_shr_gas: Tier 3 residual gas saturation.
         default_shr_oil: Tier 3 residual oil saturation.
         max_iter: Maximum fixed-point iterations.
@@ -1005,6 +1308,24 @@ def solve_continuous_rho_fluid_and_phid(
     Returns:
         dict[str, np.ndarray]: ``PHID``, ``PHID_RAW_100`` (rho_fl = 1.0),
         ``RHO_FL``, ``RHO_MF``, ``SXO_EST``, and ``RHO_FL_TIER``.
+
+    Assumptions:
+        - Densities in ``g/cc``, resistivities in ``ohm.m``, porosities and
+          saturations in fraction (``v/v``); assumes mud-filtrate invasion depth
+          exceeds density tool depth of investigation.
+        - Tier 1 requires valid ``Rxo`` and ``Rmf`` in water-base mud (WBM);
+          Tier 2 uses Poupon coupling ``Sxo = Sw^c``; Tier 3 uses constant zonal
+          residual hydrocarbon saturation.
+        - OBM/SBM miscible displacement model assumes capillary-bound brine plus
+          base-oil filtrate/residual hydrocarbon in the flushed zone.
+
+    References:
+        Poupon, A., Clavier, C., Dumanoir, J., Gaymard, R., and Misk, A. (1970).
+        Log Analysis of Sand-Shale Sequences — A Systematic Approach. Journal of
+        Petroleum Technology, 22(7), 867-881.
+        Archie, G.E. (1942). The Electrical Resistivity Log as an Aid in
+        Determining Some Reservoir Characteristics. Transactions of the AIME,
+        146(1), 54-62.
     """
     rhob_arr = np.asarray(rhob, dtype=float).ravel()
     n_samples = rhob_arr.size
@@ -1284,6 +1605,20 @@ def estimate_continuous_rho_fluid(
 
     Returns:
         dict[str, np.ndarray]: Solver outputs plus ``RHO_MF`` and ``SALINITY_PPM``.
+
+    Assumptions:
+        - Formation temperature in ``degC``, pressure in ``MPa``, densities in
+          ``g/cc``, resistivities in ``ohm.m``, salinity in ``ppm`` NaCl equivalent.
+        - WBM filtrate density follows Batzle & Wang (1992) aqueous NaCl brine
+          correlations; OBM/SBM follows thermal expansion/compressibility of the
+          configured base oil.
+
+    References:
+        Batzle, M. and Wang, Z. (1992). Seismic Properties of Pore Fluids.
+        Geophysics, 57(11), 1396-1408.
+        Arps, J.J. (1953). The effect of temperature on the density and
+        electrical resistivity of sodium chloride solutions. Transactions of
+        the AIME, 198, 327-330.
     """
     from quick_pp.fluid_type import brine_density, obm_filtrate_density
 

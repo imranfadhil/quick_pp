@@ -68,8 +68,12 @@ def rw_from_salinity(temp_c, salinity_ppm):
 def rmf_from_rm(rm):
     """Rule-of-thumb filtrate resistivity from mud resistivity (same temperature).
 
-    ``Rmf = 0.75 * Rm``. A crude approximation; prefer `rmf_rmc_overton_lipson` when the mud
-    weight is known, or measured Rmf/Rmc.
+    $$
+    R_{mf}=0.75R_m
+    $$
+
+    A crude approximation; prefer `rmf_rmc_overton_lipson` when the mud weight
+    is known, or measured $R_{mf}/R_{mc}$.
     """
     return 0.75 * np.asarray(rm, dtype=float)
 
@@ -90,9 +94,10 @@ OVERTON_LIPSON_KM_TABLE = (
 def rmf_rmc_overton_lipson(rm, mud_weight):
     """Estimate mud filtrate and mudcake resistivity from Rm and mud weight (Overton & Lipson, 1958).
 
-    .. math::
-
-        R_{mf} = K_m R_m^{1.07}, \\qquad R_{mc} = 0.69 R_{mf} \\left(\\frac{R_m}{R_{mf}}\\right)^{2.65}
+    $$
+    R_{mf}=K_mR_m^{1.07},\\qquad
+    R_{mc}=0.69R_{mf}\\left(\\frac{R_m}{R_{mf}}\\right)^{2.65}
+    $$
 
     ``Km`` is interpolated linearly in mud weight from ``OVERTON_LIPSON_KM_TABLE``
     (10-18 lb/gal) and held constant outside that range. All resistivities are at the same

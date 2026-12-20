@@ -30,6 +30,18 @@ def calc_rqi(pore, perm):
 
     Returns:
         np.ndarray or float: The Rock Quality Index (RQI).
+
+    Assumptions:
+        - Assumes effective porosity ``pore`` in fraction (``v/v``, ``> 0``) and
+          permeability ``perm`` in ``mD`` (``>= 0``) measured on a consistent
+          API RP 40 stress basis (do not mix ambient and NOBP).
+        - Output is in micrometers (``µm``) via ``RQI = 0.0314 * sqrt(k / phi)``.
+
+    References:
+        Amaefule, J.O., Altunbay, M., Tiab, D., Kersey, D.G., and Keelan, D.K.
+        (1993). Enhanced Reservoir Description: Using Core and Log Data to
+        Identify Hydraulic (Flow) Units and Predict Permeability in Uncored
+        Intervals/Wells. SPE Annual Technical Conference and Exhibition, SPE 26436.
     """
     return 0.0314 * (perm / pore) ** 0.5
 
@@ -43,6 +55,18 @@ def calc_fzi(pore, perm):
 
     Returns:
         np.ndarray or float: The Flow Zone Indicator (FZI).
+
+    Assumptions:
+        - Porosity ``pore`` is in fraction (``v/v``, ``0 < pore < 1``) and
+          permeability ``perm`` in ``mD`` on a homogeneous core stress basis.
+        - ``FZI = RQI / (phi / (1 - phi))`` in ``µm``; assumes Kozeny-Carman
+          pore-geometry scaling applies within each Hydraulic Flow Unit (HFU).
+
+    References:
+        Amaefule, J.O., Altunbay, M., Tiab, D., Kersey, D.G., and Keelan, D.K.
+        (1993). Enhanced Reservoir Description: Using Core and Log Data to
+        Identify Hydraulic (Flow) Units and Predict Permeability in Uncored
+        Intervals/Wells. SPE Annual Technical Conference and Exhibition, SPE 26436.
     """
     return calc_rqi(pore, perm) / (pore / (1 - pore))
 
@@ -56,12 +80,32 @@ def calc_fzi_perm(fzi, pore):
 
     Returns:
         np.ndarray or float: Permeability in mD.
+
+    Assumptions:
+        - Exact algebraic inverse of ``calc_fzi`` assuming ``0 < pore < 1``
+          (fraction ``v/v``) and ``FZI > 0`` (``µm``) calibrated per HFU.
+        - Valid only within the porosity–permeability domain of the rock type
+          where FZI was derived; sensitive to small errors in porosity at high ``phi``.
+
+    References:
+        Amaefule, J.O., Altunbay, M., Tiab, D., Kersey, D.G., and Keelan, D.K.
+        (1993). Enhanced Reservoir Description: Using Core and Log Data to
+        Identify Hydraulic (Flow) Units and Predict Permeability in Uncored
+        Intervals/Wells. SPE Annual Technical Conference and Exhibition, SPE 26436.
     """
     return pore * ((pore * fzi) / (0.0314 * (1 - pore))) ** 2
 
 
 def calc_r35(pore, perm):
-    """Calculate Winland R35 from Kozeny-Carman equation, based on Winland (1979)
+    """Calculate empirical Winland R35 (Winland, 1972).
+
+    $$
+    R_{35}=10^{0.732+0.588\\log_{10}(k)
+                   -0.864\\log_{10}(100\\phi)}.
+    $$
+
+    Here $k$ is permeability in mD, $\\phi$ is porosity as a fraction, and
+    $R_{35}$ is in $\\mu$m.
 
     Args:
         pore (np.ndarray or float): Total porosity in fraction.
@@ -69,12 +113,33 @@ def calc_r35(pore, perm):
 
     Returns:
         np.ndarray or float: The Winland R35 value.
+
+    Assumptions:
+        - Empirical regression developed primarily on sandstones and intergranular
+          carbonates at 35% mercury-air capillary-pressure saturation.
+        - ``pore`` in fraction (``v/v``) and ``perm`` in ``mD``; output ``R35``
+          is pore-throat radius in ``µm``. Less reliable in fractured or vuggy rocks.
+
+    References:
+        Kolodzie, S., Jr. (1980). Analysis of Pore Throat Size and Use of the
+        Waxman-Smits Equation to Determine OOIP in Spindle Field, Colorado.
+        SPE Annual Technical Conference and Exhibition, SPE 9382.
+        Pittman, E.D. (1992). Relationship of Porosity and Permeability to
+        Various Parameters Derived from Mercury Injection-Capillary Pressure
+        Curves for Sandstone. AAPG Bulletin, 76(2), 191-198.
     """
     return 10 ** (0.732 + 0.588 * np.log10(perm) - 0.864 * np.log10(pore * 100))
 
 
 def calc_r35_perm(r35, pore):
-    """Calculate permeability from Winland R35 and porosity, based on Winland (1979)
+    """Calculate permeability from Winland R35 and porosity, based on Winland (1972)
+
+    $$
+    k=10^{\\left[\\log_{10}(R_{35})-0.732
+                   +0.864\\log_{10}(100\\phi)\\right]/0.588}.
+    $$
+
+    Here $k$ is in mD, $\\phi$ is a fraction, and $R_{35}$ is in $\\mu$m.
 
     Args:
         r35 (np.ndarray or float): Winland R35 value.
@@ -82,6 +147,19 @@ def calc_r35_perm(r35, pore):
 
     Returns:
         np.ndarray or float: Permeability in mD.
+
+    Assumptions:
+        - Exact algebraic inverse of Winland R35 correlation with ``pore`` in
+          fraction (``v/v``) and ``r35`` in ``µm``; assumes intergranular pore
+          networks matching the original sandstone/carbonate calibration set.
+
+    References:
+        Kolodzie, S., Jr. (1980). Analysis of Pore Throat Size and Use of the
+        Waxman-Smits Equation to Determine OOIP in Spindle Field, Colorado.
+        SPE Annual Technical Conference and Exhibition, SPE 9382.
+        Pittman, E.D. (1992). Relationship of Porosity and Permeability to
+        Various Parameters Derived from Mercury Injection-Capillary Pressure
+        Curves for Sandstone. AAPG Bulletin, 76(2), 191-198.
     """
     return 10 ** ((np.log10(r35) - 0.732 + 0.864 * np.log10(pore * 100)) / 0.588)
 
@@ -89,12 +167,35 @@ def calc_r35_perm(r35, pore):
 def calc_rfn(pore, perm):
     """Calculate Lucia Rock Fabric Number (RFN) from porosity and permeability, based on Jennings and Lucia (2003).
 
+    The implementation inverts the Lucia-Jennings permeability relation:
+
+    $$
+    \\log_{10}(RFN)=
+    \\frac{9.7892+8.6711\\log_{10}(\\phi)-\\log_{10}(k)}
+         {12.0838+8.2965\\log_{10}(\\phi)}.
+    $$
+
     Args:
         pore (np.ndarray or float): Interparticle/total porosity in fraction.
         perm (np.ndarray or float): Permeability in mD.
 
     Returns:
         np.ndarray or float: The Lucia Rock Fabric Number (RFN).
+
+    Assumptions:
+        - Developed for non-vuggy and separate-vug carbonate rocks using
+          interparticle porosity (``pore`` in fraction ``v/v``) and permeability
+          in ``mD``; touching vugs and fractures invalidate the transform.
+        - Dimensionless rock-fabric index ranging roughly from ``0.5`` (Class 1)
+          to ``4.0`` (Class 3).
+
+    References:
+        Lucia, F.J. (1995). Rock-Fabric/Petrophysical Classification of
+        Carbonate Pore Space for Reservoir Characterization. AAPG Bulletin,
+        79(9), 1275-1300.
+        Jennings, J.W., Jr. and Lucia, F.J. (2003). Predicting Permeability from
+        Well Logs in Carbonates with a Link to Geology for Interwell Permeability
+        Mapping. SPE Reservoir Evaluation & Engineering, 6(4), 215-225.
     """
     pore_eff = np.clip(pore, 0.04, 0.99)
     log_phi = np.log10(pore_eff)
@@ -106,12 +207,31 @@ def calc_rfn(pore, perm):
 def calc_rfn_perm(rfn, pore):
     """Calculate permeability from Lucia Rock Fabric Number (RFN) and porosity, based on Jennings and Lucia (2003).
 
+    $$
+    k=10^{9.7892-12.0838\\log_{10}(RFN)
+      +(8.6711-8.2965\\log_{10}(RFN))\\log_{10}(\\phi)}.
+    $$
+
     Args:
         rfn (np.ndarray or float): Lucia Rock Fabric Number (RFN).
         pore (np.ndarray or float): Interparticle/total porosity in fraction.
 
     Returns:
         np.ndarray or float: Permeability in mD.
+
+    Assumptions:
+        - Inverse of the Lucia global porosity–permeability–RFN transform;
+          requires interparticle porosity (``pore`` in fraction ``v/v``) rather
+          than total porosity when separate vugs are present.
+        - Invalid for touching-vug or fractured carbonate intervals.
+
+    References:
+        Lucia, F.J. (1995). Rock-Fabric/Petrophysical Classification of
+        Carbonate Pore Space for Reservoir Characterization. AAPG Bulletin,
+        79(9), 1275-1300.
+        Jennings, J.W., Jr. and Lucia, F.J. (2003). Predicting Permeability from
+        Well Logs in Carbonates with a Link to Geology for Interwell Permeability
+        Mapping. SPE Reservoir Evaluation & Engineering, 6(4), 215-225.
     """
     return 10 ** (
         9.7892
@@ -228,10 +348,12 @@ def plot_fzi(
 
 def plot_rfn(cpore, cperm, rock_type=None, title="Lucia RFN"):
     """Plot the Rock Fabric Number (RFN) lines on porosity and permeability cross plot. The permeability (mD) is
-    calculated based on Lucia-Jenkins, 2003.
-    ```
-    perm = 10**(9.7892 - 12.0838 * log(RFN) + (8.6711 - 8.2965 * log(RFN)) * log(phi))
-    ```
+    calculated from the Jennings and Lucia (2003) relation.
+
+    $$
+    k=10^{9.7892-12.0838\\log_{10}(RFN)
+      +(8.6711-8.2965\\log_{10}(RFN))\\log_{10}(\\phi)}.
+    $$
 
     Args:
         cpore (np.ndarray or float): Core porosity in v/v.
@@ -275,9 +397,11 @@ def plot_rfn(cpore, cperm, rock_type=None, title="Lucia RFN"):
 def plot_winland(cpore, cperm, cut_offs=None, rock_type=None, title="Winland R35"):
     """Plot the Winland R35 lines on porosity and permeability cross plot. The permeability (mD) is calculated based on
     Winland, 1972.
-    ```
-    perm = 10**((log(r35) - 0.732 + 0.864 * log(phi)) / 0.588)
-    ```
+
+    $$
+    k=10^{\\left[\\log_{10}(R_{35})-0.732
+      +0.864\\log_{10}(100\\phi)\\right]/0.588}.
+    $$
 
     Args:
         cpore (np.ndarray or float): Core porosity in v/v.
@@ -695,6 +819,19 @@ def estimate_pore_throat(pc, ift, theta):
 
     Returns:
         np.ndarray or float: Pore throat size in micrometer.
+
+    Assumptions:
+        - Cylindrical capillary tube model (Washburn equation):
+          ``r = 2 * IFT * cos(theta) / Pc``.
+        - Requires unit consistency between interfacial tension ``ift``,
+          capillary pressure ``pc`` (``> 0``), and contact angle ``theta`` (degrees).
+
+    References:
+        Washburn, E.W. (1921). The Dynamics of Capillary Flow. Physical Review,
+        17(3), 273-283.
+        Purcell, W.R. (1949). Capillary Pressures — Their Measurement Using
+        Mercury and the Calculation of Permeability Therefrom. Transactions of
+        the AIME, 186, 39-48.
     """
     return 2 * 0.145 * ift * abs(np.cos(np.radians(theta))) / pc
 
@@ -711,6 +848,16 @@ def estimate_vsh_gr(gr, min_gr=None, max_gr=None, alpha=0.1):
 
     Returns:
         np.ndarray or float: Volume of shale from gamma ray (VSH_GR).
+
+    Assumptions:
+        - Linear gamma-ray index assuming clean sand baseline ``GR_min`` and
+          pure shale baseline ``GR_max`` remain constant over the interval.
+        - Radioactive heavy minerals, feldspar, potassium salts, or organic
+          uranium inflate apparent ``VSH_GR`` (use ``CGR`` when spectral GR exists).
+
+    References:
+        Asquith, G. and Krygowski, D. (2004). Basic Well Log Analysis, 2nd ed.,
+        AAPG Methods in Exploration 16, Ch. 3.
     """
     from quick_pp.utils import minmax_scale, robust_scale
 
@@ -748,10 +895,21 @@ def estimate_vsh_dn(phin, phid, phin_sh=0.35, phid_sh=0.05):
 
     Returns:
         np.ndarray or float: Volume of shale.
+
+    Assumptions:
+        - Linear Neutron–Density separation index (``(NPHI - PHID) / (NPHI_sh - PHID_sh)``);
+          both porosities in fraction (``v/v``) on a consistent matrix scale.
+        - Gas crossover reduces ``NPHI - PHID`` and causes underestimation of
+          ``Vsh``; washouts bias both logs.
+
+    References:
+        Asquith, G. and Krygowski, D. (2004). Basic Well Log Analysis, 2nd ed.,
+        AAPG Methods in Exploration 16, Ch. 3.
     """
     return (phin - phid) / (phin_sh - phid_sh)
 
 
+# provenance: exempt
 def estimate_rock_flag_neuden(
     nphi,
     rhob,
@@ -798,6 +956,7 @@ def estimate_rock_flag_neuden(
     return rock_typing(vsh_neuden, cut_offs=vsh_cutoffs, higher_is_better=False)
 
 
+# provenance: exempt
 def rock_typing(curve, cut_offs=None, higher_is_better=True):
     """Rock typing based on cutoffs.
 
@@ -835,6 +994,7 @@ def rock_typing(curve, cut_offs=None, higher_is_better=True):
     return out.item() if np.ndim(curve) == 0 else out
 
 
+# provenance: exempt
 def find_cutoffs(curve, no_of_cutoffs=3):
     """Find optimal cutoffs for a given curve using KMeans clustering.
 
@@ -860,6 +1020,7 @@ def find_cutoffs(curve, no_of_cutoffs=3):
     return cutoffs
 
 
+# provenance: exempt
 def train_classification_model(
     data, input_features: list, target_feature: str, stratifier=None
 ):
@@ -961,6 +1122,7 @@ def train_classification_model(
     return model
 
 
+# provenance: exempt
 def train_regression_model(
     data, input_features: list, target_feature: list, stratifier=None
 ):
@@ -1063,6 +1225,7 @@ def train_regression_model(
     return model
 
 
+# provenance: exempt
 def cluster_fzi(cpore, cperm, n_clusters=None, max_clusters=10):
     """
     Determine rock types by applying k-Means clustering on the Flow Zone Indicator (FZI).
@@ -1135,6 +1298,7 @@ def cluster_fzi(cpore, cperm, n_clusters=None, max_clusters=10):
     return cluster_series, cluster_stats
 
 
+# provenance: exempt
 def cluster_rock_types_from_logs(
     df,
     features=None,
@@ -1245,6 +1409,7 @@ def cluster_rock_types_from_logs(
     return cluster_assignments.reindex(log_data.index)
 
 
+# provenance: exempt
 def find_cutoffs_gmm(
     curve,
     no_of_cutoffs=None,
@@ -1535,6 +1700,20 @@ def find_cutoffs_lorenz(
             - 'lorenz_curve': Dict with `'storage_cdf'`, `'flow_cdf'`, `'cum_prob'`, `'log_indicator'`, `'indicator'`.
             - 'inflection_points': List of inflection point dicts on the Lorenz & Cumulative Probability curves.
             - 'k_scores': List of dicts `[{'k', 'bic', 'silhouette', 'r2', 'combined_score'}, ...]`.
+
+    Assumptions:
+        - Samples are ordered by flow capacity-to-storage capacity ratio (``k / phi``)
+          with uniform or thickness-weighted intervals to construct cumulative
+          storage (``sum phi h``) and cumulative flow (``sum k h``) curves.
+        - Lorenz coefficient lies in ``[0, 1]`` (``0`` = homogeneous, ``1`` =
+          maximally heterogeneous); inflection points are piecewise-linear
+          hydraulic flow unit boundaries.
+
+    References:
+        Gunter, G.W., Finneran, J.M., Hartmann, D.J., and Miller, J.D. (1997).
+        Early Determination of Reservoir Flow Units Using an Integrated
+        Petrophysical Method. SPE Annual Technical Conference and Exhibition,
+        SPE 38679.
     """
     from sklearn.metrics import silhouette_score
 
@@ -1790,9 +1969,10 @@ def find_cutoffs_lorenz(
     }
 
 
+# provenance: exempt
 def compute_phi_k_separation_metrics(phit, perm, rock_flags):
     """Compute global vs. per-DRT semi-log porosity-permeability regression metrics
-    (`log10(K) = a * phi + b`) to quantify rock typing separation quality and provide
+    ($\\log_{10}(K)=a\\phi+b$) to quantify rock typing separation quality and provide
     per-DRT trend lines for crossplot visualization.
 
     Args:
@@ -1910,31 +2090,48 @@ def apply_lucia_rfn_override(
     use_interparticle_porosity=True,
 ):
     """Compute interparticle-corrected Lucia Rock Fabric Number (RFN) and optionally override
-    primary rock type flags in vuggy carbonate intervals where `phi_sec = phi_T - phi_sonic >= phi_sec_cutoff`.
+    primary rock type flags in vuggy carbonate intervals where
+    $\\phi_{sec}=\\phi_T-\\phi_{sonic}\\geq\\phi_{sec,cutoff}$.
 
     Args:
         phit (np.ndarray or pd.Series): Total porosity in fraction (v/v).
         perm (np.ndarray or pd.Series): Permeability in mD.
         phis (np.ndarray or pd.Series, optional): Sonic (matrix) porosity in fraction (v/v).
-        phi_sec (np.ndarray or pd.Series, optional): Precomputed secondary porosity `phi_T - phi_sonic`.
+        phi_sec (np.ndarray or pd.Series, optional): Precomputed secondary porosity
+            $\\phi_T-\\phi_{sonic}$.
         primary_rock_flags (np.ndarray, optional): Primary ROCK_FLAG array to override in vuggy intervals.
         lucia_cutoffs (list, optional): Lucia RFN boundary cutoffs. Defaults to `[1.5, 2.5, 3.5]`.
         phi_sec_cutoff (float, optional): Secondary porosity threshold (v/v) to flag vuggy carbonate
                                           and apply Lucia RFN override. Defaults to 0.02 (2 p.u.).
-        use_interparticle_porosity (bool, optional): Use interparticle porosity `phi_ip = phi_T - phi_sec`
+        use_interparticle_porosity (bool, optional): Use interparticle porosity
+            $\\phi_{ip}=\\phi_T-\\phi_{sec}$
                                                      when computing Lucia RFN. Defaults to True.
 
     Returns:
         dict: Dictionary containing:
             - 'rfn': Interparticle-corrected (or total) Lucia RFN array.
             - 'rfn_total': Total-porosity Lucia RFN array.
-            - 'phi_sec': Secondary porosity `max(0, phi_T - phi_sonic)` array.
-            - 'phi_ip': Interparticle porosity `phi_T - phi_sec` array.
+            - 'phi_sec': Secondary porosity $\\max(0,\\phi_T-\\phi_{sonic})$ array.
+            - 'phi_ip': Interparticle porosity $\\phi_T-\\phi_{sec}$ array.
             - 'vuggy_mask': Boolean mask where `phi_sec >= phi_sec_cutoff`.
             - 'lucia_rock_flags': Rock flags classified purely by Lucia RFN (`higher_is_better=False`).
             - 'overridden_rock_flags': `primary_rock_flags` overridden by `lucia_rock_flags` where `vuggy_mask` is True.
             - 'override_count': Number of samples overridden.
             - 'vuggy_count': Number of samples with `phi_sec >= phi_sec_cutoff`.
+
+    Assumptions:
+        - Overrides primary rock flags with Lucia RFN classification only where
+          secondary porosity ``phi_sec >= phi_sec_cutoff`` (fraction ``v/v``),
+          using interparticle porosity ``phi_ip = phit - phi_sec``.
+        - Valid for separate-vug carbonates where sonic porosity isolates matrix
+          interparticle pore space; does not resolve touching vugs or fractures.
+
+    References:
+        Lucia, F.J. (1995). Rock-Fabric/Petrophysical Classification of
+        Carbonate Pore Space for Reservoir Characterization. AAPG Bulletin,
+        79(9), 1275-1300.
+        Lucia, F.J. (2007). Carbonate Reservoir Characterization: An Integrated
+        Approach, 2nd ed., Springer.
     """
     if lucia_cutoffs is None:
         lucia_cutoffs = [1.5, 2.5, 3.5]
@@ -2124,6 +2321,7 @@ def _extract_rt_classifier_features(
     return candidates_map, vdl_s
 
 
+# provenance: exempt
 def compute_rock_flag_comparison(
     cutoff_flags: list | np.ndarray,
     ml_flags: list | np.ndarray,
@@ -2239,6 +2437,7 @@ def compute_rock_flag_comparison(
     }
 
 
+# provenance: exempt
 def compute_facies_drt_comparison(
     facies_list: list | np.ndarray | None,
     rock_flags: list | np.ndarray | None,
@@ -2611,6 +2810,7 @@ def compute_facies_drt_comparison(
     }
 
 
+# provenance: exempt
 def train_and_validate_rock_type_classifier(
     df: pd.DataFrame,
     include_pef: bool = True,
@@ -3070,6 +3270,7 @@ def load_saved_rt_classifiers(model_path=None) -> dict:
     return bundle
 
 
+# provenance: exempt
 def get_saved_rt_classifiers_status(model_path=None) -> dict:
     """Return metadata, performance metrics, and Contingency Matrices for all saved Rock Type classifiers.
 
@@ -3209,6 +3410,7 @@ def save_cached_rt_classifier(
     }
 
 
+# provenance: exempt
 def delete_saved_rt_classifier(model_key: str, model_path=None) -> bool:
     """Remove a saved Rock Type classifier from disk.
 
@@ -3235,6 +3437,7 @@ def delete_saved_rt_classifier(model_key: str, model_path=None) -> bool:
     return True
 
 
+# provenance: exempt
 def predict_with_saved_rt_classifier(
     df: pd.DataFrame,
     model_key: str,
