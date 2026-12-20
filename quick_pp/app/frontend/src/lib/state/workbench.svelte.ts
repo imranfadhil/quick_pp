@@ -1329,8 +1329,36 @@ class WorkbenchState {
 	multiWellStep = $state<MultiWellStep>('inventory');
 	batchEvaluationAffectedProjects = $state<string[]>([]);
 
-	// Global depth & zone filter
-	depthFilter = $state<{ min: number; max: number } | null>(null);
+	// Scope-isolated depth filter:
+	// - singleWellDepthFilter holds the active well's persistent working interval (focus_min/max_depth)
+	// - multiWellDepthFilter holds an explicit field-wide depth filter set in Multi-Well mode
+	// Keeping them separate ensures loading a well's single-well MD focus interval never silently
+	// filters multi-well field views (e.g. Core Parity QC) by one well's MD range.
+	singleWellDepthFilter = $state<{ min: number; max: number } | null>(null);
+	multiWellDepthFilter = $state<{ min: number; max: number } | null>(null);
+
+	get depthFilter(): { min: number; max: number } | null {
+		return this.scope === 'multi-well'
+			? this.multiWellDepthFilter
+			: this.singleWellDepthFilter;
+	}
+
+	set depthFilter(value: { min: number; max: number } | null) {
+		if (this.scope === 'multi-well') {
+			this.multiWellDepthFilter = value;
+		} else {
+			this.singleWellDepthFilter = value;
+		}
+	}
+
+	setSingleWellDepthFilter(value: { min: number; max: number } | null) {
+		this.singleWellDepthFilter = value;
+	}
+
+	resetAllDepthFilters() {
+		this.singleWellDepthFilter = null;
+		this.multiWellDepthFilter = null;
+	}
 	selectedZones = $state<string[]>([]);
 	/** Single-well occurrence-specific zone keys (e.g. `S7.4B@1613.92`) for fault-repeated picks. */
 	selectedZoneKeys = $state<string[]>([]);

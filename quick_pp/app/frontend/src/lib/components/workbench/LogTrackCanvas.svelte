@@ -510,6 +510,16 @@
 	let showBulkVolTrack = $state(true);
 	let bulkVolScaleMax = $state<BulkVolScaleMax>(DEFAULT_BULK_VOL_SCALE);
 	let showSxo = $state(true);
+	// Generic per-curve visibility toggles driven by clickable track-header legend chips
+	let hiddenCurves = $state<Record<string, boolean>>({});
+	let showSwirrCurve = $derived(!hiddenCurves['SWIRR']);
+
+	function toggleCurveVisibility(key: string) {
+		hiddenCurves = {
+			...hiddenCurves,
+			[key]: !hiddenCurves[key]
+		};
+	}
 
 	function cycleBulkVolScale() {
 		const idx = BULK_VOL_SCALE_PRESETS.indexOf(bulkVolScaleMax);
@@ -565,7 +575,11 @@
 			vgas: pickVis('VGAS'),
 			voil: pickVis('VOIL'),
 			vunc: pickVis('VUNC'),
-			swirr: pickVis('SWIRR').some((v) => v !== null) ? pickVis('SWIRR') : pickVis('SWIRR_BUCKLES'),
+			swirr: !showSwirrCurve
+				? []
+				: pickVis('SWIRR').some((v) => v !== null)
+					? pickVis('SWIRR')
+					: pickVis('SWIRR_BUCKLES'),
 			swirrBasis: activeModelSat.basis,
 			holeSections: wellData.holeSections,
 			headerMudType: typeof headerMud === 'string' ? headerMud : null
@@ -4704,7 +4718,7 @@
 		const hasPrimarySwirr = rawSwirr.some((v) => v !== null);
 		const swirr = hasPrimarySwirr ? rawSwirr : pick('SWIRR_BUCKLES');
 		const swirrLabel = hasPrimarySwirr ? 'SWIRR' : 'SWIRR_BUCKLES';
-		if (swirr.some((v) => v !== null)) {
+		if (showSwirrCurve && swirr.some((v) => v !== null)) {
 			traces.push({
 				type: 'scatter',
 				mode: 'lines',
@@ -4999,7 +5013,7 @@
 				vgas: decimateSvg(pick('VGAS')),
 				voil: decimateSvg(pick('VOIL')),
 				vunc: decimateSvg(pick('VUNC')),
-				swirr: decimateSvg(swirr),
+				swirr: showSwirrCurve ? decimateSvg(swirr) : [],
 				swirrBasis: satB.basis,
 				holeSections: wellData.holeSections,
 				headerMudType: typeof headerMud === 'string' ? headerMud : null
@@ -5350,6 +5364,7 @@
 			bulkVolTrackVisible,
 			bulkVolScaleMax,
 			showSxo,
+			hiddenCurves,
 			wellData.holeSections,
 			workbench.saturationParams.mudGasMinTotal,
 			depthDisplay.unit,
@@ -7932,7 +7947,17 @@
 								>
 							{/if}
 							{#if hasSwirr}
-								<span class="text-[#D97706] font-semibold" title="Irreducible Water Saturation (dotted orange)">· SWIRR</span>
+								<button
+									type="button"
+									onclick={() => toggleCurveVisibility('SWIRR')}
+									aria-pressed={showSwirrCurve}
+									title={showSwirrCurve
+										? 'Hide SWIRR on Saturation and Bulk Volumes tracks'
+										: 'Show SWIRR on Saturation and Bulk Volumes tracks'}
+									class="cursor-pointer rounded-2xs px-0.5 font-semibold text-[#D97706] transition-opacity hover:bg-amber-100/70 focus-visible:ring-1 focus-visible:ring-amber-500 focus-visible:outline-none {showSwirrCurve
+										? ''
+										: 'line-through opacity-45'}"
+								>· SWIRR</button>
 							{/if}
 							{#if hasShf}
 								<span class="text-[#DC2626] font-semibold" title="Saturation Height Model (dashed red)">· SHF</span>
@@ -7946,7 +7971,12 @@
 					<div class="mt-0.5 flex w-full items-center gap-0.5">
 						<div class="h-[1.5px] flex-1" style="background: {PETRO_COLORS.water}" title="{activeModelSat.sw} (solid blue)"></div>
 						{#if hasSwirr}
-							<div class="h-0 flex-1 border-t-[1.5px] border-dotted border-[#D97706]" title="SWIRR (dotted orange)"></div>
+							<div
+								class="h-0 flex-1 border-t-[1.5px] border-dotted border-[#D97706] transition-opacity {showSwirrCurve
+									? ''
+									: 'opacity-25'}"
+								title={showSwirrCurve ? 'SWIRR (dotted orange)' : 'SWIRR hidden'}
+							></div>
 						{/if}
 						{#if hasShf}
 							<div class="h-0 flex-1 border-t-[1.5px] border-dashed border-[#DC2626]" title="SHF (dashed red)"></div>
@@ -9871,7 +9901,7 @@
 								>
 							</div>
 						{/if}
-						{#if readout.SWIRR !== null && readout.SWIRR !== undefined}
+						{#if showSwirrCurve && readout.SWIRR !== null && readout.SWIRR !== undefined}
 							<div class="flex items-center justify-between text-amber-700">
 								<span class="font-bold">SWIRR</span>
 								<span class="mono-num font-semibold"

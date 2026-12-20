@@ -204,6 +204,21 @@
 		}
 		const minV = parseFloat(minDepthInput);
 		const maxV = parseFloat(maxDepthInput);
+		if (workbench.scope === 'multi-well') {
+			if (Number.isFinite(minV) || Number.isFinite(maxV)) {
+				const dr = wellData.depthRange;
+				const rawMin = Number.isFinite(minV) ? depthToMeters(minV, depthDisplay.unit) : dr.min;
+				const rawMax = Number.isFinite(maxV) ? depthToMeters(maxV, depthDisplay.unit) : dr.max;
+				workbench.depthFilter = {
+					min: Number(Math.min(rawMin, rawMax).toFixed(2)),
+					max: Number(Math.max(rawMin, rawMax).toFixed(2))
+				};
+			} else {
+				workbench.depthFilter = null;
+			}
+			showFilterPopover = false;
+			return;
+		}
 		if (Number.isFinite(minV) || Number.isFinite(maxV)) {
 			const dr = wellData.depthRange;
 			await wellData.saveWellFocusDepth(
@@ -1060,7 +1075,9 @@
 				onclick={() => {
 					workbench.clearFilters();
 					projectData.selectedWellNames = projectData.wells.map((w) => w.name);
-					wellData.saveWellFocusDepth(null, null, true);
+					if (workbench.scope === 'single-well') {
+						wellData.saveWellFocusDepth(null, null, true);
+					}
 				}}
 				class="flex h-7 w-6 items-center justify-center rounded-sm border border-blue-200 bg-blue-50 text-xs font-bold text-blue-700 hover:bg-blue-100"
 			>
@@ -1153,7 +1170,9 @@
 						onclick={() => {
 							workbench.clearFilters();
 							projectData.selectedWellNames = projectData.wells.map((w) => w.name);
-							wellData.saveWellFocusDepth(null, null, true);
+							if (workbench.scope === 'single-well') {
+								wellData.saveWellFocusDepth(null, null, true);
+							}
 							minDepthInput = '';
 							maxDepthInput = '';
 							initialMinDepthInput = '';

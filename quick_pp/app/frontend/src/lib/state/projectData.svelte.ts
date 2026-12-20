@@ -6422,6 +6422,7 @@ class ProjectDataState {
 		this.multiWellQaqcResult = null;
 		this.multiWellCoreParityResult = null;
 		workbench.mwCoreParitySelectedCell = null;
+		workbench.resetAllDepthFilters();
 		this.stratNormReport = [];
 		this.mwBadholeSummaries = [];
 		this.mwConditioningChanges = [];
@@ -6486,6 +6487,7 @@ class ProjectDataState {
 			this.multiWellQaqcResult = null;
 		this.multiWellCoreParityResult = null;
 		workbench.mwCoreParitySelectedCell = null;
+		workbench.resetAllDepthFilters();
 			this.stratNormReport = [];
 			this.mwBadholeSummaries = [];
 			this.mwConditioningChanges = [];
