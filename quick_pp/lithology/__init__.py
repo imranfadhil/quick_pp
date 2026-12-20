@@ -146,7 +146,7 @@ def shale_volume_density_ratio(igr, rhob=None, rho_shale: float = 2.65):
 
     $$
     V_{sh}=\\operatorname{clip}\\!\\left(
-    I_{GR}\\frac{\\rho_b}{\\rho_{sh}},0,1\\right).
+    I_{GR}\\frac{\\rho_b}{\\rho_{sh}},0,1\\right)
     $$
 
     Gamma ray response is mass-weighted rather than volume-weighted; multiplying
@@ -444,7 +444,7 @@ def gr_index(
 
     $$
     I_{GR}=\\operatorname{clip}\\!\\left(
-    \\frac{GR-GR_{low}}{GR_{high}-GR_{low}},0,1\\right).
+    \\frac{GR-GR_{low}}{GR_{high}-GR_{low}},0,1\\right)
     $$
 
     If percentile endpoints are omitted, the function instead min-max scales
@@ -540,7 +540,7 @@ def shale_volume_sp(
 
     $$
     V_{sh,SP}=\\operatorname{clip}\\!\\left(
-    \\frac{SP-SP_{clean}}{SP_{shale}-SP_{clean}},0,1\\right).
+    \\frac{SP-SP_{clean}}{SP_{shale}-SP_{clean}},0,1\\right)
     $$
 
     Handles both normal SP polarity (``SP_clean < SP_shale``, typical WBM with

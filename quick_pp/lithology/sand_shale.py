@@ -17,7 +17,7 @@ class SandShale:
     $$
     t=\\frac{(P-A)\\cdot(C-A)}{\\lVert C-A\\rVert^2},\\qquad
     V_{clay}=\\operatorname{clip}(t,0,1),\\qquad
-    V_{sand}=1-V_{clay}.
+    V_{sand}=1-V_{clay}
     $$
 
     This is an endpoint-dependent geometric projection, not a universal

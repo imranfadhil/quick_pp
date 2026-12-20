@@ -498,7 +498,7 @@ def sep_vug_poro(phit, phis, dtc=None, model="base", alpha=2.0, p=0.1):
       &\\phi_{vug}=\\left(\\frac{\\phi_t}{\\phi_s}\\right)^\\alpha
        (\\phi_t-\\phi_s),\\\\
     \\text{quadratic}:\\quad
-      &\\phi_{vug}=(\\phi_t-\\phi_s)+p(\\phi_t-\\phi_s)^2.
+      &\\phi_{vug}=(\\phi_t-\\phi_s)+p(\\phi_t-\\phi_s)^2
     \\end{aligned}
     $$
 

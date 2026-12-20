@@ -126,7 +126,7 @@ def brine_apparent_density(
     yielding:
 
     $$
-    \\rho_{w,app}=(1.188-0.163S)\\rho_w-0.1883.
+    \\rho_{w,app}=(1.188-0.163S)\\rho_w-0.1883
     $$
 
     At $\\rho_w=1.00$ g/cc and $S=0$, $\\rho_{w,app}=1.000$ g/cc.
@@ -227,7 +227,7 @@ def hydrocarbon_apparent_density(
     for hydrogen), giving the Schlumberger density-tool response:
 
     $$
-    \\rho_{h,app}=1.0704(1+w_H)\\rho_{hc}-0.1883.
+    \\rho_{h,app}=1.0704(1+w_H)\\rho_{hc}-0.1883
     $$
 
     Unlike naive floored approximations, ``rho_h,app`` is NOT clamped at 0.0:
@@ -684,7 +684,7 @@ def gas_composition_analysis(
 
     Gas quality flag (``GQ_FLAG``) requires an independent Total Gas (``tg``) channel:
     $$
-    GQR=\\frac{TG}{C_1+2C_2+3C_3+4C_4+5C_5}.
+    GQR=\\frac{TG}{C_1+2C_2+3C_3+4C_4+5C_5}
     $$
 
     The quality flag is $1$ when $0.8\\leq GQR\\leq1.2$, $0$ when outside
@@ -1518,7 +1518,7 @@ def gradient_to_density(
     \\rho=\\frac{G_{psi/ft}}{0.433527}
     =\\frac{G_{psi/m}}{1.42233}
     =\\frac{G_{bar/m}}{0.0980665}
-    =\\frac{G_{kPa/m}}{9.80665}.
+    =\\frac{G_{kPa/m}}{9.80665}
     $$
 
     Args:

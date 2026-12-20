@@ -433,7 +433,7 @@ def compute_grain_density_parity_stats(
     Quantifies the implied density-porosity bias in porosity units (p.u.):
     $$
     \\Delta\\phi\\approx
-    \\frac{\\rho_{ma}-\\rho_{cgd}}{\\rho_{ma}-\\rho_{fluid}}.
+    \\frac{\\rho_{ma}-\\rho_{cgd}}{\\rho_{ma}-\\rho_{fluid}}
     $$
     """
     cx = np.asarray(cgd_vals, dtype=float)

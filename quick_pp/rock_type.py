@@ -101,7 +101,7 @@ def calc_r35(pore, perm):
 
     $$
     R_{35}=10^{0.732+0.588\\log_{10}(k)
-                   -0.864\\log_{10}(100\\phi)}.
+                   -0.864\\log_{10}(100\\phi)}
     $$
 
     Here $k$ is permeability in mD, $\\phi$ is porosity as a fraction, and
@@ -136,7 +136,7 @@ def calc_r35_perm(r35, pore):
 
     $$
     k=10^{\\left[\\log_{10}(R_{35})-0.732
-                   +0.864\\log_{10}(100\\phi)\\right]/0.588}.
+                   +0.864\\log_{10}(100\\phi)\\right]/0.588}
     $$
 
     Here $k$ is in mD, $\\phi$ is a fraction, and $R_{35}$ is in $\\mu$m.
@@ -172,7 +172,7 @@ def calc_rfn(pore, perm):
     $$
     \\log_{10}(RFN)=
     \\frac{9.7892+8.6711\\log_{10}(\\phi)-\\log_{10}(k)}
-         {12.0838+8.2965\\log_{10}(\\phi)}.
+         {12.0838+8.2965\\log_{10}(\\phi)}
     $$
 
     Args:
@@ -209,7 +209,7 @@ def calc_rfn_perm(rfn, pore):
 
     $$
     k=10^{9.7892-12.0838\\log_{10}(RFN)
-      +(8.6711-8.2965\\log_{10}(RFN))\\log_{10}(\\phi)}.
+      +(8.6711-8.2965\\log_{10}(RFN))\\log_{10}(\\phi)}
     $$
 
     Args:
@@ -352,7 +352,7 @@ def plot_rfn(cpore, cperm, rock_type=None, title="Lucia RFN"):
 
     $$
     k=10^{9.7892-12.0838\\log_{10}(RFN)
-      +(8.6711-8.2965\\log_{10}(RFN))\\log_{10}(\\phi)}.
+      +(8.6711-8.2965\\log_{10}(RFN))\\log_{10}(\\phi)}
     $$
 
     Args:
@@ -400,7 +400,7 @@ def plot_winland(cpore, cperm, cut_offs=None, rock_type=None, title="Winland R35
 
     $$
     k=10^{\\left[\\log_{10}(R_{35})-0.732
-      +0.864\\log_{10}(100\\phi)\\right]/0.588}.
+      +0.864\\log_{10}(100\\phi)\\right]/0.588}
     $$
 
     Args:

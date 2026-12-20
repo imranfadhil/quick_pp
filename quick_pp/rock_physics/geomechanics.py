@@ -185,7 +185,7 @@ def estimate_overburden_pressure(
 
     $$
     S_v=\\rho_w g\\,z_{water}
-    +g\\int_0^{z_{bml}}\\rho_b(z)\\,dz.
+    +g\\int_0^{z_{bml}}\\rho_b(z)\\,dz
     $$
 
     Supports:
@@ -703,7 +703,7 @@ def estimate_cohesion(ucs, friction_angle):
     $$
     c=\\frac{\\mathrm{UCS}(1-\\sin\\phi)}{2\\cos\\phi},
     \\qquad
-    \\mathrm{UCS}=\\frac{2c\\cos\\phi}{1-\\sin\\phi}.
+    \\mathrm{UCS}=\\frac{2c\\cos\\phi}{1-\\sin\\phi}
     $$
 
     Args:

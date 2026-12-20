@@ -654,7 +654,7 @@ def _conformal_quantile_level(alpha: float, n_cal: int) -> float:
     $$
     1-\\alpha<q_{level}<1,\\qquad
     \\alpha_1<\\alpha_2\\Rightarrow
-    q_{level}(\\alpha_1)>q_{level}(\\alpha_2).
+    q_{level}(\\alpha_1)>q_{level}(\\alpha_2)
     $$
     """
     alpha_clipped = float(np.clip(alpha, 1e-6, 1.0 - 1e-6))
@@ -717,7 +717,7 @@ class ConformalRegressor(BaseEstimator, RegressorMixin):
     conformal prediction):
 
     $$
-    s_i=\\frac{|y_i-\\hat{y}(x_i)|}{\\hat{\\sigma}(x_i)}.
+    s_i=\\frac{|y_i-\\hat{y}(x_i)|}{\\hat{\\sigma}(x_i)}
     $$
     so that tight/washout intervals with high tree disagreement obtain wider uncertainty
     bands than clean homogeneous sands, while guarding ``n_cal`` so ``q_hat`` remains
