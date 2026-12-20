@@ -16,6 +16,8 @@
 		ZONE_BAND_COLORS,
 		getRockTypeColor,
 		getRockTypeFillRgba,
+		getFluidVisualEncoding,
+		type FluidPaletteMode,
 		type LithologyTrackSpec
 	} from '$lib/utils/petrophysicsColors';
 	import { fmtNum, fmtPerm } from '$lib/utils/formatters';
@@ -137,15 +139,19 @@
 		buildInteractiveHtml,
 		collectPageCss,
 		composeStaticPng,
+		composeStaticSvg,
 		computePerfColumnLayout,
+		computePrintTypographyScale,
 		computeStaticSize,
 		computeZoneColumnLayout,
+		computeZoneColumnWidthForLabels,
 		downloadBlob,
 		logoToDataUrl,
 		makeStepTickFn,
 		measureBlock,
 		sanitizeFilename,
 		scaleDepthStep,
+		serializeBlockToSvgGroup,
 		simplifyDepthPairs,
 		type ExportRequest,
 		type PlotPerfItem,
@@ -513,6 +519,8 @@
 	// Generic per-curve visibility toggles driven by clickable track-header legend chips
 	let hiddenCurves = $state<Record<string, boolean>>({});
 	let showSwirrCurve = $derived(!hiddenCurves['SWIRR']);
+	// Paired toggle for badhole-reconstructed RHOB_DEN_CORR/SYN and NPHI_NEU_CORR/SYN on Track 3
+	let showBadholeRecon = $derived(!hiddenCurves['DEN_NEU_CORR']);
 
 	function toggleCurveVisibility(key: string) {
 		hiddenCurves = {
@@ -944,13 +952,12 @@
 			(hasRhob || hasRhobDenCorr ? 1 : 0) +
 			(hasRhobDenCorr ? 1 : 0) +
 			(hasNphi ? 1 : 0) +
+			(hasNphiNeuCorr ? 1 : 0) +
 			(hasDtc && showDtc ? 1 : 0) +
 			(hasPef ? 1 : 0) +
 			(hasDrho ? 1 : 0);
 		const maxRows = Math.max(track2Rows, track3Rows);
-		if (maxRows >= 6) return 76;
-		if (maxRows === 5) return 68;
-		return 62;
+		return Math.max(62, maxRows * 12 + 8);
 	});
 
 	let hasTsComputed = $derived(hasCurveData(['VSH_LAM', 'PHIT_SAND', 'VSH_STR']));
@@ -2215,7 +2222,8 @@
 		};
 	}
 
-	function buildTracesAndLayout() {
+	function buildTracesAndLayout(opts?: { paletteMode?: FluidPaletteMode }) {
+		const fluidEnc = getFluidVisualEncoding(opts?.paletteMode ?? 'standard');
 		// Clone into a plain (non-Proxy) array inside untrack so Plotly never mutates or tracks Svelte's $state Proxy
 		const currentYRange: [number, number] = untrack(() => [yRange[0], yRange[1]]);
 		const indices = wellData.visibleIndices;
@@ -2811,7 +2819,8 @@
 				xaxis: 'x',
 				yaxis: 'y',
 				fill: 'tonextx',
-				fillcolor: 'rgba(220, 38, 38, 0.78)',
+				fillcolor: fluidEnc.badhole.fillcolor,
+				...(fluidEnc.badhole.fillpattern ? { fillpattern: fluidEnc.badhole.fillpattern } : {}),
 				line: { width: 0, color: 'rgba(0,0,0,0)', shape: 'hv' },
 				hoverinfo: 'skip',
 				showlegend: false
@@ -3149,7 +3158,8 @@
 				xaxis: 'x3',
 				yaxis: 'y',
 				fill: 'tonextx',
-				fillcolor: 'rgba(250, 204, 21, 0.52)',
+				fillcolor: fluidEnc.gasXover.fillcolor,
+				...(fluidEnc.gasXover.fillpattern ? { fillpattern: fluidEnc.gasXover.fillpattern } : {}),
 				line: { width: 0, color: 'rgba(0,0,0,0)' },
 				hoverinfo: 'skip',
 				showlegend: false
@@ -3367,6 +3377,7 @@
 		const rhobDenCorr = pick('RHOB_DEN_CORR');
 		const denCorrFlag = pick('DEN_CORR_FLAG');
 		if (
+			showBadholeRecon &&
 			rhobDenCorr.some((v) => v !== null) &&
 			denCorrFlag.some((v) => v !== null && v >= 0.5)
 		) {
@@ -3407,6 +3418,7 @@
 		const nphiNeuCorr = pick('NPHI_NEU_CORR');
 		const neuCorrFlag = pick('NEU_CORR_FLAG');
 		if (
+			showBadholeRecon &&
 			nphiNeuCorr.some((v) => v !== null) &&
 			neuCorrFlag.some((v) => v !== null && v >= 0.5)
 		) {
@@ -3678,9 +3690,13 @@
 			const stack = stackFluidPoreVolumes(decHydrocarbonArrs, decPhitForFluid, waterArr);
 			const bandNames = [...hydrocarbonCurves, 'VWATER'];
 			const bandRgba: Record<string, string> = {
-				VOIL: 'rgba(22, 163, 74, 0.55)',
-				VGAS: 'rgba(220, 38, 38, 0.55)',
-				VWATER: 'rgba(56, 189, 248, 0.32)'
+				VOIL: fluidEnc.oil.poreFill,
+				VGAS: fluidEnc.gas.poreFill,
+				VWATER: fluidEnc.water.fill
+			};
+			const bandPatterns: Record<string, typeof fluidEnc.gas.fillpattern> = {
+				VOIL: fluidEnc.oil.fillpattern,
+				VGAS: fluidEnc.gas.fillpattern
 			};
 
 			// Zero-pinch the fluid stack onto the same depth grid as the mineral fills so
@@ -3738,6 +3754,7 @@
 
 			for (let f = 0; f < bandNames.length; f++) {
 				const mnemonic = bandNames[f];
+				const pattern = bandPatterns[mnemonic];
 				traces.push({
 					type: 'scatter',
 					mode: 'lines',
@@ -3750,6 +3767,7 @@
 					// so the stack reads as matrix -> oil -> gas -> water without gaps.
 					fill: 'tonexty',
 					fillcolor: bandRgba[mnemonic],
+					...(pattern ? { fillpattern: pattern } : {}),
 					line: { width: 0, color: 'rgba(0,0,0,0)' },
 					hoverinfo: 'skip',
 					showlegend: false
@@ -4500,8 +4518,8 @@
 						xaxis: 'x8',
 						yaxis: 'y',
 						fill: 'tonextx',
-						fillcolor: BULK_VOL_COLORS.res[phaseKey],
-						fillpattern: BULK_VOL_RESIDUAL_PATTERNS[phaseKey],
+						fillcolor: fluidEnc[phaseKey].resFill,
+						fillpattern: fluidEnc[phaseKey].resPattern,
 						line: { width: 0, color: 'rgba(0,0,0,0)' },
 						hoverinfo: 'skip',
 						showlegend: false
@@ -4538,7 +4556,10 @@
 						xaxis: 'x8',
 						yaxis: 'y',
 						fill: 'tonextx',
-						fillcolor: BULK_VOL_COLORS.mov[phaseKey],
+						fillcolor: fluidEnc[phaseKey].movFill,
+						...(fluidEnc[phaseKey].fillpattern
+							? { fillpattern: fluidEnc[phaseKey].fillpattern }
+							: {}),
 						line: { width: 0, color: 'rgba(0,0,0,0)' },
 						hoverinfo: 'skip',
 						showlegend: false
@@ -4571,7 +4592,10 @@
 						xaxis: 'x8',
 						yaxis: 'y',
 						fill: 'tonextx',
-						fillcolor: BULK_VOL_COLORS.obmHc[phaseKey],
+						fillcolor: fluidEnc[phaseKey].payFill,
+						...(fluidEnc[phaseKey].fillpattern
+							? { fillpattern: fluidEnc[phaseKey].fillpattern }
+							: {}),
 						line: { width: 0, color: 'rgba(0,0,0,0)' },
 						hoverinfo: 'skip',
 						showlegend: false
@@ -4593,7 +4617,7 @@
 				xaxis: 'x8',
 				yaxis: 'y',
 				fill: 'tozerox',
-				fillcolor: PETRO_COLORS.waterFill,
+				fillcolor: fluidEnc.water.fill,
 				line: { width: 0, color: 'rgba(0,0,0,0)' },
 				hoverinfo: 'skip',
 				showlegend: false
@@ -5021,7 +5045,8 @@
 			traces.push(
 				...buildBulkVolumeTraces(bvSeriesDec, svgDepth, {
 					xaxis: 'x11',
-					splitMovableResidual: showSxo
+					splitMovableResidual: showSxo,
+					paletteMode: opts?.paletteMode
 				})
 			);
 			bulkVolAxisConfig = {
@@ -6040,7 +6065,8 @@
 		exportBusy = true;
 		exportError = '';
 		try {
-			const { traces, layout } = untrack(() => buildTracesAndLayout());
+			const paletteMode: FluidPaletteMode = req.colorblindSafe ? 'colorblind' : 'standard';
+			const { traces, layout } = untrack(() => buildTracesAndLayout({ paletteMode }));
 			if (!traces.length) throw new Error('Nothing to export: no visible data.');
 
 			// 1. Resolve the depth range in plot units (meters), top < bottom.
@@ -6068,20 +6094,22 @@
 			if (!Number.isFinite(span) || span <= 0) throw new Error('Empty depth range.');
 
 			const unit = depthDisplay.unit;
-			const well = workbench.wellId ?? 'well';
+			const well = req.wellNameOverride?.trim() || workbench.wellId || 'well';
 			const rangeText = `${depthFromMeters(top, unit).toFixed(1)}–${depthFromMeters(bottom, unit).toFixed(1)} ${unit}`;
 			const now = new Date();
 			const pad2 = (n: number) => String(n).padStart(2, '0');
 			const stamp = `${now.getFullYear()}-${pad2(now.getMonth() + 1)}-${pad2(now.getDate())} ${pad2(now.getHours())}:${pad2(now.getMinutes())}`;
-			const logoSrc = await logoToDataUrl(quickPpLogo);
-			const projectName =
+			const logoSrc = req.cleanHeader ? undefined : await logoToDataUrl(quickPpLogo);
+			const rawProjectName =
 				projectData.projects.find(
 					(p) => String(p.project_id) === String(workbench.projectId)
 				)?.name ??
 				projectData.summary?.name ??
 				undefined;
-			const exporter =
-				authState.user?.full_name?.trim() || authState.user?.username || undefined;
+			const projectName = req.hideProjectName ? undefined : rawProjectName;
+			const exporter = req.cleanHeader
+				? undefined
+				: authState.user?.full_name?.trim() || authState.user?.username || undefined;
 			const makeTitle = (scaleLabel: string) => ({
 				project: projectName,
 				main: well,
@@ -6091,8 +6119,9 @@
 				],
 				exportedBy: exporter,
 				exportedAt: stamp,
-				version: authState.appVersion || undefined,
-				logoSrc
+				version: req.cleanHeader ? undefined : authState.appVersion || undefined,
+				logoSrc,
+				cleanHeader: Boolean(req.cleanHeader)
 			});
 			const baseName = sanitizeFilename(
 				`${well}_${effectiveDepthIndex}_${depthFromMeters(top, unit).toFixed(0)}-${depthFromMeters(bottom, unit).toFixed(0)}${unit}`
@@ -6102,43 +6131,64 @@
 			const viewRange: [number, number] = [bottom, top]; // reversed: shallow at the top
 			const stdMargin = { r: PLOT_MARGIN.r, t: PLOT_MARGIN.t, b: PLOT_MARGIN.b, autoexpand: false };
 
-			if (req.format === 'png') {
-				const depthW = depthTrackWidth;
-				const zoneW = zoneTrackWidth;
+			if (req.format === 'png' || req.format === 'svg') {
+				const width = recommendedExportWidth;
+				const fontScale = computePrintTypographyScale(
+					width,
+					req.printWidthMm,
+					req.minPrintFontPt ?? 7.5
+				);
+				const zones = untrack(() => sortedPlotZones);
+				const visibleZones = zones.filter((z) => z.botM >= top && z.topM <= bottom);
+				const depthW = Math.round(depthTrackWidth * Math.min(1.4, fontScale));
+				const zoneW = showZoneColumn
+					? computeZoneColumnWidthForLabels(visibleZones.length ? visibleZones : zones, {
+							fontScale
+						})
+					: 0;
 				const perfW = perfTrackWidth;
 				const gutterW = depthW + zoneW + perfW;
-				const width = recommendedExportWidth;
 				const header = buildExportHeaderBlock({
 					headerEl,
 					width,
 					gutterWidth: gutterW,
 					rightPad: PLOT_MARGIN.r,
 					collapseDual: false,
+					zoneWidth: zoneW,
+					fontScale,
+					colorblindSafe: Boolean(req.colorblindSafe),
 					title: makeTitle(req.scaleDenominator ? `1:${req.scaleDenominator}` : 'Fit to screen')
 				});
-				const headerHeight = measureBlock(header, width);
+				const svgHeader =
+					req.format === 'svg' ? serializeBlockToSvgGroup(header, width) : null;
+				const headerHeight = svgHeader ? svgHeader.height : measureBlock(header, width);
 				const size = computeStaticSize({
 					spanM: span,
 					scaleDenominator: req.scaleDenominator,
 					fitPlotHeightPx: exportFitPlotHeight,
-					dpi: req.dpi,
+					dpi: req.format === 'svg' ? 96 : req.dpi,
 					headerHeightPx: headerHeight,
 					cssWidth: width
 				});
-				if (!size.ok) throw new Error(size.reason);
+				if (req.format === 'png' && !size.ok) throw new Error(size.reason);
 
 				const tickFn: DepthTickFn = req.scaleDenominator
 					? makeStepTickFn(scaleDepthStep(req.scaleDenominator, unit))
 					: depthAxisTicks;
 				const gutterTicks = untrack(() => computeDepthGutterTicks(viewRange, tickFn));
 				const plotAreaH = Math.max(40, size.plotCssHeight - PLOT_MARGIN.t - PLOT_MARGIN.b);
-				const zones = untrack(() => sortedPlotZones);
 				const zoneLayout = showZoneColumn
-					? computeZoneColumnLayout(zones, viewRange, plotAreaH)
+					? computeZoneColumnLayout(zones, viewRange, plotAreaH, {
+							minGapPx: Math.round(12 * fontScale),
+							padPx: Math.round(7 * fontScale)
+						})
 					: null;
 				const perfs = untrack(() => sortedPlotPerfs);
 				const perfLayout = showPerfColumn
-					? computePerfColumnLayout(perfs, viewRange, plotAreaH)
+					? computePerfColumnLayout(perfs, viewRange, plotAreaH, {
+							minGapPx: Math.round(14 * fontScale),
+							padPx: Math.round(8 * fontScale)
+						})
 					: null;
 				const gutter = buildGutterDecor(
 					gutterTicks,
@@ -6147,7 +6197,8 @@
 					zoneLayout,
 					zoneW,
 					perfLayout,
-					perfW
+					perfW,
+					{ fontScale }
 				);
 				const exportLayout = {
 					...layout,
@@ -6169,21 +6220,38 @@
 					]
 				};
 
-				const headerImg = await blockToImage(header, width, headerHeight, css);
-				const plotDataUrl: string = await PlotlyLib.toImage(
-					{ data: traces, layout: exportLayout },
-					{ format: 'png', width, height: size.plotCssHeight, scale: size.pixelRatio }
-				);
-				const blob = await composeStaticPng({
-					headerImg,
-					headerHeight,
-					plotDataUrl,
-					cssWidth: width,
-					plotCssHeight: size.plotCssHeight,
-					pixelRatio: size.pixelRatio
-				});
 				const scaleTag = req.scaleDenominator ? `_1to${req.scaleDenominator}` : '';
-				downloadBlob(blob, `${baseName}${scaleTag}.png`);
+				if (req.format === 'svg') {
+					const plotSvgDataUrl: string = await PlotlyLib.toImage(
+						{ data: traces, layout: exportLayout },
+						{ format: 'svg', width, height: size.plotCssHeight }
+					);
+					const svgText = composeStaticSvg({
+						headerSvgGroup: svgHeader!.svgGroup,
+						headerHeight,
+						plotSvgDataUrl,
+						cssWidth: width,
+						plotCssHeight: size.plotCssHeight,
+						printWidthMm: req.printWidthMm
+					});
+					const blob = new Blob([svgText], { type: 'image/svg+xml;charset=utf-8' });
+					downloadBlob(blob, `${baseName}${scaleTag}.svg`);
+				} else {
+					const headerImg = await blockToImage(header, width, headerHeight, css);
+					const plotDataUrl: string = await PlotlyLib.toImage(
+						{ data: traces, layout: exportLayout },
+						{ format: 'png', width, height: size.plotCssHeight, scale: size.pixelRatio }
+					);
+					const blob = await composeStaticPng({
+						headerImg,
+						headerHeight,
+						plotDataUrl,
+						cssWidth: width,
+						plotCssHeight: size.plotCssHeight,
+						pixelRatio: size.pixelRatio
+					});
+					downloadBlob(blob, `${baseName}${scaleTag}.png`);
+				}
 			} else {
 				const depthW = depthTrackWidth;
 				const zoneW = zoneTrackWidth;
@@ -6937,6 +7005,7 @@
 			<WellPlotExportPanel
 				unit={depthDisplay.unit}
 				indexLabel={effectiveDepthIndex}
+				wellName={workbench.wellId ?? ''}
 				currentRange={exportCurrentRange}
 				fullRange={exportFullRange}
 				fitPlotHeightPx={exportFitPlotHeight}
@@ -7084,6 +7153,7 @@
 							{/if}
 							{#if hasBadhole}
 								<span
+									data-cb-swatch="badhole"
 									class="rounded-2xs bg-red-100 px-0.5 text-[7px] font-bold text-red-700"
 									title="Badhole flag (red strip on right edge)">BH</span
 								>
@@ -7381,26 +7451,35 @@
 				{/if}
 
 				{#if hasRhobDenCorr}
-					<!-- Row 1b: Badhole-reconstructed RHOB_DEN_CORR (dashed amber) & optional RHOB_SYN QC curve -->
-					<div
-						class="flex flex-col"
-						title={hasRhobSyn
-							? 'RHOB_DEN_CORR (dashed amber): badhole-reconstructed density · RHOB_SYN (dotted amber): continuous synthetic QC curve'
-							: 'RHOB_DEN_CORR (dashed amber): badhole-reconstructed density'}
+					<!-- Row 1b: Badhole-reconstructed RHOB_DEN_CORR (dashed amber) & optional RHOB_SYN QC curve (paired with NPHI_NEU_CORR) -->
+					<button
+						type="button"
+						onclick={() => toggleCurveVisibility('DEN_NEU_CORR')}
+						aria-pressed={showBadholeRecon}
+						class="flex w-full cursor-pointer flex-col rounded-2xs transition-opacity hover:bg-amber-100/60 focus-visible:ring-1 focus-visible:ring-amber-500 focus-visible:outline-none"
+						title={showBadholeRecon
+							? hasRhobSyn
+								? 'Hide badhole-reconstructed RHOB_DEN_CORR / SYN & NPHI_NEU_CORR / SYN (paired)'
+								: 'Hide badhole-reconstructed RHOB_DEN_CORR & NPHI_NEU_CORR (paired)'
+							: hasRhobSyn
+								? 'Show badhole-reconstructed RHOB_DEN_CORR / SYN & NPHI_NEU_CORR / SYN (paired)'
+								: 'Show badhole-reconstructed RHOB_DEN_CORR & NPHI_NEU_CORR (paired)'}
 					>
 						<div
-							class="mono-num flex items-center justify-between text-[8px] leading-none font-semibold whitespace-nowrap text-[#D97706]"
+							class="mono-num flex w-full items-center justify-center text-[7.5px] leading-none font-semibold whitespace-nowrap text-[#D97706] {showBadholeRecon
+								? ''
+								: 'opacity-45'}"
 						>
-							<span>{activeRhobScale.min.toFixed(2)}</span>
-							<span class="font-sans text-[7.5px] font-bold">
+							<span class="truncate font-sans font-bold {showBadholeRecon ? '' : 'line-through'}">
 								{hasRhobSyn ? 'RHOB_DEN_CORR / SYN ►' : 'RHOB_DEN_CORR ►'}
 							</span>
-							<span>{activeRhobScale.max.toFixed(2)}</span>
 						</div>
 						<div
-							class="mt-[1px] h-0 w-full border-t-[1.5px] border-dashed border-[#D97706]"
+							class="mt-[1px] h-0 w-full border-t-[1.5px] border-dashed border-[#D97706] transition-opacity {showBadholeRecon
+								? ''
+								: 'opacity-25'}"
 						></div>
-					</div>
+					</button>
 				{/if}
 
 				{#if hasNphi}
@@ -7422,26 +7501,35 @@
 				{/if}
 
 				{#if hasNphiNeuCorr}
-					<!-- Row 2a: Badhole-reconstructed NPHI_NEU_CORR (dashed sky-blue) & optional NPHI_SYN QC curve -->
-					<div
-						class="flex flex-col"
-						title={hasNphiSyn
-							? 'NPHI_NEU_CORR (dashed sky-blue): badhole-reconstructed neutron · NPHI_SYN (dotted sky-blue): continuous synthetic QC curve'
-							: 'NPHI_NEU_CORR (dashed sky-blue): badhole-reconstructed neutron'}
+					<!-- Row 2a: Badhole-reconstructed NPHI_NEU_CORR (dashed sky-blue) & optional NPHI_SYN QC curve (paired with RHOB_DEN_CORR) -->
+					<button
+						type="button"
+						onclick={() => toggleCurveVisibility('DEN_NEU_CORR')}
+						aria-pressed={showBadholeRecon}
+						class="flex w-full cursor-pointer flex-col rounded-2xs transition-opacity hover:bg-sky-100/60 focus-visible:ring-1 focus-visible:ring-sky-500 focus-visible:outline-none"
+						title={showBadholeRecon
+							? hasNphiSyn
+								? 'Hide badhole-reconstructed NPHI_NEU_CORR / SYN & RHOB_DEN_CORR / SYN (paired)'
+								: 'Hide badhole-reconstructed NPHI_NEU_CORR & RHOB_DEN_CORR (paired)'
+							: hasNphiSyn
+								? 'Show badhole-reconstructed NPHI_NEU_CORR / SYN & RHOB_DEN_CORR / SYN (paired)'
+								: 'Show badhole-reconstructed NPHI_NEU_CORR & RHOB_DEN_CORR (paired)'}
 					>
 						<div
-							class="mono-num flex items-center justify-between text-[8px] leading-none font-semibold whitespace-nowrap text-[#0284C7]"
+							class="mono-num flex w-full items-center justify-center text-[7.5px] leading-none font-semibold whitespace-nowrap text-[#0284C7] {showBadholeRecon
+								? ''
+								: 'opacity-45'}"
 						>
-							<span>0.45</span>
-							<span class="font-sans text-[7.5px] font-bold">
+							<span class="truncate font-sans font-bold {showBadholeRecon ? '' : 'line-through'}">
 								{hasNphiSyn ? '◄ NPHI_NEU_CORR / SYN' : '◄ NPHI_NEU_CORR'}
 							</span>
-							<span>-0.15</span>
 						</div>
 						<div
-							class="mt-[1px] h-0 w-full border-t-[1.5px] border-dashed border-[#0284C7]"
+							class="mt-[1px] h-0 w-full border-t-[1.5px] border-dashed border-[#0284C7] transition-opacity {showBadholeRecon
+								? ''
+								: 'opacity-25'}"
 						></div>
-					</div>
+					</button>
 				{/if}
 
 				{#if hasDtc && showDtc}
@@ -7617,12 +7705,13 @@
 						class="mt-0.5 flex flex-wrap items-center justify-center gap-1"
 						title="Bulk rock view: matrix (1 − PHIT) + pore fluids (VOIL / VGAS / VWATER) = 1 v/v."
 					>
-						{#each [{ key: 'VOIL', label: 'OIL', color: PETRO_COLORS.oil, show: hasVoil }, { key: 'VGAS', label: 'GAS', color: PETRO_COLORS.gas, show: hasVgas }, { key: 'SW', label: 'WATER', color: PETRO_COLORS.water, show: hasFluidCurves }] as fluid (fluid.key)}
+						{#each [{ key: 'VOIL', swatch: 'oil', label: 'OIL', color: PETRO_COLORS.oil, show: hasVoil }, { key: 'VGAS', swatch: 'gas', label: 'GAS', color: PETRO_COLORS.gas, show: hasVgas }, { key: 'SW', swatch: 'water', label: 'WATER', color: PETRO_COLORS.water, show: hasFluidCurves }] as fluid (fluid.key)}
 							{#if fluid.show}
 								<span
 									class="rounded-2xs inline-flex items-center gap-0.5 border border-slate-200/80 bg-white/95 px-1 py-0 text-[7px] leading-tight font-semibold text-slate-700 shadow-2xs"
 								>
 									<span
+										data-cb-swatch={fluid.swatch}
 										class="rounded-2xs inline-block h-1.5 w-1.5 border border-slate-300"
 										style="background-color: {fluid.color};"
 									></span>
@@ -7994,6 +8083,7 @@
 						title="Gas Pay Phase: Red shade between Sw and 1.0"
 					>
 						<span
+							data-cb-swatch="gas"
 							class="rounded-2xs inline-block h-1.5 w-1.5 border border-red-600 bg-red-500"
 						></span>
 						<span>Gas</span>
@@ -8003,6 +8093,7 @@
 						title="Oil Pay Phase: Green shade between Sw and 1.0"
 					>
 						<span
+							data-cb-swatch="oil"
 							class="rounded-2xs inline-block h-1.5 w-1.5 border border-emerald-600 bg-emerald-500"
 						></span>
 						<span>Oil</span>
@@ -8012,6 +8103,7 @@
 						title="Water Saturation: Light blue shade between 0.0 and Sw"
 					>
 						<span
+							data-cb-swatch="water"
 							class="rounded-2xs inline-block h-1.5 w-1.5 border border-blue-500 bg-blue-300"
 						></span>
 						<span>Water</span>
@@ -9376,7 +9468,7 @@
 								>
 							</div>
 						{/if}
-						{#if readout.RHOB_DEN_CORR !== null && readout.RHOB_DEN_CORR !== undefined}
+						{#if showBadholeRecon && readout.RHOB_DEN_CORR !== null && readout.RHOB_DEN_CORR !== undefined}
 							<div class="flex items-center justify-between">
 								<span class="font-bold text-amber-700">RHOB_DEN</span>
 								<span class="mono-num font-semibold"
@@ -9385,7 +9477,7 @@
 								>
 							</div>
 						{/if}
-						{#if readout.NPHI_NEU_CORR !== null && readout.NPHI_NEU_CORR !== undefined}
+						{#if showBadholeRecon && readout.NPHI_NEU_CORR !== null && readout.NPHI_NEU_CORR !== undefined}
 							<div class="flex items-center justify-between">
 								<span class="font-bold text-sky-700">NPHI_NEU</span>
 								<span class="mono-num font-semibold"

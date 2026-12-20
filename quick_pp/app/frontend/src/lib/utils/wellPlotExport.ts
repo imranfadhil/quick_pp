@@ -31,7 +31,7 @@ export const HEADER_HEIGHT_ESTIMATE = 140;
 export const MAX_CANVAS_DIM = 16000;
 export const MAX_CANVAS_PIXELS = 190_000_000;
 
-export type ExportFormat = 'png' | 'html';
+export type ExportFormat = 'png' | 'svg' | 'html';
 export type ExportRangeMode = 'current' | 'full' | 'custom';
 
 export interface ExportRequest {
@@ -43,6 +43,72 @@ export interface ExportRequest {
 	/** Depth scale denominator (e.g. 500 for 1:500). null = fit to the on-screen plot height. */
 	scaleDenominator: number | null;
 	dpi: number;
+	/** Clean manuscript header: omits quick_pp logo, version chip, and Exported by/timestamp. */
+	cleanHeader?: boolean;
+	/** Optional display well name override (e.g. "2/05-H1" instead of "2-5-H1"). */
+	wellNameOverride?: string;
+	/** Hide project eyebrow (e.g. "HEATHER_GR") above the well title. */
+	hideProjectName?: boolean;
+	/** Target physical print width in mm (e.g. 170 = double-column, 85 = single-column, null = screen). */
+	printWidthMm?: number | null;
+	/** Minimum target font size in pt at printWidthMm (defaults to 7.5 pt when printWidthMm is set). */
+	minPrintFontPt?: number;
+	/** Use Okabe-Ito colorblind-safe and grayscale-distinguishable fills/patterns for oil, gas, and bad-hole. */
+	colorblindSafe?: boolean;
+}
+
+/**
+ * Compute the CSS typography multiplier needed so `baseCssFontPx` prints at least `minFontPt`
+ * when a figure of `cssWidth` CSS pixels is scaled to `printWidthMm` physical millimeters.
+ * Returns 1 when `printWidthMm` is unset/invalid.
+ */
+export function computePrintTypographyScale(
+	cssWidth: number,
+	printWidthMm: number | null | undefined,
+	minFontPt = 7.5,
+	baseCssFontPx = 8
+): number {
+	if (
+		!printWidthMm ||
+		!Number.isFinite(printWidthMm) ||
+		printWidthMm <= 0 ||
+		!Number.isFinite(cssWidth) ||
+		cssWidth <= 0 ||
+		!Number.isFinite(minFontPt) ||
+		minFontPt <= 0 ||
+		!Number.isFinite(baseCssFontPx) ||
+		baseCssFontPx <= 0
+	) {
+		return 1;
+	}
+	const printWidthPt = (printWidthMm / 25.4) * 72;
+	const ptPerCssPx = printWidthPt / cssWidth;
+	const printedPt = baseCssFontPx * ptPerCssPx;
+	if (printedPt >= minFontPt) return 1;
+	return Math.min(2.25, Math.max(1, minFontPt / printedPt));
+}
+
+/**
+ * Auto-size the dedicated formation zones column width (in CSS px) so visible zone names
+ * render without premature ellipsis truncation (e.g. "Layer_...").
+ */
+export function computeZoneColumnWidthForLabels(
+	zones: readonly { name: string }[],
+	opts?: { fontScale?: number; minWidth?: number; maxWidth?: number }
+): number {
+	const fontScale = opts?.fontScale && opts.fontScale > 0 ? opts.fontScale : 1;
+	const minWidth = opts?.minWidth ?? Math.round(ZONE_COLUMN_WIDTH * Math.min(1.5, fontScale));
+	const maxWidth = opts?.maxWidth ?? Math.round(180 * Math.min(1.5, fontScale));
+	let maxLen = 0;
+	for (const z of zones) {
+		const len = (z.name ?? '').trim().length;
+		if (len > maxLen) maxLen = len;
+	}
+	if (maxLen === 0) return minWidth;
+	// JetBrains Mono at 8.5px * fontScale is ~5.4px/char + 22px padding/leader allowance
+	const charPx = 5.6 * fontScale;
+	const needed = Math.ceil(maxLen * charPx + 22);
+	return Math.max(minWidth, Math.min(maxWidth, needed));
 }
 
 export interface StaticSize {
@@ -571,10 +637,12 @@ export function buildGutterDecor(
 	zoneLayout?: ZoneColumnLayout | null,
 	zoneTrackWidth = 0,
 	perfLayout?: readonly PerfColumnInterval[] | null,
-	perfTrackWidth = 0
+	perfTrackWidth = 0,
+	opts?: { fontScale?: number; maxZoneChars?: number }
 ): { shapes: any[]; annotations: any[] } {
 	const shapes: any[] = [];
 	const annotations: any[] = [];
+	const fontScale = opts?.fontScale && opts.fontScale > 0 ? opts.fontScale : 1;
 	const totalWidth = depthTrackWidth + zoneTrackWidth + perfTrackWidth;
 	// Pixel coordinates relative to paper x=0 (left edge of Track 1 / GR)
 	const depthLeft = -totalWidth;
@@ -585,7 +653,7 @@ export function buildGutterDecor(
 
 	// pct is measured from the top of the plot area; paper y = 1 at the top.
 	const yOf = (pct: number) => 1 - pct / 100;
-	const font = { family: 'JetBrains Mono, monospace', size: 9 };
+	const font = { family: 'JetBrains Mono, monospace', size: +(9 * fontScale).toFixed(1) };
 	const line = (
 		x0: number,
 		x1: number,
@@ -782,6 +850,12 @@ export function buildGutterDecor(
 					shapes.push(line(zoneRight - 5, zoneRight, lbl.topPct, 'rgba(37, 99, 235, 0.9)', 1.2));
 				}
 			}
+			const zoneFontSize = +(8.5 * fontScale).toFixed(1);
+			const autoMaxChars = Math.max(
+				12,
+				Math.floor((zoneTrackWidth - 18) / (5.5 * fontScale))
+			);
+			const maxZoneChars = opts?.maxZoneChars ?? autoMaxChars;
 			annotations.push({
 				xref: 'paper',
 				yref: 'paper',
@@ -790,11 +864,11 @@ export function buildGutterDecor(
 				xanchor: 'left',
 				yanchor: 'middle',
 				xshift: zoneLeft + 4,
-				text: truncateZoneName(lbl.name, 12),
+				text: truncateZoneName(lbl.name, maxZoneChars),
 				showarrow: false,
 				font: {
 					family: 'JetBrains Mono, monospace',
-					size: 8.5,
+					size: zoneFontSize,
 					color: lbl.pinned ? '#475569' : '#1E3A8A'
 				},
 				bgcolor: 'rgba(255, 255, 255, 0.78)',
@@ -872,7 +946,7 @@ export function buildGutterDecor(
 				showarrow: false,
 				font: {
 					family: 'JetBrains Mono, monospace',
-					size: 8,
+					size: +(8 * fontScale).toFixed(1),
 					color: '#9A3412'
 				},
 				bgcolor: 'rgba(255, 247, 237, 0.92)',
@@ -921,6 +995,8 @@ export interface ExportTitle {
 	version?: string;
 	/** Small data-URL logo; omitted if it could not be loaded. */
 	logoSrc?: string;
+	/** Omit quick_pp logo, version chip, and Exported by/timestamp for publication figures. */
+	cleanHeader?: boolean;
 }
 
 const TITLE_FONT = 'system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif';
@@ -965,41 +1041,45 @@ function makeTitleBar(title: ExportTitle): HTMLElement {
 	}
 	left.appendChild(fields);
 
-	// Right: brand, version and export remark
-	const right = document.createElement('div');
-	right.style.cssText = 'display:flex;align-items:center;gap:8px;flex-shrink:0;';
-	if (title.logoSrc) {
-		const img = document.createElement('img');
-		img.src = title.logoSrc;
-		img.alt = 'quick_pp';
-		img.style.cssText = 'width:28px;height:28px;object-fit:contain;display:block;';
-		right.appendChild(img);
-	}
-	const brand = document.createElement('div');
-	brand.style.cssText = 'text-align:left;line-height:1.2;';
-	const nameRow = document.createElement('div');
-	nameRow.style.cssText = 'display:flex;align-items:center;gap:6px;';
-	const name = document.createElement('span');
-	name.textContent = 'quick_pp';
-	name.style.cssText = 'font-size:13px;font-weight:700;letter-spacing:-0.01em;';
-	nameRow.appendChild(name);
-	if (title.version) {
-		const chip = document.createElement('span');
-		chip.textContent = `v${title.version}`;
-		chip.style.cssText =
-			'font-size:9px;font-weight:600;color:#475569;border:1px solid #cbd5e1;border-radius:3px;' +
-			'padding:0 4px;line-height:1.5;font-variant-numeric:tabular-nums;';
-		nameRow.appendChild(chip);
-	}
-	const remark = document.createElement('div');
-	remark.textContent = title.exportedBy
-		? `Exported by ${title.exportedBy} · ${title.exportedAt}`
-		: `Exported ${title.exportedAt}`;
-	remark.style.cssText = 'margin-top:2px;font-size:9.5px;color:#64748b;white-space:nowrap;';
-	brand.append(nameRow, remark);
-	right.appendChild(brand);
+	// Right: brand, version and export remark (omitted in clean publication header mode)
+	if (!title.cleanHeader) {
+		const right = document.createElement('div');
+		right.style.cssText = 'display:flex;align-items:center;gap:8px;flex-shrink:0;';
+		if (title.logoSrc) {
+			const img = document.createElement('img');
+			img.src = title.logoSrc;
+			img.alt = 'quick_pp';
+			img.style.cssText = 'width:28px;height:28px;object-fit:contain;display:block;';
+			right.appendChild(img);
+		}
+		const brand = document.createElement('div');
+		brand.style.cssText = 'text-align:left;line-height:1.2;';
+		const nameRow = document.createElement('div');
+		nameRow.style.cssText = 'display:flex;align-items:center;gap:6px;';
+		const name = document.createElement('span');
+		name.textContent = 'quick_pp';
+		name.style.cssText = 'font-size:13px;font-weight:700;letter-spacing:-0.01em;';
+		nameRow.appendChild(name);
+		if (title.version) {
+			const chip = document.createElement('span');
+			chip.textContent = `v${title.version}`;
+			chip.style.cssText =
+				'font-size:9px;font-weight:600;color:#475569;border:1px solid #cbd5e1;border-radius:3px;' +
+				'padding:0 4px;line-height:1.5;font-variant-numeric:tabular-nums;';
+			nameRow.appendChild(chip);
+		}
+		const remark = document.createElement('div');
+		remark.textContent = title.exportedBy
+			? `Exported by ${title.exportedBy} · ${title.exportedAt}`
+			: `Exported ${title.exportedAt}`;
+		remark.style.cssText = 'margin-top:2px;font-size:9.5px;color:#64748b;white-space:nowrap;';
+		brand.append(nameRow, remark);
+		right.appendChild(brand);
 
-	bar.append(left, right);
+		bar.append(left, right);
+	} else {
+		bar.append(left);
+	}
 	return bar;
 }
 
@@ -1035,9 +1115,25 @@ export function buildExportHeaderBlock(opts: {
 	rightPad: number;
 	/** Optional legacy flag to drop the secondary depth column (defaults to false). */
 	collapseDual?: boolean;
+	/** Optional zone column width override in px when auto-sized for export. */
+	zoneWidth?: number;
+	/** Optional typography scale factor (> 1 in publication print mode to hit >= 7-8 pt). */
+	fontScale?: number;
+	/** Sync header legend swatches (BH, OIL, GAS, WATER) to the Okabe-Ito colorblind-safe palette. */
+	colorblindSafe?: boolean;
 	title: ExportTitle;
 }): HTMLElement {
-	const { headerEl, width, gutterWidth, rightPad, collapseDual = false, title } = opts;
+	const {
+		headerEl,
+		width,
+		gutterWidth,
+		rightPad,
+		collapseDual = false,
+		zoneWidth,
+		fontScale = 1,
+		colorblindSafe = false,
+		title
+	} = opts;
 	const block = document.createElement('div');
 	block.style.cssText = `width:${width}px;background:#fff;box-sizing:border-box;`;
 	const clone = headerEl.cloneNode(true) as HTMLElement;
@@ -1047,6 +1143,10 @@ export function buildExportHeaderBlock(opts: {
 	const gutterCell = clone.firstElementChild as HTMLElement | null;
 	if (gutterCell) {
 		gutterCell.style.width = `${gutterWidth}px`;
+		if (zoneWidth && zoneWidth > 0 && gutterCell.children.length >= 2) {
+			const zoneHeaderEl = gutterCell.children[1] as HTMLElement | undefined;
+			if (zoneHeaderEl) zoneHeaderEl.style.width = `${zoneWidth}px`;
+		}
 		if (collapseDual) {
 			const depthContainer =
 				(gutterCell.firstElementChild as HTMLElement | null)?.children.length === 2
@@ -1059,6 +1159,47 @@ export function buildExportHeaderBlock(opts: {
 				first.style.width = '100%';
 			}
 		}
+	}
+	if (colorblindSafe) {
+		const cbColors: Record<string, { bg: string; border?: string; color?: string }> = {
+			badhole: { bg: '#E2E8F0', border: '#1E293B', color: '#0F172A' },
+			oil: { bg: '#009E73', border: '#005F46' },
+			gas: { bg: '#D55E00', border: '#9A3412' },
+			water: { bg: '#56B4E9', border: '#0284C7' }
+		};
+		clone.querySelectorAll<HTMLElement>('[data-cb-swatch]').forEach((el) => {
+			const kind = el.getAttribute('data-cb-swatch');
+			const spec = kind ? cbColors[kind] : undefined;
+			if (!spec) return;
+			el.style.backgroundColor = spec.bg;
+			if (spec.border) el.style.borderColor = spec.border;
+			if (spec.color) el.style.color = spec.color;
+		});
+	}
+	if (fontScale > 1.01) {
+		// Scale cloned header container height and text sizes proportionally for print legibility,
+		// adding 12% vertical breathing room so stacked 7-row track headers never crowd.
+		const scaleFactor = Math.min(2.0, fontScale);
+		const tracksRow = clone.children[1] as HTMLElement | undefined;
+		if (tracksRow && tracksRow.style.height) {
+			const baseH = parseFloat(tracksRow.style.height);
+			if (Number.isFinite(baseH) && baseH > 0) {
+				tracksRow.style.height = `${Math.ceil(baseH * scaleFactor * 1.12)}px`;
+			}
+		}
+		clone.style.fontSize = `${+(9 * scaleFactor).toFixed(1)}px`;
+		clone.querySelectorAll<HTMLElement>('*').forEach((el) => {
+			const cls = el.className;
+			if (typeof cls === 'string') {
+				const m = cls.match(/text-\[(\d+(?:\.\d+)?)px\]/);
+				if (m) {
+					const px = parseFloat(m[1]);
+					if (Number.isFinite(px)) {
+						el.style.fontSize = `${+(px * scaleFactor).toFixed(1)}px`;
+					}
+				}
+			}
+		});
 	}
 	block.append(makeTitleBar(title), clone);
 	return block;
@@ -1145,6 +1286,295 @@ export async function composeStaticPng(opts: {
 			'image/png'
 		);
 	});
+}
+
+/**
+ * Decode a `data:image/svg+xml,...` URI returned by `Plotly.toImage(..., { format: 'svg' })`
+ * and extract its inner SVG markup (preserving `<defs>`, `<g>`, paths, and vector text).
+ */
+export function extractSvgInnerContent(svgDataOrText: string): string {
+	let raw = svgDataOrText;
+	if (raw.startsWith('data:')) {
+		const commaIdx = raw.indexOf(',');
+		const meta = raw.slice(0, commaIdx);
+		const payload = raw.slice(commaIdx + 1);
+		raw = meta.includes(';base64') ? atob(payload) : decodeURIComponent(payload);
+	}
+	const openEnd = raw.indexOf('>');
+	const closeStart = raw.lastIndexOf('</svg>');
+	if (openEnd >= 0 && closeStart > openEnd) {
+		return raw.slice(openEnd + 1, closeStart);
+	}
+	return raw;
+}
+
+function escapeXmlAttr(s: string): string {
+	return s
+		.replace(/&/g, '&amp;')
+		.replace(/</g, '&lt;')
+		.replace(/>/g, '&gt;')
+		.replace(/"/g, '&quot;');
+}
+
+function isTransparentCssColor(c: string): boolean {
+	const t = c.trim().toLowerCase();
+	return !t || t === 'transparent' || t === 'rgba(0, 0, 0, 0)';
+}
+
+/**
+ * Convert any CSS Color 4 value (including Tailwind v4 `oklch(...)`, `oklab(...)`,
+ * `color-mix(...)`, `rgba(...)`, or `#hex`) into an SVG 1.1-safe `{ hex, alpha }` pair
+ * so standalone SVG renderers (`librsvg` / GNOME Image Viewer, Inkscape, Illustrator)
+ * never fall back to black on unsupported color spaces.
+ */
+function createCssColorResolver(): (cssColor: string) => { hex: string; alpha: number } | null {
+	const cache = new Map<string, { hex: string; alpha: number } | null>();
+	const canvas = typeof document !== 'undefined' ? document.createElement('canvas') : null;
+	if (canvas) {
+		canvas.width = 1;
+		canvas.height = 1;
+	}
+	const ctx = canvas?.getContext('2d', { willReadFrequently: true }) ?? null;
+	const toHex = (n: number) => n.toString(16).padStart(2, '0');
+
+	return (cssColor: string) => {
+		const key = cssColor.trim();
+		if (cache.has(key)) return cache.get(key)!;
+		if (isTransparentCssColor(key)) {
+			cache.set(key, null);
+			return null;
+		}
+		if (ctx) {
+			ctx.clearRect(0, 0, 1, 1);
+			// Set a sentinel first; if cssColor is unparseable, clearRect keeps alpha=0
+			ctx.fillStyle = 'rgba(0, 0, 0, 0)';
+			ctx.fillStyle = key;
+			ctx.fillRect(0, 0, 1, 1);
+			const [r, g, b, a] = ctx.getImageData(0, 0, 1, 1).data;
+			if (a === 0) {
+				cache.set(key, null);
+				return null;
+			}
+			const resolved = {
+				hex: `#${toHex(r)}${toHex(g)}${toHex(b)}`,
+				alpha: a / 255
+			};
+			cache.set(key, resolved);
+			return resolved;
+		}
+		// Fallback when canvas is unavailable
+		const m = key.match(/^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)(?:\s*,\s*([\d.]+))?\s*\)$/i);
+		if (m) {
+			const alpha = m[4] !== undefined ? Number(m[4]) : 1;
+			if (alpha <= 0) {
+				cache.set(key, null);
+				return null;
+			}
+			const resolved = {
+				hex: `#${toHex(Number(m[1]))}${toHex(Number(m[2]))}${toHex(Number(m[3]))}`,
+				alpha
+			};
+			cache.set(key, resolved);
+			return resolved;
+		}
+		const fallback = { hex: key, alpha: 1 };
+		cache.set(key, fallback);
+		return fallback;
+	};
+}
+
+function borderDashArray(style: string, width: number): string | null {
+	if (style === 'dashed') return `${(width * 3).toFixed(1)} ${(width * 2).toFixed(1)}`;
+	if (style === 'dotted') return `${Math.max(1, width).toFixed(1)} ${(width * 1.8).toFixed(1)}`;
+	return null;
+}
+
+/**
+ * Serialize a rendered HTML header block into pure native SVG primitives
+ * (`<rect>`, `<line>`, `<text>`, `<image>`) without `<foreignObject>`.
+ *
+ * Standalone SVG viewers (GNOME Image Viewer / librsvg, Inkscape, Adobe Illustrator,
+ * rsvg-convert / PDF pipelines) ignore `<foreignObject>` and reject CSS Color 4
+ * `oklch()`/`oklab()` colors, so emitting SVG 1.1 `#rrggbb` + opacity guarantees
+ * identical header rendering everywhere with editable vector text.
+ */
+export function serializeBlockToSvgGroup(
+	block: HTMLElement,
+	width: number
+): { svgGroup: string; height: number } {
+	const host = document.createElement('div');
+	host.style.cssText = `position:fixed;left:-100000px;top:0;width:${width}px;visibility:hidden;`;
+	host.appendChild(block);
+	document.body.appendChild(host);
+
+	try {
+		const rootRect = block.getBoundingClientRect();
+		const height = Math.ceil(rootRect.height);
+		const parts: string[] = [];
+		const f = (n: number) => Number(n.toFixed(2));
+		const resolveColor = createCssColorResolver();
+
+		const walk = (node: Node, inheritedOpacity: number) => {
+			if (node.nodeType === Node.ELEMENT_NODE) {
+				const el = node as HTMLElement;
+				if (el.hasAttribute('data-export-hide')) return;
+				const cs = getComputedStyle(el);
+				if (cs.display === 'none') return;
+				const elOp = parseFloat(cs.opacity);
+				const op = inheritedOpacity * (Number.isFinite(elOp) ? elOp : 1);
+				if (op <= 0.001) return;
+
+				const r = el.getBoundingClientRect();
+				const x = r.left - rootRect.left;
+				const y = r.top - rootRect.top;
+				const w = r.width;
+				const h = r.height;
+
+				if (w > 0 && h > 0) {
+					const bg = resolveColor(cs.backgroundColor);
+					if (bg) {
+						const fillOp = op * bg.alpha;
+						const rx = Math.min(w / 2, h / 2, parseFloat(cs.borderTopLeftRadius) || 0);
+						parts.push(
+							`<rect x="${f(x)}" y="${f(y)}" width="${f(w)}" height="${f(h)}"` +
+								(rx > 0.2 ? ` rx="${f(rx)}"` : '') +
+								` fill="${escapeXmlAttr(bg.hex)}"` +
+								(fillOp < 0.999 ? ` fill-opacity="${fillOp.toFixed(3)}"` : '') +
+								'/>'
+						);
+					}
+				}
+
+				const emitBorder = (
+					bwRaw: string,
+					bStyle: string,
+					bColor: string,
+					x1: number,
+					y1: number,
+					x2: number,
+					y2: number
+				) => {
+					const bw = parseFloat(bwRaw);
+					if (!Number.isFinite(bw) || bw <= 0 || bStyle === 'none') return;
+					const stroke = resolveColor(bColor);
+					if (!stroke) return;
+					const strokeOp = op * stroke.alpha;
+					const dash = borderDashArray(bStyle, bw);
+					parts.push(
+						`<line x1="${f(x1)}" y1="${f(y1)}" x2="${f(x2)}" y2="${f(y2)}"` +
+							` stroke="${escapeXmlAttr(stroke.hex)}" stroke-width="${f(bw)}"` +
+							(dash ? ` stroke-dasharray="${dash}"` : '') +
+							(strokeOp < 0.999 ? ` stroke-opacity="${strokeOp.toFixed(3)}"` : '') +
+							'/>'
+					);
+				};
+
+				if (w > 0 && h > 0) {
+					const bt = parseFloat(cs.borderTopWidth) || 0;
+					const br = parseFloat(cs.borderRightWidth) || 0;
+					const bb = parseFloat(cs.borderBottomWidth) || 0;
+					const bl = parseFloat(cs.borderLeftWidth) || 0;
+					emitBorder(cs.borderTopWidth, cs.borderTopStyle, cs.borderTopColor, x, y + bt / 2, x + w, y + bt / 2);
+					emitBorder(cs.borderBottomWidth, cs.borderBottomStyle, cs.borderBottomColor, x, y + h - bb / 2, x + w, y + h - bb / 2);
+					emitBorder(cs.borderLeftWidth, cs.borderLeftStyle, cs.borderLeftColor, x + bl / 2, y, x + bl / 2, y + h);
+					emitBorder(cs.borderRightWidth, cs.borderRightStyle, cs.borderRightColor, x + w - br / 2, y, x + w - br / 2, y + h);
+				}
+
+				if (el.tagName === 'IMG' && w > 0 && h > 0) {
+					const src = el.getAttribute('src');
+					if (src) {
+						parts.push(
+							`<image href="${escapeXmlAttr(src)}" x="${f(x)}" y="${f(y)}" width="${f(w)}" height="${f(h)}"` +
+								` preserveAspectRatio="xMidYMid meet"` +
+								(op < 0.999 ? ` opacity="${op.toFixed(3)}"` : '') +
+								'/>'
+						);
+					}
+				}
+
+				for (const child of Array.from(el.childNodes)) {
+					walk(child, op);
+				}
+			} else if (node.nodeType === Node.TEXT_NODE && node.parentElement) {
+				const collapsed = (node.textContent ?? '').replace(/\s+/g, ' ').trim();
+				if (!collapsed) return;
+				const cs = getComputedStyle(node.parentElement);
+				if (cs.display === 'none') return;
+				const text = cs.textTransform === 'uppercase' ? collapsed.toUpperCase() : collapsed;
+				const range = document.createRange();
+				range.selectNodeContents(node);
+				const r = range.getBoundingClientRect();
+				if (r.width <= 0 || r.height <= 0) return;
+
+				const textColor = resolveColor(cs.color) ?? { hex: '#0f172a', alpha: 1 };
+				const textOp = inheritedOpacity * textColor.alpha;
+				const fontSize = parseFloat(cs.fontSize) || 10;
+				const tx = r.left - rootRect.left;
+				// Explicit alphabetic baseline works identically in librsvg, Inkscape, Illustrator & browsers
+				const ty = r.top - rootRect.top + (r.height + fontSize * 0.72) / 2;
+				const fontFamily = cs.fontFamily.replace(/"/g, "'");
+				const lineThrough = (cs.textDecorationLine || cs.textDecoration || '').includes('line-through');
+
+				parts.push(
+					`<text x="${f(tx)}" y="${f(ty)}" font-family="${escapeXmlAttr(fontFamily)}"` +
+						` font-size="${f(fontSize)}" font-weight="${escapeXmlAttr(cs.fontWeight)}"` +
+						` fill="${escapeXmlAttr(textColor.hex)}"` +
+						(textOp < 0.999 ? ` fill-opacity="${textOp.toFixed(3)}"` : '') +
+						(lineThrough ? ' text-decoration="line-through"' : '') +
+						`>${escapeHtml(text)}</text>`
+				);
+			}
+		};
+
+		walk(block, 1);
+		return { svgGroup: `<g class="qpp-header">${parts.join('')}</g>`, height };
+	} finally {
+		host.removeChild(block);
+		document.body.removeChild(host);
+	}
+}
+
+/**
+ * Compose a standalone publication-ready vector SVG stacking a pure native SVG header `<g>`
+ * directly above the editable Plotly vector `<g>` plot (no `<foreignObject>`).
+ * When `printWidthMm` is provided (e.g. 170 mm double-column), the root `<svg>` carries
+ * exact physical `mm` dimensions so GNOME Image Viewer, Inkscape, and Illustrator open it cleanly.
+ */
+export function composeStaticSvg(opts: {
+	/** Pure native SVG `<g>` markup from `serializeBlockToSvgGroup(...)`. */
+	headerSvgGroup: string;
+	headerHeight: number;
+	plotSvgDataUrl: string;
+	cssWidth: number;
+	plotCssHeight: number;
+	printWidthMm?: number | null;
+}): string {
+	const {
+		headerSvgGroup,
+		headerHeight,
+		plotSvgDataUrl,
+		cssWidth,
+		plotCssHeight,
+		printWidthMm
+	} = opts;
+	const totalH = headerHeight + plotCssHeight;
+	const hasPhysicalMm = Boolean(printWidthMm && Number.isFinite(printWidthMm) && printWidthMm > 0);
+	const widthAttr = hasPhysicalMm ? `${printWidthMm}mm` : `${cssWidth}px`;
+	const heightAttr = hasPhysicalMm
+		? `${((printWidthMm! * totalH) / cssWidth).toFixed(2)}mm`
+		: `${totalH}px`;
+
+	const plotInner = extractSvgInnerContent(plotSvgDataUrl);
+
+	return (
+		`<?xml version="1.0" encoding="UTF-8"?>\n` +
+		`<svg xmlns="${SVG_NS}" xmlns:xlink="http://www.w3.org/1999/xlink" ` +
+		`viewBox="0 0 ${cssWidth} ${totalH}" width="${widthAttr}" height="${heightAttr}">\n` +
+		`  <rect x="0" y="0" width="${cssWidth}" height="${totalH}" fill="#FFFFFF"/>\n` +
+		`  ${headerSvgGroup}\n` +
+		`  <g transform="translate(0, ${headerHeight})">${plotInner}</g>\n` +
+		`</svg>\n`
+	);
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -603,14 +603,78 @@ function pushFillBand(
  * When `splitMovableResidual` is false (e.g., Sxo toggle OFF), WBM hydrocarbon bands
  * collapse cleanly to unified solid Total HC matching Track 8 and OBM intervals.
  */
+export type BulkVolPaletteMode = 'standard' | 'colorblind';
+
+const BULK_VOL_COLORBLIND_COLORS = {
+	bvweFill: 'rgba(86, 180, 233, 0.28)',
+	mov: {
+		gas: 'rgba(213, 94, 0, 0.38)',
+		oil: 'rgba(0, 158, 115, 0.78)',
+		unconfirmed: 'rgba(204, 121, 167, 0.56)'
+	},
+	res: {
+		gas: 'rgba(154, 52, 18, 0.36)',
+		oil: 'rgba(0, 95, 70, 0.42)',
+		unconfirmed: 'rgba(131, 24, 67, 0.36)'
+	},
+	obmHc: {
+		gas: 'rgba(213, 94, 0, 0.34)',
+		oil: 'rgba(0, 158, 115, 0.68)',
+		unconfirmed: 'rgba(204, 121, 167, 0.42)'
+	}
+} as const;
+
+const BULK_VOL_COLORBLIND_RES_PATTERNS = {
+	gas: {
+		shape: 'x' as const,
+		fgcolor: '#7C2D12',
+		bgcolor: 'rgba(213, 94, 0, 0.24)',
+		size: 5,
+		solidity: 0.44
+	},
+	oil: {
+		shape: '/' as const,
+		fgcolor: '#005F46',
+		bgcolor: 'rgba(0, 158, 115, 0.24)',
+		size: 5,
+		solidity: 0.42
+	},
+	unconfirmed: {
+		shape: '\\' as const,
+		fgcolor: '#831843',
+		bgcolor: 'rgba(204, 121, 167, 0.22)',
+		size: 5,
+		solidity: 0.42
+	}
+} as const;
+
+const BULK_VOL_COLORBLIND_HC_PATTERNS = {
+	gas: {
+		shape: '.' as const,
+		fgcolor: '#9A3412',
+		bgcolor: 'rgba(213, 94, 0, 0.32)',
+		size: 5,
+		solidity: 0.48
+	},
+	oil: undefined,
+	unconfirmed: {
+		shape: '+' as const,
+		fgcolor: '#831843',
+		bgcolor: 'rgba(204, 121, 167, 0.28)',
+		size: 6,
+		solidity: 0.36
+	}
+} as const;
+
 export function buildBulkVolumeTraces(
 	series: BulkVolumeSeries,
 	depths: readonly (number | null)[],
-	opts?: { xaxis?: string; splitMovableResidual?: boolean }
+	opts?: { xaxis?: string; splitMovableResidual?: boolean; paletteMode?: BulkVolPaletteMode }
 ): any[] {
 	if (!series.hasValidData) return [];
 	const xaxis = opts?.xaxis ?? 'x11';
 	const splitHc = opts?.splitMovableResidual ?? true;
+	const isColorblind = opts?.paletteMode === 'colorblind';
 	const n = Math.min(series.n, depths.length);
 	const traces: any[] = [];
 
@@ -619,7 +683,15 @@ export function buildBulkVolumeTraces(
 	pushFillBand(traces, 'BV_CBW_FILL', zeroBase, series.cbw, depths, BULK_VOL_COLORS.cbwFill, xaxis);
 
 	// 2. Effective Water: CBW -> BVW
-	pushFillBand(traces, 'BV_BVWE_FILL', series.cbw, series.bvw, depths, BULK_VOL_COLORS.bvweFill, xaxis);
+	pushFillBand(
+		traces,
+		'BV_BVWE_FILL',
+		series.cbw,
+		series.bvw,
+		depths,
+		isColorblind ? BULK_VOL_COLORBLIND_COLORS.bvweFill : BULK_VOL_COLORS.bvweFill,
+		xaxis
+	);
 
 	// 3. WBM Residual HC (hatched dark phase) & Movable HC (solid vivid phase),
 	//    or unified Total HC when Sxo split is OFF or in OBM intervals
@@ -657,9 +729,9 @@ export function buildBulkVolumeTraces(
 			resBase,
 			resTop,
 			depths,
-			BULK_VOL_COLORS.res[ph],
+			isColorblind ? BULK_VOL_COLORBLIND_COLORS.res[ph] : BULK_VOL_COLORS.res[ph],
 			xaxis,
-			BULK_VOL_RESIDUAL_PATTERNS[ph]
+			isColorblind ? BULK_VOL_COLORBLIND_RES_PATTERNS[ph] : BULK_VOL_RESIDUAL_PATTERNS[ph]
 		);
 		pushFillBand(
 			traces,
@@ -667,8 +739,9 @@ export function buildBulkVolumeTraces(
 			movBase,
 			movTop,
 			depths,
-			BULK_VOL_COLORS.mov[ph],
-			xaxis
+			isColorblind ? BULK_VOL_COLORBLIND_COLORS.mov[ph] : BULK_VOL_COLORS.mov[ph],
+			xaxis,
+			isColorblind ? BULK_VOL_COLORBLIND_HC_PATTERNS[ph] : undefined
 		);
 		pushFillBand(
 			traces,
@@ -676,8 +749,9 @@ export function buildBulkVolumeTraces(
 			obmBase,
 			obmTop,
 			depths,
-			BULK_VOL_COLORS.obmHc[ph],
-			xaxis
+			isColorblind ? BULK_VOL_COLORBLIND_COLORS.obmHc[ph] : BULK_VOL_COLORS.obmHc[ph],
+			xaxis,
+			isColorblind ? BULK_VOL_COLORBLIND_HC_PATTERNS[ph] : undefined
 		);
 	}
 

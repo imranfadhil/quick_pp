@@ -609,3 +609,169 @@ test('LogTrackCanvas hides FPT, Mud Gas, PERF, and curve headers when data exist
 		globalThis.cancelAnimationFrame = previousCancelAnimationFrame;
 	}
 });
+
+test('publication print typography scale, auto zone width, and standalone vector SVG composition', async () => {
+	const server = await createServer({
+		server: { middlewareMode: true, hmr: false },
+		appType: 'custom'
+	});
+	try {
+		const {
+			computePrintTypographyScale,
+			computeZoneColumnWidthForLabels,
+			buildGutterDecor,
+			computeZoneColumnLayout,
+			composeStaticSvg,
+			ZONE_COLUMN_WIDTH
+		} = await server.ssrLoadModule('/src/lib/utils/wellPlotExport.ts');
+
+		// Screen mode -> 1.0x
+		assert.equal(computePrintTypographyScale(1280, null), 1);
+
+		// 170 mm double-column at 1280 CSS px -> scales up so 8px base hits >= 7.5 pt (capped at 2.25)
+		const scale170 = computePrintTypographyScale(1280, 170, 7.5, 8);
+		assert.ok(scale170 > 1.8 && scale170 <= 2.25, `Expected ~2.25 scale, got ${scale170}`);
+
+		// Long zone names (e.g. Layer_12_Broom) expand the zone column beyond 80px and avoid truncation
+		const zones = [
+			{
+				name: 'Layer_12_Broom',
+				topM: 3100,
+				botM: 3180,
+				color: 'rgba(37,99,235,0.08)',
+				tooltip: 'Layer_12_Broom'
+			},
+			{
+				name: 'Etive_Wet_Sand',
+				topM: 3180,
+				botM: 3250,
+				color: 'rgba(22,163,74,0.08)',
+				tooltip: 'Etive_Wet_Sand'
+			}
+		];
+		const autoZoneW = computeZoneColumnWidthForLabels(zones, { fontScale: 1.5 });
+		assert.ok(autoZoneW > ZONE_COLUMN_WIDTH, `Expected auto width > ${ZONE_COLUMN_WIDTH}, got ${autoZoneW}`);
+
+		const zoneLayout = computeZoneColumnLayout(zones, [3250, 3100], 600);
+		const decor = buildGutterDecor(
+			{ primary: [{ text: '3150', pct: 33 }], primaryMinor: [], secondary: [] },
+			false,
+			56,
+			zoneLayout,
+			autoZoneW,
+			null,
+			0,
+			{ fontScale: 1.5 }
+		);
+		const zoneTexts = decor.annotations.map((a) => a.text);
+		assert.ok(zoneTexts.includes('Layer_12_Broom'), `Expected untruncated Layer_12_Broom, got ${zoneTexts}`);
+		const depthAnn = decor.annotations.find((a) => a.text === '3150');
+		assert.ok(depthAnn && depthAnn.font.size >= 13, `Expected scaled depth font, got ${depthAnn?.font?.size}`);
+
+		// Standalone SVG carries physical 170mm dimensions, pure native SVG header (zero foreignObject),
+		// and preserves Plotly vector group so GNOME Image Viewer (librsvg), Inkscape & Illustrator render it
+		const mockPlotSvg =
+			'data:image/svg+xml;charset=utf-8,' +
+			encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg"><g class="cartesianlayer"><path d="M0 0 L10 10"/></g></svg>');
+		const svg = composeStaticSvg({
+			headerSvgGroup: '<g class="qpp-header"><text x="14" y="26">2/05-H1</text></g>',
+			headerHeight: 120,
+			plotSvgDataUrl: mockPlotSvg,
+			cssWidth: 1280,
+			plotCssHeight: 680,
+			printWidthMm: 170
+		});
+		assert.match(svg, /width="170mm"/);
+		assert.match(svg, /viewBox="0 0 1280 800"/);
+		assert.doesNotMatch(svg, /<foreignObject/);
+		assert.match(svg, /<g class="qpp-header">/);
+		assert.match(svg, /2\/05-H1/);
+		assert.match(svg, /<g transform="translate\(0, 120\)"><g class="cartesianlayer">/);
+	} finally {
+		await server.close();
+	}
+});
+
+test('colorblind-safe fluid encoding separates oil, gas, and bad-hole via Okabe-Ito hues and patterns', async () => {
+	const server = await createServer({
+		server: { middlewareMode: true, hmr: false },
+		appType: 'custom'
+	});
+	try {
+		const { getFluidVisualEncoding } = await server.ssrLoadModule(
+			'/src/lib/utils/petrophysicsColors.ts'
+		);
+		const { buildBulkVolumeTraces, computeBulkVolumeSeries } = await server.ssrLoadModule(
+			'/src/lib/utils/bulkVolumes.ts'
+		);
+
+		const cb = getFluidVisualEncoding('colorblind');
+		// Bad-hole is charcoal hatched, never red; gas is vermilion stippled; oil is solid teal
+		assert.equal(cb.badhole.fillpattern?.shape, '/');
+		assert.equal(cb.gas.fillpattern?.shape, '.');
+		assert.equal(cb.oil.fillpattern, undefined);
+		assert.notEqual(cb.oil.hex, cb.gas.hex);
+		assert.notEqual(cb.badhole.swatchBg, cb.gas.hex);
+
+		const series = computeBulkVolumeSeries({
+			depths: [3000, 3001, 3002],
+			phit: [0.22, 0.22, 0.22],
+			phie: [0.2, 0.2, 0.2],
+			swt: [0.25, 0.25, 0.25],
+			gasFlag: [1, 1, 1]
+		});
+		const traces = buildBulkVolumeTraces(series, [3000, 3001, 3002], {
+			paletteMode: 'colorblind',
+			splitMovableResidual: false
+		});
+		const gasTrace = traces.find((t) => t.name === 'BV_OBM_GAS_FILL');
+		assert.ok(gasTrace, 'Expected BV_OBM_GAS_FILL trace');
+		assert.equal(gasTrace.fillpattern?.shape, '.');
+	} finally {
+		await server.close();
+	}
+});
+
+test('LogTrackCanvas expands Track 3 header height beyond 76px when all 7 density-neutron-sonic rows are present', async () => {
+	const previousCancelAnimationFrame = globalThis.cancelAnimationFrame;
+	globalThis.cancelAnimationFrame = () => {};
+	const server = await createServer({
+		server: { middlewareMode: true, hmr: false },
+		appType: 'custom'
+	});
+	try {
+		const { wellData } = await server.ssrLoadModule('/src/lib/state/wellData.svelte.ts');
+		const { workbench } = await server.ssrLoadModule('/src/lib/state/workbench.svelte.ts');
+		const { default: LogTrackCanvas } = await server.ssrLoadModule(
+			'/src/lib/components/workbench/LogTrackCanvas.svelte'
+		);
+		const { render } = await server.ssrLoadModule('svelte/server');
+
+		workbench.selectedZones = [];
+		workbench.depthFilter = null;
+		wellData.curves = {
+			DEPT: [3000, 3005],
+			GR: [40, 50],
+			RT: [20, 25],
+			RHOB: [2.25, 2.3],
+			RHOB_DEN_CORR: [2.35, 2.38],
+			DEN_CORR_FLAG: [1, 1],
+			NPHI: [0.24, 0.22],
+			NPHI_NEU_CORR: [0.21, 0.2],
+			NEU_CORR_FLAG: [1, 1],
+			DTC: [85, 82],
+			PEF: [2.4, 2.5],
+			DRHO: [0.05, 0.08]
+		};
+
+		const html = render(LogTrackCanvas).body;
+		// 7 rows * 12 + 8 = 92px (previously capped at 76px and omitted NPHI_NEU_CORR)
+		assert.match(html, /height:\s*92px/);
+		assert.match(html, /RHOB_DEN_CORR/);
+		assert.match(html, /NPHI_NEU_CORR/);
+		assert.match(html, /DRHO \(g\/cc\)/);
+	} finally {
+		await server.close();
+		globalThis.cancelAnimationFrame = previousCancelAnimationFrame;
+	}
+});

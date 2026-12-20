@@ -12,6 +12,8 @@
 	interface Props {
 		unit: DepthUnit;
 		indexLabel: string;
+		/** Default well name shown in the export title (editable override for manuscript house style). */
+		wellName?: string;
 		/** [top, bottom] of the current view in meters (plot units). */
 		currentRange: [number, number];
 		/** [top, bottom] of the full visible interval in meters (plot units). */
@@ -29,6 +31,7 @@
 	let {
 		unit,
 		indexLabel,
+		wellName = '',
 		currentRange,
 		fullRange,
 		fitPlotHeightPx,
@@ -68,6 +71,23 @@
 	let scalePreset = $state('fit');
 	let customScale = $state('250');
 	let dpi = $state(150);
+	let printWidthPreset = $state<'screen' | '170' | '85'>('screen');
+	let cleanHeader = $state(false);
+	let hideProjectName = $state(false);
+	let colorblindSafe = $state(false);
+	let wellNameOverride = $state('');
+	let lastWellName = '';
+	$effect(() => {
+		const nextWell = wellName;
+		untrack(() => {
+			if (nextWell !== lastWellName) {
+				if (wellNameOverride === '' || wellNameOverride === lastWellName) {
+					wellNameOverride = nextWell;
+				}
+				lastWellName = nextWell;
+			}
+		});
+	});
 	let buttonEl = $state<HTMLButtonElement | null>(null);
 	let panelStyle = $state('');
 
@@ -112,14 +132,16 @@
 		return currentRange;
 	});
 
+	let isStaticFormat = $derived(format === 'png' || format === 'svg');
+
 	let estimate = $derived.by(() => {
-		if (format !== 'png') return null;
+		if (!isStaticFormat) return null;
 		const span = Math.abs(activeRange[1] - activeRange[0]);
 		return computeStaticSize({
 			spanM: span,
 			scaleDenominator: parseScale(),
 			fitPlotHeightPx,
-			dpi,
+			dpi: format === 'svg' ? 96 : dpi,
 			headerHeightPx: HEADER_HEIGHT_ESTIMATE,
 			cssWidth: exportWidthPx
 		});
@@ -129,18 +151,27 @@
 		!disabled &&
 			!busy &&
 			!customRangeInvalid &&
-			!(format === 'png' && (scaleInvalid || (estimate && !estimate.ok)))
+			!(isStaticFormat && (scaleInvalid || (format === 'png' && estimate && !estimate.ok)))
 	);
 
 	function submit() {
 		if (!canExport) return;
+		const printWidthMm =
+			printWidthPreset === '170' ? 170 : printWidthPreset === '85' ? 85 : null;
+		const trimmedWell = wellNameOverride.trim();
 		onexport({
 			format,
 			rangeMode,
 			customTop: rangeMode === 'custom' ? Number(customTop) : null,
 			customBottom: rangeMode === 'custom' ? Number(customBottom) : null,
-			scaleDenominator: format === 'png' ? parseScale() : null,
-			dpi
+			scaleDenominator: isStaticFormat ? parseScale() : null,
+			dpi,
+			cleanHeader,
+			hideProjectName,
+			wellNameOverride: trimmedWell || undefined,
+			printWidthMm,
+			minPrintFontPt: printWidthMm ? 7.5 : undefined,
+			colorblindSafe
 		});
 	}
 
@@ -165,7 +196,7 @@
 	bind:this={buttonEl}
 	type="button"
 	{disabled}
-	title="Export the well plot (header + tracks) as a PNG image or an interactive HTML file"
+	title="Export the well plot (header + tracks) as PNG, publication vector SVG, or interactive HTML"
 	onclick={toggle}
 	class="h-5 rounded-sm border px-1.5 text-[10px] font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-40 {open
 		? 'border-blue-600 bg-blue-50 text-blue-700'
@@ -182,14 +213,18 @@
 	>
 		<div class="flex flex-col gap-1">
 			<span class={labelCls}>Format</span>
-			<div class="flex gap-3">
+			<div class="flex gap-2.5">
 				<label class={radioRow}>
 					<input type="radio" bind:group={format} value="png" class="h-3 w-3" />
-					PNG image
+					PNG
+				</label>
+				<label class={radioRow}>
+					<input type="radio" bind:group={format} value="svg" class="h-3 w-3" />
+					Vector SVG
 				</label>
 				<label class={radioRow}>
 					<input type="radio" bind:group={format} value="html" class="h-3 w-3" />
-					Interactive HTML
+					HTML
 				</label>
 			</div>
 		</div>
@@ -239,11 +274,11 @@
 			{/if}
 		</div>
 
-		{#if format === 'png'}
+		{#if isStaticFormat}
 			<div class="flex flex-col gap-1">
 				<span class={labelCls}>Depth scale</span>
 				<div class="flex items-center gap-1">
-					<select bind:value={scalePreset} class="{inputCls} flex-1">
+					<select bind:value={scalePreset} aria-label="Depth scale" class="{inputCls} flex-1">
 						{#each SCALE_PRESETS as p (p.value)}
 							<option value={p.value}>{p.label}</option>
 						{/each}
@@ -259,22 +294,47 @@
 						/>
 					{/if}
 				</div>
-				<label class="flex items-center gap-1 text-[10px] text-[var(--text-primary)]">
-					Resolution
-					<select bind:value={dpi} class="{inputCls}">
-						<option value={96}>96 dpi</option>
-						<option value={150}>150 dpi</option>
-						<option value={200}>200 dpi</option>
-						<option value={300}>300 dpi</option>
-					</select>
-				</label>
-				{#if estimate}
+				<div class="flex items-center gap-2">
+					<label class="flex flex-1 items-center gap-1 text-[10px] text-[var(--text-primary)]">
+						Print width
+						<select
+							bind:value={printWidthPreset}
+							aria-label="Print width"
+							class="{inputCls} flex-1"
+						>
+							<option value="screen">Screen (auto)</option>
+							<option value="170">Double col (170 mm)</option>
+							<option value="85">Single col (85 mm)</option>
+						</select>
+					</label>
+					{#if format === 'png'}
+						<label class="flex items-center gap-1 text-[10px] text-[var(--text-primary)]">
+							DPI
+							<select bind:value={dpi} aria-label="Resolution DPI" class="{inputCls}">
+								<option value={96}>96</option>
+								<option value={150}>150</option>
+								<option value={200}>200</option>
+								<option value={300}>300</option>
+							</select>
+						</label>
+					{/if}
+				</div>
+				{#if printWidthPreset !== 'screen'}
+					<span class="text-[9.5px] text-blue-700">
+						Enlarges track headers &amp; zone labels to ≥ 7.5 pt at {printWidthPreset} mm width.
+					</span>
+				{/if}
+				{#if format === 'png' && estimate}
 					<span class="mono-num {estimate.ok ? 'text-[var(--text-muted)]' : 'text-red-600'}">
 						{#if estimate.ok}
 							≈ {estimate.outWidth} × {estimate.outHeight} px
 						{:else}
 							{estimate.reason}
 						{/if}
+					</span>
+				{:else if format === 'svg'}
+					<span class="text-[var(--text-muted)]">
+						Editable vector SVG for Inkscape / Illustrator (curves, fills &amp; zone labels stay crisp).
 					</span>
 				{/if}
 			</div>
@@ -284,6 +344,32 @@
 				zone labels are kept; the whole visible interval is included.
 			</span>
 		{/if}
+
+		<div class="flex flex-col gap-1 border-t border-[var(--border-hairline)] pt-1.5">
+			<span class={labelCls}>Publication &amp; Accessibility</span>
+			<label class="flex items-center gap-1.5 text-[10px] text-[var(--text-primary)]">
+				<span class="shrink-0 text-[var(--text-secondary)]">Well title</span>
+				<input
+					type="text"
+					bind:value={wellNameOverride}
+					placeholder={wellName || 'e.g. 2/05-H1'}
+					aria-label="Display well title"
+					class="{inputCls} min-w-0 flex-1"
+				/>
+			</label>
+			<label class={radioRow}>
+				<input type="checkbox" bind:checked={cleanHeader} class="h-3 w-3" />
+				Clean header (omit logo &amp; export timestamp)
+			</label>
+			<label class={radioRow}>
+				<input type="checkbox" bind:checked={hideProjectName} class="h-3 w-3" />
+				Hide project eyebrow
+			</label>
+			<label class={radioRow}>
+				<input type="checkbox" bind:checked={colorblindSafe} class="h-3 w-3" />
+				Colorblind / grayscale-safe fills (hatched gas &amp; bad-hole)
+			</label>
+		</div>
 
 		{#if error}
 			<span class="text-red-600">{error}</span>
