@@ -257,11 +257,17 @@
 		workbench.imputationQcActiveGapIdx = 0;
 		if (workbench.scope === 'single-well') {
 			workbench.crossplotTemplateOverride = 'imputation-qc';
-			if (workbench.rightPaneTab === 'grid' || workbench.rightPaneTab === 'missing') {
+			if (workbench.rightPaneTab === 'grid') {
 				workbench.rightPaneTab = 'split';
 			}
 		} else {
-			workbench.rightPaneTab = 'missing';
+			workbench.crossplotTemplateOverride = 'mw-missing-matrix';
+			if (workbench.rightPaneTab === 'grid') {
+				workbench.rightPaneTab = 'split';
+			}
+			if (typeof window !== 'undefined') {
+				window.dispatchEvent(new CustomEvent('quickpp:open-right-crossplot'));
+			}
 		}
 	}
 
@@ -273,7 +279,7 @@
 		if (targetCurve) workbench.imputationQcTargetCurve = targetCurve;
 		workbench.imputationQcViewMode = 'depth';
 		workbench.crossplotTemplateOverride = 'imputation-qc';
-		if (workbench.rightPaneTab === 'grid' || workbench.rightPaneTab === 'missing') {
+		if (workbench.rightPaneTab === 'grid') {
 			workbench.rightPaneTab = 'split';
 		}
 		await wellData.loadWellBundle(workbench.projectId, wellName);
@@ -497,7 +503,7 @@
 			<button
 				type="button"
 				class="text-[10.5px] font-semibold text-sky-700 underline"
-				onclick={() => (workbench.rightPaneTab = 'missing')}
+				onclick={() => openImputationQcView('matrix')}
 			>
 				View Missing Data Matrix
 			</button>

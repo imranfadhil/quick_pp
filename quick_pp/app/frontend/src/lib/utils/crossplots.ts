@@ -28,6 +28,9 @@ export type CrossplotId =
 	| 'temp-pressure'
 	| 'enhanced-vs-raw'
 	| 'mw-distribution'
+	| 'mw-core-parity'
+	| 'mw-kh-parity'
+	| 'mw-missing-matrix'
 	| 'swirr-fit'
 	| 'shf'
 	| 'relperm'
@@ -256,6 +259,21 @@ export const CROSSPLOTS: readonly CrossplotDefinition[] = [
 		id: 'mw-distribution',
 		label: 'Multi-Well Distribution (QAQC)',
 		multi: { group: 'Step 2 · Data & QAQC', steps: ['qaqc'], autoFor: ['qaqc'] }
+	},
+	{
+		id: 'mw-core-parity',
+		label: 'Multi-Well Core Parity (Φ, K & CGD)',
+		multi: { group: 'Step 2 · Data & QAQC', steps: ['qaqc'] }
+	},
+	{
+		id: 'mw-kh-parity',
+		label: 'Multi-Well kh Test Parity (Log × DST)',
+		multi: { group: 'Step 2 · Data & QAQC', steps: ['qaqc'] }
+	},
+	{
+		id: 'mw-missing-matrix',
+		label: 'Multi-Well Missing Data Matrix (QAQC)',
+		multi: { group: 'Step 2 · Data & QAQC', steps: ['qaqc'] }
 	},
 	{
 		id: 'shf',

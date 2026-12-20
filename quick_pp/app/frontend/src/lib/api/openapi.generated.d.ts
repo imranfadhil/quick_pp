@@ -299,6 +299,46 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/qaqc/projects/{project_id}/kh-parity": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Evaluate multi-well Static-Dynamic kh parity (Log vs. DST/PTA + Core/MDT ladder)
+         * @description Compare DST/PTA flow capacity against log kh across all wells in a project.
+         */
+        post: operations["evaluate_multi_well_kh_parity_v1"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/reports/projects/{project_id}/core-parity-figure": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Export a publication-grade 4-panel (a)-(d) Core-to-Log Parity vector SVG figure
+         * @description Render a 4-panel publication-grade vector SVG for Field Core-to-Log Parity QC.
+         */
+        post: operations["export_core_parity_publication_svg_api_v1_reports_projects__project_id__core_parity_figure_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/reports/render-figure": {
         parameters: {
             query?: never;
@@ -6311,6 +6351,57 @@ export interface components {
             replace_ori: boolean;
         };
         /**
+         * CoreParityFigureRequest
+         * @description Request payload for 4-panel publication-grade Core Parity SVG export.
+         */
+        CoreParityFigureRequest: {
+            /**
+             * Annotate Perm Floor
+             * @description Annotate 0.001 mD floor artifacts and tight-rock overprediction clusters.
+             * @default true
+             */
+            annotate_perm_floor: boolean;
+            /**
+             * Color By
+             * @description Point color/shape encoding on the 1:1 parity scatter panels.
+             * @default diagnosis
+             * @enum {string}
+             */
+            color_by: "diagnosis" | "well" | "zone" | "zone-well" | "well-zone";
+            /**
+             * Notation Style
+             * @description Render standard mathematical notation (phi_t, k_log) or raw LAS mnemonics.
+             * @default publication
+             * @enum {string}
+             */
+            notation_style: "publication" | "las";
+            /**
+             * Parity Result
+             * @description Output payload from /multi_well_qaqc/core_parity.
+             */
+            parity_result: {
+                [key: string]: unknown;
+            };
+            /**
+             * Title
+             * @description Optional figure suptitle.
+             */
+            title?: string | null;
+            /**
+             * Well Name Style
+             * @description Keep raw well names or format UKCS quadrant/block notation (e.g. 2-5-1 -> 2/05-1).
+             * @default ukcs
+             * @enum {string}
+             */
+            well_name_style: "raw" | "ukcs";
+            /**
+             * Width Mm
+             * @description Target figure width in mm (170 mm = Petroleum Geoscience double-column).
+             * @default 170
+             */
+            width_mm: number;
+        };
+        /**
          * CorrelationPair
          * @description Pairwise Spearman rank correlation constraint for Iman-Conover LHS sampling.
          */
@@ -8599,6 +8690,76 @@ export interface components {
              * @description Bulk density (g/cm^3)
              */
             rhob: number;
+        };
+        /**
+         * MultiWellKhParityRequest
+         * @description Request payload for multi-well Static-Dynamic kh parity evaluation.
+         */
+        MultiWellKhParityRequest: {
+            /**
+             * Apply Kr
+             * @description Couple flowing-phase relative permeability kr(Sw) into log kh (effective basis).
+             * @default false
+             */
+            apply_kr: boolean;
+            /**
+             * Corey Params
+             * @description Optional SCAL Corey endpoint/exponent overrides for kr(Sw) coupling.
+             */
+            corey_params?: {
+                [key: string]: number;
+            } | null;
+            /**
+             * Exclude Low Confidence From Summary
+             * @description Exclude LOW-confidence tests (e.g. PSS rate screening, non-dominant commingled) from summary multipliers when HIGH/MEDIUM tests exist.
+             * @default true
+             */
+            exclude_low_confidence_from_summary: boolean;
+            /**
+             * Perm Curve
+             * @description Permeability curve to integrate ('AUTO' prefers PERM_TRANS > PERM_TRANSFORM > PERM; or explicit 'PERM_TRANS', 'PERM', 'PERM_DST').
+             * @default AUTO
+             */
+            perm_curve: string;
+            /**
+             * Phie Min
+             * @description Minimum porosity cutoff [v/v] for net kh.
+             * @default 0.05
+             */
+            phie_min: number | null;
+            /**
+             * Sat Basis
+             * @description Optional porosity/saturation basis override ('effective' or 'total').
+             */
+            sat_basis?: string | null;
+            /**
+             * Sw Max
+             * @description Optional maximum water saturation cutoff [v/v] for net kh.
+             */
+            sw_max?: number | null;
+            /**
+             * Use Net
+             * @description Integrate log kh over net-pay samples when cutoffs apply.
+             * @default true
+             */
+            use_net: boolean;
+            /**
+             * Use Tvd
+             * @description Integrate log kh using TVD step when a TVD survey curve is available.
+             * @default true
+             */
+            use_tvd: boolean;
+            /**
+             * Vsh Max
+             * @description Maximum shale volume cutoff [v/v] for net kh.
+             * @default 0.5
+             */
+            vsh_max: number | null;
+            /**
+             * Wells
+             * @description Optional subset of well names to evaluate; defaults to all project wells.
+             */
+            wells?: string[] | null;
         };
         /** NewPasswordChallengeRequest */
         NewPasswordChallengeRequest: {
@@ -21270,6 +21431,81 @@ export interface operations {
                     "application/json": {
                         [key: string]: unknown;
                     };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    evaluate_multi_well_kh_parity_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Target project ID */
+                project_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MultiWellKhParityRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    export_core_parity_publication_svg_api_v1_reports_projects__project_id__core_parity_figure_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Target project ID */
+                project_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CoreParityFigureRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                    "image/svg+xml": unknown;
                 };
             };
             /** @description Validation Error */

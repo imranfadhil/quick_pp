@@ -761,3 +761,214 @@ export function getRockTypeFillRgba(
 	}
 	return hex;
 }
+
+export type FluidPaletteMode = 'standard' | 'colorblind';
+
+export interface PlotlyFillPatternSpec {
+	shape: '/' | '\\' | 'x' | '-' | '|' | '+' | '.';
+	fgcolor: string;
+	bgcolor: string;
+	size: number;
+	solidity: number;
+}
+
+export interface FluidVisualEncoding {
+	badhole: {
+		fillcolor: string;
+		fillpattern?: PlotlyFillPatternSpec;
+		swatchBg: string;
+		swatchText: string;
+	};
+	oil: {
+		hex: string;
+		poreFill: string;
+		payFill: string;
+		movFill: string;
+		resFill: string;
+		resPattern: PlotlyFillPatternSpec;
+		fillpattern?: PlotlyFillPatternSpec;
+	};
+	gas: {
+		hex: string;
+		poreFill: string;
+		payFill: string;
+		movFill: string;
+		resFill: string;
+		resPattern: PlotlyFillPatternSpec;
+		fillpattern?: PlotlyFillPatternSpec;
+	};
+	unconfirmed: {
+		hex: string;
+		payFill: string;
+		movFill: string;
+		resFill: string;
+		resPattern: PlotlyFillPatternSpec;
+		fillpattern?: PlotlyFillPatternSpec;
+	};
+	water: {
+		hex: string;
+		fill: string;
+		bvweFill: string;
+	};
+	gasXover: {
+		fillcolor: string;
+		fillpattern?: PlotlyFillPatternSpec;
+	};
+}
+
+/**
+ * Fluid and bad-hole fill encodings for standard interactive daylight viewing vs.
+ * Okabe–Ito colorblind-safe / grayscale-distinguishable publication figures.
+ *
+ * In `colorblind` mode:
+ * - Bad-hole uses dark charcoal with diagonal `/` hatching (never red, eliminating collision with gas).
+ * - Oil uses Okabe–Ito bluish-green (#009E73, solid mid-dark fill).
+ * - Gas uses Okabe–Ito vermilion (#D55E00) paired with stipple `.` pattern so gas vs. oil remains
+ *   unambiguous under deuteranopia, protanopia, and grayscale printing.
+ * - Water uses lighter sky blue (#56B4E9, low opacity) for clear luminance separation.
+ */
+export function getFluidVisualEncoding(mode: FluidPaletteMode = 'standard'): FluidVisualEncoding {
+	if (mode === 'colorblind') {
+		return {
+			badhole: {
+				fillcolor: 'rgba(30, 41, 59, 0.25)',
+				fillpattern: {
+					shape: '/',
+					fgcolor: '#0F172A',
+					bgcolor: 'rgba(30, 41, 59, 0.22)',
+					size: 5,
+					solidity: 0.45
+				},
+				swatchBg: '#1E293B',
+				swatchText: '#0F172A'
+			},
+			oil: {
+				hex: '#009E73',
+				poreFill: 'rgba(0, 158, 115, 0.62)',
+				payFill: 'rgba(0, 158, 115, 0.68)',
+				movFill: 'rgba(0, 158, 115, 0.78)',
+				resFill: 'rgba(0, 95, 70, 0.42)',
+				resPattern: {
+					shape: '/',
+					fgcolor: '#005F46',
+					bgcolor: 'rgba(0, 158, 115, 0.24)',
+					size: 5,
+					solidity: 0.42
+				}
+			},
+			gas: {
+				hex: '#D55E00',
+				poreFill: 'rgba(213, 94, 0, 0.34)',
+				payFill: 'rgba(213, 94, 0, 0.34)',
+				movFill: 'rgba(213, 94, 0, 0.38)',
+				resFill: 'rgba(154, 52, 18, 0.36)',
+				resPattern: {
+					shape: 'x',
+					fgcolor: '#7C2D12',
+					bgcolor: 'rgba(213, 94, 0, 0.24)',
+					size: 5,
+					solidity: 0.44
+				},
+				fillpattern: {
+					shape: '.',
+					fgcolor: '#9A3412',
+					bgcolor: 'rgba(213, 94, 0, 0.32)',
+					size: 5,
+					solidity: 0.48
+				}
+			},
+			unconfirmed: {
+				hex: '#CC79A7',
+				payFill: 'rgba(204, 121, 167, 0.42)',
+				movFill: 'rgba(204, 121, 167, 0.56)',
+				resFill: 'rgba(131, 24, 67, 0.36)',
+				resPattern: {
+					shape: '\\',
+					fgcolor: '#831843',
+					bgcolor: 'rgba(204, 121, 167, 0.22)',
+					size: 5,
+					solidity: 0.42
+				},
+				fillpattern: {
+					shape: '+',
+					fgcolor: '#831843',
+					bgcolor: 'rgba(204, 121, 167, 0.28)',
+					size: 6,
+					solidity: 0.36
+				}
+			},
+			water: {
+				hex: '#56B4E9',
+				fill: 'rgba(86, 180, 233, 0.24)',
+				bvweFill: 'rgba(86, 180, 233, 0.28)'
+			},
+			gasXover: {
+				fillcolor: 'rgba(240, 228, 66, 0.58)',
+				fillpattern: {
+					shape: '.',
+					fgcolor: '#A16207',
+					bgcolor: 'rgba(240, 228, 66, 0.46)',
+					size: 6,
+					solidity: 0.35
+				}
+			}
+		};
+	}
+
+	return {
+		badhole: {
+			fillcolor: 'rgba(220, 38, 38, 0.78)',
+			swatchBg: '#DC2626',
+			swatchText: '#B91C1C'
+		},
+		oil: {
+			hex: PETRO_COLORS.oil,
+			poreFill: 'rgba(22, 163, 74, 0.55)',
+			payFill: 'rgba(34, 197, 94, 0.68)',
+			movFill: 'rgba(34, 197, 94, 0.78)',
+			resFill: 'rgba(20, 83, 45, 0.42)',
+			resPattern: {
+				shape: '/',
+				fgcolor: '#14532D',
+				bgcolor: 'rgba(22, 101, 52, 0.24)',
+				size: 5,
+				solidity: 0.42
+			}
+		},
+		gas: {
+			hex: PETRO_COLORS.gas,
+			poreFill: 'rgba(220, 38, 38, 0.55)',
+			payFill: 'rgba(239, 68, 68, 0.68)',
+			movFill: 'rgba(239, 68, 68, 0.78)',
+			resFill: 'rgba(127, 29, 29, 0.42)',
+			resPattern: {
+				shape: '/',
+				fgcolor: '#7F1D1D',
+				bgcolor: 'rgba(239, 68, 68, 0.24)',
+				size: 5,
+				solidity: 0.42
+			}
+		},
+		unconfirmed: {
+			hex: '#F59E0B',
+			payFill: 'rgba(245, 158, 11, 0.60)',
+			movFill: 'rgba(245, 158, 11, 0.72)',
+			resFill: 'rgba(120, 53, 15, 0.38)',
+			resPattern: {
+				shape: '/',
+				fgcolor: '#78350F',
+				bgcolor: 'rgba(217, 119, 6, 0.22)',
+				size: 5,
+				solidity: 0.42
+			}
+		},
+		water: {
+			hex: PETRO_COLORS.water,
+			fill: PETRO_COLORS.waterFill,
+			bvweFill: 'rgba(56, 189, 248, 0.38)'
+		},
+		gasXover: {
+			fillcolor: 'rgba(250, 204, 21, 0.52)'
+		}
+	};
+}

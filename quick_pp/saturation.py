@@ -4912,7 +4912,7 @@ def effective_3phase_ghc_and_ift(
     \\begin{cases}
       (z_{FWL}-z_{GOC})(\\rho_w-\\rho_o)c
       +(z_{GOC}-z)(\\rho_w-\\rho_g)c, & z<z_{GOC}, \\\\
-      (z_{FWL}-z)(\\rho_w-\\rho_o)c, & z_{GOC}\\leq z<z_{FWL}.
+      (z_{FWL}-z)(\\rho_w-\\rho_o)c, & z_{GOC}\\leq z<z_{FWL}
     \\end{cases}
     $$
 
@@ -7530,7 +7530,7 @@ def fit_swirr_correlation(
     \\texttt{semilog\\_k}:\\quad
       &S_{wirr}=a-b\\log_{10}(k), \\\\
     \\texttt{timur}:\\quad
-      &S_{wirr}=a\\phi^b/k^c.
+      &S_{wirr}=a\\phi^b/k^c
     \\end{aligned}
     $$
 

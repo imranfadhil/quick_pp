@@ -191,7 +191,7 @@ class SandSiltClay:
         $$
         V_{sand}=\\frac{p-(1-r)L}{rL},\\qquad
         V_{silt}=\\eta\\frac{L-p}{rL},\\qquad
-        V_{clay}=(1-\\eta)\\frac{L-p}{rL}.
+        V_{clay}=(1-\\eta)\\frac{L-p}{rL}
         $$
 
         In the non-reservoir section ($p/L<1-r$),
@@ -199,7 +199,7 @@ class SandSiltClay:
         $$
         V_{sand}=0,\\qquad
         V_{silt}=\\eta\\frac{p}{(1-r)L},\\qquad
-        V_{clay}=1-V_{silt}.
+        V_{clay}=1-V_{silt}
         $$
 
         The coefficients and endpoint geometry describe this implementation;

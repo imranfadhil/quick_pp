@@ -179,7 +179,11 @@ from quick_pp.qaqc import (
     stratigraphic_normalization,
     sxo_hc_correction,
 )
-from quick_pp.ressum import calc_reservoir_summary, flag_interval
+from quick_pp.ressum import (
+    calc_reservoir_summary,
+    flag_interval,
+    select_tvd_for_thickness,
+)
 from quick_pp.rock_type import (
     apply_lucia_rfn_override,
     calc_fzi,
@@ -20658,16 +20662,10 @@ def workspace_reservoir_summary(
             vsh_col_name = "VSHALE"
             vclay = pd.to_numeric(df["VSHALE"], errors="coerce")
 
-        # Prefer TVD / TVDSS for True Vertical Thickness (TVT) integration in deviated wells
-        tvd_series: Optional[pd.Series] = None
-        thickness_basis = "MD"
-        for tvd_cand in ("TVD", "TVDSS"):
-            if tvd_cand in df.columns:
-                cand_s = pd.to_numeric(df[tvd_cand], errors="coerce")
-                if cand_s.notna().sum() >= 2 and float(cand_s.max() - cand_s.min()) > 0:
-                    tvd_series = cand_s
-                    thickness_basis = "TVT"
-                    break
+        # Prefer TVD / TVDSS with highest valid coverage for True Vertical Thickness (TVT) integration
+        tvd_series, thickness_basis = select_tvd_for_thickness(
+            [(c, df[c]) for c in ("TVD", "TVDSS") if c in df.columns]
+        )
         # Porosity/saturation pair follows the active project SSOT basis (or explicit override). No cross-basis fallback.
         active_basis_contract = _resolve_project_basis_contract(
             project_id, req.sat_basis
@@ -39662,24 +39660,14 @@ def workspace_multi_well_volumetrics(
                 else pd.Series([], dtype=float)
             )
 
-            # Robust TVDSS & TVD column detection
-            tvdss_col = next(
-                (
-                    c
-                    for c in ("TVDSS", "DEPT_TVDSS", "DEPTH_TVDSS", "TVD_SS")
-                    if c in wdf.columns
-                    and pd.to_numeric(wdf[c], errors="coerce").notna().any()
-                ),
-                None,
+            # Robust TVDSS & TVD column detection (case-insensitive)
+            tvdss_col = _find_curve(
+                ("TVDSS", "DEPT_TVDSS", "DEPTH_TVDSS", "TVD_SS", "TVD_SUBSEA"),
+                wdf,
             )
-            tvd_col = next(
-                (
-                    c
-                    for c in ("TVD", "DEPT_TVD", "DEPTH_TVD")
-                    if c in wdf.columns
-                    and pd.to_numeric(wdf[c], errors="coerce").notna().any()
-                ),
-                None,
+            tvd_col = _find_curve(
+                ("TVD", "DEPT_TVD", "DEPTH_TVD"),
+                wdf,
             )
             tvd = (
                 pd.to_numeric(wdf[tvdss_col], errors="coerce")
@@ -39691,20 +39679,16 @@ def workspace_multi_well_volumetrics(
                 )
             )
 
-            # Prefer TVD over TVDSS for True Vertical Thickness (TVT) integration;
-            # keep TVDSS-first `tvd` series for gravity-driven contact alignment.
-            tvd_for_tvt: Optional[pd.Series] = None
-            w_thickness_basis = "MD"
-            for tvt_cand in (tvd_col, tvdss_col):
-                if tvt_cand is not None:
-                    cand_s = pd.to_numeric(wdf[tvt_cand], errors="coerce")
-                    if (
-                        cand_s.notna().sum() >= 2
-                        and float(cand_s.max() - cand_s.min()) > 0
-                    ):
-                        tvd_for_tvt = cand_s
-                        w_thickness_basis = "TVT"
-                        break
+            # Prefer TVD over TVDSS for True Vertical Thickness (TVT) integration,
+            # selecting whichever valid vertical-depth curve has higher sample coverage
+            # so a sparse TVD curve never shadows a complete TVDSS curve.
+            tvd_for_tvt, w_thickness_basis = select_tvd_for_thickness(
+                [
+                    (tvt_cand, wdf[tvt_cand])
+                    for tvt_cand in (tvd_col, tvdss_col)
+                    if tvt_cand is not None
+                ]
+            )
             if w_thickness_basis == "MD":
                 md_fallback_wells.append(wn)
             # Robust Vclay / Vshale curve detection (picks up saved interpreted curve from Lithology step)
@@ -39873,10 +39857,10 @@ def workspace_multi_well_volumetrics(
             try:
                 rs_df = calc_reservoir_summary(
                     depth=depth,
-                    vshale=vclay.fillna(0.0),
-                    phit=phit.fillna(0.0),
-                    swt=swt.fillna(1.0),
-                    perm=perm.fillna(0.01).clip(lower=0.001),
+                    vshale=vclay,
+                    phit=phit,
+                    swt=swt,
+                    perm=perm.clip(lower=0.001),
                     zones=zones,
                     cutoffs=cutoffs_dict,
                     tvd=tvd_for_tvt,
@@ -39884,11 +39868,15 @@ def workspace_multi_well_volumetrics(
                 if rs_df.empty:
                     continue
 
-                pay_mask = (
-                    (vclay.fillna(1.0) <= vsh_cut)
-                    & (phit.fillna(0.0) >= phi_cut)
-                    & (swt.fillna(1.0) <= sw_cut)
+                rock_flag_arr, res_flag_arr, pay_flag_arr = flag_interval(
+                    vshale=vclay,
+                    phit=phit,
+                    swt=swt,
+                    cutoffs=cutoffs_dict,
                 )
+                rock_mask = pd.Series(rock_flag_arr == 1, index=wdf.index, dtype=bool)
+                res_mask = pd.Series(res_flag_arr == 1, index=wdf.index, dtype=bool)
+                pay_mask = pd.Series(pay_flag_arr == 1, index=wdf.index, dtype=bool)
 
                 dz_ref = tvd_for_tvt if tvd_for_tvt is not None else depth
                 depth_diffs = np.abs(np.diff(dz_ref.dropna().to_numpy(dtype=float)))
@@ -39904,7 +39892,7 @@ def workspace_multi_well_volumetrics(
                     if req.zones and z_name not in req.zones:
                         continue
 
-                    # 4 cutoff levels: ALL, ROCK (phit cut off), RES (phit + vshale cutoff), PAY (phit + vshale + swt cutoff)
+                    # 4 cutoff levels: ALL, ROCK (vshale cutoff), RES (vshale + phit cutoff), PAY (vshale + phit + swt cutoff)
                     raw_flag = str(row.get("flag", "pay")).strip().lower()
                     flag_label = {
                         "all": "ALL",
@@ -39913,11 +39901,45 @@ def workspace_multi_well_volumetrics(
                         "pay": "PAY",
                     }.get(raw_flag, raw_flag.upper())
 
-                    top_v = float(row.get("top", 0.0))
-                    bot_v = float(row.get("bottom", 0.0))
-                    gross_v = float(row.get("gross", 0.0))
-                    net_v = float(row.get("net", 0.0))
-                    ntg_v = float(row.get("ntg", 0.0))
+                    row_thickness_basis = (
+                        str(row.get("thickness_basis") or w_thickness_basis)
+                        .strip()
+                        .upper()
+                    )
+                    if row_thickness_basis == "MD":
+                        md_fallback_wells.append(wn)
+
+                    top_raw = row.get("top")
+                    bot_raw = row.get("bottom")
+                    gross_raw = row.get("gross")
+                    net_raw = row.get("net")
+                    ntg_raw = row.get("ntg")
+
+                    top_v = (
+                        float(top_raw)
+                        if top_raw is not None and pd.notna(top_raw)
+                        else 0.0
+                    )
+                    bot_v = (
+                        float(bot_raw)
+                        if bot_raw is not None and pd.notna(bot_raw)
+                        else 0.0
+                    )
+                    gross_v = (
+                        float(gross_raw)
+                        if gross_raw is not None and pd.notna(gross_raw)
+                        else 0.0
+                    )
+                    net_v = (
+                        float(net_raw)
+                        if net_raw is not None and pd.notna(net_raw)
+                        else 0.0
+                    )
+                    ntg_v = (
+                        float(ntg_raw)
+                        if ntg_raw is not None and pd.notna(ntg_raw)
+                        else 0.0
+                    )
 
                     # Extensive reservoir-engineering properties (zero when net == 0)
                     phi_raw = (
@@ -39925,7 +39947,8 @@ def workspace_multi_well_volumetrics(
                         if pd.notna(row.get("av_phit")) and row.get("av_phit") > 0
                         else (
                             row.get("av_phit_pay")
-                            if pd.notna(row.get("av_phit_pay"))
+                            if flag_label == "PAY"
+                            and pd.notna(row.get("av_phit_pay"))
                             and row.get("av_phit_pay") > 0
                             else None
                         )
@@ -39935,7 +39958,7 @@ def workspace_multi_well_volumetrics(
                         if pd.notna(row.get("av_swt"))
                         else (
                             row.get("av_sw_pay")
-                            if pd.notna(row.get("av_sw_pay"))
+                            if flag_label == "PAY" and pd.notna(row.get("av_sw_pay"))
                             else None
                         )
                     )
@@ -39944,7 +39967,8 @@ def workspace_multi_well_volumetrics(
                         if pd.notna(row.get("av_perm_gm")) and row.get("av_perm_gm") > 0
                         else (
                             row.get("av_perm_geom_pay")
-                            if pd.notna(row.get("av_perm_geom_pay"))
+                            if flag_label == "PAY"
+                            and pd.notna(row.get("av_perm_geom_pay"))
                             and row.get("av_perm_geom_pay") > 0
                             else (
                                 row.get("av_perm_am")
@@ -39972,7 +39996,12 @@ def workspace_multi_well_volumetrics(
                             if phi_v is not None and sw_v is not None
                             else 0.0
                         )
-                        hcpt_v = float(row.get("hcpt", hcpt_default))
+                        hcpt_raw = row.get("hcpt", hcpt_default)
+                        hcpt_v = (
+                            float(hcpt_raw)
+                            if hcpt_raw is not None and pd.notna(hcpt_raw)
+                            else hcpt_default
+                        )
                         phi_h_v = net_v * phi_v if phi_v is not None else 0.0
                         kh_v = net_v * perm_v if perm_v is not None else 0.0
                     else:
@@ -39983,29 +40012,29 @@ def workspace_multi_well_volumetrics(
                         phi_h_v = 0.0
                         kh_v = 0.0
 
-                    # Per-flag cutoffs applied (SPE/SPWLA hierarchical flag progression)
+                    # Per-flag cutoffs applied (SPE/SPWLA hierarchical flag progression matching flag_interval)
                     row_vsh_cut: Optional[float] = None
                     row_phi_cut: Optional[float] = None
                     row_sw_cut: Optional[float] = None
                     if flag_label == "ALL":
                         cutoffs_applied_str = "None"
                     elif flag_label == "ROCK":
-                        row_phi_cut = round(float(phi_cut), 4)
-                        cutoffs_applied_str = f"{basis_phi_name} >= {row_phi_cut:.3g}"
-                    elif flag_label == "RES":
-                        row_phi_cut = round(float(phi_cut), 4)
                         row_vsh_cut = round(float(vsh_cut), 4)
+                        cutoffs_applied_str = f"VSH <= {row_vsh_cut:.3g}"
+                    elif flag_label == "RES":
+                        row_vsh_cut = round(float(vsh_cut), 4)
+                        row_phi_cut = round(float(phi_cut), 4)
                         cutoffs_applied_str = (
-                            f"{basis_phi_name} >= {row_phi_cut:.3g}, "
-                            f"VSH <= {row_vsh_cut:.3g}"
+                            f"VSH <= {row_vsh_cut:.3g}, "
+                            f"{basis_phi_name} >= {row_phi_cut:.3g}"
                         )
                     elif flag_label == "PAY":
-                        row_phi_cut = round(float(phi_cut), 4)
                         row_vsh_cut = round(float(vsh_cut), 4)
+                        row_phi_cut = round(float(phi_cut), 4)
                         row_sw_cut = round(float(sw_cut), 4)
                         cutoffs_applied_str = (
-                            f"{basis_phi_name} >= {row_phi_cut:.3g}, "
                             f"VSH <= {row_vsh_cut:.3g}, "
+                            f"{basis_phi_name} >= {row_phi_cut:.3g}, "
                             f"{basis_sw_name} <= {row_sw_cut:.3g}"
                         )
                     else:
@@ -40016,15 +40045,9 @@ def workspace_multi_well_volumetrics(
                     if shf_series is not None and net_v > 0:
                         flag_samples_mask = zones == z_name
                         if flag_label == "ROCK":
-                            flag_samples_mask = flag_samples_mask & (
-                                phit.fillna(0.0) >= phi_cut
-                            )
+                            flag_samples_mask = flag_samples_mask & rock_mask
                         elif flag_label == "RES":
-                            flag_samples_mask = (
-                                flag_samples_mask
-                                & (vclay.fillna(1.0) <= vsh_cut)
-                                & (phit.fillna(0.0) >= phi_cut)
-                            )
+                            flag_samples_mask = flag_samples_mask & res_mask
                         elif flag_label == "PAY":
                             flag_samples_mask = flag_samples_mask & pay_mask
 
@@ -40151,9 +40174,9 @@ def workspace_multi_well_volumetrics(
                             "sat_basis": active_vol_basis,
                             "phi_basis_col": basis_phi_name,
                             "sw_basis_col": basis_sw_name,
-                            "depth_basis": w_thickness_basis,
-                            "thickness_basis": w_thickness_basis,
-                            "md_fallback": w_thickness_basis == "MD",
+                            "depth_basis": row_thickness_basis,
+                            "thickness_basis": row_thickness_basis,
+                            "md_fallback": row_thickness_basis == "MD",
                             "top": round(top_v, 2),
                             "bottom": round(bot_v, 2),
                             "gross": round(gross_v, 2),
@@ -40290,13 +40313,31 @@ def workspace_multi_well_volumetrics(
 
             res_rows = [r for r in rows if r.get("flag") == "RES"]
 
-            gross_vals = [r["gross"] for r in pay_rows if r["gross"] > 0]
+            gross_vals = [
+                r["gross"]
+                for r in pay_rows
+                if r.get("gross") is not None
+                and math.isfinite(r["gross"])
+                and r["gross"] > 0
+            ]
             net_res_vals = (
-                [r["net"] for r in res_rows]
+                [
+                    r["net"]
+                    for r in res_rows
+                    if r.get("net") is not None and math.isfinite(r["net"])
+                ]
                 if res_rows
-                else [r["net"] for r in pay_rows]
+                else [
+                    r["net"]
+                    for r in pay_rows
+                    if r.get("net") is not None and math.isfinite(r["net"])
+                ]
             )
-            net_pay_vals = [r["net"] for r in pay_rows]
+            net_pay_vals = [
+                r["net"]
+                for r in pay_rows
+                if r.get("net") is not None and math.isfinite(r["net"])
+            ]
             net_oil_pay_vals = [r.get("net_oil_pay", r["net"]) for r in pay_rows]
             net_gas_pay_vals = [r.get("net_gas_pay", 0.0) for r in pay_rows]
             phie_vals = [

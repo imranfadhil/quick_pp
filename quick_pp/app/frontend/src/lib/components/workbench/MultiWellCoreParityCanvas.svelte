@@ -1,9 +1,10 @@
 <script lang="ts">
+	import { downloadCoreParityPublicationSvg } from '$lib/api/client';
 	import { depthDisplay } from '$lib/state/depthDisplay.svelte';
 	import { projectData, type CoreParityCell } from '$lib/state/projectData.svelte';
 	import { workbench } from '$lib/state/workbench.svelte';
 	import { depthFromMeters } from '$lib/utils/depthUnits';
-	import { fmtNum } from '$lib/utils/formatters';
+	import { downloadCsv, fmtNum } from '$lib/utils/formatters';
 	import {
 		diagnosisGlyph,
 		getCellDiagnosis,
@@ -20,6 +21,123 @@
 	type SortKey = 'severity' | 'well' | 'zone' | 'n' | 'bias' | 'rmse' | 'ccc' | 'lag';
 	let sortKey = $state<SortKey>('severity');
 	let sortAsc = $state<boolean>(true);
+
+	// Publication SVG export popover state
+	let showExportPopover = $state<boolean>(false);
+	let exportingSvg = $state<boolean>(false);
+	let exportError = $state<string | null>(null);
+	let exportWidthMm = $state<number>(170);
+	let exportNotation = $state<'publication' | 'las'>('publication');
+	let exportWellStyle = $state<'ukcs' | 'raw'>('ukcs');
+	let exportAnnotateFloor = $state<boolean>(true);
+
+	function csvNum(v: number | null | undefined, digits: number): string {
+		return v != null && Number.isFinite(v) ? v.toFixed(digits) : '';
+	}
+
+	function exportScorecardCsv() {
+		if (!result || filteredCells.length === 0) return;
+		const headers = [
+			'Well',
+			'Zone',
+			'Poro_Curve',
+			'Poro_n',
+			'Poro_Excluded',
+			'Poro_Bias_pu',
+			'Poro_RMSE_vv',
+			'Poro_uRMSE_vv',
+			'Poro_CCC',
+			'Poro_Within_2pu_pct',
+			'Alt_Poro_Curve',
+			'Alt_Poro_RMSE_vv',
+			'Best_Lag_m',
+			'Lag_RMSE_Reduction_pct',
+			'Lag_Confidence',
+			'Perm_Curve',
+			'Perm_n',
+			'Perm_Log10_Bias_dec',
+			'Perm_Bias_Factor',
+			'Perm_Log10_RMSE_dec',
+			'Perm_Factor_Error',
+			'Perm_CCC',
+			'Perm_Within_0p5dec_pct',
+			'CGD_n',
+			'CGD_Mean_gcc',
+			'Model_RhoMa_gcc',
+			'CGD_Bias_gcc',
+			'CGD_Implied_dPhi_pu',
+			'Poro_Status',
+			'Poro_Diagnosis',
+			'Perm_Status',
+			'Perm_Diagnosis',
+			'Shift_Applied',
+			'Applied_Shift_m',
+			'Overburden_Applied',
+			'Drying_Method'
+		];
+		const rows = filteredCells.map((cell) => ({
+			Well: cell.well_name,
+			Zone: cell.zone,
+			Poro_Curve: cell.poro.curve ?? result.poro_curve ?? '',
+			Poro_n: cell.poro.count,
+			Poro_Excluded: cell.poro.excluded_count,
+			Poro_Bias_pu: cell.poro.bias != null ? csvNum(cell.poro.bias * 100, 2) : '',
+			Poro_RMSE_vv: csvNum(cell.poro.rmse, 4),
+			Poro_uRMSE_vv: csvNum(cell.poro.unbiased_rmse, 4),
+			Poro_CCC: csvNum(cell.poro.ccc, 3),
+			Poro_Within_2pu_pct: csvNum(cell.poro.within_2pu_pct, 1),
+			Alt_Poro_Curve: cell.alt_poro.curve ?? result.alt_poro_curve ?? '',
+			Alt_Poro_RMSE_vv: csvNum(cell.alt_poro.rmse, 4),
+			Best_Lag_m: cell.lag?.evaluated ? csvNum(cell.lag.best_lag_m, 2) : '',
+			Lag_RMSE_Reduction_pct: cell.lag?.evaluated ? csvNum(cell.lag.rmse_reduction_pct, 1) : '',
+			Lag_Confidence: cell.lag?.evaluated ? (cell.lag.confidence ?? '') : '',
+			Perm_Curve: cell.perm.curve ?? result.perm_curve ?? '',
+			Perm_n: cell.perm.count,
+			Perm_Log10_Bias_dec: csvNum(cell.perm.log10_bias, 3),
+			Perm_Bias_Factor: csvNum(cell.perm.bias_factor, 2),
+			Perm_Log10_RMSE_dec: csvNum(cell.perm.log10_rmse, 3),
+			Perm_Factor_Error: csvNum(cell.perm.factor_error, 2),
+			Perm_CCC: csvNum(cell.perm.ccc, 3),
+			Perm_Within_0p5dec_pct: csvNum(cell.perm.within_half_dec_pct, 1),
+			CGD_n: cell.cgd.count,
+			CGD_Mean_gcc: csvNum(cell.cgd.mean_cgd, 3),
+			Model_RhoMa_gcc: csvNum(cell.cgd.mean_rho_ma, 3),
+			CGD_Bias_gcc: csvNum(cell.cgd.bias_gcc, 3),
+			CGD_Implied_dPhi_pu: csvNum(cell.cgd.implied_phi_bias_pu, 2),
+			Poro_Status: cell.diagnosis.status,
+			Poro_Diagnosis: cell.diagnosis.diagnosis_label,
+			Perm_Status: cell.perm_diagnosis.status,
+			Perm_Diagnosis: cell.perm_diagnosis.diagnosis_label,
+			Shift_Applied: cell.provenance.shift_applied ? 'Yes' : 'No',
+			Applied_Shift_m: cell.provenance.shift_applied ? csvNum(cell.provenance.applied_shift_m, 2) : '',
+			Overburden_Applied: cell.provenance.overburden_applied ? 'Yes' : 'No',
+			Drying_Method: cell.provenance.drying_method ?? ''
+		}));
+		const projSlug = (projectData.summary?.name || `project_${workbench.projectId || 'field'}`)
+			.replace(/[^a-zA-Z0-9_-]+/g, '_');
+		downloadCsv(`${projSlug}_Core_Parity_Scorecard.csv`, headers, rows);
+	}
+
+	async function exportPublicationSvg() {
+		if (!workbench.projectId || !result) return;
+		exportingSvg = true;
+		exportError = null;
+		try {
+			await downloadCoreParityPublicationSvg(workbench.projectId, {
+				parity_result: result,
+				width_mm: exportWidthMm,
+				notation_style: exportNotation,
+				well_name_style: exportWellStyle,
+				color_by: workbench.mwCoreParityColorBy,
+				annotate_perm_floor: exportAnnotateFloor
+			});
+			showExportPopover = false;
+		} catch (e: any) {
+			exportError = e?.message || 'Failed to export publication SVG';
+		} finally {
+			exportingSvg = false;
+		}
+	}
 
 	function toggleSort(k: SortKey) {
 		if (sortKey === k) sortAsc = !sortAsc;
@@ -121,8 +239,13 @@
 			workbench.mwCoreParitySelectedCell = null;
 		} else {
 			workbench.mwCoreParitySelectedCell = { well_name: cell.well_name, zone: cell.zone };
+			workbench.crossplotTemplateOverride = 'mw-core-parity';
+			workbench.rightPaneTab = 'crossplot';
 			if (cell.diagnosis.primary_diagnosis === 'DEPTH_MISMATCH' && cell.lag?.evaluated) {
 				workbench.mwCoreParityChartTab = 'lag';
+			}
+			if (typeof window !== 'undefined') {
+				window.dispatchEvent(new CustomEvent('quickpp:open-right-crossplot'));
 			}
 		}
 	}
@@ -291,6 +414,100 @@
 					Well Section
 				</button>
 			</div>
+
+			{#if result && result.cells.length > 0}
+				<div class="relative">
+					<button
+						type="button"
+						onclick={() => (showExportPopover = !showExportPopover)}
+						title="Export 4-panel (a)–(d) publication-grade vector SVG figure"
+						class="rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 py-0.5 text-[10px] font-semibold text-[var(--text-primary)] hover:bg-[var(--bg-subtle)]"
+					>
+						Export SVG
+					</button>
+					{#if showExportPopover}
+						<div
+							class="absolute right-0 top-7 z-30 w-64 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-2.5 text-[11px] shadow-lg"
+						>
+							<div class="mb-2 flex items-center justify-between">
+								<span class="font-semibold text-[var(--text-primary)]">
+									Publication Figure (SVG)
+								</span>
+								<button
+									type="button"
+									aria-label="Close export options"
+									onclick={() => (showExportPopover = false)}
+									class="text-xs text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+								>
+									×
+								</button>
+							</div>
+							<div class="space-y-2 text-[10.5px]">
+								<label class="block">
+									<span class="mb-0.5 block text-[10px] text-[var(--text-muted)]">
+										Figure Width (mm)
+									</span>
+									<select
+										bind:value={exportWidthMm}
+										class="h-6 w-full rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] px-1.5 text-[10.5px]"
+									>
+										<option value={170}>170 mm (Double-column)</option>
+										<option value={190}>190 mm (Full page)</option>
+										<option value={120}>120 mm (1.5-column)</option>
+									</select>
+								</label>
+								<label class="block">
+									<span class="mb-0.5 block text-[10px] text-[var(--text-muted)]">
+										Curve Notation
+									</span>
+									<select
+										bind:value={exportNotation}
+										class="h-6 w-full rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] px-1.5 text-[10.5px]"
+									>
+										<option value="publication">Publication (ϕt, ϕe, k_log)</option>
+										<option value="las">LAS Mnemonics (PHIT, PERM)</option>
+									</select>
+								</label>
+								<label class="block">
+									<span class="mb-0.5 block text-[10px] text-[var(--text-muted)]">
+										Well Name Style
+									</span>
+									<select
+										bind:value={exportWellStyle}
+										class="h-6 w-full rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] px-1.5 text-[10.5px]"
+									>
+										<option value="ukcs">Leading-zero UKCS (2/05-1)</option>
+										<option value="raw">As Stored (2-5-1)</option>
+									</select>
+								</label>
+								<label class="flex cursor-pointer items-center gap-1.5">
+									<input
+										type="checkbox"
+										bind:checked={exportAnnotateFloor}
+										class="h-3.5 w-3.5 rounded-xs border-[var(--border-hairline)]"
+									/>
+									<span class="text-[10.5px] text-[var(--text-secondary)]">
+										Annotate 0.001 mD floor &amp; tight-rock cluster
+									</span>
+								</label>
+								{#if exportError}
+									<div class="rounded-xs bg-red-50 px-1.5 py-1 text-[10px] text-red-700">
+										{exportError}
+									</div>
+								{/if}
+								<button
+									type="button"
+									disabled={exportingSvg}
+									onclick={exportPublicationSvg}
+									class="h-7 w-full rounded-xs bg-blue-600 font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
+								>
+									{exportingSvg ? 'Rendering SVG…' : 'Download 4-Panel SVG'}
+								</button>
+							</div>
+						</div>
+					{/if}
+				</div>
+			{/if}
 		</div>
 	</div>
 
@@ -425,15 +642,26 @@
 							({filteredCells.length} of {result.cells.length} shown)
 						</span>
 					</span>
-					{#if workbench.mwCoreParitySelectedCell}
+					<div class="flex items-center gap-1.5">
+						{#if workbench.mwCoreParitySelectedCell}
+							<button
+								type="button"
+								onclick={() => (workbench.mwCoreParitySelectedCell = null)}
+								class="rounded-xs border border-blue-200 bg-blue-50 px-1.5 py-0.5 text-[10px] font-medium text-blue-700 hover:bg-blue-100"
+							>
+								Clear Selection ({workbench.mwCoreParitySelectedCell.well_name} · {workbench.mwCoreParitySelectedCell.zone}) ×
+							</button>
+						{/if}
 						<button
 							type="button"
-							onclick={() => (workbench.mwCoreParitySelectedCell = null)}
-							class="rounded-xs border border-blue-200 bg-blue-50 px-1.5 py-0.5 text-[10px] font-medium text-blue-700 hover:bg-blue-100"
+							disabled={filteredCells.length === 0}
+							onclick={exportScorecardCsv}
+							title="Export Well × Zone Parity Scorecard table to CSV"
+							class="rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-app)] hover:text-[var(--text-primary)] disabled:opacity-40"
 						>
-							Clear Selection ({workbench.mwCoreParitySelectedCell.well_name} · {workbench.mwCoreParitySelectedCell.zone}) ×
+							Export CSV
 						</button>
-					{/if}
+					</div>
 				</div>
 
 				<div class="flex-1 overflow-auto">

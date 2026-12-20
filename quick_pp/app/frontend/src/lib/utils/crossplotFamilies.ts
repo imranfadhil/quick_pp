@@ -148,7 +148,7 @@ export const FAMILIES: readonly FamilyDefinition[] = [
 		label: 'Multi-Well QAQC',
 		scope: 'multi-well',
 		group: 'Step 2 · Data & QAQC',
-		views: ['mw-distribution']
+		views: ['mw-distribution', 'mw-core-parity', 'mw-kh-parity', 'mw-missing-matrix']
 	},
 	{
 		id: 'rock-typing-perm',
@@ -380,6 +380,21 @@ export const VIEW_META: Readonly<Record<CrossplotId, ViewMeta>> = {
 	'mw-distribution': {
 		shortLabel: 'Distribution',
 		description: 'Multi-well distribution of the selected curve for QAQC.',
+		brush: 'none'
+	},
+	'mw-core-parity': {
+		shortLabel: 'Core Parity',
+		description: 'Field-wide Core-to-Log 1:1 parity, bias forest, and lag scan across wells and zones.',
+		brush: 'none'
+	},
+	'mw-kh-parity': {
+		shortLabel: 'kh Parity',
+		description: 'Field-wide Static-Dynamic kh parity (Log vs. DST/PTA + Core/MDT scale ladder) with comparison-quality grading.',
+		brush: 'none'
+	},
+	'mw-missing-matrix': {
+		shortLabel: 'Missing Mtx',
+		description: 'Multi-well depth missingness matrix showing internal gaps, unlogged tails, and imputed runs.',
 		brush: 'none'
 	},
 	'swirr-fit': {

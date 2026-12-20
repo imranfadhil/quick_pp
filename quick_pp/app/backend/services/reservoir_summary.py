@@ -1,4 +1,4 @@
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List
 
 import numpy as np
 import pandas as pd
@@ -9,7 +9,7 @@ from quick_pp.app.backend.schemas.ressum import (
     UncertaintyInputData,
     UpscaleInputData,
 )
-from quick_pp.ressum import calc_reservoir_summary
+from quick_pp.ressum import calc_reservoir_summary, select_tvd_for_thickness
 from quick_pp.uncertainty import calc_stochastic_reservoir_summary
 from quick_pp.upscaling import expand_blocked_logs, upscale_logs
 
@@ -84,15 +84,13 @@ async def calculate_reservoir_summary_(inputs: InputData):
     try:
         input_dict = inputs.model_dump()
         input_df = pd.DataFrame.from_records(input_dict["data"])
-        tvd_series: Optional[pd.Series] = None
-        thickness_basis = "MD"
-        for tvd_cand in ("TVD", "tvd", "TVDSS", "tvdss"):
-            if tvd_cand in input_df.columns:
-                cand_s = pd.to_numeric(input_df[tvd_cand], errors="coerce")
-                if cand_s.notna().sum() >= 2 and float(cand_s.max() - cand_s.min()) > 0:
-                    tvd_series = cand_s
-                    thickness_basis = "TVT"
-                    break
+        tvd_series, thickness_basis = select_tvd_for_thickness(
+            [
+                (tvd_cand, input_df[tvd_cand])
+                for tvd_cand in ("TVD", "tvd", "TVDSS", "tvdss")
+                if tvd_cand in input_df.columns
+            ]
+        )
         ressum_df = calc_reservoir_summary(
             depth=input_df["depth"],
             vshale=input_df["vclay"],
@@ -104,8 +102,9 @@ async def calculate_reservoir_summary_(inputs: InputData):
             tvd=tvd_series,
         )
         ressum_df.dropna(inplace=True)
-        ressum_df["thickness_basis"] = thickness_basis
-        ressum_df["md_fallback"] = thickness_basis == "MD"
+        if "thickness_basis" not in ressum_df.columns:
+            ressum_df["thickness_basis"] = thickness_basis
+        ressum_df["md_fallback"] = ressum_df["thickness_basis"] == "MD"
         return ressum_df.to_dict(orient="records")
     except Exception as e:
         raise HTTPException(

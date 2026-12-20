@@ -3011,17 +3011,18 @@ class WellDataState {
 				const dr = this.depthRange;
 				const minD = focusMin !== null ? focusMin : dr.min;
 				const maxD = focusMax !== null ? focusMax : dr.max;
-				workbench.depthFilter = {
+				const nextFilter = {
 					min: Math.min(minD, maxD),
 					max: Math.max(minD, maxD)
 				};
+				workbench.setSingleWellDepthFilter(nextFilter);
 				this.config = {
 					...this.config,
-					focus_min_depth: workbench.depthFilter.min,
-					focus_max_depth: workbench.depthFilter.max
+					focus_min_depth: nextFilter.min,
+					focus_max_depth: nextFilter.max
 				};
 			} else {
-				workbench.depthFilter = null;
+				workbench.setSingleWellDepthFilter(null);
 			}
 
 			const nRows = (numericCurves['DEPT'] ?? numericCurves['DEPTH'] ?? []).length;
@@ -5275,7 +5276,7 @@ class WellDataState {
 		const hasMax = typeof maxDepth === 'number' && Number.isFinite(maxDepth);
 
 		if (!hasMin && !hasMax) {
-			workbench.depthFilter = null;
+			workbench.setSingleWellDepthFilter(null);
 			this.config = {
 				...this.config,
 				focus_min_depth: null,
@@ -5301,7 +5302,7 @@ class WellDataState {
 		const finalMin = Number(Math.min(rawMin, rawMax).toFixed(2));
 		const finalMax = Number(Math.max(rawMin, rawMax).toFixed(2));
 
-		workbench.depthFilter = { min: finalMin, max: finalMax };
+		workbench.setSingleWellDepthFilter({ min: finalMin, max: finalMax });
 		this.config = {
 			...this.config,
 			focus_min_depth: finalMin,

@@ -260,7 +260,7 @@ class ThinBeds:
         $$
         \\phi_{dis}=\\phi_{sd}-V_{sh}(1-\\phi_{sh}),\\qquad
         \\phi_{str}=\\phi_{sd}+V_{sh}\\phi_{sh},\\qquad
-        \\phi_{lam}=\\phi_{sd}+(\\phi_{sh}-\\phi_{sd})V_{sh}.
+        \\phi_{lam}=\\phi_{sd}+(\\phi_{sh}-\\phi_{sd})V_{sh}
         $$
 
         Points below the laminated boundary use the dispersed branch; points
@@ -268,7 +268,7 @@ class ThinBeds:
 
         $$
         V_{lam}^{dis}=\\frac{\\phi_t-\\phi_{dis}}{1-\\phi_{sd}},\\qquad
-        V_{lam}^{str}=\\frac{\\phi_{sd}+V_{sh}\\phi_{sh}-\\phi_t}{\\phi_{sd}}.
+        V_{lam}^{str}=\\frac{\\phi_{sd}+V_{sh}\\phi_{sh}-\\phi_t}{\\phi_{sd}}
         $$
 
         Component closure and intrinsic sand-lamina/effective porosity are
@@ -276,7 +276,7 @@ class ThinBeds:
         $$
         V_{lam}+V_{dis}+V_{str}=V_{sh},\\qquad
         \\phi_{sand}=\\frac{\\phi_t-V_{lam}\\phi_{sh}}{1-V_{lam}},\\qquad
-        \\phi_e=\\phi_t-(V_{lam}+V_{dis}+V_{str})\\phi_{sh}.
+        \\phi_e=\\phi_t-(V_{lam}+V_{dis}+V_{str})\\phi_{sh}
         $$
 
         Args:
@@ -403,7 +403,7 @@ class ThinBeds:
         $$
         $$
         R_a=\\frac{R_h}{\\sqrt{\\cos^2\\theta+
-                    (R_h/R_v)\\sin^2\\theta}}.
+                    (R_h/R_v)\\sin^2\\theta}}
         $$
 
         Args:
@@ -478,7 +478,7 @@ class ThinBeds:
         $$
         $$
         R_a=\\frac{R_h}{\\sqrt{\\cos^2\\theta+
-                    (R_h/R_v)\\sin^2\\theta}}.
+                    (R_h/R_v)\\sin^2\\theta}}
         $$
 
         Unlike heuristic conductivity damping or $\\max(R_{inv},R_t)$ floors, this solver:
@@ -644,13 +644,13 @@ class ThinBeds:
         $$
         R_v=(1-V_{lam})R_{sand}+V_{lam}R_{sh},\\qquad
         \\frac{1}{R_h}=\\frac{1-V_{lam}}{R_{sand}}+
-                       \\frac{V_{lam}}{R_{sh}}.
+                       \\frac{V_{lam}}{R_{sh}}
         $$
 
         Eliminating $V_{lam}$ gives
 
         $$
-        R_{sand}=R_h\\frac{R_v-R_{sh}}{R_h-R_{sh}}.
+        R_{sand}=R_h\\frac{R_v-R_{sh}}{R_h-R_{sh}}
         $$
 
         Args:
@@ -692,7 +692,7 @@ class ThinBeds:
         $$
         \\frac{1}{R_h}=\\frac{V_{lam}}{R_{h,sh}}+
                      \\frac{1-V_{lam}}{R_{sand}},\\qquad
-        R_v=V_{lam}R_{v,sh}+(1-V_{lam})R_{sand}.
+        R_v=V_{lam}R_{v,sh}+(1-V_{lam})R_{sand}
         $$
 
         Eliminating $V_{lam}$ yields
@@ -700,7 +700,7 @@ class ThinBeds:
         $$
         \\left(1-\\frac{R_{h,sh}}{R_h}\\right)R_{sand}^2
         -\\left(R_v-\\frac{R_{h,sh}}{R_h}R_{v,sh}\\right)R_{sand}
-        +R_{h,sh}(R_v-R_{v,sh})=0.
+        +R_{h,sh}(R_v-R_{v,sh})=0
         $$
 
         Args:
@@ -763,14 +763,14 @@ class ThinBeds:
         $$
         \\frac{1}{R_t}=\\frac{V_{lam}}{R_{sh}}+
                       \\frac{1-V_{lam}}{R_{t,sand}},\\qquad
-        R_{t,sand}=\\frac{1-V_{lam}}{1/R_t-V_{lam}/R_{sh}}.
+        R_{t,sand}=\\frac{1-V_{lam}}{1/R_t-V_{lam}/R_{sh}}
         $$
 
         The derived water saturation follows Archie:
 
         $$
         S_{w,sand}=\\left(
-        \\frac{aR_w}{\\phi_{sand}^mR_{t,sand}}\\right)^{1/n}.
+        \\frac{aR_w}{\\phi_{sand}^mR_{t,sand}}\\right)^{1/n}
         $$
 
         Samples with ``1 - Vlam < 0.02`` (pure shale limit) or non-positive sand conductivity

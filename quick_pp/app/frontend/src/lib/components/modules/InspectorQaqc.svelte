@@ -5128,7 +5128,7 @@
 				type="button"
 				onclick={() => {
 					workbench.crossplotTemplateOverride = 'rhob-recon-qc';
-					if (workbench.rightPaneTab === 'grid' || workbench.rightPaneTab === 'missing') {
+					if (workbench.rightPaneTab === 'grid') {
 						workbench.rightPaneTab = 'split';
 					}
 				}}
@@ -5230,10 +5230,7 @@
 								onclick={() => {
 									workbench.depthAlignFocusCurve = r.CURVE;
 									workbench.crossplotTemplateOverride = 'depth-alignment-qc';
-									if (
-										workbench.rightPaneTab === 'grid' ||
-										workbench.rightPaneTab === 'missing'
-									) {
+									if (workbench.rightPaneTab === 'grid') {
 										workbench.rightPaneTab = 'split';
 									}
 								}}
@@ -5366,10 +5363,7 @@
 					type="button"
 					onclick={() => {
 						workbench.crossplotTemplateOverride = 'depth-alignment-qc';
-						if (
-							workbench.rightPaneTab === 'grid' ||
-							workbench.rightPaneTab === 'missing'
-						) {
+						if (workbench.rightPaneTab === 'grid') {
 							workbench.rightPaneTab = 'split';
 						}
 					}}
@@ -5934,10 +5928,7 @@
 					type="button"
 					onclick={() => {
 						workbench.crossplotTemplateOverride = 'env-corr-qc';
-						if (
-							workbench.rightPaneTab === 'grid' ||
-							workbench.rightPaneTab === 'missing'
-						) {
+						if (workbench.rightPaneTab === 'grid') {
 							workbench.rightPaneTab = 'split';
 						}
 					}}
@@ -5950,7 +5941,7 @@
 					type="button"
 					onclick={() => {
 						workbench.crossplotTemplateOverride = 'temp-pressure';
-						if (workbench.rightPaneTab === 'grid' || workbench.rightPaneTab === 'missing') {
+						if (workbench.rightPaneTab === 'grid') {
 							workbench.rightPaneTab = 'split';
 						}
 					}}

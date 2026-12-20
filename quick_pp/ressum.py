@@ -6,7 +6,7 @@ blocking.
 """
 
 import random
-from typing import Optional
+from typing import Any, Optional
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -40,6 +40,7 @@ __all__ = [
     "pore_volume_upscale",
     "power_law_upscale",
     "run_log_uncertainty",
+    "select_tvd_for_thickness",
     "sensitivity_analysis",
     "upscale_logs",
     "upscale_permeability",
@@ -172,6 +173,57 @@ def _weighted_zone_metrics(group: pd.DataFrame, omega: float = 0.33) -> pd.Serie
     )
 
 
+# provenance: exempt
+def select_tvd_for_thickness(
+    candidates: list[tuple[str, pd.Series | np.ndarray | None]],
+    *,
+    tie_ratio: float = 0.99,
+) -> tuple[Optional[pd.Series], str]:
+    """Select the most complete valid vertical-depth curve (TVD or TVDSS) for TVT integration.
+
+    A sparse ``TVD`` curve with only a handful of non-null points must not shadow a
+    fully populated ``TVDSS`` curve (or vice versa). Candidates are validated for at
+    least two finite samples and strictly positive depth span; the curve with the
+    highest finite-sample coverage is chosen, preferring earlier candidates (e.g.
+    ``TVD`` over ``TVDSS``) when coverage is within ``tie_ratio`` of the best.
+
+    Args:
+        candidates: Ordered sequence of ``(name, series_or_array)`` pairs.
+        tie_ratio: Fraction of max valid coverage above which candidate order wins.
+
+    Returns:
+        ``(selected_series, "TVT")`` if a valid vertical-depth curve exists,
+        otherwise ``(None, "MD")``.
+    """
+    valid: list[tuple[int, int, pd.Series]] = []
+    for idx, (_name, raw) in enumerate(candidates):
+        if raw is None:
+            continue
+        cand_s = (
+            pd.to_numeric(raw, errors="coerce")
+            if isinstance(raw, pd.Series)
+            else pd.Series(pd.to_numeric(raw, errors="coerce"), dtype=float)
+        )
+        arr = cand_s.to_numpy(dtype=float)
+        valid_n = int(np.isfinite(arr).sum())
+        if valid_n < 2:
+            continue
+        span = float(np.nanmax(arr) - np.nanmin(arr))
+        if np.isfinite(span) and span > 0:
+            valid.append((valid_n, idx, cand_s))
+
+    if not valid:
+        return None, "MD"
+
+    max_valid = max(item[0] for item in valid)
+    threshold = float(tie_ratio) * max_valid
+    for valid_n, _idx, cand_s in valid:
+        if valid_n >= threshold:
+            return cand_s, "TVT"
+    best = max(valid, key=lambda item: item[0])
+    return best[2], "TVT"
+
+
 def _infer_sample_thickness_1d(
     values: np.ndarray,
     *,
@@ -183,8 +235,9 @@ def _infer_sample_thickness_1d(
     increment larger than $f\\Delta z_{med}$ (where $f$ is ``max_gap_factor``)
     is replaced by $\\Delta z_{med}$; otherwise its absolute increment is
     retained. Non-monotone depth arrays use the median increment for every
-    sample. This prevents a large unlogged gap from inflating gross/net
-    thickness or HCPV.
+    sample. Non-finite entries remain ``NaN`` so missing vertical-depth data
+    never fabricates TVT. This prevents a large unlogged gap from inflating
+    gross/net thickness or HCPV.
 
     $$
     h_i=
@@ -198,21 +251,31 @@ def _infer_sample_thickness_1d(
     n = len(arr)
     if n == 0:
         return np.empty(0, dtype=float)
+    finite_mask = np.isfinite(arr)
+    n_finite = int(finite_mask.sum())
+    if n_finite == 0:
+        return np.full(n, np.nan, dtype=float)
     if n == 1:
         return np.ones(1, dtype=float)
-    diffs = pd.Series(arr).diff()
-    pos_diffs = diffs.abs().dropna()
+    if n_finite == 1:
+        return np.where(finite_mask, 1.0, np.nan)
+
+    finite_vals = arr[finite_mask]
+    finite_diffs = np.diff(finite_vals)
+    pos_diffs = np.abs(finite_diffs)
     pos_diffs = pos_diffs[pos_diffs > 0]
-    step = float(pos_diffs.median()) if len(pos_diffs) > 0 else 1.0
+    step = float(np.median(pos_diffs)) if len(pos_diffs) > 0 else 1.0
     max_dz = float(max_gap_factor) * step
-    if (diffs.dropna() >= 0).all() and np.any(diffs.dropna() > 0):
+    if np.all(finite_diffs >= 0) and np.any(finite_diffs > 0):
         # Handles variable TVD spacing and unlogged run gaps without inflating thickness
-        h_out = diffs.abs().to_numpy(dtype=float, copy=True)
-        if np.isnan(h_out[0]):
-            h_out[0] = step
-        h_out = np.where(h_out > max_dz, step, h_out)
+        diffs = pd.Series(arr).diff().abs().to_numpy(dtype=float, copy=True)
+        h_out = np.where(
+            finite_mask,
+            np.where(np.isfinite(diffs), np.where(diffs > max_dz, step, diffs), step),
+            np.nan,
+        )
         return h_out
-    return np.full(n, float(step), dtype=float)
+    return np.where(finite_mask, float(step), np.nan)
 
 
 def calc_reservoir_summary(
@@ -310,11 +373,68 @@ def calc_reservoir_summary(
                 df["_tvd"] = tvd_arr
                 use_tvd = True
 
-    thickness_col = "_tvd" if use_tvd else "depth"
+    h_md = _infer_sample_thickness_1d(df["depth"].to_numpy(dtype=float))
+    zone_gross_map: dict[Any, float] = {}
+    zone_basis_map: dict[Any, str] = {}
+
     if h is not None:
         df["h"] = np.asarray(h, dtype=float)
+        for z_name, z_idx in df.groupby("zones").groups.items():
+            if use_tvd:
+                z_tvd = df.loc[z_idx, "_tvd"].to_numpy(dtype=float)
+                n_fin = int(np.isfinite(z_tvd).sum())
+                tvd_span = (
+                    float(np.nanmax(z_tvd) - np.nanmin(z_tvd)) if n_fin >= 2 else 0.0
+                )
+                if n_fin >= 2 and tvd_span > 0 and (n_fin / max(len(z_tvd), 1)) >= 0.5:
+                    zone_gross_map[z_name] = tvd_span
+                    zone_basis_map[z_name] = "TVT"
+                    continue
+            z_depth = df.loc[z_idx, "depth"].to_numpy(dtype=float)
+            zone_gross_map[z_name] = (
+                float(np.nanmax(z_depth) - np.nanmin(z_depth))
+                if np.isfinite(z_depth).any()
+                else 0.0
+            )
+            zone_basis_map[z_name] = "MD"
+    elif use_tvd:
+        h_tvd = _infer_sample_thickness_1d(df["_tvd"].to_numpy(dtype=float))
+        h_combined = h_md.copy()
+        for z_name, z_idx in df.groupby("zones").groups.items():
+            pos = df.index.get_indexer(z_idx)
+            z_tvd = df.loc[z_idx, "_tvd"].to_numpy(dtype=float)
+            n_z = len(z_tvd)
+            n_fin = int(np.isfinite(z_tvd).sum())
+            tvd_span = float(np.nanmax(z_tvd) - np.nanmin(z_tvd)) if n_fin >= 2 else 0.0
+            coverage = n_fin / max(n_z, 1)
+            if n_fin >= 2 and tvd_span > 0 and coverage >= 0.5:
+                zone_h = np.where(np.isfinite(h_tvd[pos]), h_tvd[pos], h_md[pos])
+                h_combined[pos] = zone_h
+                zone_gross_map[z_name] = (
+                    tvd_span if coverage >= 0.95 else float(np.nansum(zone_h))
+                )
+                zone_basis_map[z_name] = "TVT"
+            else:
+                # Zone lacks adequate TVD coverage: fall back explicitly to MD
+                h_combined[pos] = h_md[pos]
+                z_depth = df.loc[z_idx, "depth"].to_numpy(dtype=float)
+                zone_gross_map[z_name] = (
+                    float(np.nanmax(z_depth) - np.nanmin(z_depth))
+                    if np.isfinite(z_depth).any()
+                    else 0.0
+                )
+                zone_basis_map[z_name] = "MD"
+        df["h"] = h_combined
     else:
-        df["h"] = _infer_sample_thickness_1d(df[thickness_col].to_numpy(dtype=float))
+        df["h"] = h_md
+        for z_name, z_idx in df.groupby("zones").groups.items():
+            z_depth = df.loc[z_idx, "depth"].to_numpy(dtype=float)
+            zone_gross_map[z_name] = (
+                float(np.nanmax(z_depth) - np.nanmin(z_depth))
+                if np.isfinite(z_depth).any()
+                else 0.0
+            )
+            zone_basis_map[z_name] = "MD"
 
     df["bvhc"] = df["phit"] * (1 - df["swt"])
     if fluid_type is not None:
@@ -411,19 +531,17 @@ def calc_reservoir_summary(
         )
         temp_df["flag"] = flag
 
-        # Calculate gross thickness (TVT when tvd is provided, otherwise MD) and cap discrete net <= gross
-        if use_tvd:
-            gross_tvd = (
-                df.groupby(["zones"])[["_tvd"]]
-                .agg(lambda x: float(np.nanmax(x) - np.nanmin(x)))
-                .reset_index()
-                .rename(columns={"_tvd": "gross"})
+        # Calculate gross thickness (per-zone TVT when adequately covered, otherwise MD fallback)
+        # and cap discrete net <= gross
+        temp_df["gross"] = temp_df["zones"].map(lambda z: zone_gross_map.get(z, np.nan))
+        missing_gross = temp_df["gross"].isna()
+        if missing_gross.any():
+            temp_df.loc[missing_gross, "gross"] = (
+                temp_df.loc[missing_gross, "bottom"] - temp_df.loc[missing_gross, "top"]
             )
-            temp_df = temp_df.merge(
-                gross_tvd[["zones", "gross"]], on=["zones"], how="left", validate="1:1"
-            )
-        else:
-            temp_df["gross"] = temp_df["bottom"] - temp_df["top"]
+        temp_df["thickness_basis"] = temp_df["zones"].map(
+            lambda z: zone_basis_map.get(z, "MD")
+        )
         temp_df["net"] = np.minimum(temp_df["net"], temp_df["gross"])
 
         # Calculate net-to-gross ratio
@@ -488,6 +606,7 @@ def calc_reservoir_summary(
         "av_perm_geom_pay",
         "av_perm_harm_pay",
         "av_perm_power_pay",
+        "thickness_basis",
     ]
 
     logger.debug(
@@ -598,7 +717,12 @@ def calc_reservoir_summary_wide(
             tvdss_arr = cand_tvdss * scale
 
     thickness_basis = "TVT" if use_tvd else "MD"
-    h_arr = _infer_sample_thickness_1d(tvd_arr if use_tvd else depth_arr)
+    h_md_arr = _infer_sample_thickness_1d(depth_arr)
+    if use_tvd:
+        h_tvd_arr = _infer_sample_thickness_1d(tvd_arr)
+        h_arr = np.where(np.isfinite(h_tvd_arr), h_tvd_arr, h_md_arr)
+    else:
+        h_arr = h_md_arr
 
     df = pd.DataFrame(
         {

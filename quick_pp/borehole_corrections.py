@@ -257,7 +257,7 @@ def gr_borehole_correction(
     subtracted before applying the formation mud-attenuation multiplier:
 
     $$
-    GR_{corr}=\\max\\!\\left(0,(GR_{raw}-GR_{K,mud})e^{exponent}\\right).
+    GR_{corr}=\\max\\!\\left(0,(GR_{raw}-GR_{K,mud})e^{exponent}\\right)
     $$
 
     ``mud_potassium_pct`` is elemental ``% K`` (~16 API per ``% K`` scaled by

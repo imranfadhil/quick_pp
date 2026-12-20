@@ -55,7 +55,7 @@ def choo_permeability(
     depth-varying array, e.g. ``M_CALC``) and Choo pore-geometry constant $C$:
 
     $$
-    B=m\\left(\\frac{2}{C}+1\\right)+2.
+    B=m\\left(\\frac{2}{C}+1\\right)+2
     $$
 
     Args:
@@ -190,7 +190,7 @@ def timur_permeability(
 
     In percent units:
     $$
-    k=a\\frac{\\phi_{pct}^{b}}{S_{wirr,pct}^{c}}.
+    k=a\\frac{\\phi_{pct}^{b}}{S_{wirr,pct}^{c}}
     $$
     Classic Timur (1968) defaults: ``a=0.136, b=4.4, c=2.0``.
 
@@ -251,7 +251,7 @@ def coates_permeability(
     k=\\left[
       \\frac{C\\phi_e^b}{a}
       \\frac{\\max(1-S_{wirr},0)}{S_{wirr}}
-    \\right]^c.
+    \\right]^c
     $$
     Classic Coates (1974) defaults: ``a=1.0, C=100.0, b=2.0, c=2.0``.
 
@@ -309,7 +309,7 @@ def tixier_permeability(
 
     For fraction (v/v) inputs:
     $$
-    k=\\left(\\frac{C\\phi_t^b}{S_{wirr}}\\right)^c.
+    k=\\left(\\frac{C\\phi_t^b}{S_{wirr}}\\right)^c
     $$
 
     Classic Tixier (1949) defaults are $C=250$, $b=3$, and $c=2$, giving

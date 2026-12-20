@@ -16,11 +16,11 @@ function fmtBasisCutoffs(
 	swCol: string
 ): string {
 	const parts: string[] = [];
-	if ((flag === 'ROCK' || flag === 'RES' || flag === 'PAY') && phiCut !== null) {
-		parts.push(`${phiCol} >= ${phiCut}`);
-	}
-	if ((flag === 'RES' || flag === 'PAY') && vshCut !== null) {
+	if ((flag === 'ROCK' || flag === 'RES' || flag === 'PAY') && vshCut !== null) {
 		parts.push(`VSH <= ${vshCut}`);
+	}
+	if ((flag === 'RES' || flag === 'PAY') && phiCut !== null) {
+		parts.push(`${phiCol} >= ${phiCut}`);
 	}
 	if (flag === 'PAY' && swCut !== null) {
 		parts.push(`${swCol} <= ${swCut}`);

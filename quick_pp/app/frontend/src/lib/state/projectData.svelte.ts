@@ -331,6 +331,154 @@ export interface CoreParityCell {
 	};
 }
 
+export interface KhParityQualityNote {
+	code: string;
+	category?: string;
+	severity: 'info' | 'warning' | 'critical';
+	title: string;
+	detail: string;
+	remediation: string;
+}
+
+export interface KhParitySubInterval {
+	top: number;
+	bottom: number;
+	gross_thickness: number;
+	gross_thickness_md: number;
+	net_thickness: number | null;
+	kh_log: number | null;
+	kh_log_gross: number | null;
+	kh_log_net: number | null;
+	kh_share: number | null;
+}
+
+export interface KhParityTestRow {
+	test_key: string;
+	well_name: string;
+	perm_curve: string;
+	alt_perm_curve: string | null;
+	alt_kh_log: number | null;
+	alt_ratio: number | null;
+	zone: string;
+	zone_display?: string;
+	zones_spanned: string[];
+	name: string | null;
+	top: number;
+	bottom: number;
+	interval_count: number;
+	is_commingled: boolean;
+	dominant_kh_share: number | null;
+	envelope_thickness: number;
+	thickness_basis: 'TVD' | 'MD';
+	kh_basis: 'absolute' | 'effective_kr';
+	kr_source: string;
+	mean_kr_applied: number | null;
+	tvd_md_ratio: number | null;
+	intervals: KhParitySubInterval[];
+	test_type: string | null;
+	test_date: string | null;
+	test_quality: string;
+	fluid_type: string | null;
+	q_oil: number | null;
+	q_gas: number | null;
+	q_water: number | null;
+	water_cut_frac: number | null;
+	gor_scf_stb: number | null;
+	is_multiphase: boolean;
+	skin: number | null;
+	h_reported: number | null;
+	mean_sw: number | null;
+	perm_coverage_pct: number | null;
+	badhole_pct: number | null;
+	partial_penetration_ratio: number | null;
+	kh_dst: number | null;
+	kh_source: 'REPORTED' | 'K_X_H' | 'ESTIMATED' | null;
+	kh_log: number | null;
+	kh_log_abs: number | null;
+	kh_log_gross: number | null;
+	kh_log_net: number | null;
+	basis: 'NET' | 'GROSS';
+	gross_thickness: number;
+	gross_thickness_md: number;
+	net_thickness: number | null;
+	ntg: number | null;
+	ratio: number | null;
+	ratio_abs: number | null;
+	ratio_gross?: number | null;
+	ratio_net?: number | null;
+	dst_to_core_ratio?: number | null;
+	log10_residual: number | null;
+	multiplier: number | null;
+	usable: boolean;
+	confidence: 'HIGH' | 'MEDIUM' | 'LOW' | 'EXCLUDED';
+	confidence_reasons: string[];
+	diagnosis: string;
+	quality_notes: KhParityQualityNote[];
+	warnings: string[];
+	kh_core: number | null;
+	kh_log_cored: number | null;
+	core_to_log_ratio: number | null;
+	kh_mdt: number | null;
+	mdt_to_log_ratio: number | null;
+}
+
+export interface KhParitySummaryStats {
+	n_tests_total: number;
+	n_tests_usable: number;
+	n_tests_high_med: number;
+	n_tests_in_stats: number;
+	n_tests_excluded: number;
+	used_low_confidence_fallback: boolean;
+	geom_mean_ratio: number | null;
+	median_ratio: number | null;
+	min_ratio: number | null;
+	max_ratio: number | null;
+	log10_bias: number | null;
+	log10_rmse: number | null;
+	factor_error: number | null;
+	pct_within_2x: number | null;
+	pct_within_half_dec: number | null;
+	recommended_multiplier: number | null;
+	multiplier_confidence: 'HIGH' | 'MEDIUM' | 'LOW' | 'NONE';
+}
+
+export interface KhParityZoneSummary extends KhParitySummaryStats {
+	zone: string;
+	wells: string[];
+}
+
+export interface MultiWellKhParityResult {
+	tests: KhParityTestRow[];
+	zone_summaries: KhParityZoneSummary[];
+	field_summary: KhParitySummaryStats;
+	field_summary_all?: KhParitySummaryStats;
+	field_quality_notes: KhParityQualityNote[];
+	wells_evaluated: string[];
+	wells_with_tests: string[];
+	well_attrition?: {
+		n_evaluated: number;
+		n_with_tests: number;
+		n_perfs_no_kh: number;
+		n_no_perm: number;
+		n_untested: number;
+		wells_perfs_no_kh: string[];
+		wells_no_perm: string[];
+		wells_untested: string[];
+	};
+	zones: string[];
+	available_perm_curves?: string[];
+	config: {
+		perm_curve?: string;
+		use_net: boolean;
+		use_tvd: boolean;
+		phie_min: number | null;
+		vsh_max: number | null;
+		sw_max: number | null;
+		apply_kr: boolean;
+		exclude_low_confidence_from_summary: boolean;
+	};
+}
+
 export interface MultiWellCoreParityResult {
 	project_id: number;
 	poro_curve: 'PHIT' | 'PHIE';
@@ -963,6 +1111,9 @@ class ProjectDataState {
 
 	multiWellCoreParityResult = $state.raw<MultiWellCoreParityResult | null>(null);
 	isComputingCoreParity = $state<boolean>(false);
+	multiWellKhParityResult = $state.raw<MultiWellKhParityResult | null>(null);
+	isComputingKhParity = $state<boolean>(false);
+	khParityError = $state<string | null>(null);
 	mwCoreParityParams = $state<MultiWellCoreParityParams>({
 		poroCurve: 'AUTO',
 		permCurve: 'AUTO',
@@ -6421,7 +6572,11 @@ class ProjectDataState {
 		this.resetProjectParamState();
 		this.multiWellQaqcResult = null;
 		this.multiWellCoreParityResult = null;
+		this.multiWellKhParityResult = null;
+		this.khParityError = null;
 		workbench.mwCoreParitySelectedCell = null;
+		workbench.mwKhParitySelectedTestKey = null;
+		workbench.resetAllDepthFilters();
 		this.stratNormReport = [];
 		this.mwBadholeSummaries = [];
 		this.mwConditioningChanges = [];
@@ -6485,7 +6640,11 @@ class ProjectDataState {
 			this.resetProjectParamState();
 			this.multiWellQaqcResult = null;
 		this.multiWellCoreParityResult = null;
+		this.multiWellKhParityResult = null;
+		this.khParityError = null;
 		workbench.mwCoreParitySelectedCell = null;
+		workbench.mwKhParitySelectedTestKey = null;
+		workbench.resetAllDepthFilters();
 			this.stratNormReport = [];
 			this.mwBadholeSummaries = [];
 			this.mwConditioningChanges = [];

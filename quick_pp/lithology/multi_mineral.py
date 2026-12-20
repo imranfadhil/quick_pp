@@ -154,7 +154,7 @@ def solve_bounded_least_squares_batch(
     \\frac{1}{2}\\lVert C_wV_i-y_i\\rVert_2^2
     +\\frac{\\epsilon}{2}\\lVert V_i-V_{0,i}\\rVert_2^2,\\\\
     \\text{s.t.}\\quad&
-    \\sum_jV_{ij}=1,\\qquad l_j\\leq V_{ij}\\leq u_j.
+    \\sum_jV_{ij}=1,\\qquad l_j\\leq V_{ij}\\leq u_j
     \\end{aligned}
     $$
 

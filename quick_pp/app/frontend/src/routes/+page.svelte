@@ -28,7 +28,6 @@
 	import LogTrackCanvas from '$lib/components/workbench/LogTrackCanvas.svelte';
 	import WellSectionCanvas from '$lib/components/workbench/wellSection/WellSectionCanvas.svelte';
 	import CrossplotCanvas from '$lib/components/workbench/CrossplotCanvas.svelte';
-	import MissingDataMatrix from '$lib/components/workbench/MissingDataMatrix.svelte';
 	import CompactDataGrid, {
 		type GridColumn
 	} from '$lib/components/workbench/CompactDataGrid.svelte';
@@ -61,7 +60,8 @@
 	import VolumetricsCanvas from '$lib/components/workbench/VolumetricsCanvas.svelte';
 	import VolumetricsRightPanel from '$lib/components/workbench/VolumetricsRightPanel.svelte';
 	import MultiWellCoreParityCanvas from '$lib/components/workbench/MultiWellCoreParityCanvas.svelte';
-	import MultiWellCoreParityRightPanel from '$lib/components/workbench/MultiWellCoreParityRightPanel.svelte';
+	import MultiWellKhParityCanvas from '$lib/components/workbench/MultiWellKhParityCanvas.svelte';
+	import MultiWellKhParityRightPanel from '$lib/components/workbench/MultiWellKhParityRightPanel.svelte';
 	import { fpt } from '$lib/state/fpt.svelte';
 
 	import {
@@ -163,6 +163,11 @@
 			workbench.multiWellStep === 'qaqc' &&
 			workbench.mwQaqcMode === 'core-parity'
 	);
+	let isMwKhParityMode = $derived(
+		workbench.scope === 'multi-well' &&
+			workbench.multiWellStep === 'qaqc' &&
+			workbench.mwQaqcMode === 'kh-parity'
+	);
 
 	/** FPT grid: clicking a row selects the point on the Pressure vs TVDSS plots. SCAL grids: clicking a row spotlights that sample plug. */
 	function handleRightGridRowClick(row: Record<string, any>) {
@@ -174,6 +179,16 @@
 			projectData.toggleFocusedScalPlug(row._scalPlugId);
 		}
 	}
+
+	onMount(() => {
+		const openRightCrossplot = () => {
+			if (!isReportMode && workbench.rightPaneCollapsed) {
+				rightPane?.expand();
+			}
+		};
+		window.addEventListener('quickpp:open-right-crossplot', openRightCrossplot);
+		return () => window.removeEventListener('quickpp:open-right-crossplot', openRightCrossplot);
+	});
 
 	onMount(async () => {
 		const params = new URLSearchParams(window.location.search);
@@ -1958,6 +1973,8 @@
 						<FptPlotCanvas initialMode="pressure" />
 					{:else if isVolumetricsMode}
 						<VolumetricsCanvas />
+					{:else if isMwKhParityMode}
+						<MultiWellKhParityCanvas />
 					{:else if isMwCoreParityMode && workbench.mwCoreParityCenterView === 'dashboard'}
 						<MultiWellCoreParityCanvas />
 					{:else if isMwCoreParityMode}
@@ -2023,13 +2040,11 @@
 				>
 					{#if isVolumetricsMode}
 						<VolumetricsRightPanel />
-					{:else if workbench.rightPaneTab === 'missing' && workbench.scope === 'multi-well'}
-						<MissingDataMatrix />
+					{:else if isMwKhParityMode}
+						<MultiWellKhParityRightPanel />
 					{:else if workbench.rightPaneTab === 'crossplot'}
 						{#if isFptMode}
 							<FptPlotCanvas initialMode="excess" />
-						{:else if isMwCoreParityMode}
-							<MultiWellCoreParityRightPanel />
 						{:else}
 							<CrossplotCanvas />
 						{/if}

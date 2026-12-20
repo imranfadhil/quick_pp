@@ -189,6 +189,16 @@
 	import PermeabilityComparisonCanvas from '$lib/components/workbench/PermeabilityComparisonCanvas.svelte';
 	import PermBucklesCanvas from '$lib/components/workbench/PermBucklesCanvas.svelte';
 	import RtExplainabilityCanvas from '$lib/components/workbench/RtExplainabilityCanvas.svelte';
+	import MultiWellCoreParityRightPanel from '$lib/components/workbench/MultiWellCoreParityRightPanel.svelte';
+	import {
+		buildPublicationPlotlySpec,
+		decodeSvgDataUrl,
+		downloadSvgString,
+		injectSvgPhysicalDimensions,
+		type PublicationAspectRatio,
+		type PublicationNotationStyle,
+		type PublicationWellNameStyle
+	} from '$lib/utils/crossplotExport';
 	import { getJson } from '$lib/api/client';
 	import { satCurvesForMethod } from '$lib/utils/satBasis';
 	import {
@@ -208,6 +218,81 @@
 	let plotEl = $state<HTMLDivElement | null>(null);
 	let PlotlyLib: any = $state(null);
 	let eventsBound = $state(false);
+
+	// Generic Publication SVG export state for single-panel Plotly crossplots
+	let showPubExportPopover = $state<boolean>(false);
+	let pubExporting = $state<boolean>(false);
+	let pubExportError = $state<string | null>(null);
+	let pubWidthMm = $state<number>(120);
+	let pubAspect = $state<PublicationAspectRatio>('4:3');
+	let pubNotation = $state<PublicationNotationStyle>('publication');
+	let pubWellStyle = $state<PublicationWellNameStyle>('ukcs');
+	let pubShowLegend = $state<boolean>(true);
+
+	async function exportCrossplotPublicationSvg() {
+		if (!browser || !PlotlyLib || !plotEl || !canExportPlotlySvg) return;
+		const srcData = (plotEl as any).data;
+		const srcLayout = (plotEl as any).layout;
+		if (!Array.isArray(srcData) || srcData.length === 0) {
+			pubExportError = 'No rendered plot data to export.';
+			return;
+		}
+		pubExporting = true;
+		pubExportError = null;
+		const tmpDiv = document.createElement('div');
+		tmpDiv.style.position = 'fixed';
+		tmpDiv.style.left = '-10000px';
+		tmpDiv.style.top = '-10000px';
+		tmpDiv.style.visibility = 'hidden';
+		document.body.appendChild(tmpDiv);
+		try {
+			const spec = buildPublicationPlotlySpec(srcData, srcLayout || {}, {
+				widthMm: pubWidthMm,
+				aspectRatio: pubAspect,
+				notationStyle: pubNotation,
+				wellNameStyle: pubWellStyle,
+				showLegend: pubShowLegend
+			});
+			await PlotlyLib.newPlot(tmpDiv, spec.data, spec.layout, {
+				staticPlot: true,
+				displayModeBar: false,
+				responsive: false
+			});
+			const dataUrl: string = await PlotlyLib.toImage(tmpDiv, {
+				format: 'svg',
+				width: spec.widthPx,
+				height: spec.heightPx
+			});
+			const svgRaw = decodeSvgDataUrl(dataUrl);
+			const svgSized = injectSvgPhysicalDimensions(
+				svgRaw,
+				pubWidthMm,
+				spec.heightMm,
+				spec.widthPx,
+				spec.heightPx
+			);
+			const scopeSlug =
+				workbench.scope === 'single-well'
+					? workbench.wellId || 'well'
+					: projectData.summary?.name || `project_${workbench.projectId || 'field'}`;
+			const cleanSlug = `${scopeSlug}_${effectiveMode || 'crossplot'}`.replace(
+				/[^a-zA-Z0-9_-]+/g,
+				'_'
+			);
+			downloadSvgString(`${cleanSlug}.svg`, svgSized);
+			showPubExportPopover = false;
+		} catch (e: any) {
+			pubExportError = e?.message || 'Failed to export publication SVG';
+		} finally {
+			try {
+				PlotlyLib.purge(tmpDiv);
+			} catch {
+				// ignore
+			}
+			tmpDiv.remove();
+			pubExporting = false;
+		}
+	}
 
 	// Active draggable endpoint on NPHI-RHOB or Thomas-Stieber plot
 	let activeEndpointKey = $state<'sand' | 'silt' | 'clay' | 'calc' | 'dolo' | 'ts-sand' | 'ts-shale' | null>(null);
@@ -391,6 +476,16 @@
 			workbench.scope === 'multi-well' &&
 			(workbench.multiWellStep === 'rock-typing' || workbench.multiWellStep === 'rt-classifier') &&
 			projectData.rockTypingPlotView === 'explain'
+	);
+	let canExportPlotlySvg = $derived(
+		effectiveMode !== null &&
+			effectiveMode !== 'porosity-comparison' &&
+			effectiveMode !== 'permeability-comparison' &&
+			effectiveMode !== 'perm-buckles' &&
+			effectiveMode !== 'mw-core-parity' &&
+			effectiveMode !== 'mw-missing-matrix' &&
+			!(effectiveMode === 'imputation-qc' && workbench.imputationQcViewMode === 'matrix') &&
+			!isRtExplainView
 	);
 	let autoMode = $derived(resolveCrossplot(workbench.crossplotContext, 'auto'));
 	let plotGroups = $derived(crossplotFamilyGroups(workbench.crossplotContext));
@@ -14191,7 +14286,14 @@
 	$effect(() => {
 		if (!PlotlyLib || !plotEl) return;
 		const mode = effectiveMode;
-		if (mode === 'porosity-comparison' || mode === 'permeability-comparison' || mode === 'perm-buckles') return;
+		if (
+			mode === 'porosity-comparison' ||
+			mode === 'permeability-comparison' ||
+			mode === 'perm-buckles' ||
+			mode === 'mw-core-parity' ||
+			mode === 'mw-missing-matrix'
+		)
+			return;
 		void wellData.visibleIndices;
 		void workbench.selectedZones;
 		void workbench.depthFilter;
@@ -15752,6 +15854,114 @@
 				{/each}
 			</select>
 			<CrossplotViewToggle />
+			{#if canExportPlotlySvg}
+				<div class="relative shrink-0">
+					<button
+						type="button"
+						onclick={() => (showPubExportPopover = !showPubExportPopover)}
+						title="Export publication-ready vector SVG (with journal width, notation, and well-name options)"
+						class="h-5 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 text-[10px] font-semibold text-[var(--text-secondary)] hover:bg-slate-100 hover:text-[var(--text-primary)]"
+					>
+						SVG
+					</button>
+					{#if showPubExportPopover}
+						<div
+							class="absolute right-0 top-6 z-40 w-60 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-2.5 text-[11px] shadow-lg"
+						>
+							<div class="mb-2 flex items-center justify-between">
+								<span class="font-semibold text-[var(--text-primary)]">
+									Publication Export (SVG)
+								</span>
+								<button
+									type="button"
+									aria-label="Close SVG export options"
+									onclick={() => (showPubExportPopover = false)}
+									class="text-xs text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+								>
+									×
+								</button>
+							</div>
+							<div class="space-y-2 text-[10.5px]">
+								<div class="grid grid-cols-2 gap-1.5">
+									<label class="block">
+										<span class="mb-0.5 block text-[10px] text-[var(--text-muted)]">
+											Width (mm)
+										</span>
+										<select
+											bind:value={pubWidthMm}
+											class="h-6 w-full rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] px-1 text-[10px]"
+										>
+											<option value={80}>80 mm (1-col)</option>
+											<option value={120}>120 mm (1.5-col)</option>
+											<option value={170}>170 mm (2-col)</option>
+										</select>
+									</label>
+									<label class="block">
+										<span class="mb-0.5 block text-[10px] text-[var(--text-muted)]">
+											Aspect
+										</span>
+										<select
+											bind:value={pubAspect}
+											class="h-6 w-full rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] px-1 text-[10px]"
+										>
+											<option value="4:3">4 : 3</option>
+											<option value="1:1">1 : 1</option>
+											<option value="16:10">16 : 10</option>
+										</select>
+									</label>
+								</div>
+								<label class="block">
+									<span class="mb-0.5 block text-[10px] text-[var(--text-muted)]">
+										Curve Notation
+									</span>
+									<select
+										bind:value={pubNotation}
+										class="h-6 w-full rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] px-1.5 text-[10px]"
+									>
+										<option value="publication">Publication (φt, ρb, k log)</option>
+										<option value="las">LAS Mnemonics (PHIT, RHOB)</option>
+									</select>
+								</label>
+								<label class="block">
+									<span class="mb-0.5 block text-[10px] text-[var(--text-muted)]">
+										Well Names
+									</span>
+									<select
+										bind:value={pubWellStyle}
+										class="h-6 w-full rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] px-1.5 text-[10px]"
+									>
+										<option value="ukcs">Leading-zero UKCS (2/05-1)</option>
+										<option value="raw">As Stored (2-5-1)</option>
+									</select>
+								</label>
+								<label class="flex cursor-pointer items-center gap-1.5">
+									<input
+										type="checkbox"
+										bind:checked={pubShowLegend}
+										class="h-3.5 w-3.5 rounded-xs border-[var(--border-hairline)]"
+									/>
+									<span class="text-[10.5px] text-[var(--text-secondary)]">
+										Include legend
+									</span>
+								</label>
+								{#if pubExportError}
+									<div class="rounded-xs bg-red-50 px-1.5 py-1 text-[10px] text-red-700">
+										{pubExportError}
+									</div>
+								{/if}
+								<button
+									type="button"
+									disabled={pubExporting}
+									onclick={exportCrossplotPublicationSvg}
+									class="h-7 w-full rounded-xs bg-blue-600 font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
+								>
+									{pubExporting ? 'Exporting SVG…' : 'Download Publication SVG'}
+								</button>
+							</div>
+						</div>
+					{/if}
+				</div>
+			{/if}
 		</div>
 
 		{#if effectiveMode === 'grain-density'}
@@ -18570,6 +18780,8 @@
 		style:display={effectiveMode === 'porosity-comparison' ||
 		effectiveMode === 'permeability-comparison' ||
 		effectiveMode === 'perm-buckles' ||
+		effectiveMode === 'mw-core-parity' ||
+		effectiveMode === 'mw-missing-matrix' ||
 		(effectiveMode === 'imputation-qc' && workbench.imputationQcViewMode === 'matrix') ||
 		isRtExplainView
 			? 'none'
@@ -18601,7 +18813,7 @@
 			</div>
 		{/if}
 	</div>
-	{#if effectiveMode === 'imputation-qc' && workbench.imputationQcViewMode === 'matrix'}
+	{#if (effectiveMode === 'imputation-qc' && workbench.imputationQcViewMode === 'matrix') || effectiveMode === 'mw-missing-matrix'}
 		<div class="min-h-0 flex-1 overflow-hidden">
 			<MissingDataMatrix />
 		</div>
@@ -18614,6 +18826,8 @@
 		<div class="min-h-0 flex-1"><PermBucklesCanvas /></div>
 	{:else if isRtExplainView}
 		<div class="min-h-0 flex-1"><RtExplainabilityCanvas /></div>
+	{:else if effectiveMode === 'mw-core-parity'}
+		<div class="min-h-0 flex-1 overflow-hidden"><MultiWellCoreParityRightPanel /></div>
 	{/if}
 
 	{#if projectData.selectedScalPointIds.length > 0}

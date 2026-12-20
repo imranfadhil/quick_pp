@@ -1267,7 +1267,7 @@ def solve_continuous_rho_fluid_and_phid(
 
     $$
     \\rho_{fl}=S_{xo}\\rho_{mf}+(1-S_{xo})\\rho_{h,app},\\qquad
-    \\phi_D=\\frac{\\rho_{ma}-\\rho_b}{\\rho_{ma}-\\rho_{fl}}.
+    \\phi_D=\\frac{\\rho_{ma}-\\rho_b}{\\rho_{ma}-\\rho_{fl}}
     $$
 
     Since $S_{xo}$ depends on $\\phi_D$, the pair is solved by fixed-point

@@ -599,7 +599,7 @@ def eval_multivariate_poroperm(
     $$
     f_{V_{sh}}=10^{c_{V_{sh}}V_{sh}},\\qquad
     f_{S_{wirr}}=S_{wirr}^{c_{S_{wirr}}},\\qquad
-    f_{DT}=10^{c_{DT}DT}.
+    f_{DT}=10^{c_{DT}DT}
     $$
     """
     is_scalar = np.isscalar(poro)
@@ -1483,7 +1483,7 @@ def brooks_corey_pc_func(pc, swirr, pd, lam):
     \\begin{cases}
     S_{wirr}+(1-S_{wirr})\\left(\\frac{P_d}{P_c}\\right)^\\lambda,
       & P_c>P_d,\\\\
-    1, & P_c\\leq P_d.
+    1, & P_c\\leq P_d
     \\end{cases}
     $$
 
@@ -1555,7 +1555,7 @@ def thomeer_func(pc, bv_inf, pd, g):
     \\begin{cases}
     B_{v\\infty}\\exp\\!\\left(
       -\\frac{G}{\\log_{10}(P_c/P_d)}\\right), & P_c>P_d,\\\\
-    0, & P_c\\leq P_d.
+    0, & P_c\\leq P_d
     \\end{cases}
     $$
 
@@ -2673,7 +2673,7 @@ def _huber_line_fit(x, y, w0, scale, k=1.345, n_iter=25):
         \\rho(u)=
         \\begin{cases}
         \\frac{1}{2}u^2,&|u|\\leq k,\\\\
-        k|u|-\\frac{1}{2}k^2,&|u|>k.
+        k|u|-\\frac{1}{2}k^2,&|u|>k
         \\end{cases}
         $$
     """
@@ -2727,7 +2727,7 @@ def fit_j_sw_with_swr(
     $$
     J=a\\left(\\frac{S_w-S_{wr}}{1-S_{wr}}\\right)^{-b},
     \\qquad
-    S_{wn}=\\frac{S_w-S_{wr}}{1-S_{wr}}.
+    S_{wn}=\\frac{S_w-S_{wr}}{1-S_{wr}}
     $$
 
     $a$ is $J$ at $S_w=1$ (entry $J$), and $S_{wr}$ is the water saturation
