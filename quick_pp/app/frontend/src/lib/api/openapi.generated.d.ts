@@ -299,6 +299,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/reports/projects/{project_id}/core-parity-figure": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Export a publication-grade 4-panel (a)-(d) Core-to-Log Parity vector SVG figure
+         * @description Render a 4-panel publication-grade vector SVG for Field Core-to-Log Parity QC.
+         */
+        post: operations["export_core_parity_publication_svg_api_v1_reports_projects__project_id__core_parity_figure_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/reports/render-figure": {
         parameters: {
             query?: never;
@@ -6309,6 +6329,57 @@ export interface components {
              * @default false
              */
             replace_ori: boolean;
+        };
+        /**
+         * CoreParityFigureRequest
+         * @description Request payload for 4-panel publication-grade Core Parity SVG export.
+         */
+        CoreParityFigureRequest: {
+            /**
+             * Annotate Perm Floor
+             * @description Annotate 0.001 mD floor artifacts and tight-rock overprediction clusters.
+             * @default true
+             */
+            annotate_perm_floor: boolean;
+            /**
+             * Color By
+             * @description Point color/shape encoding on the 1:1 parity scatter panels.
+             * @default diagnosis
+             * @enum {string}
+             */
+            color_by: "diagnosis" | "well" | "zone" | "zone-well" | "well-zone";
+            /**
+             * Notation Style
+             * @description Render standard mathematical notation (phi_t, k_log) or raw LAS mnemonics.
+             * @default publication
+             * @enum {string}
+             */
+            notation_style: "publication" | "las";
+            /**
+             * Parity Result
+             * @description Output payload from /multi_well_qaqc/core_parity.
+             */
+            parity_result: {
+                [key: string]: unknown;
+            };
+            /**
+             * Title
+             * @description Optional figure suptitle.
+             */
+            title?: string | null;
+            /**
+             * Well Name Style
+             * @description Keep raw well names or format UKCS quadrant/block notation (e.g. 2-5-1 -> 2/05-1).
+             * @default ukcs
+             * @enum {string}
+             */
+            well_name_style: "raw" | "ukcs";
+            /**
+             * Width Mm
+             * @description Target figure width in mm (170 mm = Petroleum Geoscience double-column).
+             * @default 170
+             */
+            width_mm: number;
         };
         /**
          * CorrelationPair
@@ -21270,6 +21341,43 @@ export interface operations {
                     "application/json": {
                         [key: string]: unknown;
                     };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    export_core_parity_publication_svg_api_v1_reports_projects__project_id__core_parity_figure_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Target project ID */
+                project_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CoreParityFigureRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                    "image/svg+xml": unknown;
                 };
             };
             /** @description Validation Error */

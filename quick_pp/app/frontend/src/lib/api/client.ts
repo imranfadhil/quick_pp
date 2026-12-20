@@ -1762,3 +1762,44 @@ export async function applyAssistantPreview(payload: {
 }): Promise<Record<string, any>> {
 	return postJson<Record<string, any>>('/quick_pp/assistant/apply-preview', payload);
 }
+
+/**
+ * Download a publication-grade 4-panel (a)-(d) Core-to-Log Parity vector SVG figure.
+ */
+export async function downloadCoreParityPublicationSvg(
+	projectId: string | number,
+	payload: {
+		parity_result: Record<string, any>;
+		width_mm?: number;
+		notation_style?: 'publication' | 'las';
+		well_name_style?: 'raw' | 'ukcs';
+		color_by?: 'diagnosis' | 'well' | 'zone' | 'zone-well' | 'well-zone';
+		annotate_perm_floor?: boolean;
+		title?: string | null;
+	}
+): Promise<void> {
+	const url = `${API_BASE}/api/v1/reports/projects/${encodeURIComponent(String(projectId))}/core-parity-figure`;
+	const res = await trackedFetch(
+		url,
+		{
+			method: 'POST',
+			credentials: 'include',
+			headers: { ...authHeaders(), 'Content-Type': 'application/json' },
+			body: JSON.stringify(payload)
+		},
+		'Failed to export publication SVG figure'
+	);
+	const blob = await res.blob();
+	const cd = res.headers.get('Content-Disposition') || '';
+	const match = cd.match(/filename="?([^"]+)"?/i);
+	const filename = match?.[1] || `project_${projectId}_core_parity.svg`;
+
+	const a = document.createElement('a');
+	const objUrl = URL.createObjectURL(blob);
+	a.href = objUrl;
+	a.download = filename;
+	document.body.appendChild(a);
+	a.click();
+	a.remove();
+	URL.revokeObjectURL(objUrl);
+}
