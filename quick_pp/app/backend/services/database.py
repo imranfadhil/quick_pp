@@ -3020,8 +3020,12 @@ def _get_merged_dataframe_sync(
                     else:
                         merged["tvd"] = -s_tvd_chk
 
-            if (
+            tvd_has_gaps = (
                 not has_valid_tvd
+                or pd.to_numeric(merged["tvd"], errors="coerce").isna().any()
+            )
+            if (
+                tvd_has_gaps
                 and isinstance(raw_surveys_df, pd.DataFrame)
                 and not raw_surveys_df.empty
             ):
@@ -3032,20 +3036,35 @@ def _get_merged_dataframe_sync(
                     tvd_from_survey is not None
                     and np.isfinite(tvd_from_survey).sum() >= 2
                 ):
-                    merged["tvd"] = tvd_from_survey
+                    survey_tvd_s = pd.Series(
+                        tvd_from_survey, index=merged.index, dtype=float
+                    )
+                    if has_valid_tvd:
+                        existing_tvd_s = pd.to_numeric(merged["tvd"], errors="coerce")
+                        merged["tvd"] = existing_tvd_s.combine_first(survey_tvd_s)
+                    else:
+                        merged["tvd"] = survey_tvd_s
+                        has_valid_tvd = True
+
+            if has_valid_tvdss:
+                tvdss_num = pd.to_numeric(merged["tvdss"], errors="coerce")
+                if not has_valid_tvd:
+                    merged["tvd"] = tvdss_num + df_elev_val
                     has_valid_tvd = True
+                else:
+                    tvd_num = pd.to_numeric(merged["tvd"], errors="coerce")
+                    if tvd_num.isna().any():
+                        merged["tvd"] = tvd_num.combine_first(tvdss_num + df_elev_val)
 
-            if not has_valid_tvd and has_valid_tvdss:
-                merged["tvd"] = (
-                    pd.to_numeric(merged["tvdss"], errors="coerce") + df_elev_val
-                )
-                has_valid_tvd = True
-
-            if has_valid_tvd and not has_valid_tvdss:
-                merged["tvdss"] = (
-                    pd.to_numeric(merged["tvd"], errors="coerce") - df_elev_val
-                )
-                has_valid_tvdss = True
+            if has_valid_tvd:
+                tvd_num = pd.to_numeric(merged["tvd"], errors="coerce")
+                if not has_valid_tvdss:
+                    merged["tvdss"] = tvd_num - df_elev_val
+                    has_valid_tvdss = True
+                else:
+                    tvdss_num = pd.to_numeric(merged["tvdss"], errors="coerce")
+                    if tvdss_num.isna().any():
+                        merged["tvdss"] = tvdss_num.combine_first(tvd_num - df_elev_val)
 
             merged = merged.replace([np.inf, -np.inf], np.nan)
             merged.columns = [c.upper() for c in merged.columns]

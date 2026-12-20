@@ -475,26 +475,24 @@ def _compute_well_zonal_summary(
                     sw_cuts.append(None)
                     cutoffs_applied_list.append("None")
                 elif flg == "ROCK":
-                    vsh_cuts.append(None)
-                    phi_cuts.append(round(phi_cut_val, 4))
+                    vsh_cuts.append(round(vsh_cut_val, 4))
+                    phi_cuts.append(None)
                     sw_cuts.append(None)
-                    cutoffs_applied_list.append(
-                        f"{phi_basis_name} >= {phi_cut_val:.3g}"
-                    )
+                    cutoffs_applied_list.append(f"VSH <= {vsh_cut_val:.3g}")
                 elif flg == "RES":
                     vsh_cuts.append(round(vsh_cut_val, 4))
                     phi_cuts.append(round(phi_cut_val, 4))
                     sw_cuts.append(None)
                     cutoffs_applied_list.append(
-                        f"{phi_basis_name} >= {phi_cut_val:.3g}, VSH <= {vsh_cut_val:.3g}"
+                        f"VSH <= {vsh_cut_val:.3g}, {phi_basis_name} >= {phi_cut_val:.3g}"
                     )
                 elif flg == "PAY":
                     vsh_cuts.append(round(vsh_cut_val, 4))
                     phi_cuts.append(round(phi_cut_val, 4))
                     sw_cuts.append(round(sw_cut_val, 4))
                     cutoffs_applied_list.append(
-                        f"{phi_basis_name} >= {phi_cut_val:.3g}, "
                         f"VSH <= {vsh_cut_val:.3g}, "
+                        f"{phi_basis_name} >= {phi_cut_val:.3g}, "
                         f"{sw_basis_name} <= {sw_cut_val:.3g}"
                     )
                 else:

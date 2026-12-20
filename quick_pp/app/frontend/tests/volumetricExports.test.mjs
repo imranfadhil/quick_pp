@@ -164,7 +164,7 @@ test('buildZonalVolumetricsCsvRows includes flag_used, cutoffs, basis, capacity,
 	assert.equal(rows[0].VSH_Cut_vv, 0.4);
 	assert.equal(rows[0].Phi_Cut_vv, 0.08);
 	assert.equal(rows[0].Sw_Cut_vv, 0.65);
-	assert.equal(rows[0].Cutoffs_Applied, 'PHIT >= 0.08, VSH <= 0.4, SWT <= 0.65');
+	assert.equal(rows[0].Cutoffs_Applied, 'VSH <= 0.4, PHIT >= 0.08, SWT <= 0.65');
 	assert.equal(rows[0].Phi_h_m, 0.53);
 	assert.equal(rows[0].Kh_mD_m, 410.2);
 	assert.equal(rows[0].OWC, -3120);
