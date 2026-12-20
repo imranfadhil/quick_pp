@@ -1618,7 +1618,11 @@ class WorkbenchState {
 	vshSandCutoff = $state<number>(0.2);
 
 	// Multi-well QAQC distribution & visualization controls
-	mwQaqcMode = $state<'raw-logs' | 'core-parity'>('raw-logs');
+	mwQaqcMode = $state<'raw-logs' | 'core-parity' | 'kh-parity'>('raw-logs');
+	mwKhParitySelectedTestKey = $state<string | null>(null);
+	mwKhParityZoneFilter = $state<string>('ALL');
+	mwKhParityColorBy = $state<'zone' | 'confidence' | 'diagnosis'>('zone');
+	mwKhParityPermCurve = $state<'AUTO' | 'PERM_TRANS' | 'PERM' | 'PERM_DST'>('AUTO');
 	mwCoreParityProperty = $state<'poro' | 'perm' | 'cgd'>('poro');
 	mwCoreParityCenterView = $state<'dashboard' | 'well-section'>('dashboard');
 	mwCoreParityChartTab = $state<'crossplot' | 'forest' | 'lag'>('crossplot');

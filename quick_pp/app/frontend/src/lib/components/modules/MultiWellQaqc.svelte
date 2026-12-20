@@ -170,12 +170,63 @@
 		}
 	}
 
+	// --- Multi-Well kh Test Parity State ---
+	let khUseNet = $state<boolean>(true);
+	let khUseTvd = $state<boolean>(true);
+	let khPhieMin = $state<number>(0.05);
+	let khVshMax = $state<number>(0.5);
+	let khUseSw = $state<boolean>(false);
+	let khSwMax = $state<number>(0.5);
+	let khApplyKr = $state<boolean>(false);
+	let khExcludeLowConf = $state<boolean>(true);
+
+	export async function loadKhParity() {
+		if (!workbench.projectId || projectData.wells.length === 0) return;
+		projectData.isComputingKhParity = true;
+		projectData.khParityError = null;
+		try {
+			const res = await postJson<any>(
+				`/api/v1/qaqc/projects/${encodeURIComponent(workbench.projectId)}/kh-parity`,
+				{
+					wells: activeWellSubset(),
+					perm_curve: workbench.mwKhParityPermCurve,
+					use_net: khUseNet,
+					use_tvd: khUseTvd,
+					phie_min: khUseNet ? khPhieMin : null,
+					vsh_max: khUseNet ? khVshMax : null,
+					sw_max: khUseNet && khUseSw ? khSwMax : null,
+					apply_kr: khApplyKr,
+					exclude_low_confidence_from_summary: khExcludeLowConf
+				}
+			);
+			projectData.multiWellKhParityResult = res;
+			if (
+				res?.tests?.length &&
+				(!workbench.mwKhParitySelectedTestKey ||
+					!res.tests.some((t: any) => t.test_key === workbench.mwKhParitySelectedTestKey))
+			) {
+				workbench.mwKhParitySelectedTestKey = res.tests[0].test_key;
+			}
+		} catch (e: any) {
+			projectData.khParityError = e?.message || 'Failed to evaluate multi-well kh parity';
+		} finally {
+			projectData.isComputingKhParity = false;
+		}
+	}
+
 	onMount(() => {
-		const handler = () => {
+		const coreHandler = () => {
 			void loadCoreParity();
 		};
-		window.addEventListener('quickpp:refresh-core-parity', handler);
-		return () => window.removeEventListener('quickpp:refresh-core-parity', handler);
+		const khHandler = () => {
+			void loadKhParity();
+		};
+		window.addEventListener('quickpp:refresh-core-parity', coreHandler);
+		window.addEventListener('quickpp:refresh-kh-parity', khHandler);
+		return () => {
+			window.removeEventListener('quickpp:refresh-core-parity', coreHandler);
+			window.removeEventListener('quickpp:refresh-kh-parity', khHandler);
+		};
 	});
 
 	// --- Alias Harmonizer & Batch Conditioning State ---
@@ -279,6 +330,27 @@
 
 		if (pid && wellCount > 0 && mode === 'core-parity') {
 			loadCoreParity();
+		}
+	});
+
+	// Auto-refresh Multi-Well kh Test Parity when in kh-parity mode
+	$effect(() => {
+		const pid = workbench.projectId;
+		const wellCount = projectData.wells.length;
+		const mode = workbench.mwQaqcMode;
+		void workbench.mwKhParityPermCurve;
+		void khUseNet;
+		void khUseTvd;
+		void khPhieMin;
+		void khVshMax;
+		void khUseSw;
+		void khSwMax;
+		void khApplyKr;
+		void khExcludeLowConf;
+		void projectData.selectedWellNames;
+
+		if (pid && wellCount > 0 && mode === 'kh-parity') {
+			loadKhParity();
 		}
 	});
 
@@ -704,15 +776,18 @@
 </script>
 
 <div class="flex h-full flex-col overflow-hidden bg-[var(--bg-surface)]">
-	<!-- Step 2 Sub-Mode Switcher: Raw Log QAQC vs Core-to-Log Parity QC -->
+	<!-- Step 2 Sub-Mode Switcher: Raw Log QAQC vs Core Parity vs kh Test Parity -->
 	<div
-		class="grid shrink-0 grid-cols-2 gap-1 border-b border-[var(--border-hairline)] bg-[var(--bg-app)] p-1.5 text-[11px]"
+		class="grid shrink-0 grid-cols-3 gap-1 border-b border-[var(--border-hairline)] bg-[var(--bg-app)] p-1.5 text-[11px]"
 	>
 		<button
 			type="button"
 			onclick={() => {
 				workbench.mwQaqcMode = 'raw-logs';
-				if (workbench.crossplotTemplateOverride === 'mw-core-parity') {
+				if (
+					workbench.crossplotTemplateOverride === 'mw-core-parity' ||
+					workbench.crossplotTemplateOverride === 'mw-kh-parity'
+				) {
 					workbench.crossplotTemplateOverride = 'auto';
 				}
 			}}
@@ -720,7 +795,7 @@
 				? 'border-[var(--accent-primary)] bg-[var(--accent-primary)] text-white shadow-2xs'
 				: 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'}"
 		>
-			Raw Log QAQC
+			Raw Logs
 		</button>
 		<button
 			type="button"
@@ -737,7 +812,7 @@
 				? 'border-[var(--accent-primary)] bg-[var(--accent-primary)] text-white shadow-2xs'
 				: 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'}"
 		>
-			<span>Core Parity QC</span>
+			<span>Core Parity</span>
 			{#if parityAttentionCount > 0}
 				<span
 					class="mono-num rounded-full px-1.5 py-0.2 text-[9.5px] font-bold {workbench.mwQaqcMode ===
@@ -749,10 +824,171 @@
 				</span>
 			{/if}
 		</button>
+		<button
+			type="button"
+			onclick={() => {
+				workbench.mwQaqcMode = 'kh-parity';
+				workbench.crossplotTemplateOverride = 'mw-kh-parity';
+				workbench.rightPaneTab = 'crossplot';
+				if (typeof window !== 'undefined') {
+					window.dispatchEvent(new CustomEvent('quickpp:open-right-crossplot'));
+				}
+			}}
+			class="flex h-7 items-center justify-center gap-1 rounded-sm border font-semibold transition-colors {workbench.mwQaqcMode ===
+			'kh-parity'
+				? 'border-[var(--accent-primary)] bg-[var(--accent-primary)] text-white shadow-2xs'
+				: 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'}"
+		>
+			<span>kh Parity</span>
+		</button>
 	</div>
 
 	<div class="flex-1 overflow-y-auto">
-		{#if workbench.mwQaqcMode === 'core-parity'}
+		{#if workbench.mwQaqcMode === 'kh-parity'}
+			{@const khRes = projectData.multiWellKhParityResult}
+			<ParameterSection
+				title="Multi-Well kh Basis & Coupling"
+				badge={khApplyKr ? 'Effective kr(Sw)' : 'Absolute k_abs'}
+			>
+				<div class="space-y-2 text-[11px]">
+					<div>
+						<label for="kh-perm-curve" class="block text-[10px] text-[var(--text-secondary)]">
+							Permeability Curve
+						</label>
+						<select
+							id="kh-perm-curve"
+							bind:value={workbench.mwKhParityPermCurve}
+							class="mt-0.5 h-6.5 w-full rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-app)] px-1.5 text-[11px] font-medium"
+						>
+							<option value="AUTO">AUTO (PERM_TRANS &gt; PERM)</option>
+							<option value="PERM_TRANS">PERM_TRANS (Perm Transform)</option>
+							<option value="PERM">PERM (Empirical Log)</option>
+							<option value="PERM_DST">PERM_DST (DST-Calibrated)</option>
+						</select>
+					</div>
+
+					<label class="flex items-center justify-between gap-2">
+						<span>Couple Relative Perm kr(Sw)</span>
+						<input type="checkbox" bind:checked={khApplyKr} class="h-3.5 w-3.5 accent-[var(--accent-primary)]" />
+					</label>
+					<p class="text-[10px] leading-snug text-[var(--text-secondary)]">
+						{#if khApplyKr}
+							Computes effective <code>k_abs · kr(Sw) · h</code> using saved KRO/KRG/KRW curves or Corey SCAL endpoints.
+						{:else}
+							Compares absolute log <code>k_abs · h</code> against effective DST <code>kh</code> (expect ratio &lt; 1× in transition zones).
+						{/if}
+					</p>
+
+					<label class="flex items-center justify-between gap-2">
+						<span>Use TVD Thickness (when available)</span>
+						<input type="checkbox" bind:checked={khUseTvd} class="h-3.5 w-3.5 accent-[var(--accent-primary)]" />
+					</label>
+
+					<label class="flex items-center justify-between gap-2">
+						<span>Exclude LOW-Confidence from Multipliers</span>
+						<input
+							type="checkbox"
+							bind:checked={khExcludeLowConf}
+							class="h-3.5 w-3.5 accent-[var(--accent-primary)]"
+						/>
+					</label>
+				</div>
+			</ParameterSection>
+
+			<ParameterSection
+				title="Net Pay Cutoffs for kh_Log"
+				badge={khUseNet ? 'NET' : 'GROSS'}
+			>
+				<div class="space-y-2 text-[11px]">
+					<label class="flex items-center justify-between gap-2">
+						<span>Integrate Net Intervals Only</span>
+						<input type="checkbox" bind:checked={khUseNet} class="h-3.5 w-3.5 accent-[var(--accent-primary)]" />
+					</label>
+
+					{#if khUseNet}
+						<div class="grid grid-cols-2 gap-2">
+							<div>
+								<label for="kh-phie-min" class="block text-[10px] text-[var(--text-secondary)]">
+									Min Φ (v/v)
+								</label>
+								<input
+									id="kh-phie-min"
+									type="number"
+									step="0.01"
+									min="0"
+									max="0.5"
+									bind:value={khPhieMin}
+									class="mono-num mt-0.5 h-6 w-full rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-app)] px-1.5 text-[11px]"
+								/>
+							</div>
+							<div>
+								<label for="kh-vsh-max" class="block text-[10px] text-[var(--text-secondary)]">
+									Max Vsh (v/v)
+								</label>
+								<input
+									id="kh-vsh-max"
+									type="number"
+									step="0.05"
+									min="0"
+									max="1"
+									bind:value={khVshMax}
+									class="mono-num mt-0.5 h-6 w-full rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-app)] px-1.5 text-[11px]"
+								/>
+							</div>
+						</div>
+
+						<label class="flex items-center justify-between gap-2">
+							<span>Apply Sw Cutoff</span>
+							<input type="checkbox" bind:checked={khUseSw} class="h-3.5 w-3.5 accent-[var(--accent-primary)]" />
+						</label>
+						{#if khUseSw}
+							<div>
+								<label for="kh-sw-max" class="block text-[10px] text-[var(--text-secondary)]">
+									Max Sw (v/v)
+								</label>
+								<input
+									id="kh-sw-max"
+									type="number"
+									step="0.05"
+									min="0"
+									max="1"
+									bind:value={khSwMax}
+									class="mono-num mt-0.5 h-6 w-full rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-app)] px-1.5 text-[11px]"
+								/>
+							</div>
+						{/if}
+					{/if}
+				</div>
+			</ParameterSection>
+
+			{#if khRes}
+				<ParameterSection
+					title="Evaluation Coverage"
+					badge="{khRes.tests.length} test(s)"
+				>
+					<div class="space-y-1 text-[10.5px] text-[var(--text-secondary)]">
+						<div class="flex justify-between">
+							<span>Wells with DST data:</span>
+							<strong class="mono-num text-[var(--text-primary)]">
+								{khRes.wells_with_tests.length} / {khRes.wells_evaluated.length}
+							</strong>
+						</div>
+						<div class="flex justify-between">
+							<span>HIGH / MEDIUM tests:</span>
+							<strong class="mono-num text-[var(--text-primary)]">
+								{khRes.field_summary.n_tests_high_med}
+							</strong>
+						</div>
+						<div class="flex justify-between">
+							<span>Excluded tests:</span>
+							<strong class="mono-num text-[var(--text-primary)]">
+								{khRes.field_summary.n_tests_excluded}
+							</strong>
+						</div>
+					</div>
+				</ParameterSection>
+			{/if}
+		{:else if workbench.mwQaqcMode === 'core-parity'}
 			{@const pRes = projectData.multiWellCoreParityResult}
 			{@const fs = pRes?.field_summary}
 
@@ -2176,7 +2412,21 @@
 	<div
 		class="flex h-9 shrink-0 items-center justify-between border-t border-[var(--border-hairline)] bg-[var(--bg-app)] px-2.5"
 	>
-		{#if workbench.mwQaqcMode === 'core-parity'}
+		{#if workbench.mwQaqcMode === 'kh-parity'}
+			<span class="text-[11px] text-[var(--text-muted)]">
+				Basis: <strong class="text-[var(--text-primary)]"
+					>{khApplyKr ? 'Effective kr(Sw)' : 'Absolute k_abs'}</strong
+				>
+			</span>
+			<button
+				type="button"
+				disabled={projectData.isComputingKhParity}
+				onclick={() => loadKhParity()}
+				class="h-7 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] disabled:opacity-50"
+			>
+				{projectData.isComputingKhParity ? 'Evaluating…' : 'Refresh kh Parity'}
+			</button>
+		{:else if workbench.mwQaqcMode === 'core-parity'}
 			<span class="text-[11px] text-[var(--text-muted)]">
 				Parity: <strong class="mono-num text-[var(--text-primary)]"
 					>{effectiveParityPoroCurve} × CPORE</strong

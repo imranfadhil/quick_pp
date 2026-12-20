@@ -2171,5 +2171,17 @@
 		>
 			{projectData.isSavingMultiWell ? 'Saving...' : 'Save All Wells'}
 		</button>
+		<button
+			type="button"
+			onclick={() => {
+				workbench.mwKhParityPermCurve = 'PERM_TRANS';
+				workbench.mwQaqcMode = 'kh-parity';
+				workbench.multiWellStep = 'qaqc';
+			}}
+			title="Validate PERM_TRANS against well-test DST/PTA kh in Multi-Well QA/QC"
+			class="h-7 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 text-[11px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
+		>
+			kh Parity
+		</button>
 	</div>
 </div>

@@ -389,9 +389,7 @@ def _plot_parity_scatter(
     if mode == "poro":
         max_p = 0.35
         if valid_pts:
-            max_val = max(
-                max(float(p["core"]), float(p["log"])) for p in valid_pts
-            )
+            max_val = max(max(float(p["core"]), float(p["log"])) for p in valid_pts)
             # Round cleanly to next 0.05 increment so upper-right whitespace stays compact
             max_p = min(0.50, max(0.30, math.ceil(max_val * 1.06 * 20.0) / 20.0))
         grid = np.linspace(0.0, max_p, 100)
@@ -443,7 +441,9 @@ def _plot_parity_scatter(
             alpha=0.55,
             zorder=1,
         )
-        ax.plot([lo, hi], [lo, hi], linestyle="--", color="#0F172A", linewidth=0.9, zorder=2)
+        ax.plot(
+            [lo, hi], [lo, hi], linestyle="--", color="#0F172A", linewidth=0.9, zorder=2
+        )
         ax.plot(
             [lo, hi],
             [lo * factor, hi * factor],
@@ -523,7 +523,9 @@ def _plot_parity_scatter(
             primary_keys: List[str] = []
             secondary_keys: List[str] = []
             for p in valid_pts:
-                wn_fmt = format_well_name(str(p.get("well_name") or ""), well_name_style)
+                wn_fmt = format_well_name(
+                    str(p.get("well_name") or ""), well_name_style
+                )
                 zn = str(p.get("zone") or "ALL")
                 pk, sk = (zn, wn_fmt) if color_by == "zone-well" else (wn_fmt, zn)
                 if pk not in primary_keys:
@@ -545,11 +547,21 @@ def _plot_parity_scatter(
                         p
                         for p in valid_pts
                         if (
-                            (str(p.get("zone") or "ALL") == pk
-                             and format_well_name(str(p.get("well_name") or ""), well_name_style) == sk)
+                            (
+                                str(p.get("zone") or "ALL") == pk
+                                and format_well_name(
+                                    str(p.get("well_name") or ""), well_name_style
+                                )
+                                == sk
+                            )
                             if color_by == "zone-well"
-                            else (format_well_name(str(p.get("well_name") or ""), well_name_style) == pk
-                                  and str(p.get("zone") or "ALL") == sk)
+                            else (
+                                format_well_name(
+                                    str(p.get("well_name") or ""), well_name_style
+                                )
+                                == pk
+                                and str(p.get("zone") or "ALL") == sk
+                            )
                         )
                     ]
                     if not sub:
@@ -683,9 +695,13 @@ def _plot_parity_scatter(
 
     ax.set_xlabel(xlabel, fontsize=7.5, labelpad=4)
     ax.set_ylabel(ylabel, fontsize=7.5, labelpad=4)
-    ax.tick_params(axis="both", which="major", labelsize=6.8, direction="out", length=3, width=0.6)
+    ax.tick_params(
+        axis="both", which="major", labelsize=6.8, direction="out", length=3, width=0.6
+    )
     ax.tick_params(axis="both", which="minor", direction="out", length=1.8, width=0.4)
-    ax.grid(True, which="major", linestyle=":", linewidth=0.45, color="#CBD5E1", zorder=0)
+    ax.grid(
+        True, which="major", linestyle=":", linewidth=0.45, color="#CBD5E1", zorder=0
+    )
     for spine in ("top", "right"):
         ax.spines[spine].set_visible(False)
     for spine in ("bottom", "left"):
@@ -701,7 +717,9 @@ def render_core_parity_publication_svg(
     width_mm: float = 170.0,
     notation_style: Literal["publication", "las"] = "publication",
     well_name_style: Literal["raw", "ukcs"] = "raw",
-    color_by: Literal["diagnosis", "well", "zone", "zone-well", "well-zone"] = "diagnosis",
+    color_by: Literal[
+        "diagnosis", "well", "zone", "zone-well", "well-zone"
+    ] = "diagnosis",
     annotate_perm_floor: bool = True,
     title: Optional[str] = None,
 ) -> bytes:
@@ -740,7 +758,9 @@ def render_core_parity_publication_svg(
     zones: List[str] = list(parity_result.get("zones") or [])
     cells: List[Dict[str, Any]] = list(parity_result.get("cells") or [])
     poro_pts: List[Dict[str, Any]] = list(parity_result.get("scatter_points") or [])
-    perm_pts: List[Dict[str, Any]] = list(parity_result.get("perm_scatter_points") or [])
+    perm_pts: List[Dict[str, Any]] = list(
+        parity_result.get("perm_scatter_points") or []
+    )
     field_summary = parity_result.get("field_summary") or {}
 
     poro_curve = str(parity_result.get("poro_curve") or "PHIT")
@@ -871,11 +891,36 @@ def render_core_parity_publication_svg(
 
         # Bottom-left: Matrix status legend
         status_handles = [
-            Patch(facecolor=_STATUS_CELL_BG["ALIGNED"], edgecolor=_STATUS_CELL_EDGE["ALIGNED"], linewidth=0.6, label="Aligned"),
-            Patch(facecolor=_STATUS_CELL_BG["REVIEW"], edgecolor=_STATUS_CELL_EDGE["REVIEW"], linewidth=0.6, label="Review"),
-            Patch(facecolor=_STATUS_CELL_BG["MISALIGNED"], edgecolor=_STATUS_CELL_EDGE["MISALIGNED"], linewidth=0.6, label="Misaligned"),
-            Patch(facecolor=_STATUS_CELL_BG["SHIFT"], edgecolor=_STATUS_CELL_EDGE["SHIFT"], linewidth=0.6, label="Depth shift"),
-            Patch(facecolor=_STATUS_CELL_BG["LOW_N"], edgecolor=_STATUS_CELL_EDGE["LOW_N"], linewidth=0.6, label="Low n"),
+            Patch(
+                facecolor=_STATUS_CELL_BG["ALIGNED"],
+                edgecolor=_STATUS_CELL_EDGE["ALIGNED"],
+                linewidth=0.6,
+                label="Aligned",
+            ),
+            Patch(
+                facecolor=_STATUS_CELL_BG["REVIEW"],
+                edgecolor=_STATUS_CELL_EDGE["REVIEW"],
+                linewidth=0.6,
+                label="Review",
+            ),
+            Patch(
+                facecolor=_STATUS_CELL_BG["MISALIGNED"],
+                edgecolor=_STATUS_CELL_EDGE["MISALIGNED"],
+                linewidth=0.6,
+                label="Misaligned",
+            ),
+            Patch(
+                facecolor=_STATUS_CELL_BG["SHIFT"],
+                edgecolor=_STATUS_CELL_EDGE["SHIFT"],
+                linewidth=0.6,
+                label="Depth shift",
+            ),
+            Patch(
+                facecolor=_STATUS_CELL_BG["LOW_N"],
+                edgecolor=_STATUS_CELL_EDGE["LOW_N"],
+                linewidth=0.6,
+                label="Low n",
+            ),
         ]
         fig.legend(
             handles=status_handles,
@@ -924,7 +969,9 @@ def render_core_parity_publication_svg(
             fig.suptitle(title, fontsize=9.2, fontweight="bold", y=0.98)
 
         buf = io.BytesIO()
-        fig.savefig(buf, format="svg", facecolor="#FFFFFF", bbox_inches="tight", pad_inches=0.10)
+        fig.savefig(
+            buf, format="svg", facecolor="#FFFFFF", bbox_inches="tight", pad_inches=0.10
+        )
         plt.close(fig)
         return buf.getvalue()
 

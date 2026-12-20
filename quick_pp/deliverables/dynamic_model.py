@@ -2004,7 +2004,8 @@ def build_kh_reconciliation_table(
                         * scale
                     )
 
-            # Match any user-entered DST overlapping this well & zone
+            # Match any user-entered DST overlapping this well & zone (deliverables_config)
+            # or fall back to DB perforations with DST attributes (SSOT dst_calibration).
             kh_dst: Optional[float] = None
             dst_remark = ""
             for d_rec in dst_list:
@@ -2038,6 +2039,44 @@ def build_kh_reconciliation_table(
                         kh_dst = float(raw_kh)
                         dst_remark = str(d_rec.get("remarks") or "")
                         break
+
+            if (
+                kh_dst is None
+                and isinstance(w.perforations, pd.DataFrame)
+                and not w.perforations.empty
+            ):
+                from quick_pp.dst_calibration import (
+                    EXCLUDED_QUALITIES,
+                    _merge_group_dst_fields,
+                    group_perf_tests,
+                    resolve_dst_kh,
+                )
+
+                perf_groups = group_perf_tests(
+                    w.perforations.to_dict(orient="records"),
+                    require_dst_data=True,
+                )
+                for p_grp in perf_groups:
+                    p_top = min(float(r["top"]) for r in p_grp)
+                    p_bot = max(float(r["bottom"]) for r in p_grp)
+                    if p_top <= z_bot and p_bot >= z_top:
+                        merged_p, _ = _merge_group_dst_fields(p_grp)
+                        qual = (
+                            str(merged_p.get("test_quality") or "VALID").strip().upper()
+                        )
+                        if qual in EXCLUDED_QUALITIES:
+                            continue
+                        resolved = resolve_dst_kh(merged_p)
+                        if resolved["kh_dst"] is not None:
+                            raw_kh_m = float(resolved["kh_dst"])
+                            kh_dst = (
+                                raw_kh_m / 0.3048
+                                if ctx.units.kh_unit == "mD.ft"
+                                else raw_kh_m
+                            )
+                            src = resolved["kh_source"] or "DB_PERF"
+                            dst_remark = f"From DB perforation test ({src}; absolute log k_abs vs effective DST kh)."
+                            break
 
             mult = (
                 round(kh_dst / kh_log_tot, 3)

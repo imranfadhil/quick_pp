@@ -29,6 +29,7 @@ export type CrossplotId =
 	| 'enhanced-vs-raw'
 	| 'mw-distribution'
 	| 'mw-core-parity'
+	| 'mw-kh-parity'
 	| 'mw-missing-matrix'
 	| 'swirr-fit'
 	| 'shf'
@@ -262,6 +263,11 @@ export const CROSSPLOTS: readonly CrossplotDefinition[] = [
 	{
 		id: 'mw-core-parity',
 		label: 'Multi-Well Core Parity (Φ, K & CGD)',
+		multi: { group: 'Step 2 · Data & QAQC', steps: ['qaqc'] }
+	},
+	{
+		id: 'mw-kh-parity',
+		label: 'Multi-Well kh Test Parity (Log × DST)',
 		multi: { group: 'Step 2 · Data & QAQC', steps: ['qaqc'] }
 	},
 	{

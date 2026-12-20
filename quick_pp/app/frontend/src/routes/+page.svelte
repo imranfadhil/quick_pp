@@ -60,6 +60,8 @@
 	import VolumetricsCanvas from '$lib/components/workbench/VolumetricsCanvas.svelte';
 	import VolumetricsRightPanel from '$lib/components/workbench/VolumetricsRightPanel.svelte';
 	import MultiWellCoreParityCanvas from '$lib/components/workbench/MultiWellCoreParityCanvas.svelte';
+	import MultiWellKhParityCanvas from '$lib/components/workbench/MultiWellKhParityCanvas.svelte';
+	import MultiWellKhParityRightPanel from '$lib/components/workbench/MultiWellKhParityRightPanel.svelte';
 	import { fpt } from '$lib/state/fpt.svelte';
 
 	import {
@@ -160,6 +162,11 @@
 		workbench.scope === 'multi-well' &&
 			workbench.multiWellStep === 'qaqc' &&
 			workbench.mwQaqcMode === 'core-parity'
+	);
+	let isMwKhParityMode = $derived(
+		workbench.scope === 'multi-well' &&
+			workbench.multiWellStep === 'qaqc' &&
+			workbench.mwQaqcMode === 'kh-parity'
 	);
 
 	/** FPT grid: clicking a row selects the point on the Pressure vs TVDSS plots. SCAL grids: clicking a row spotlights that sample plug. */
@@ -1966,6 +1973,8 @@
 						<FptPlotCanvas initialMode="pressure" />
 					{:else if isVolumetricsMode}
 						<VolumetricsCanvas />
+					{:else if isMwKhParityMode}
+						<MultiWellKhParityCanvas />
 					{:else if isMwCoreParityMode && workbench.mwCoreParityCenterView === 'dashboard'}
 						<MultiWellCoreParityCanvas />
 					{:else if isMwCoreParityMode}
@@ -2031,6 +2040,8 @@
 				>
 					{#if isVolumetricsMode}
 						<VolumetricsRightPanel />
+					{:else if isMwKhParityMode}
+						<MultiWellKhParityRightPanel />
 					{:else if workbench.rightPaneTab === 'crossplot'}
 						{#if isFptMode}
 							<FptPlotCanvas initialMode="excess" />
