@@ -250,8 +250,6 @@ def _draw_matrix_panel(
     for spine in ax.spines.values():
         spine.set_visible(False)
 
-    title_pad = 26 if rotate_zones else 16
-
     if not wells or not zones:
         ax.text(
             0.5,
@@ -263,7 +261,6 @@ def _draw_matrix_panel(
             fontsize=7.5,
             color="#64748B",
         )
-        ax.set_title(panel_title, loc="left", fontsize=7.9, fontweight="bold", pad=title_pad)
         return
 
     for r_idx, wn in enumerate(wells):
@@ -360,8 +357,6 @@ def _draw_matrix_panel(
                 fontsize=5.4,
                 color="#475569",
             )
-
-    ax.set_title(panel_title, loc="left", fontsize=7.9, fontweight="bold", pad=title_pad)
 
 
 def _plot_parity_scatter(
@@ -688,7 +683,6 @@ def _plot_parity_scatter(
 
     ax.set_xlabel(xlabel, fontsize=7.5, labelpad=4)
     ax.set_ylabel(ylabel, fontsize=7.5, labelpad=4)
-    ax.set_title(panel_title, loc="left", fontsize=7.9, fontweight="bold", pad=8)
     ax.tick_params(axis="both", which="major", labelsize=6.8, direction="out", length=3, width=0.6)
     ax.tick_params(axis="both", which="minor", direction="out", length=1.8, width=0.4)
     ax.grid(True, which="major", linestyle=":", linewidth=0.45, color="#CBD5E1", zorder=0)
@@ -774,7 +768,7 @@ def render_core_parity_publication_svg(
 
     with plt.rc_context(rc_overrides):
         fig = plt.figure(figsize=(w_in, h_in), facecolor="#FFFFFF")
-        top_margin = 0.89 if title else 0.92
+        top_margin = 0.85 if title else 0.88
         gs = GridSpec(
             2,
             2,
@@ -782,17 +776,22 @@ def render_core_parity_publication_svg(
             width_ratios=[1.30, 1.0],
             height_ratios=[1.0, 1.0],
             left=0.085,
-            right=0.98,
-            bottom=0.135,
+            right=0.97,
+            bottom=0.14,
             top=top_margin,
             wspace=0.26,
-            hspace=0.38,
+            hspace=0.44,
         )
 
         ax_a = fig.add_subplot(gs[0, 0])
         ax_b = fig.add_subplot(gs[0, 1])
         ax_c = fig.add_subplot(gs[1, 0])
         ax_d = fig.add_subplot(gs[1, 1])
+
+        title_a = f"(a) Porosity matrix ({cpore_sym} vs. {poro_sym}, bias p.u.)"
+        title_b = "(b) Porosity 1:1 parity"
+        title_c = f"(c) Permeability matrix ({cperm_sym} vs. {perm_sym}, log₁₀ RMSE)"
+        title_d = "(d) Permeability 1:1 parity"
 
         _draw_matrix_panel(
             ax_a,
@@ -801,7 +800,7 @@ def render_core_parity_publication_svg(
             cell_map=cell_map,
             mode="poro",
             well_name_style=well_name_style,
-            panel_title=f"(a) Porosity matrix ({cpore_sym} vs. {poro_sym}, bias p.u.)",
+            panel_title=title_a,
         )
         poro_legend = _plot_parity_scatter(
             ax_b,
@@ -811,7 +810,7 @@ def render_core_parity_publication_svg(
             well_name_style=well_name_style,
             xlabel=f"{cpore_sym} (v/v)",
             ylabel=f"{poro_sym} (v/v)",
-            panel_title=f"(b) Porosity 1:1 parity ({cpore_sym} vs. {poro_sym})",
+            panel_title=title_b,
             summary_stats=field_summary.get("poro") or {},
             annotate_perm_floor=False,
         )
@@ -822,7 +821,7 @@ def render_core_parity_publication_svg(
             cell_map=cell_map,
             mode="perm",
             well_name_style=well_name_style,
-            panel_title=f"(c) Permeability matrix ({cperm_sym} vs. {perm_sym}, log₁₀ RMSE)",
+            panel_title=title_c,
         )
         perm_legend = _plot_parity_scatter(
             ax_d,
@@ -832,10 +831,43 @@ def render_core_parity_publication_svg(
             well_name_style=well_name_style,
             xlabel=f"{cperm_sym} (mD)",
             ylabel=f"{perm_sym} (mD)",
-            panel_title=f"(d) Permeability 1:1 parity ({cperm_sym} vs. {perm_sym})",
+            panel_title=title_d,
             summary_stats=field_summary.get("perm") or {},
             annotate_perm_floor=annotate_perm_floor,
         )
+
+        # Compute exact post-layout positions so (a)/(b) and (c)/(d) titles share identical baselines
+        fig.canvas.draw()
+        renderer = fig.canvas.get_renderer()
+        inv_fig = fig.transFigure.inverted()
+
+        def _top_y_with_ticks(ax: Any) -> float:
+            bbox = ax.get_tightbbox(renderer)
+            if bbox is None:
+                return float(ax.get_position().y1)
+            return float(inv_fig.transform((0.0, bbox.y1))[1])
+
+        pos_a, pos_b = ax_a.get_position(), ax_b.get_position()
+        pos_c, pos_d = ax_c.get_position(), ax_d.get_position()
+        y_row1 = max(_top_y_with_ticks(ax_a), float(pos_b.y1)) + 0.012
+        y_row2 = max(_top_y_with_ticks(ax_c), float(pos_d.y1)) + 0.012
+
+        for x0, y0, txt in (
+            (float(pos_a.x0), y_row1, title_a),
+            (float(pos_b.x0), y_row1, title_b),
+            (float(pos_c.x0), y_row2, title_c),
+            (float(pos_d.x0), y_row2, title_d),
+        ):
+            fig.text(
+                x0,
+                y0,
+                txt,
+                ha="left",
+                va="bottom",
+                fontsize=7.9,
+                fontweight="bold",
+                color="#0F172A",
+            )
 
         # Bottom-left: Matrix status legend
         status_handles = [
@@ -850,13 +882,13 @@ def render_core_parity_publication_svg(
             title="Matrix status",
             title_fontsize=6.4,
             loc="lower left",
-            bbox_to_anchor=(0.06, 0.015),
+            bbox_to_anchor=(0.06, 0.012),
             ncol=3,
             fontsize=6.2,
             frameon=False,
             handlelength=1.1,
-            columnspacing=0.9,
-            labelspacing=0.25,
+            columnspacing=1.25,
+            labelspacing=0.28,
         )
 
         # Bottom-right: Shared scatter diagnosis/color legend (outside axes, zero overlap)
@@ -878,21 +910,21 @@ def render_core_parity_publication_svg(
                 title=legend_title,
                 title_fontsize=6.4,
                 loc="lower left",
-                bbox_to_anchor=(0.50, 0.015),
+                bbox_to_anchor=(0.50, 0.012),
                 ncol=3,
                 fontsize=6.1,
                 frameon=False,
                 handletextpad=0.35,
-                columnspacing=0.85,
-                labelspacing=0.25,
+                columnspacing=1.1,
+                labelspacing=0.28,
                 markerscale=1.05,
             )
 
         if title:
-            fig.suptitle(title, fontsize=9.2, fontweight="bold", y=0.975)
+            fig.suptitle(title, fontsize=9.2, fontweight="bold", y=0.98)
 
         buf = io.BytesIO()
-        fig.savefig(buf, format="svg", facecolor="#FFFFFF")
+        fig.savefig(buf, format="svg", facecolor="#FFFFFF", bbox_inches="tight", pad_inches=0.10)
         plt.close(fig)
         return buf.getvalue()
 
