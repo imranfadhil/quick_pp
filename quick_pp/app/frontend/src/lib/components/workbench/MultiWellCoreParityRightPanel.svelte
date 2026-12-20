@@ -7,6 +7,7 @@
 	import { workbench } from '$lib/state/workbench.svelte';
 	import { depthFromMeters } from '$lib/utils/depthUnits';
 	import { fmtDepth, fmtNum } from '$lib/utils/formatters';
+	import { satBasisCurves } from '$lib/utils/satBasis';
 	import {
 		diagnosisColorHex,
 		diagnosisGlyph,
@@ -26,6 +27,19 @@
 		'#4F46E5',
 		'#65A30D',
 		'#EA580C'
+	];
+
+	const MARKER_SYMBOLS = [
+		'circle',
+		'square',
+		'diamond',
+		'triangle-up',
+		'cross',
+		'x',
+		'triangle-down',
+		'star',
+		'hexagon',
+		'pentagon'
 	];
 
 	let plotEl = $state<HTMLDivElement | null>(null);
@@ -55,7 +69,183 @@
 		if (!browser) return;
 		const mod = await import('plotly.js-dist-min');
 		PlotlyLib = mod.default ?? mod;
+		if (!projectData.multiWellCoreParityResult && !projectData.isComputingCoreParity) {
+			void ensureCoreParityLoaded();
+		}
 	});
+
+	async function ensureCoreParityLoaded() {
+		if (!workbench.projectId || projectData.wells.length === 0) return;
+		projectData.isComputingCoreParity = true;
+		try {
+			const cp = projectData.mwCoreParityParams;
+			const poroCurve =
+				cp.poroCurve === 'AUTO' ? satBasisCurves(projectData.poroSatBasis).phi : cp.poroCurve;
+			const wellNames =
+				projectData.selectedWellNames.length > 0 &&
+				projectData.selectedWellNames.length < projectData.wells.length
+					? projectData.selectedWellNames
+					: null;
+			const res = await postJson<any>(
+				`/quick_pp/workspace/projects/${encodeURIComponent(workbench.projectId)}/multi_well_qaqc/core_parity`,
+				{
+					well_names: wellNames,
+					zones: workbench.selectedZones.length > 0 ? workbench.selectedZones : null,
+					fault_blocks:
+						workbench.selectedBlocks.length > 0 ? workbench.selectedBlocks : null,
+					pressure_systems:
+						workbench.selectedPressureSystems.length > 0
+							? workbench.selectedPressureSystems
+							: null,
+					min_depth: workbench.depthFilter?.min ?? null,
+					max_depth: workbench.depthFilter?.max ?? null,
+					poro_curve: poroCurve,
+					perm_curve: cp.permCurve,
+					exclude_badhole: cp.excludeBadhole,
+					exclude_coal: cp.excludeCoal,
+					exclude_shoulder_beds: cp.excludeShoulderBeds,
+					smooth_core_window_m: cp.smoothCoreWindowM,
+					run_lag_scan: cp.runLagScan,
+					max_shift_m: cp.maxShiftM,
+					lag_step_m: 0.1,
+					bias_warn: cp.biasWarn,
+					rmse_warn: cp.rmseWarn,
+					rmse_bad: cp.rmseBad,
+					ccc_warn: cp.cccWarn,
+					min_samples: cp.minSamples
+				}
+			);
+			projectData.multiWellCoreParityResult = res;
+		} catch (e: any) {
+			projectData.error = e?.message || 'Failed to compute field core parity QC';
+		} finally {
+			projectData.isComputingCoreParity = false;
+		}
+	}
+
+	function buildParityScatterTraces(
+		pts: Array<{
+			well_name: string;
+			zone: string;
+			depth: number;
+			core: number;
+			log: number;
+			diagnosis: string;
+			shoulder?: boolean;
+		}>,
+		hovertemplate: string,
+		sel: { well_name: string; zone: string } | null,
+		dimOpacity: number
+	): any[] {
+		const out: any[] = [];
+		const isDual = colorBy === 'zone-well' || colorBy === 'well-zone';
+		const primaryKey = (p: (typeof pts)[number]) =>
+			colorBy === 'well' || colorBy === 'well-zone'
+				? p.well_name
+				: colorBy === 'zone' || colorBy === 'zone-well'
+					? p.zone
+					: p.diagnosis;
+		const secondaryKey = (p: (typeof pts)[number]) =>
+			colorBy === 'zone-well' ? p.well_name : colorBy === 'well-zone' ? p.zone : null;
+
+		const symbolMap = new Map<string, string>();
+		if (isDual) {
+			let sIdx = 0;
+			for (const p of pts) {
+				const sk = secondaryKey(p)!;
+				if (!symbolMap.has(sk)) {
+					symbolMap.set(sk, MARKER_SYMBOLS[sIdx++ % MARKER_SYMBOLS.length]);
+				}
+			}
+		}
+
+		const grouped = new Map<
+			string,
+			{ x: number[]; y: number[]; text: string[]; symbols: string[]; color: string }
+		>();
+		let idx = 0;
+		for (const p of pts) {
+			const k = primaryKey(p);
+			if (!grouped.has(k)) {
+				grouped.set(k, {
+					x: [],
+					y: [],
+					text: [],
+					symbols: [],
+					color:
+						colorBy === 'diagnosis'
+							? diagnosisColorHex(k)
+							: PALETTE[idx++ % PALETTE.length]
+				});
+			}
+			const g = grouped.get(k)!;
+			g.x.push(p.core);
+			g.y.push(p.log);
+			g.text.push(
+				`${p.well_name} · ${p.zone} @ ${fmtDepth(depthFromMeters(p.depth, depthDisplay.unit), depthDisplay.unit)}${p.shoulder ? ' [shoulder]' : ''}`
+			);
+			if (isDual) {
+				g.symbols.push(symbolMap.get(secondaryKey(p)!) ?? 'circle');
+			}
+		}
+
+		let firstColorTrace = true;
+		for (const [name, g] of grouped.entries()) {
+			const trace: any = {
+				type: 'scatter',
+				mode: 'markers',
+				name,
+				x: g.x,
+				y: g.y,
+				text: g.text,
+				marker: {
+					size: sel ? 5 : isDual ? 6.5 : 6,
+					color: g.color,
+					opacity: sel ? dimOpacity : 0.8,
+					...(isDual ? { symbol: g.symbols } : {})
+				},
+				hovertemplate
+			};
+			if (isDual) {
+				trace.legendgroup = 'color';
+				if (firstColorTrace) {
+					trace.legendgrouptitle = {
+						text: colorBy === 'zone-well' ? 'Zone (Color)' : 'Well (Color)'
+					};
+					firstColorTrace = false;
+				}
+			}
+			out.push(trace);
+		}
+
+		if (isDual) {
+			let firstShapeTrace = true;
+			for (const [label, sym] of symbolMap.entries()) {
+				const keyTrace: any = {
+					type: 'scatter',
+					mode: 'markers',
+					name: label,
+					x: [null],
+					y: [null],
+					marker: {
+						size: 6.5,
+						color: '#334155',
+						symbol: sym
+					},
+					hoverinfo: 'skip',
+					legendgroup: 'shape'
+				};
+				if (firstShapeTrace) {
+					keyTrace.legendgrouptitle = {
+						text: colorBy === 'zone-well' ? 'Well (Shape)' : 'Zone (Shape)'
+					};
+					firstShapeTrace = false;
+				}
+				out.push(keyTrace);
+			}
+		}
+		return out;
+	}
 
 	onDestroy(() => {
 		if (PlotlyLib && plotEl) {
@@ -117,49 +307,14 @@
 					}
 				);
 
-				const grouped = new Map<string, { x: number[]; y: number[]; text: string[]; color: string }>();
-				let idx = 0;
-				for (const p of pts) {
-					const k =
-						colorBy === 'well'
-							? p.well_name
-							: colorBy === 'zone'
-								? p.zone
-								: p.diagnosis;
-					if (!grouped.has(k)) {
-						grouped.set(k, {
-							x: [],
-							y: [],
-							text: [],
-							color:
-								colorBy === 'diagnosis'
-									? diagnosisColorHex(k)
-									: PALETTE[idx++ % PALETTE.length]
-						});
-					}
-					const g = grouped.get(k)!;
-					g.x.push(p.core);
-					g.y.push(p.log);
-					g.text.push(
-						`${p.well_name} · ${p.zone} @ ${fmtDepth(depthFromMeters(p.depth, depthDisplay.unit), depthDisplay.unit)}`
-					);
-				}
-				for (const [name, g] of grouped.entries()) {
-					traces.push({
-						type: 'scatter',
-						mode: 'markers',
-						name,
-						x: g.x,
-						y: g.y,
-						text: g.text,
-						marker: {
-							size: sel ? 5 : 6,
-							color: g.color,
-							opacity: sel ? 0.25 : 0.78
-						},
-						hovertemplate: '%{text}<br>CPERM: %{x:.2f} mD<br>Log K: %{y:.2f} mD<extra></extra>'
-					});
-				}
+				traces.push(
+					...buildParityScatterTraces(
+						pts,
+						'%{text}<br>CPERM: %{x:.2f} mD<br>Log K: %{y:.2f} mD<extra></extra>',
+						sel,
+						0.25
+					)
+				);
 				if (sel) {
 					const hiPts = pts.filter(
 						(p) => p.well_name === sel.well_name && p.zone === sel.zone
@@ -249,49 +404,14 @@
 				}
 			);
 
-			const grouped = new Map<string, { x: number[]; y: number[]; text: string[]; color: string }>();
-			let idx = 0;
-			for (const p of pts) {
-				const k =
-					colorBy === 'well'
-						? p.well_name
-						: colorBy === 'zone'
-							? p.zone
-							: p.diagnosis;
-				if (!grouped.has(k)) {
-					grouped.set(k, {
-						x: [],
-						y: [],
-						text: [],
-						color:
-							colorBy === 'diagnosis'
-								? diagnosisColorHex(k)
-								: PALETTE[idx++ % PALETTE.length]
-					});
-				}
-				const g = grouped.get(k)!;
-				g.x.push(p.core);
-				g.y.push(p.log);
-				g.text.push(
-					`${p.well_name} · ${p.zone} @ ${fmtDepth(depthFromMeters(p.depth, depthDisplay.unit), depthDisplay.unit)}${p.shoulder ? ' [shoulder]' : ''}`
-				);
-			}
-			for (const [name, g] of grouped.entries()) {
-				traces.push({
-					type: 'scatter',
-					mode: 'markers',
-					name,
-					x: g.x,
-					y: g.y,
-					text: g.text,
-					marker: {
-						size: sel ? 5 : 6,
-						color: g.color,
-						opacity: sel ? 0.2 : 0.78
-					},
-					hovertemplate: `%{text}<br>CPORE: %{x:.3f}<br>${result.poro_curve}: %{y:.3f}<extra></extra>`
-				});
-			}
+			traces.push(
+				...buildParityScatterTraces(
+					pts,
+					`%{text}<br>CPORE: %{x:.3f}<br>${result.poro_curve}: %{y:.3f}<extra></extra>`,
+					sel,
+					0.2
+				)
+			);
 
 			if (sel) {
 				const hiPts = pts.filter(
@@ -583,12 +703,15 @@
 
 		{#if tab === 'crossplot' && prop !== 'cgd'}
 			<select
+				aria-label="Color and shape encoding"
 				bind:value={workbench.mwCoreParityColorBy}
 				class="h-5.5 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1 text-[10px] font-medium"
 			>
 				<option value="diagnosis">Color: Diagnosis</option>
 				<option value="well">Color: Well</option>
 				<option value="zone">Color: Zone</option>
+				<option value="zone-well">Zone (Color) · Well (Shape)</option>
+				<option value="well-zone">Well (Color) · Zone (Shape)</option>
 			</select>
 		{/if}
 	</div>

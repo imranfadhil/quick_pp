@@ -4939,7 +4939,7 @@
 						type="button"
 						onclick={() => {
 							workbench.crossplotTemplateOverride = 'rhob-recon-qc';
-							if (workbench.rightPaneTab === 'grid' || workbench.rightPaneTab === 'missing') {
+							if (workbench.rightPaneTab === 'grid') {
 								workbench.rightPaneTab = 'split';
 							}
 						}}
@@ -5620,10 +5620,7 @@
 					type="button"
 					onclick={() => {
 						workbench.crossplotTemplateOverride = 'hc-corr-qc';
-						if (
-							workbench.rightPaneTab === 'grid' ||
-							workbench.rightPaneTab === 'missing'
-						) {
+						if (workbench.rightPaneTab === 'grid') {
 							workbench.rightPaneTab = 'split';
 						}
 					}}

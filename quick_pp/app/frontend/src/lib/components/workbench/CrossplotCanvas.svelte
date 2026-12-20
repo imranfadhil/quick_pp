@@ -189,6 +189,7 @@
 	import PermeabilityComparisonCanvas from '$lib/components/workbench/PermeabilityComparisonCanvas.svelte';
 	import PermBucklesCanvas from '$lib/components/workbench/PermBucklesCanvas.svelte';
 	import RtExplainabilityCanvas from '$lib/components/workbench/RtExplainabilityCanvas.svelte';
+	import MultiWellCoreParityRightPanel from '$lib/components/workbench/MultiWellCoreParityRightPanel.svelte';
 	import { getJson } from '$lib/api/client';
 	import { satCurvesForMethod } from '$lib/utils/satBasis';
 	import {
@@ -14191,7 +14192,14 @@
 	$effect(() => {
 		if (!PlotlyLib || !plotEl) return;
 		const mode = effectiveMode;
-		if (mode === 'porosity-comparison' || mode === 'permeability-comparison' || mode === 'perm-buckles') return;
+		if (
+			mode === 'porosity-comparison' ||
+			mode === 'permeability-comparison' ||
+			mode === 'perm-buckles' ||
+			mode === 'mw-core-parity' ||
+			mode === 'mw-missing-matrix'
+		)
+			return;
 		void wellData.visibleIndices;
 		void workbench.selectedZones;
 		void workbench.depthFilter;
@@ -18570,6 +18578,8 @@
 		style:display={effectiveMode === 'porosity-comparison' ||
 		effectiveMode === 'permeability-comparison' ||
 		effectiveMode === 'perm-buckles' ||
+		effectiveMode === 'mw-core-parity' ||
+		effectiveMode === 'mw-missing-matrix' ||
 		(effectiveMode === 'imputation-qc' && workbench.imputationQcViewMode === 'matrix') ||
 		isRtExplainView
 			? 'none'
@@ -18601,7 +18611,7 @@
 			</div>
 		{/if}
 	</div>
-	{#if effectiveMode === 'imputation-qc' && workbench.imputationQcViewMode === 'matrix'}
+	{#if (effectiveMode === 'imputation-qc' && workbench.imputationQcViewMode === 'matrix') || effectiveMode === 'mw-missing-matrix'}
 		<div class="min-h-0 flex-1 overflow-hidden">
 			<MissingDataMatrix />
 		</div>
@@ -18614,6 +18624,8 @@
 		<div class="min-h-0 flex-1"><PermBucklesCanvas /></div>
 	{:else if isRtExplainView}
 		<div class="min-h-0 flex-1"><RtExplainabilityCanvas /></div>
+	{:else if effectiveMode === 'mw-core-parity'}
+		<div class="min-h-0 flex-1 overflow-hidden"><MultiWellCoreParityRightPanel /></div>
 	{/if}
 
 	{#if projectData.selectedScalPointIds.length > 0}

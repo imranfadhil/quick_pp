@@ -28,7 +28,6 @@
 	import LogTrackCanvas from '$lib/components/workbench/LogTrackCanvas.svelte';
 	import WellSectionCanvas from '$lib/components/workbench/wellSection/WellSectionCanvas.svelte';
 	import CrossplotCanvas from '$lib/components/workbench/CrossplotCanvas.svelte';
-	import MissingDataMatrix from '$lib/components/workbench/MissingDataMatrix.svelte';
 	import CompactDataGrid, {
 		type GridColumn
 	} from '$lib/components/workbench/CompactDataGrid.svelte';
@@ -61,7 +60,6 @@
 	import VolumetricsCanvas from '$lib/components/workbench/VolumetricsCanvas.svelte';
 	import VolumetricsRightPanel from '$lib/components/workbench/VolumetricsRightPanel.svelte';
 	import MultiWellCoreParityCanvas from '$lib/components/workbench/MultiWellCoreParityCanvas.svelte';
-	import MultiWellCoreParityRightPanel from '$lib/components/workbench/MultiWellCoreParityRightPanel.svelte';
 	import { fpt } from '$lib/state/fpt.svelte';
 
 	import {
@@ -174,6 +172,16 @@
 			projectData.toggleFocusedScalPlug(row._scalPlugId);
 		}
 	}
+
+	onMount(() => {
+		const openRightCrossplot = () => {
+			if (!isReportMode && workbench.rightPaneCollapsed) {
+				rightPane?.expand();
+			}
+		};
+		window.addEventListener('quickpp:open-right-crossplot', openRightCrossplot);
+		return () => window.removeEventListener('quickpp:open-right-crossplot', openRightCrossplot);
+	});
 
 	onMount(async () => {
 		const params = new URLSearchParams(window.location.search);
@@ -2023,13 +2031,9 @@
 				>
 					{#if isVolumetricsMode}
 						<VolumetricsRightPanel />
-					{:else if workbench.rightPaneTab === 'missing' && workbench.scope === 'multi-well'}
-						<MissingDataMatrix />
 					{:else if workbench.rightPaneTab === 'crossplot'}
 						{#if isFptMode}
 							<FptPlotCanvas initialMode="excess" />
-						{:else if isMwCoreParityMode}
-							<MultiWellCoreParityRightPanel />
 						{:else}
 							<CrossplotCanvas />
 						{/if}

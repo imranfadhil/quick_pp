@@ -710,7 +710,12 @@
 	>
 		<button
 			type="button"
-			onclick={() => (workbench.mwQaqcMode = 'raw-logs')}
+			onclick={() => {
+				workbench.mwQaqcMode = 'raw-logs';
+				if (workbench.crossplotTemplateOverride === 'mw-core-parity') {
+					workbench.crossplotTemplateOverride = 'auto';
+				}
+			}}
 			class="h-7 rounded-sm border font-semibold transition-colors {workbench.mwQaqcMode === 'raw-logs'
 				? 'border-[var(--accent-primary)] bg-[var(--accent-primary)] text-white shadow-2xs'
 				: 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'}"
@@ -719,7 +724,14 @@
 		</button>
 		<button
 			type="button"
-			onclick={() => (workbench.mwQaqcMode = 'core-parity')}
+			onclick={() => {
+				workbench.mwQaqcMode = 'core-parity';
+				workbench.crossplotTemplateOverride = 'mw-core-parity';
+				workbench.rightPaneTab = 'crossplot';
+				if (typeof window !== 'undefined') {
+					window.dispatchEvent(new CustomEvent('quickpp:open-right-crossplot'));
+				}
+			}}
 			class="flex h-7 items-center justify-center gap-1 rounded-sm border font-semibold transition-colors {workbench.mwQaqcMode ===
 			'core-parity'
 				? 'border-[var(--accent-primary)] bg-[var(--accent-primary)] text-white shadow-2xs'

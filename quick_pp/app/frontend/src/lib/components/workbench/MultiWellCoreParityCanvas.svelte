@@ -121,8 +121,13 @@
 			workbench.mwCoreParitySelectedCell = null;
 		} else {
 			workbench.mwCoreParitySelectedCell = { well_name: cell.well_name, zone: cell.zone };
+			workbench.crossplotTemplateOverride = 'mw-core-parity';
+			workbench.rightPaneTab = 'crossplot';
 			if (cell.diagnosis.primary_diagnosis === 'DEPTH_MISMATCH' && cell.lag?.evaluated) {
 				workbench.mwCoreParityChartTab = 'lag';
+			}
+			if (typeof window !== 'undefined') {
+				window.dispatchEvent(new CustomEvent('quickpp:open-right-crossplot'));
 			}
 		}
 	}

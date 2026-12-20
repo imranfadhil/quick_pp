@@ -1425,7 +1425,7 @@ class WorkbenchState {
 	});
 
 	// Right pane view mode
-	rightPaneTab = $state<'crossplot' | 'grid' | 'split' | 'missing'>('split');
+	rightPaneTab = $state<'crossplot' | 'grid' | 'split'>('split');
 	missingMatrixRevision = $state(0);
 
 	// Pane layout state — driven by auto-presets and collapse toggles
@@ -1440,14 +1440,14 @@ class WorkbenchState {
 
 	openParametersTab() {
 		this.rightGridSubTab = 'params';
-		if (this.rightPaneTab === 'crossplot' || this.rightPaneTab === 'missing') {
+		if (this.rightPaneTab === 'crossplot') {
 			this.rightPaneTab = 'split';
 		}
 	}
 
 	openBasisTab() {
 		this.rightGridSubTab = 'basis';
-		if (this.rightPaneTab === 'crossplot' || this.rightPaneTab === 'missing') {
+		if (this.rightPaneTab === 'crossplot') {
 			this.rightPaneTab = 'split';
 		}
 	}
@@ -1622,7 +1622,9 @@ class WorkbenchState {
 	mwCoreParityProperty = $state<'poro' | 'perm' | 'cgd'>('poro');
 	mwCoreParityCenterView = $state<'dashboard' | 'well-section'>('dashboard');
 	mwCoreParityChartTab = $state<'crossplot' | 'forest' | 'lag'>('crossplot');
-	mwCoreParityColorBy = $state<'diagnosis' | 'well' | 'zone'>('diagnosis');
+	mwCoreParityColorBy = $state<'diagnosis' | 'well' | 'zone' | 'zone-well' | 'well-zone'>(
+		'diagnosis'
+	);
 	mwCoreParityMatrixMetric = $state<'status' | 'bias' | 'rmse' | 'ccc' | 'lag'>('status');
 	mwCoreParityFilter = $state<
 		'all' | 'attention' | 'depth_shift' | 'bias' | 'badhole' | 'aligned'
