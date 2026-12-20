@@ -11,7 +11,17 @@ class SandShale:
     """A binary lithology model for sand-shale sequences.
 
     This model uses a neutron-density crossplot to estimate the volumetric
-    fractions of sand and shale. It dynamically defines endpoints if not
+    fractions of sand and shale. For a crossplot point projected onto the
+    configured dry-sand to dry-clay line, the implementation computes
+
+    $$
+    t=\\frac{(P-A)\\cdot(C-A)}{\\lVert C-A\\rVert^2},\\qquad
+    V_{clay}=\\operatorname{clip}(t,0,1),\\qquad
+    V_{sand}=1-V_{clay}.
+    $$
+
+    This is an endpoint-dependent geometric projection, not a universal
+    mineral-volume correlation. It dynamically defines endpoints if not
     explicitly provided, making it adaptable to different datasets.
     """
 
@@ -105,6 +115,10 @@ class SandShale:
     def lithology_fraction(self, nphi, rhob):
         """Estimate sand and clay fractions based on neutron-density crossplot.
 
+        The ray from the fluid endpoint through each observed point intersects
+        the dry-sand/dry-clay line; its clipped linear coordinate $t$ gives
+        $V_{clay}=t$ and $V_{sand}=1-t$. The returned fractions close to unity.
+
         Args:
             nphi (np.ndarray or float): Neutron Porosity log [v/v].
             rhob (np.ndarray or float): Bulk Density log [g/cc].
@@ -113,6 +127,11 @@ class SandShale:
             tuple[np.ndarray, np.ndarray]: A tuple containing the volumes of sand and clay,
                                            strictly normalized such that vsand + vcld = 1.0
                                            and values are clamped to [0.0, 1.0].
+
+        References:
+            Bateman, R.M. (2012). Openhole Log Analysis and Formation
+            Evaluation. Society of Petroleum Engineers.
+            Schlumberger (1989). Log Interpretation Charts, Chart CP-1.
         """
         logger.debug("Calculating sand-shale lithology fractions")
 

@@ -50,16 +50,34 @@ __all__ = [
 def _weighted_zone_metrics(group: pd.DataFrame, omega: float = 0.33) -> pd.Series:
     """Compute thickness-weighted and pore-volume-weighted petrophysical averages for a zone.
 
-    Follows standard petrophysical audit and Static Geomodeling Handover practices:
-      - Vshale & Porosity: thickness-weighted average (sum(x * h) / sum(h))
-      - Water Saturation: pore-volume weighted average (sum(phit * swt * h) / sum(phit * h))
-      - BVHC: thickness-weighted hydrocarbon pore volume (sum(phit * (1 - swt) * h) / sum(h))
-      - Permeability upscaling proxies (Cardwell-Parsons, 1945):
-          * Arithmetic mean (k_h parallel flow proxy, omega=1): sum(k * h) / sum(h)
-          * Geometric mean (k_eff heterogeneous flow proxy, omega->0): exp(sum(h * ln(k)) / sum(h)) for k > 0
-          * Harmonic mean (k_v vertical/series flow proxy, omega=-1): sum(h) / sum(h / k) for k > 0
-          * Power-law mean (Cardwell-Parsons, omega in [-1, 1]): (sum(h * k^omega) / sum(h))^(1/omega) for k > 0
-          * Anisotropy ratio (k_v / k_h): av_perm_hm / av_perm_am
+    For valid samples with thickness $h_i$, the averages are:
+
+    $$
+    \\bar{x}_h=\\frac{\\sum_i x_i h_i}{\\sum_i h_i},\\qquad
+    \\overline{S_w}_{PV}=\\frac{\\sum_i\\phi_{t,i}S_{w,i}h_i}
+                              {\\sum_i\\phi_{t,i}h_i},\\qquad
+    \\overline{BVHC}_h=
+    \\frac{\\sum_i\\phi_{t,i}(1-S_{w,i})h_i}{\\sum_i h_i}
+    $$
+
+    Permeability upscaling proxies are
+
+    $$
+    k_A=\\frac{\\sum_i k_i h_i}{\\sum_i h_i},\\qquad
+    k_G=\\exp\\!\\left(\\frac{\\sum_i h_i\\ln k_i}{\\sum_i h_i}\\right),\\qquad
+    k_H=\\frac{\\sum_i h_i}{\\sum_i h_i/k_i},\\qquad
+    k_\\omega=\\left(\\frac{\\sum_i h_i k_i^\\omega}{\\sum_i h_i}\\right)^{1/\\omega}
+    $$
+
+    The geometric and harmonic means use only positive permeability samples.
+    At $\\omega=0$, the power mean is evaluated by its geometric-mean limit.
+    The implementation uses these averaging proxies; they are not a substitute
+    for flow-based upscaling.
+
+    References:
+        Cardwell, W.T., Jr., and Parsons, R.L. (1945). Average Permeabilities
+        of Heterogeneous Oil Sands. Transactions of the AIME, 160(1), 34-42.
+        https://doi.org/10.2118/945034-g
     """
     h = group["h"].to_numpy(dtype=float)
     vsh = group["vshale"].to_numpy(dtype=float)
@@ -161,9 +179,20 @@ def _infer_sample_thickness_1d(
 ) -> np.ndarray:
     """Infer positive per-sample thickness from a depth or TVD array with gap capping.
 
-    Any step exceeding ``max_gap_factor * dz_median`` (e.g., an unlogged run gap)
-    is capped to ``dz_median`` so unlogged intervals never inflate gross/net pay
+    Let $\\Delta z_{med}$ be the median positive absolute depth increment. Any
+    increment larger than $f\\Delta z_{med}$ (where $f$ is ``max_gap_factor``)
+    is replaced by $\\Delta z_{med}$; otherwise its absolute increment is
+    retained. Non-monotone depth arrays use the median increment for every
+    sample. This prevents a large unlogged gap from inflating gross/net
     thickness or HCPV.
+
+    $$
+    h_i=
+    \\begin{cases}
+    \\Delta z_{med}, & |\\Delta z_i|>f\\Delta z_{med},\\\\
+    |\\Delta z_i|, & \\text{otherwise}
+    \\end{cases}
+    $$
     """
     arr = np.asarray(values, dtype=float)
     n = len(arr)
@@ -206,13 +235,24 @@ def calc_reservoir_summary(
     (all, rock, reservoir, pay) using standard petrophysical weighting:
       - Porosity (`av_phit`, `av_phit_pay`) and Vshale (`av_vshale`): thickness-weighted
       - Water saturation (`av_swt`, `av_sw_pay`): pore-volume weighted
-        (sum(phit * swt * h) / sum(phit * h))
       - Permeability upscaling proxies (Cardwell-Parsons):
         * Arithmetic (`av_perm_am`, `av_perm_arith_pay`) — k_h parallel flow proxy
         * Geometric (`av_perm_gm`, `av_perm_geom_pay`) — effective heterogeneous flow proxy
         * Harmonic (`av_perm_hm`, `av_perm_harm_pay`) — k_v vertical series flow proxy
         * Power-Law (`av_perm_pw`, `av_perm_power_pay`) — Cardwell-Parsons power-law proxy with exponent `omega`
-        * Anisotropy (`kv_kh_ratio`) — vertical-to-horizontal permeability ratio (`k_harm / k_arith`)
+        * Anisotropy (`kv_kh_ratio`) — vertical-to-horizontal permeability ratio
+          $k_H/k_A$.
+
+    For samples $i$ selected by a zone/flag, the water saturation and
+    hydrocarbon pore-volume thickness are
+
+    $$
+    \\overline{S_w}_{PV}=\\frac{\\sum_i\\phi_{t,i}S_{w,i}h_i}
+                               {\\sum_i\\phi_{t,i}h_i},\\qquad
+    HCPV=\\sum_i\\phi_{t,i}(1-S_{w,i})h_i
+    $$
+
+    Permeability means follow the definitions in ``_weighted_zone_metrics``.
 
     Args:
         depth (np.ndarray or float): Depth, either MD or TVD.
@@ -230,6 +270,21 @@ def calc_reservoir_summary(
 
     Returns:
         pd.DataFrame: A DataFrame containing the reservoir summary in tabular format.
+
+    Assumptions:
+        - Uses true vertical thickness (TVT) from ``tvd`` when provided and
+          non-degenerate; otherwise uses measured depth (MD), which overestimates
+          thickness in deviated wells.
+        - Per-sample thickness inferred from depth caps gaps at ``1.5 * median_step``
+          so unlogged intervals do not inflate gross/net thickness or HCPV.
+        - ``vshale``, ``phit``, and ``swt`` must share a consistent basis
+          (fraction ``v/v``); permeability averages are analytical proxies, not
+          flow-based upscaling.
+
+    References:
+        Cardwell, W.T., Jr., and Parsons, R.L. (1945). Average Permeabilities
+        of Heterogeneous Oil Sands. Transactions of the AIME, 160(1), 34-42.
+        https://doi.org/10.2118/945034-g
     """
     logger.debug(
         f"Starting reservoir summary calculation with {len(depth)} data points"
@@ -467,6 +522,16 @@ def calc_reservoir_summary_wide(
     (`K_Geom`, `K_Arith`, `K_Harm`, `Kv_Kh`), integrated flow capacity (`KH_Sum`, `KH_Sum_Res`),
     and integrated hydrocarbon pore-volume thickness (`HCPV_Thickness`).
 
+    The principal integrated quantities are
+
+    $$
+    HCPV_{thickness}=\\sum_i\\phi_i(1-S_{w,i})h_i,\\qquad
+    NTG=\\frac{\\sum_i h_i\\,\\mathbf{1}_{net,i}}{\\sum_i h_i}
+    $$
+
+    Here $\\phi_i$ and $S_{w,i}$ use the requested porosity/saturation basis,
+    and $h_i$ is TVT-derived sample thickness when available.
+
     Args:
         depth: Measured depth array.
         vshale: Shale/clay volume fraction array.
@@ -487,6 +552,22 @@ def calc_reservoir_summary_wide(
 
     Returns:
         pd.DataFrame: Wide petrophysical summary table ready for Static Model handover.
+
+    Assumptions:
+        - Uses true vertical thickness (TVT) when ``tvd`` is supplied, otherwise
+          falls back to measured depth (MD) and records ``THICKNESS_BASIS``.
+        - Porosity, saturation, and cutoffs must share ``poro_sat_basis``
+          (``TOTAL`` or ``EFFECTIVE``); permeability averages are analytical
+          Cardwell-Parsons proxies.
+        - Net pay is capped so ``NET_PAY_TVT <= NET_RES_TVT <= GROSS_TVT`` per zone.
+
+    References:
+        Cardwell, W.T., Jr., and Parsons, R.L. (1945). Average Permeabilities
+        of Heterogeneous Oil Sands. Transactions of the AIME, 160(1), 34-42.
+        https://doi.org/10.2118/945034-g
+        Worthington, P.F. and Cosentino, L. (2005). The Role of Cutoffs in
+        Integrated Reservoir Studies. SPE Reservoir Evaluation & Engineering,
+        8(4), 276-290.
     """
     basis_norm = (
         "EFFECTIVE"
@@ -718,6 +799,7 @@ def _resolve_basis_cutoff(c_map: dict, kind: str, basis: Optional[str]):
     return None, None
 
 
+# provenance: exempt
 def flag_interval(
     vshale,
     phit,
@@ -814,6 +896,18 @@ def volumetric_method(
 
     Returns:
         tuple: A tuple of the generated random samples for (area, thickness, porosity, sw, bo, rf).
+
+    Assumptions:
+        - Field-unit inputs: ``area`` in acres, ``thickness`` in ft, ``porosity``,
+          ``water_saturation``, and ``recovery_factor`` in fraction (`v/v`),
+          ``volume_factor`` (``Bo``) in rb/stb.
+        - Parameters are sampled independently (zero cross-correlation); use
+          ``quick_pp.uncertainty.mc_volumetric_uncertainty`` for correlated
+          Latin Hypercube sampling.
+
+    References:
+        SPE, WPC, AAPG, SPEE, SEG, SPWLA, and EAGE (2018). Petroleum Resources
+        Management System (PRMS), Version 1.01.
     """
     logger.debug(
         f"Starting volumetric method calculation with random_state={random_state}"
@@ -917,6 +1011,20 @@ def mc_volumetric_method(
 
     Returns:
         tuple: A tuple containing arrays of `(volumes, area, thickness, porosity, water_saturation, volume_factor)`.
+
+    Assumptions:
+        - Wrapper around ``quick_pp.uncertainty.mc_volumetric_uncertainty`` for
+          oil STOIIP (``MMbbl``) using field units (acres, ft, fraction ``v/v``,
+          ``Bo`` in rb/stb) and independent Latin Hypercube marginals.
+        - Reported ``P10/P50/P90`` values are statistical quantiles of the
+          simulated volume distribution.
+
+    References:
+        SPE, WPC, AAPG, SPEE, SEG, SPWLA, and EAGE (2018). Petroleum Resources
+        Management System (PRMS), Version 1.01.
+        McKay, M.D., Beckman, R.J., and Conover, W.J. (1979). A Comparison of
+        Three Methods for Selecting Values of Input Variables in the Analysis of
+        Output from a Computer Code. Technometrics, 21(2), 239-245.
     """
     logger.info(f"Starting LHS Monte Carlo simulation with {n_try} trials")
 
@@ -1048,6 +1156,18 @@ def calculate_volume(
 
     Returns:
         float: Estimated volume in million barrels (MMbbl).
+
+    Assumptions:
+        - Deterministic oil STOIIP equation using field-unit conversion
+          ``7758 bbl/(acre·ft)`` (``43560 * 0.1781``): ``area`` in acres,
+          ``thickness`` in ft, ``porosity``, ``water_saturation``, and
+          ``recovery_factor`` in fraction (`v/v`), ``volume_factor`` (``Bo``)
+          in rb/stb.
+        - Not valid for dry gas (GIIP uses ``43560`` scf/acre·ft and ``Bg`` in rcf/scf).
+
+    References:
+        SPE, WPC, AAPG, SPEE, SEG, SPWLA, and EAGE (2018). Petroleum Resources
+        Management System (PRMS), Version 1.01.
     """
     return (
         x
@@ -1080,6 +1200,20 @@ def sensitivity_analysis(
         porosity_bound (tuple): (min, max) for porosity.
         water_saturation_bound (tuple): (min, max) for water saturation.
         volume_factor_bound (tuple): (min, max) for the volume factor.
+
+    Assumptions:
+        - Variance-based first-order Sobol sensitivity indices assume mutually
+          independent, uniformly distributed inputs across the specified
+          ``(min, max)`` bounds in field units (acres, ft, fraction ``v/v``, rb/stb).
+        - Uses ``2**10`` Saltelli base samples; second-order interaction indices
+          are omitted (``calc_second_order=False``).
+
+    References:
+        Sobol, I.M. (2001). Global Sensitivity Indices for Nonlinear Mathematical
+        Models and Their Monte Carlo Estimates. Mathematics and Computers in
+        Simulation, 55(1-3), 271-280.
+        Saltelli, A. (2002). Making Best Use of Model Evaluations to Compute
+        Sensitivity Indices. Computer Physics Communications, 145(2), 280-297.
     """
     from SALib.analyze.sobol import analyze
     from SALib.sample.saltelli import sample
@@ -1307,6 +1441,16 @@ def cutoffs_analysis(
     independent marginal cutoff sweeps, determining empirical cutoff thresholds corresponding
     to the specified target recovery percentile (default 95%) plus the joint retained HCPV %.
 
+    For a selected sample set, the HCPV basis is
+
+    $$
+    HCPV=\\sum_{i\\in\\mathrm{retained}}\\phi_i(1-S_{w,i})h_i
+    $$
+
+    where $h_i$ is the sample thickness (or equal sample weight when no
+    true-vertical-thickness column is supplied). The reported cutoffs are
+    data-dependent sensitivity results, not universal petrophysical limits.
+
     Args:
         df (pd.DataFrame): A DataFrame containing Vclay/Vshale, porosity, and saturation columns.
         percentile (float, optional): Target recovery percentage (50-99.9) of maximum HCPV. Defaults to 95.
@@ -1325,6 +1469,20 @@ def cutoffs_analysis(
     Returns:
         tuple[float, float, float] or dict: (optimal_vsh_cut, optimal_phit_cut, optimal_sw_cut),
                                             or full sensitivity dictionary when return_dict=True.
+
+    Assumptions:
+        - Marginal 1D sweeps evaluate each property independently against total
+          hydrocarbon pore volume (HCPV); the joint retained HCPV may be lower
+          than the marginal target percentile due to parameter interaction.
+        - Porosity, shale volume, and saturation are in fraction (`v/v`); uses
+          TVT weights when ``TVD``/``TVDSS`` is provided, otherwise MD.
+        - Explicit water legs (``FLUID_TYPE``) and coal seams are excluded from
+          the baseline HCPV when those columns are present.
+
+    References:
+        Worthington, P.F. and Cosentino, L. (2005). The Role of Cutoffs in
+        Integrated Reservoir Studies. SPE Reservoir Evaluation & Engineering,
+        8(4), 276-290.
     """
     logger.debug(
         f"Starting cutoffs sensitivity analysis (target percentile={percentile}%)"

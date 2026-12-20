@@ -1224,15 +1224,16 @@ def estimate_hc_hydrogen_index(rho_hc, fluid_type: str = "auto"):
 
     Uses the Gaymard & Poupon (1968) two-regime linear simplification:
 
-    * gas: ``HI = 2.2 * rho_hc``
-    * oil: ``HI = min(rho_hc + 0.3, 1.00)``
+    * gas: $HI=2.2\\rho_{hc}$
+    * oil: $HI=\\min(\\rho_{hc}+0.3,1.00)$
 
     Oil HI is capped at ``1.00`` (fresh-water equivalent, Schlumberger 1989 /
     Kleinberg & Vinegar 1996) so constant-mode reservoir oil does not
     spuriously exceed water HI and invert the NPHI shift direction.
 
     With ``fluid_type="auto"`` the regime is chosen by density (gas when
-    ``rho_hc <= 0.25`` g/cc). Both regimes give 0.55 at 0.25 g/cc, so the auto
+    $\\rho_{hc}\\leq0.25$ g/cc). Both regimes give $HI=0.55$ at
+    $\\rho_{hc}=0.25$ g/cc, so the auto
     switch is continuous. ``"gas"`` or ``"oil"`` force a regime, which matters
     for dense gas / light condensate (about 0.25-0.4 g/cc) where density alone
     is ambiguous.
@@ -1276,14 +1277,15 @@ def neu_den_xplot_hc_correction_angle(
     """Estimate the hydrocarbon correction angle on the NPHI-RHOB crossplot.
 
     Replacing mud filtrate / formation water with hydrocarbon lowers NPHI by
-    ``phi * Shc * (HI_water - HI_hc) + delta_phi_Nex`` and RHOB by
-    ``phi * Shc * (rho_water - rho_hc)``. Both ``rho_water`` and ``rho_hc``
+    $\\phi S_{hc}(HI_w-HI_{hc})+\\Delta\\phi_{Nex}$ and RHOB by
+    $\\phi S_{hc}(\\rho_w-\\rho_{hc})$. Both $\\rho_w$ and $\\rho_{hc}$
     must be supplied in the same density frame (either both true densities or
     both apparent electron densities; see `brine_apparent_density` and
     `hydrocarbon_apparent_density`).
 
-    The correction vector satisfies:
-        ``tan(angle) = dRHOB / dNPHI = (rho_water - rho_hc) / dHI_eff``
+    The correction vector satisfies
+    $\\tan(\\theta)=\\Delta RHOB/\\Delta NPHI=
+    (\\rho_w-\\rho_{hc})/\\Delta HI_{eff}$
     measured counter-clockwise from the positive NPHI (horizontal) axis,
     matching `neu_den_xplot_hc_correction`.
 
@@ -1373,17 +1375,21 @@ def invaded_zone_hc_correction(
 ):
     """Correct NPHI/RHOB using self-consistent invaded-zone saturation iteration.
 
-    The invaded-zone hydrocarbon saturation ``S_hi = 1 - S_xo`` is searched
+    The invaded-zone hydrocarbon saturation $S_{hi}=1-S_{xo}$ is searched
     from 0 to ``max_shc`` in 0.01 increments. For each candidate ``S_hi``:
-      1. Self-consistent porosity ``phi(S_hi)`` is solved from clay-adjusted
+      1. Self-consistent porosity $\\phi(S_{hi})$ is solved from clay-adjusted
          matrix density and the apparent electron density of the mixed flushed-
-         zone fluid ``rho_fl,app(S_hi) = (1 - S_hi)*rho_mf,app + S_hi*rho_hc,app``.
-      2. Bulk density restoration is ``dRHOB = phi(S_hi) * S_hi * (rho_mf,app - rho_hc,app)``.
+         zone fluid
+         $\\rho_{fl,app}(S_{hi})=(1-S_{hi})\\rho_{mf,app}+S_{hi}\\rho_{hc,app}$.
+      2. Bulk density restoration is
+         $\\Delta RHOB=\\phi(S_{hi})S_{hi}(\\rho_{mf,app}-\\rho_{hc,app})$.
       3. Freshwater-calibrated neutron restoration is
-         ``dNPHI = phi(S_hi) * S_hi * (HI_mf - HI_hc) + dPhi_Nex(S_hi)``,
-         where ``dPhi_Nex`` is the excess Segesman & Liu (1971) excavation
+         $\\Delta NPHI=\\phi(S_{hi})S_{hi}(HI_{mf}-HI_{hc})
+         +\\Delta\\phi_{Nex}(S_{hi})$,
+         where $\\Delta\\phi_{Nex}$ is the excess Segesman & Liu (1971) excavation
          effect above the 100%-filtrate baseline.
-      4. The candidate minimizing ``|Vsh_DN(NPHI + dNPHI, RHOB + dRHOB) - Vsh_GR|``
+      4. The candidate minimizing
+         $|V_{sh,DN}(NPHI+\\Delta NPHI,RHOB+\\Delta RHOB)-V_{sh,GR}|$
          is selected.
 
     Apparent electron densities for both mud filtrate (WBM brine or OBM/SBM
@@ -1596,8 +1602,8 @@ def sxo_hc_correction(
     Implements the flushed-zone mixing equations without requiring ``VSH_GR``
     anchoring (suitable for radioactive/feldspathic sands and carbonates):
 
-    * ``delta_rhob = phi * (1 - Sxo) * (rho_mf_eff - rho_hc_eff)``
-    * ``delta_nphi = phi * (1 - Sxo) * (hi_mf - hi_hc) + delta_phi_Nex``
+    * $\\Delta RHOB=\\phi(1-S_{xo})(\\rho_{mf,eff}-\\rho_{hc,eff})$
+    * $\\Delta NPHI=\\phi(1-S_{xo})(HI_{mf}-HI_{hc})+\\Delta\\phi_{Nex}$
 
     When ``use_apparent_hc_density=True``, BOTH ``rho_mf`` and ``rho_hc`` are
     converted to Compton density-tool apparent electron densities via
@@ -1749,7 +1755,9 @@ def den_correction(
 ):
     """Reconstruct bulk density from neutron porosity and gamma-ray shale volume.
 
-    Assumes ``vsh_gr = vsh_dn = (phin - phid) / (phin_sh - phid_sh)`` and solves for
+    Assumes
+    $V_{sh,GR}=V_{sh,DN}=(\\phi_{n}-\\phi_d)/(\\phi_{n,sh}-\\phi_{d,sh})$
+    and solves for
     density porosity, then converts it to bulk density. Intended for bad-hole
     (washout) RHOB reconstruction in **water-bearing** intervals.
 
@@ -1757,7 +1765,7 @@ def den_correction(
         * ``vsh_gr`` is interpreted as **bulk** clay volume.
         * ``nphi`` must be water-filled or already **hydrocarbon-corrected**
           (e.g. NPHI_HC). Gas-depressed NPHI yields an artificially high RHOB
-          (in clean sand ``phid = nphi``).
+          (in clean sand $\\phi_d=\\phi_n$).
         * Use `den_correction_params_from_endpoints` to derive
           ``rho_ma``, ``phin_sh`` and ``phid_sh`` consistent with the
           neutron-density crossplot endpoints.
@@ -1802,8 +1810,9 @@ def neu_correction(
     """Reconstruct water-filled neutron porosity from bulk density and gamma-ray shale volume.
 
     Exact crossplot-consistent inverse of :func:`den_correction`. Assumes
-    ``vsh_gr = vsh_dn = (phin - phid) / (phin_sh - phid_sh)`` and solves for
-    neutron porosity from density porosity ``phid = (rho_ma - rhob) / (rho_ma - rho_water)``.
+    $V_{sh,GR}=V_{sh,DN}=(\\phi_n-\\phi_d)/(\\phi_{n,sh}-\\phi_{d,sh})$
+    and solves for neutron porosity from density porosity
+    $\\phi_d=(\\rho_{ma}-\\rho_b)/(\\rho_{ma}-\\rho_w)$.
     Intended for reconstructing severely washed-out NPHI using a cleanly repaired
     bulk density (e.g. from Sonic/Gardner or washout-tolerant Multivariate Ridge).
 
@@ -3120,7 +3129,7 @@ def reconstruct_badhole_rhob(
           (``R² >= 0.20`` and ``RMSE <= 0.18 g/cc``), then locally calibrated Gardner (from ``DTC``),
           then physics ``den_correction`` (``NPHI + VSH_GR``).
         * ``"multivariate"``: Good-hole Ridge regression with 5-block depth cross-validation.
-        * ``"gardner"``: Locally calibrated Gardner (``RHOB = a * Vp^b``) from ``DTC`` (us/ft).
+        * ``"gardner"``: Locally calibrated Gardner ($RHOB=aV_p^b$) from ``DTC`` (us/ft).
         * ``"den_correction"``: Physics reconstruction from ``NPHI`` and ``VSH_GR``/``GR``.
 
     Returns:
@@ -4043,9 +4052,10 @@ def _reconstruct_dtc_faust(
 ) -> tuple[np.ndarray, list[str], dict, dict] | None:
     """Reconstruct compressional slowness (DTC in us/ft) via locally calibrated Faust relation.
 
-    Fits ``log(DTC) = c0 + c1 * log(depth) + c2 * log(RT)`` on good-hole (preferring
+    Fits $\\log(DTC)=c_0+c_1\\log(z)+c_2\\log(R_t)$ on good-hole (preferring
     water-bearing) samples with 5-block depth cross-validation. Falls back to the classic
-    Faust (1953) relation ``Vp(ft/s) = 1948 * (z_ft * RT)^(1/6)`` when calibration samples
+    Faust (1953) relation
+    $V_p(\\mathrm{ft/s})=1948(z_{ft}R_t)^{1/6}$ when calibration samples
     are insufficient.
     """
     rt_ok = np.isfinite(rt) & (rt > 0.0)
@@ -4155,10 +4165,10 @@ def _greenberg_castagna_vs_ms(
     """Estimate wet shear velocity (m/s) via Greenberg & Castagna (1992) Voigt-Reuss-Hill mixing.
 
     Uses standard empirical polynomials (in km/s):
-    - Sandstone: ``Vs = 0.80416 * Vp - 0.85588``
-    - Shale: ``Vs = 0.76969 * Vp - 0.86735``
-    - Limestone: ``Vs = -0.05508 * Vp^2 + 1.01677 * Vp - 1.03049``
-    - Dolomite: ``Vs = 0.58321 * Vp - 0.07775``
+    - Sandstone: $V_s=0.80416V_p-0.85588$
+    - Shale: $V_s=0.76969V_p-0.86735$
+    - Limestone: $V_s=-0.05508V_p^2+1.01677V_p-1.03049$
+    - Dolomite: $V_s=0.58321V_p-0.07775$
     """
     vp_km = np.clip(vp_ms / 1000.0, 1.2, 7.5)
     vs_sand = np.maximum(0.80416 * vp_km - 0.85588, 0.3)
@@ -4729,12 +4739,12 @@ def reconstruct_badhole_dts(
 
     Runs after DTC and RHOB reconstruction so repaired ``DTC_CORR`` and ``RHOB_DEN_CORR``
     anchor shear reconstruction without propagating monopole or density washout errors.
-    Enforces physical ``Vp/Vs`` bounds (``1.42 <= DTS/DTC <= 3.0``) so reconstructed shear
+    Enforces physical $V_p/V_s$ bounds ($1.42\\leq DTS/DTC\\leq3.0$) so reconstructed shear
     never yields unphysical negative Poisson's ratios.
 
     Supported methods:
         * ``"auto"``: Good-hole Ridge (``DTC``, ``RHOB``, ``GR``/``VSH_GR``, ``DEPTH``) ->
-          locally calibrated Castagna mudrock line (``Vs = a * Vp + b``).
+          locally calibrated Castagna mudrock line ($V_s=aV_p+b$).
         * ``"multivariate"``: Good-hole Ridge regression with 5-block depth cross-validation.
         * ``"castagna"``: Locally calibrated Castagna mudrock line (fallback: Castagna 1985).
 

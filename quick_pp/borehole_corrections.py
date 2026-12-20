@@ -253,17 +253,21 @@ def gr_borehole_correction(
 ):
     """Correct gamma ray for borehole KCl potassium and mud attenuation.
 
-    Borehole ``40K`` signal originates in the mud annulus and is subtracted
-    before applying the formation mud-attenuation multiplier:
-    ``GR_corr = max(0, (GR_raw - GR_K_mud) * exp(exponent))``.
+    Borehole $^{40}\\mathrm{K}$ signal originates in the mud annulus and is
+    subtracted before applying the formation mud-attenuation multiplier:
+
+    $$
+    GR_{corr}=\\max\\!\\left(0,(GR_{raw}-GR_{K,mud})e^{exponent}\\right).
+    $$
 
     ``mud_potassium_pct`` is elemental ``% K`` (~16 API per ``% K`` scaled by
     fractional annulus area). ``mud_kcl_pct`` is ``% KCl`` by weight, converted
     to elemental ``% K`` via ``K_FRACTION_IN_KCL = 0.5244`` (~8.4 API per
     ``% KCl``).
 
-    The attenuation exponent is ``mu * geom * (rho_mud * (d_hole - d_tool) -
-    rho_ref * (d_ref - d_tool))`` (cm, g/cc). By default the reference hole is
+    The attenuation exponent is
+    $\\mu\\,geom\\,[\\rho_{mud}(d_{hole}-d_{tool})-
+    \\rho_{ref}(d_{ref}-d_{tool})]$ (cm, g/cc). By default the reference hole is
     the bit size at 9 ppg, so a gauge hole in 9 ppg mud is unchanged; pass
     ``reference_hole_in`` (for example the tool calibration hole) to reference a
     fixed hole instead. The attenuation factor is clipped to [0.5, 2.5].
@@ -429,8 +433,8 @@ def density_mudcake_correction(
     confidence. An optional ``residual_drho_gain`` (default 0) adds a fraction of
     the DRHO excess over ``drho_limit``.
 
-    For uncompensated density (no DRHO) a two-layer estimate is used:
-    ``delta = 0.06 * wall_gap_in * max(rhob - rho_mudcake, 0)``.
+    For uncompensated density (no DRHO), the two-layer estimate is
+    $\\delta=0.06\\,wall\\_gap_{in}\\max(\\rho_b-\\rho_{mudcake},0)$.
     """
     rhob_arr = np.asarray(rhob, dtype=float)
     cali_arr = np.asarray(cali, dtype=float)
@@ -460,8 +464,9 @@ def resistivity_borehole_correction(
     """Remove excess borehole (washout mud) contribution from apparent resistivity.
 
     Conductivity-space mixing over the washout annulus above ``ref_hole_in`` (bit size):
-    ``Ca = (1-g) Ct + g Cm`` with ``g = g0 * max((d^2 - ref^2) / ref^2, 0)``
-    (clipped to 0.15). In-gauge holes (``d <= ref``) and oil/synthetic mud (no
+    $C_a=(1-g)C_t+gC_m$, with
+    $g=g_0\\max((d^2-d_{ref}^2)/d_{ref}^2,0)$ (clipped to $0.15$).
+    In-gauge holes ($d\\leq d_{ref}$) and oil/synthetic mud (no
     conductive mud, ``rm`` NaN) return the input unchanged.
     """
     r_arr = np.clip(np.asarray(r, dtype=float), 1e-3, 1e5)
@@ -527,9 +532,10 @@ def invert_invasion_profile(
     """Invert deep/medium/shallow/micro resistivity for Rt, Rxo and invasion diameter.
 
     For induction/propagation tools, solves a conductivity-space step-profile
-    ``C_k = (1 - J_k(di)) Ct + J_k(di) Cxo``. For laterolog tools
+    $C_k=(1-J_k(d_i))C_t+J_k(d_i)C_{xo}$. For laterolog tools
     (``res_tool="laterolog"``), solves the series resistivity-space step-profile
-    ``R_k = (1 - J_k(di)) Rt + J_k(di) Rxo`` with ``J_k = 1 - exp(-(di/r_k)^2)``.
+    $R_k=(1-J_k(d_i))R_t+J_k(d_i)R_{xo}$, with
+    $J_k=1-\\exp(-(d_i/r_k)^2)$.
     When both ``rs`` (shallow mandrel, 10 in) and ``rxo`` (microresistivity pad,
     4 in) are supplied, all four radial channels constrain the step profile.
     With three or four curves di is searched on a grid; with two curves di is
@@ -658,8 +664,8 @@ def classify_invasion_profile(
 ) -> Dict[str, np.ndarray]:
     """Interpret the observed Rxo/Rt against the expected Rmf/Rw contrast.
 
-    In a clean water zone ``Rxo/Rt ~ Rmf/Rw`` (both at formation temperature); a
-    hydrocarbon zone gives a lower ratio by ``(Sw/Sxo)^n``. Codes
+    In a clean water zone $R_{xo}/R_t\\sim R_{mf}/R_w$ (both at formation
+    temperature); a hydrocarbon zone gives a lower ratio by $(S_w/S_{xo})^n$. Codes
     (``INVASION_PROFILE``): 0 unknown/uninformative (Rmf ~ Rw or not inverted),
     1 water-like, 2 hydrocarbon-like, 3 anomalous (more contrast than possible:
     check depth shift, shoulder beds, tool), 4 no invasion despite expected
@@ -668,7 +674,7 @@ def classify_invasion_profile(
     When ``phi`` (porosity, v/v) is supplied, porous zones (``phi >=
     phi_tight_cutoff``) with fresh mud (``Rmf >> Rw``) and ``Rxo ~ Rt`` stay
     classified as hydrocarbon-like (code 2) rather than tight (code 4), since
-    ``(Sw/Sxo)^n`` offsets ``Rmf/Rw``.
+    $(S_w/S_{xo})^n$ offsets $R_{mf}/R_w$.
     """
     rt = np.asarray(rt, dtype=float)
     rxo = np.asarray(rxo, dtype=float)
@@ -1867,7 +1873,7 @@ def confidence_weighted_curve(
 ) -> pd.Series:
     """Blend a curve with a local lithology-consistent trend according to per-sample confidence.
 
-    ``out = w * value + (1 - w) * trend`` where the trend is the local median of
+    $out=w\\,value+(1-w)\\,trend$, where the trend is the local median of
     high-confidence samples (``conf >= good_conf`` and not in ``exclude_mask``),
     and ``w`` rescales ``conf`` linearly from 0 at ``min_conf`` to 1 at ``good_conf``.
 

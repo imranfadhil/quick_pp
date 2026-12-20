@@ -1,6 +1,6 @@
 # Repository Engineering & Petrophysics Guardrails (`AGENTS.md`)
 
-This file is the authoritative instruction contract for AI coding agents, vibe coders, and human contributors working in `quick_pp`. Every rule below corresponds to a production invariant and/or an automated CI gate.
+This file is the authoritative instruction contract for AI coding agents, vibe coders, and human contributors working in `quick_pp`. Every rule below corresponds to a production invariant, an automated CI gate, or a mandatory technical verification standard.
 
 ---
 
@@ -12,7 +12,13 @@ This file is the authoritative instruction contract for AI coding agents, vibe c
 
 ---
 
-## 2. Subsurface Physics & Data Integrity Non-Negotiables
+## 2. Subsurface Physics, Literature Provenance & Data Integrity Non-Negotiables
+- **Literature-Backed Formulations Only:** Every petrophysical equation, empirical correlation, saturation-height function, permeability transform, or rock-physics model added or modified in `quick_pp` MUST trace to a verifiable primary publication or formal industry specification (e.g., Archie 1942; Waxman & Smits 1968; Clavier et al. 1984; Thomas & Stieber 1975; Timur 1968; Coates & Dumanoir 1974; Leverett 1941; Brooks & Corey 1964; API RP 40). Never invent undocumented algebraic blends or arbitrary "tuning" multipliers.
+- **Mandatory Docstring Provenance (`References:` & `Assumptions:`):** Public calculation functions in `quick_pp/` physics modules (enforced via `tests/test_petrophysics_provenance_guardrails.py` / `tests/test_repository_guardrails.py`) and user-facing report/methodology generators must document in their docstring:
+  1. **Primary Citation (`References:`):** Author(s), year, title/venue (or formal standard ID). Never fabricate citations, DOIs, or equation numbers—if an exact bibliographic detail cannot be verified from the repo or provided sources, mark it `[CITATION NEEDED]` (which fails CI merge until resolved) and ask.
+  2. **Unit & Variable Basis:** Exact expected units and physical basis for every term (e.g., $\phi$ in `v/v` vs. `%`, $R_w$ at formation temperature $T_f$, $V_{cl}$ dry clay vs. $V_{sh}$ wet shale).
+  3. **Validity Envelope (`Assumptions:`):** Lithology, salinity, fluid, or stress assumptions where the correlation breaks down.
+- **Thermodynamic & Physical Output Invariants:** Enforce physical bounds explicitly (e.g., $0 \le \phi < 1$, $0 \le V_{sh} \le 1$, $0 \le S_w \le 1$, $k \ge 0$, $\sum V_i = 1$ in multi-mineral/bulk-volume solvers). When noisy logs or uncalibrated endpoints push raw analytical solutions outside physical bounds, preserve diagnostic visibility (or flag out-of-bounds quality) separately from clamped physical outputs rather than silently masking bad matrix/fluid parameters.
 - **Nulls & Depth Gaps:** Never interpolate straight lines across unlogged depth gaps or `-999.25` sentinels. Thickness integration (`ressum.py`, `upscaling.py`) must cap step thickness (`<= 1.5 * median_step`) and preserve `VALID_H` so HCPV is conserved. Frontend plotting (`curveDecimation.ts`) must split segments on nulls/gaps (`connectgaps: false`).
 - **Elevation Datum (`TVDSS`):** Fluid pressure / gradient / FWL calculations (`fpt.py`) and overburden integration (`geomechanics.py`) require an explicit KB/DFE elevation datum (plus `water_depth_m` / `air_gap_m` offshore). Never substitute MD for TVDSS silently.
 - **Core Analysis & Depth Alignment:** Guard core tie-points against depth inversions (`DepthInversionError`) and excessive stretch/squeeze (`depth_alignment.py`). Enforce API RP 40 stress/permeability basis homogeneity (`InvalidCoreBasisError` / `MixedCoreBasisError`) — never silently mix ambient air permeability with NOBP Klinkenberg permeability.
@@ -55,13 +61,14 @@ CI (`openapi-contract` and `frontend` jobs, path-filtered to backend/API PRs) fa
 - **Zero-Warning Svelte & A11y Gate:** `npm run check` runs `svelte-check --fail-on-warnings`, turning all TypeScript diagnostics and Svelte accessibility warnings (`a11y_*`) into hard CI failures.
 - **Keyboard & Semantic Accessibility (WCAG 2.1 AA):** Use native `<button>`/`<a>` elements (not clickable `<div>`s without keyboard handlers and roles), associate `<label for=...>` with form inputs, add `aria-label` on icon-only controls, and preserve visible focus states.
 - **Scientific Clarity & Units:** Display explicit Units of Measure (aligned with `quick_pp/core/units.py`) on every numeric input, KPI card, table column, and plot axis. Render missing/null values clearly (`—` / `N/A`) rather than `0`, and never set `connectgaps: true` on log plots (statically enforced).
-- **Transparent State & Provenance:** Clearly surface loading, empty, stale-lineage, QC gate status, and RFC 7807 remediation messages. Require explicit confirmation before destructive deletes, manual overrides, or AI/MCP writes.
+- **Transparent State & Provenance:** Clearly surface loading, empty, stale-lineage, QC gate status, model citation/basis metadata, and RFC 7807 remediation messages. Require explicit confirmation before destructive deletes, manual overrides, or AI/MCP writes.
 - **Design System Consistency:** Reuse `shadcn-svelte` / `bits-ui` primitives under `quick_pp/app/frontend/src/lib/components/ui/` and Tailwind tokens in `layout.css`. Pair color encodings on plots with secondary visual cues (line style, markers, hover readouts) for colorblind legibility.
 
 ---
 
 ## 6. Testing & Code Hygiene Rules
 - **Domain-named tests ONLY:** Never name test files, functions, or docstrings with `sprint*`, `phase*`, or `step*` milestone prefixes (e.g., use `test_units_and_las_hygiene.py`, never `test_sprint2.py`). Both filenames and function names are statically enforced by `tests/test_repository_guardrails.py`.
+- **Analytical & Boundary-Condition Benchmarks:** Unit tests for new or modified petrophysics math must verify against published worked examples, limiting analytical cases (e.g., $V_{sh} \to 0$ reducing shaly-sand $S_w$ to clean-sand Archie; $S_w = 1.0$ in 100% wet rock when $R_t = R_o$; `NaN` propagation), and dimensional consistency—not just snapshot regression against the agent's own output.
 - **Ruff & Security Lint Clean:** Zero unused imports (`F401`), unused locals (`F841`), redundant `sorted(list(...))` (`C414`), or Bandit/security findings (`--select S`) in `quick_pp/core/`, `quick_pp/constants.py`, `quick_pp/app/backend/api/v1/`, `quick_pp/app/backend/fastapi_mlflow/`, `json_sanitize.py`, and `parquet_store.py`.
 - **Verification honesty:** Never claim tests, checks, or standard compliance passed without actually running/verifying them; explicitly report anything skipped or blocked.
 - **Required verification before finishing any code change:**
@@ -82,9 +89,10 @@ CI (`openapi-contract` and `frontend` jobs, path-filtered to backend/API PRs) fa
 ---
 
 ## 7. Engineering Judgment & Critical Evaluation
-- **Evaluate against named standards, not hype:** For non-trivial changes, check for material gaps against applicable standards (e.g., API RP 40, Energistics UoM, SPE PRMS, SPWLA conventions, RFC 7807, OWASP, WCAG 2.1 AA) — only where relevant to the task.
-- **Be candid, not agreeable:** Do not over-boost or rubber-stamp proposals. If an idea conflicts with subsurface physics, adds unjustified complexity, or solves the wrong problem, say so directly with the trade-off and a simpler alternative.
+- **Evaluate against named standards and primary literature, not hype:** Check non-trivial changes for material gaps against formal standards (CWLS LAS 2.0/3.0, Energistics UoM/WITSML, API RP 40, SPE-PRMS, RFC 7807, OWASP, WCAG 2.1 AA) and foundational petrophysical literature (SPWLA / SPE / *Petrophysics* / *Geophysics*) — only where relevant to the task.
+- **Distinguish formal standards from established methods:** Do not label an empirical correlation or interpretation workflow an "industry standard" unless citing an actual standards body specification. Refer to peer-reviewed formulations and field heuristics accurately as *established methods*, *published correlations*, or *industry best practices*, stating any simplifying assumptions openly.
+- **Be candid, not agreeable:** Do not over-boost or rubber-stamp proposals. If an idea conflicts with subsurface physics, violates a correlation's validity envelope, adds unjustified complexity, or solves the wrong problem, say so directly with the trade-off and a simpler alternative.
 - **Gate scope pragmatically:** Include correctness, physics, and security fixes in-scope. Report optional or future improvements concisely as follow-ups rather than silently expanding the diff.
-- **Ask instead of guessing on ambiguous inputs:** When a required petrophysical input, datum, or standard basis is missing or ambiguous, stop and ask (or raise a typed domain error) rather than inventing a convenient default.
+- **Ask instead of guessing on ambiguous inputs:** When a required petrophysical input, datum, citation, or standard basis is missing or ambiguous, stop and ask (or raise a typed domain error) rather than inventing a convenient default.
 - **Minimal-diff discipline:** Avoid drive-by refactors, speculative wrappers, or unrelated edits to legacy `services/*.py` files.
-- **Prefer evidence over opinion:** Back critiques and gap claims with code paths, test results, measurements, or specific standard requirements; distinguish hard defects from judgment calls.
+- **Prefer evidence over opinion:** Back critiques and gap claims with code paths, test results, measurements, primary citations, or specific standard clauses; distinguish hard defects from judgment calls.

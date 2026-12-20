@@ -217,14 +217,19 @@ def j_xplot(
 
 # Best-fit functions
 def _robust_fit_j_logspace(sw, j, dampen_outliers=True, a_max=50.0, edge_ref=None):
-    """Robust log-space IRLS fit for Leverett-J curve J = a * Swn^(-b) with outlier and asymptote dampening.
+    """Robust log-space IRLS fit for the Leverett-J curve.
+
+    $$
+    J=aS_{wn}^{-b}
+    $$
 
     Args:
         sw: Water saturation (or normalized water saturation) values.
         j: Leverett-J or Pseudo-J values.
         dampen_outliers (bool, optional): Apply Tukey/Huber IRLS and asymptote dampening. Defaults to True.
         a_max (float, optional): Upper bound for multiplier constant ``a``. Use a larger value
-            (e.g. ``1e7``) for simplified height-form Pseudo-J ``h * sqrt(k / phi)``. Defaults to 50.0.
+            (e.g. ``1e7``) for simplified height-form Pseudo-J
+            $h\\sqrt{k/\\phi}$. Defaults to 50.0.
         edge_ref (array-like, optional): Normalized saturation (Swn) of each point, same length as ``sw``.
             The asymptote dampening windows (Swn <= 0.055 near Swirr, Swn >= 0.90 near entry) are
             defined on Swn. When fitting on raw Sw, pass Swn here so the windows are applied to the
@@ -537,8 +542,8 @@ def perm_transform(poro, a, b, equation_type="power_law"):
         poro (float or np.ndarray): Porosity (frac).
         a (float): Multiplier constant from the best-fit curve.
         b (float): Exponent or semi-log slope constant from the best-fit curve.
-        equation_type (str, optional): ``'power_law'`` (``a * poro**b``) or
-            ``'semilog_exp'`` (``a * 10**(b * poro)``). Defaults to ``'power_law'``.
+        equation_type (str, optional): ``'power_law'`` ($K=a\\phi^b$) or
+            ``'semilog_exp'`` ($K=a10^{b\\phi}$). Defaults to ``'power_law'``.
 
     Returns:
         float or np.ndarray: Permeability (mD).
@@ -558,9 +563,13 @@ MULTIVARIATE_PREDICTOR_ORDER = ("VSHALE", "SWIRR", "DT")
 def _transform_extra_predictor(name: str, values: np.ndarray) -> np.ndarray:
     """Transform an auxiliary permeability predictor into log10(K) regression space.
 
-    - ``VSHALE``: linear (``10^(c * VSHALE)``), well-behaved at VSHALE == 0.
-    - ``SWIRR``: log10 (``SWIRR^c``), matching Timur/Coates/Tixier power-law form.
-    - ``DT``: linear in us/ft (``10^(c * DT)``).
+    $$
+    f_{V_{sh}}=10^{c_{V_{sh}}V_{sh}},\\qquad
+    f_{S_{wirr}}=S_{wirr}^{c_{S_{wirr}}},\\qquad
+    f_{DT}=10^{c_{DT}DT}
+    $$
+
+    The $V_{sh}$ transform remains finite at zero shale volume.
     """
     key = str(name).strip().upper()
     arr = np.asarray(values, dtype=float)
@@ -579,14 +588,19 @@ def eval_multivariate_poroperm(
 ):
     """Evaluate univariate or multivariate log-linear permeability transform.
 
-    Supports both porosity forms:
-    - ``power_law``: ``K = a * poro^b * prod_i(term_i)``
-    - ``semilog_exp``: ``K = a * 10^(b * poro) * prod_i(term_i)``
+    Supports these forms, where $f_j$ are the auxiliary predictor factors:
 
-    where each auxiliary predictor term is:
-    - ``VSHALE``: ``10^(c_vsh * VSHALE)``
-    - ``SWIRR``: ``SWIRR^(c_swirr)``
-    - ``DT``: ``10^(c_dt * DT)``
+    $$
+    K=a\\phi^b\\prod_j f_j
+    \\quad\\text{or}\\quad
+    K=a10^{b\\phi}\\prod_j f_j
+    $$
+
+    $$
+    f_{V_{sh}}=10^{c_{V_{sh}}V_{sh}},\\qquad
+    f_{S_{wirr}}=S_{wirr}^{c_{S_{wirr}}},\\qquad
+    f_{DT}=10^{c_{DT}DT}.
+    $$
     """
     is_scalar = np.isscalar(poro)
     poro_arr = np.asarray(poro, dtype=float)
@@ -631,7 +645,7 @@ def fit_multivariate_poroperm(
         extra_values: Optional mapping of predictor name (``'VSHALE'``, ``'SWIRR'``,
             ``'DT'``) to 1-D array aligned with ``poro`` and ``perm``.
         constrain_physical: When True (default), enforces physical sign bounds
-            (``b >= 0``, ``c_VSHALE <= 0``, ``c_SWIRR <= 0``; ``DT`` unconstrained).
+            ($b\\geq0$, $c_{V_{sh}}\\leq0$, $c_{S_{wirr}}\\leq0$; $c_{DT}$ unconstrained).
 
     Returns:
         dict with keys ``a``, ``b``, ``c`` (VSHALE slope if active), ``extra_coeffs``,
@@ -834,8 +848,8 @@ def fit_poroperm_curve(poro, perm, equation_type="power_law"):
     Args:
         poro (array-like): Core porosity (frac).
         perm (array-like): Core permeability (mD).
-        equation_type (str, optional): ``'power_law'`` (``K = a * poro^b``) or
-            ``'semilog_exp'`` (``K = a * 10^(b * poro)``). Defaults to ``'power_law'``.
+        equation_type (str, optional): ``'power_law'`` ($K=a\\phi^b$) or
+            ``'semilog_exp'`` ($K=a10^{b\\phi}$). Defaults to ``'power_law'``.
 
     Returns:
         tuple: a and b constants from the best-fit curve.
@@ -1252,7 +1266,11 @@ def fit_pseudo_j_params(
     min_points: int = 4,
     dampen_outliers: bool = True,
 ) -> dict:
-    """Fit Pseudo-J power-law parameters ``J_pseudo = a * Sw^(-b)`` per rock type or globally.
+    """Fit Pseudo-J power-law parameters per rock type or globally.
+
+    $$
+    J_{pseudo}=aS_w^{-b}
+    $$
 
     Uses optional equal-count quantile binning in ``log(J_pseudo)`` space to prevent
     thick homogeneous pay intervals from dominating transition-zone leverage, followed
@@ -1442,7 +1460,16 @@ def sw_shf_cuddy(phit, depth, fwl, gw, ghc, a, b, unit="imperial", clip=True):
 
 
 def _height_to_pc(depth, fwl, gw, ghc, unit="imperial"):
-    """Reservoir capillary pressure [psi] from height above FWL: Pc = h * (gw - ghc) * 0.433."""
+    """Reservoir capillary pressure [psi] from height above FWL.
+
+    $$
+    P_c=h(\\rho_w-\\rho_{hc})c_{unit},\\qquad
+    h=\\max(\\mathrm{FWL}-\\mathrm{TVDSS},0)
+    $$
+
+    Here $c_{unit}=0.433$ psi/ft per g/cm$^3$ for imperial depths, or
+    $0.433\\times3.28084$ psi/m per g/cm$^3$ for metric depths.
+    """
     conv = 0.433 * 3.28084 if str(unit).strip().lower() in ("metric", "m") else 0.433
     h = np.maximum(np.asarray(fwl, dtype=float) - np.asarray(depth, dtype=float), 0.0)
     return h * (float(gw) - float(ghc)) * conv
@@ -1451,10 +1478,14 @@ def _height_to_pc(depth, fwl, gw, ghc, unit="imperial"):
 def brooks_corey_pc_func(pc, swirr, pd, lam):
     """Water saturation from capillary pressure with the Brooks-Corey (1964) model.
 
-    .. math::
-
-        S_w = S_{wirr} + (1 - S_{wirr}) \\left(\\frac{P_d}{P_c}\\right)^{\\lambda}
-        \\quad (P_c > P_d), \\qquad S_w = 1 \\quad (P_c \\le P_d)
+    $$
+    S_w=
+    \\begin{cases}
+    S_{wirr}+(1-S_{wirr})\\left(\\frac{P_d}{P_c}\\right)^\\lambda,
+      & P_c>P_d,\\\\
+    1, & P_c\\leq P_d.
+    \\end{cases}
+    $$
 
     Args:
         pc (float or np.ndarray): Capillary pressure (same unit as ``pd``).
@@ -1519,10 +1550,14 @@ def fit_brooks_corey_pc(sw, pc):
 def thomeer_func(pc, bv_inf, pd, g):
     """Bulk volume occupied by the non-wetting phase from the Thomeer (1960) hyperbola.
 
-    .. math::
-
-        B_v = B_{v\\infty} \\exp\\!\\left(\\frac{-G}{\\log_{10}(P_c / P_d)}\\right)
-        \\quad (P_c > P_d), \\qquad B_v = 0 \\quad (P_c \\le P_d)
+    $$
+    B_v=
+    \\begin{cases}
+    B_{v\\infty}\\exp\\!\\left(
+      -\\frac{G}{\\log_{10}(P_c/P_d)}\\right), & P_c>P_d,\\\\
+    0, & P_c\\leq P_d.
+    \\end{cases}
+    $$
 
     Args:
         pc (float or np.ndarray): Capillary pressure (same unit as ``pd``).
@@ -1583,7 +1618,9 @@ def fit_thomeer(bv, pc):
 def lambda_func(pc, a, lam, b):
     """Water saturation from capillary pressure with the Lambda power-law model.
 
-    .. math:: S_w = A \\cdot P_c^{-\\lambda} + B
+    $$
+    S_w=AP_c^{-\\lambda}+B
+    $$
 
     Args:
         pc (float or np.ndarray): Capillary pressure (positive).
@@ -1647,8 +1684,10 @@ def sw_shf_brooks_corey(
 ):
     """Water saturation vs height above FWL with the Brooks-Corey model.
 
-    Pc is taken from height: ``Pc[psi] = h * (gw - ghc) * 0.433`` (h in ft; m is converted).
-    ``pd`` must be in psi at reservoir conditions.
+    The capillary pressure is derived from height using
+    $P_c=h(\\rho_w-\\rho_{hc})c_{unit}$, with $c_{unit}$ given in
+    `_height_to_pc`. The displacement pressure $P_d$ must be in psi at
+    reservoir conditions.
 
     Returns:
         float or np.ndarray: Water saturation [fraction] (1.0 at or below the FWL).
@@ -1665,7 +1704,8 @@ def sw_shf_thomeer(
 ):
     """Water saturation vs height above FWL with the Thomeer model.
 
-    ``Sw = 1 - Bv(Pc) / phit`` with Pc from height (psi, reservoir conditions).
+    $S_w=1-B_v(P_c)/\\phi_t$, with $P_c$ from height in psi at reservoir
+    conditions.
 
     Returns:
         float or np.ndarray: Water saturation [fraction] (1.0 at or below the FWL). NaN where
@@ -2620,14 +2660,22 @@ def auto_cluster_scal_data(core_data):
 
 
 def _huber_line_fit(x, y, w0, scale, k=1.345, n_iter=25):
-    """Weighted Huber M-estimate of ``y = alpha + b * x`` with a FIXED residual scale.
+    """Weighted Huber M-estimate of $y=\\alpha+bx$ with a fixed residual scale.
 
     Using a fixed scale and fixed prior weights makes the loss comparable between calls, which is
     required when the loss is profiled over another parameter (here Swr).
 
     Returns:
-        tuple: (alpha, b, loss) where ``loss = sum(w0 * rho(r / scale))`` and
-        ``rho(u) = 0.5 u^2`` for ``|u| <= k`` else ``k |u| - 0.5 k^2``.
+        tuple: ``(alpha, b, loss)`` where
+        $\\mathrm{loss}=\\sum_iw_{0,i}\\rho(r_i/\\mathrm{scale})$ and
+
+        $$
+        \\rho(u)=
+        \\begin{cases}
+        \\frac{1}{2}u^2,&|u|\\leq k,\\\\
+        k|u|-\\frac{1}{2}k^2,&|u|>k.
+        \\end{cases}
+        $$
     """
     w0 = np.asarray(w0, dtype=float)
     s = max(float(scale), 1e-6)
@@ -2674,17 +2722,27 @@ def fit_j_sw_with_swr(
     min_plugs=3,
     min_points=6,
 ):
-    """Fit ``J = a * ((Sw - Swr) / (1 - Swr))^-b`` on raw Sw with Swr estimated from the data.
+    """Fit the normalized saturation power law on raw $S_w$, estimating $S_{wr}$.
 
-    ``a`` is J at Sw = 1 (entry J) and ``Swr`` is the Sw at which J becomes unbounded. With
-    ``Swr = 0`` this reduces to the plain Sw-domain power law.
+    $$
+    J=a\\left(\\frac{S_w-S_{wr}}{1-S_{wr}}\\right)^{-b},
+    \\qquad
+    S_{wn}=\\frac{S_w-S_{wr}}{1-S_{wr}}.
+    $$
+
+    $a$ is $J$ at $S_w=1$ (entry $J$), and $S_{wr}$ is the water saturation
+    at which $J$ becomes unbounded. With $S_{wr}=0$, this reduces to the plain
+    $S_w$-domain power law.
 
     Method (profile likelihood):
       1. Candidate Swr values on a grid from 0 to just below the lowest measured Sw.
-      2. For each candidate, Sw is normalised and ``ln J = ln a + b * (-ln Swn)`` is fitted by a
+      2. For each candidate, saturation is normalised and
+         $\\ln J=\\ln a+b(-\\ln S_{wn})$ is fitted by a
          weighted Huber M-estimator with a fixed residual scale and fixed point weights, so the
          losses are directly comparable across candidates.
-      3. The minimum of ``loss(Swr) + 0.5 * ((Swr - prior) / prior_sd)^2`` is selected. The prior
+      3. The minimum of
+         $\\mathrm{loss}(S_{wr})+\\frac{1}{2}((S_{wr}-\\mathrm{prior})/
+         \\mathrm{prior}_{sd})^2$ is selected. The prior
          carries the weight of roughly one observation, so it only decides when the data cannot.
 
     Point weights come from ``swn_ref`` (the lab-normalised Swn of each point): points at the Swirr
@@ -2692,8 +2750,9 @@ def fit_j_sw_with_swr(
     NOT recomputed per candidate, otherwise the optimiser could lower the loss simply by
     down-weighting the points nearest the trial Swr.
 
-    Uncertainty: the approximate 95% profile interval is the set of Swr whose loss is within
-    ``1.92 * deff`` of the minimum, where ``deff = n_points / n_plugs`` is a design effect for the
+    Uncertainty: the approximate 95% profile interval is the set of $S_{wr}$
+    whose loss is within $1.92\\,d_{eff}$ of the minimum, where
+    $d_{eff}=n_{points}/n_{plugs}$ is a design effect for the
     correlation of points within one plug (conservative: treats each plug as ~one observation).
     The Swr is reported as unresolved when that interval is wider than 0.15 or spans the whole
     admissible range.
@@ -2855,7 +2914,7 @@ def auto_j_params(
             (``'SWN'`` or ``'SW'``). When it is not ``'SWN'`` and an ``'SWN'`` column exists, SWN is
             used to place the asymptote-dampening windows. Defaults to ``'SWN'``.
         fit_swr (bool, optional): Only with ``sat_col='SW'``. Fit
-            ``J = a * ((Sw - Swr) / (1 - Swr))^-b`` with Swr estimated per group by
+            $J=a((S_w-S_{wr})/(1-S_{wr}))^{-b}$ with $S_{wr}$ estimated per group by
             :func:`fit_j_sw_with_swr`. The non-crossing step is skipped for these fits, because
             curves with different Swr cannot be ordered by comparing (a, b) alone. Defaults to False.
         swr_prior (float or dict, optional): Prior Swr, either one value or ``{ROCK_FLAG: value}``
@@ -3261,10 +3320,11 @@ def bootstrap_j_band(
 
 
 def j_fit_residual_by_group(data, a, b, sat_col="SWN", group_col="TEST_TYPE"):
-    """Median log-residual of observed J against a fitted J = a * S^-b, split by test type.
+    """Median log-residual of observed $J$ against $J=aS^{-b}$, split by test type.
 
-    The residual is ``ln(J_obs / J_fit)``: positive means the data lie above the curve. A method whose
-    median is far from zero (|r| > ~0.35, i.e. ~40% in J) is systematically biased against the fit,
+    The residual is $\\ln(J_{obs}/J_{fit})$: positive values mean the data lie
+    above the curve. A method whose median is far from zero
+    ($|r|\\gtrsim0.35$, i.e. about 40% in $J$) is systematically biased,
     which is expected when MICP, porous-plate and centrifuge points are pooled.
 
     Returns:

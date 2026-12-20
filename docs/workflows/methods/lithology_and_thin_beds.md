@@ -49,9 +49,14 @@ $$
   - `single`: Limestone–Clay or Dolostone–Clay with selectable `vclay_source` (`gamma` or `neu_den`).
   - `double`: Calcite–Dolomite–Clay solved via Neutron–Density (`neu_den`) or linearized Photoelectric Absorption (`den_pef`, clay-corrected volumetric $U = \text{PEF}\cdot\rho_b$). Automatically guards pure-shale singularities (`vcld >= 0.98`) and falls back gracefully when barite mud corrupts `PEF`.
 - **3 Separate-Vug Porosity Models (`sep_vug_poro` $\to$ `PHI_VUG`):** Compares total porosity $\phi_t$ against sonic porosity $\phi_s$ (`PHIS`):
-  - `base` (Lucia-Conti, 1987): $\phi_{\text{vug}} = \max(0, \phi_t - \phi_s)$
+  - `base` (Lucia and Conti, 1987; requires compressional slowness $\Delta t_c$ in $\mu s/ft$):
+    $$\phi_{\text{vug}} = 10^{4.09 - 0.145(\Delta t_c - 141.5\phi_t)}$$
   - `power` (Wang-Lucia, 1993): $\phi_{\text{vug}} = (\phi_t / \phi_s)^\alpha (\phi_t - \phi_s)$
   - `quadratic`: $\phi_{\text{vug}} = (\phi_t - \phi_s) + p\,(\phi_t - \phi_s)^2$
+
+  Outputs are clipped to $[0,\phi_t]$. The primary source for the `power` and `quadratic`
+  parameterizations and their coefficients has not been verified; treat these as empirical,
+  project-specific forms rather than universal correlations.
 
 ---
 

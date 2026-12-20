@@ -8,11 +8,11 @@ inter-sensor vertical response mismatch.
 Two distinct vertical resolution problems are addressed:
 
 1. **Shoulder-bed averaging** - intrinsic tool vertical resolutions
-   (:math:`0.38`-:math:`0.90` m) smear thin sand-shale interbeds toward
+   ($0.38$-$0.90$ m) smear thin sand-shale interbeds toward
    intermediate shaly-sand values.
 2. **Inter-sensor resolution mismatch** - `GR`, `NPHI`, and `RHOB` investigate
    different vertical rock volumes, so bed-boundary transitions shift at
-   different rates. On a Thomas-Stieber (:math:`\\phi_t` vs. :math:`V_{sh}`)
+   different rates. On a Thomas-Stieber ($\\phi_t$ vs. $V_{sh}$)
    crossplot this mismatch scatters laminated points into unphysical
    "boomerang" loops inside the dispersed-clay region.
 
@@ -21,7 +21,7 @@ Design constraints (see the technical specification for the full derivation):
 * **Raw-log enhancement only** - deconvolution runs on conditioned raw logs
   *before* non-linear petrophysical transforms.
 * **Target resolution harmonization** - all curves are deconvolved onto a
-  common :math:`FWHM_{\\text{target}}` subject to the Shannon-Nyquist sampling
+  common $FWHM_{\\text{target}}$ subject to the Shannon-Nyquist sampling
   bound of the input LAS depth step.
 * **Edge-preserving and bounded inversion** - hard petrophysical box bounds plus
   a normalized Huber edge-preserving penalty that suppresses counting noise on
@@ -298,8 +298,9 @@ def estimate_noise_mad(
     """Estimate sensor noise standard deviation via 2nd-order difference MAD.
 
     Second differences cancel linear geological trends, so the median absolute
-    deviation of :math:`\\mathbf{D}_2\\mathbf{y}` is immune to isolated sharp bed
-    boundaries. For white noise :math:`\\mathrm{Var}(n_{i+1} - 2n_i + n_{i-1}) = 6\\sigma_n^2`.
+    deviation of $\\mathbf{D}_2\\mathbf{y}$ is immune to isolated sharp bed
+    boundaries. For white noise,
+    $\\mathrm{Var}(n_{i+1}-2n_i+n_{i-1})=6\\sigma_n^2$.
 
     In densely laminated intervals (beds only a few samples thick) most samples sit
     near a transition, so the MAD is inflated by bed signal rather than counting
@@ -704,9 +705,13 @@ def deconvolve_curve_wiener(
 
     Solves the spectral filter
 
-    .. math::
-        \\hat{X}(\\omega) = \\frac{H_{\\text{eff}}^*(\\omega)}
-        {|H_{\\text{eff}}(\\omega)|^2 + \\gamma (2 - 2\\cos(\\omega \\Delta z))} Y(\\omega)
+    $$
+    \\hat{X}(\\omega)=
+    \\frac{H_{\\mathrm{eff}}^*(\\omega)}
+    {|H_{\\mathrm{eff}}(\\omega)|^2+
+      \\gamma\\left(2-2\\cos(\\omega\\Delta z)\\right)}
+    Y(\\omega)
+    $$
 
     and clips the result to the physical bounds. This is a preview-only method:
     it is not edge-preserving and can overshoot adjacent to high-contrast beds, so
@@ -1297,8 +1302,8 @@ def plot_resolution_qc(
     """Plot raw vs. enhanced curves with forward-parity residual tracks.
 
     Produces one column per curve: the raw curve (dashed), the enhanced curve
-    (solid), and the forward-parity residual :math:`y - Hx^*` bounded by
-    :math:`\\pm 2\\hat{\\sigma}_n` bands so residuals can be visually confirmed to
+    (solid), and the forward-parity residual $y-Hx^*$ bounded by
+    $\\pm2\\hat{\\sigma}_n$ bands so residuals can be visually confirmed to
     consist of uncorrelated counting noise rather than unmodelled bed boundaries.
 
     Args:

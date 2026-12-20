@@ -54,6 +54,16 @@ def hood_ro_to_lom(
 
     Returns:
         Level of Organic Metamorphism (LOM, typically 6 to 14).
+
+    Assumptions:
+        - Empirical correlation between vitrinite reflectance (``Ro`` in ``%``)
+          and thermal maturity index (``LOM``) valid primarily for Type I–III
+          kerogen across ``LOM ~ 6–14`` (immature to dry-gas window).
+
+    References:
+        Hood, A., Gutjahr, C.C.M., and Heacock, R.L. (1975). Organic
+        Metamorphism and the Generation of Petroleum. AAPG Bulletin, 59(6),
+        986-996.
     """
     ro_arr = np.asarray(ro, dtype=float)
     # Clip Ro to physically realistic range [0.2, 5.0]
@@ -77,6 +87,15 @@ def hood_lom_to_ro(
 
     Returns:
         Vitrinite reflectance (Ro in %).
+
+    Assumptions:
+        - Empirical inverse of the Hood et al. (1975) thermal maturity scale;
+          ``LOM`` dimensionless (typically ``6–14``), output ``Ro`` in ``%``.
+
+    References:
+        Hood, A., Gutjahr, C.C.M., and Heacock, R.L. (1975). Organic
+        Metamorphism and the Generation of Petroleum. AAPG Bulletin, 59(6),
+        986-996.
     """
     lom_arr = np.asarray(lom, dtype=float)
     lom_safe = np.clip(lom_arr, 6.0, 18.0)
@@ -87,6 +106,7 @@ def hood_lom_to_ro(
     return ro_calc
 
 
+# provenance: exempt
 def get_default_scaling_coeff(
     porosity_type: str = "sonic", poro_values: Optional[np.ndarray] = None
 ) -> float:
@@ -132,6 +152,17 @@ def passey_delta_log_r(
         rejects unannotated metric ``us/m`` logs > 250 us/ft)
       - ``density``: ``g/cm3`` (converts ``kg/m3`` when ``porosity_unit`` is supplied)
       - ``neutron``: fractional ``v/v`` (converts ``%`` / ``p.u.`` when ``porosity_unit`` is supplied)
+
+    Assumptions:
+        - Canonical Passey log units: sonic ``us/ft``, density ``g/cm³``,
+          neutron ``v/v``, deep resistivity ``ohm.m``.
+        - Requires a valid lean, water-saturated, non-organic shale baseline
+          (``R_baseline``, ``Poro_baseline``) at comparable compaction depth.
+
+    References:
+        Passey, Q.R., Creaney, S., Kulla, J.B., Moretti, F.J., and Stroud, J.D.
+        (1990). A Practical Model for Organic Richness from Porosity and
+        Resistivity Logs. AAPG Bulletin, 74(12), 1777-1794.
     """
     from quick_pp.core.units import convert_unit
 
@@ -207,7 +238,11 @@ def estimate_toc_passey(
     """Estimate Total Organic Carbon (TOC in weight %) from Delta Log R.
 
     Passey et al. (1990) equation:
-    TOC = (ΔlogR) * 10^(2.297 - 0.1688 * LOM) + TOC_baseline
+
+    $$
+    \\mathrm{TOC}=\\Delta\\log R\\;10^{2.297-0.1688\\,\\mathrm{LOM}}
+    +\\mathrm{TOC}_{baseline}
+    $$
 
     Args:
         delta_log_r: Calculated ΔlogR curve.
@@ -219,6 +254,18 @@ def estimate_toc_passey(
 
     Returns:
         Estimated Total Organic Carbon in wt%.
+
+    Assumptions:
+        - Outputs ``TOC`` in weight percent (``wt%``); assumes organic-rich
+          shale with known thermal maturity ``LOM`` (dimensionless, typically
+          ``6–12``) and properly calibrated lean-shale baselines.
+        - Over-mature gas shales (``LOM > 12``) or conductive pyrite streaks
+          introduce large uncertainty without core TOC calibration.
+
+    References:
+        Passey, Q.R., Creaney, S., Kulla, J.B., Moretti, F.J., and Stroud, J.D.
+        (1990). A Practical Model for Organic Richness from Porosity and
+        Resistivity Logs. AAPG Bulletin, 74(12), 1777-1794.
     """
     if lom is None:
         if ro is not None:
@@ -258,6 +305,7 @@ def estimate_toc_passey(
     return calc_toc
 
 
+# provenance: exempt
 def auto_detect_shale_baseline(
     df: pd.DataFrame,
     vsh_col: Optional[str] = None,
@@ -368,6 +416,7 @@ def auto_detect_shale_baseline(
     }
 
 
+# provenance: exempt
 def calibrate_toc_to_core(
     delta_log_r: Union[np.ndarray, pd.Series],
     core_toc: Union[np.ndarray, pd.Series],
@@ -438,11 +487,10 @@ def estimate_kerogen_volume(
     Standard petrophysical mass-to-volume conversion (Vernik & Landis 1996;
     Sondergeld et al. 2010; Passey et al. 2010):
 
-    .. math::
-
-        W_{ker} = \\frac{\\text{TOC}_{\\text{wt\\%}}}{100 \\cdot k_{oc}},
-        \\qquad
-        V_{ker} = W_{ker} \\cdot \\frac{\\rho_b}{\\rho_{ker}}
+    $$
+    W_{ker}=\\frac{\\mathrm{TOC}_{wt\\%}}{100k_{oc}},\\qquad
+    V_{ker}=W_{ker}\\frac{\\rho_b}{\\rho_{ker}}
+    $$
 
     Because Passey ΔlogR also responds to movable hydrocarbons in clean reservoir
     sands, supplying ``vshale`` gates kerogen conversion to shaly rocks
@@ -461,6 +509,20 @@ def estimate_kerogen_volume(
 
     Returns:
         Bulk kerogen volume fraction (v/v) matching the input container type.
+
+    Assumptions:
+        - Converts organic carbon weight percent (``TOC`` in ``wt%``) to bulk
+          solid kerogen volume fraction (``v/v``) using rock bulk density,
+          kerogen grain density (``g/cm³``), and organic-carbon-to-kerogen
+          conversion factor ``k_c`` (typically ``1.2–1.4`` by kerogen type/maturity).
+
+    References:
+        Schmoker, J.W. (1979). Determination of Organic Content of Appalachian
+        Devonian Shales from Formation-Density Logs. AAPG Bulletin, 63(9),
+        1504-1537.
+        Passey, Q.R., Creaney, S., Kulla, J.B., Moretti, F.J., and Stroud, J.D.
+        (1990). A Practical Model for Organic Richness from Porosity and
+        Resistivity Logs. AAPG Bulletin, 74(12), 1777-1794.
     """
     if rho_kerogen <= 0:
         raise ValueError(f"rho_kerogen must be positive, got {rho_kerogen}")
@@ -508,6 +570,7 @@ def estimate_kerogen_volume(
     return v_ker
 
 
+# provenance: exempt
 def flag_source_rock(
     toc_wt_pct: Union[np.ndarray, pd.Series],
     vshale: Optional[Union[np.ndarray, pd.Series]] = None,

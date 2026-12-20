@@ -21,6 +21,17 @@ def extrapolate_rhob(rhob, tvd, a, b):
 
     Returns:
         np.ndarray: The extrapolated density log, concatenated with the original [g/cm³].
+
+    Assumptions:
+        - Power-law compaction extrapolation from shallowest logged depth to
+          surface/mudline using bulk density in ``g/cm³`` and TVD below ground
+          or mudline (``m``).
+        - Assumes normally compacted clastic overburden without shallow salt
+          or heavy igneous intrusions.
+
+    References:
+        Traugott, M. (1997). Pore/Fracture Pressure Determinations in Deep
+        Water. Deepwater Technology Supplement to World Oil, 68-70.
     """
     logger.debug(f"Extrapolating density log with parameters: a={a}, b={b}")
     rhob_extrapolated = 1.8 + a * tvd**b
@@ -41,6 +52,17 @@ def estimate_gardner_density(vp, alpha=0.31, beta=0.25):
 
     Returns:
         np.ndarray or float: Estimated density [g/cm³].
+
+    Assumptions:
+        - Empirical P-wave velocity–bulk density relation for brine-saturated
+          sedimentary rocks (``vp`` in ``m/s``, output ``rhob`` in ``g/cm³``).
+        - Default constants break down in evaporites, coals, and gas-bearing
+          formations where low bulk density depresses velocity non-linearly.
+
+    References:
+        Gardner, G.H.F., Gardner, L.W., and Gregory, A.R. (1974). Formation
+        Velocity and Density — The Diagnostic Basics for Stratigraphic Traps.
+        Geophysics, 39(6), 770-780.
     """
     logger.debug(
         f"Estimating density using Gardner's relation with alpha={alpha}, beta={beta}"
@@ -62,6 +84,17 @@ def estimate_compressional_velocity(density, alpha=0.31, beta=0.25):
 
     Returns:
         np.ndarray or float: Estimated P-wave velocity [m/s].
+
+    Assumptions:
+        - Algebraic inverse of Gardner et al. (1974) for brine-saturated
+          sedimentary rocks (``rhob`` in ``g/cm³``, output ``vp`` in ``m/s``).
+        - Invalid for evaporites, coals, or hydrocarbon-bearing zones without
+          fluid substitution.
+
+    References:
+        Gardner, G.H.F., Gardner, L.W., and Gregory, A.R. (1974). Formation
+        Velocity and Density — The Diagnostic Basics for Stratigraphic Traps.
+        Geophysics, 39(6), 770-780.
     """
     logger.debug(
         f"Estimating compressional velocity using Gardner's relation with alpha={alpha}, beta={beta}"
@@ -81,6 +114,17 @@ def estimate_shear_velocity(vp):
 
     Returns:
         np.ndarray or float: Estimated S-wave velocity [m/s].
+
+    Assumptions:
+        - Empirical mudrock line (``vs = a * vp + b``) calibrated for
+          water-saturated clastic silicate rocks (``vp``, ``vs`` in ``m/s``).
+        - Not valid for gas-saturated reservoirs (fluid substitution required)
+          or pure carbonates/evaporites without lithology-specific coefficients.
+
+    References:
+        Castagna, J.P., Batzle, M.L., and Eastwood, R.L. (1985). Relationships
+        Between Compressional-Wave and Shear-Wave Velocities in Clastic
+        Silicate Rocks. Geophysics, 50(4), 571-581.
     """
     logger.debug("Estimating shear wave velocity using Castagna et al. 1985 relation")
     vs = 0.8043 * vp - 855.9
@@ -93,7 +137,7 @@ def estimate_shear_velocity(vp):
 def estimate_hydrostatic_pressure(tvd, rhob_water=1.0, g=9.81):
     """Estimate hydrostatic pressure of a water column.
 
-    ``P = rho_w * g * TVD``, with ``rho_w`` converted from g/cm³ to kg/m³ and the
+    $P=\\rho_w g\\,\\mathrm{TVD}$, with $\\rho_w$ converted from g/cm$^3$ to kg/m$^3$ and the
     result converted from Pa to MPa.
 
     Args:
@@ -103,6 +147,15 @@ def estimate_hydrostatic_pressure(tvd, rhob_water=1.0, g=9.81):
 
     Returns:
         np.ndarray or float: Hydrostatic pressure [MPa].
+
+    Assumptions:
+        - Computes ``P_hyd = rho_w * g * TVD`` assuming constant fluid density
+          (``g/cm³``) and explicit vertical depth datum (``TVD``/``TVDSS``,
+          never ``MD``) in meters; output in ``MPa``.
+
+    References:
+        Zoback, M.D. (2007). Reservoir Geomechanics. Cambridge University
+        Press, Ch. 2.
     """
     logger.debug(
         f"Calculating hydrostatic pressure with water density={rhob_water} g/cm³, g={g} m/s²"
@@ -130,14 +183,18 @@ def estimate_overburden_pressure(
 ):
     """Estimate overburden (vertical) stress by integrating bulk density over depth.
 
-    ``Sv = rho_w * g * water_depth + g * integral_0^{z_bml} rhob(z) dz``.
+    $$
+    S_v=\\rho_w g\\,z_{water}
+    +g\\int_0^{z_{bml}}\\rho_b(z)\\,dz.
+    $$
 
     Supports:
       - Offshore water-column hydrostatic weight (``water_depth_m`` / ``water_depth``)
       - Optional Kelly Bushing / rig air gap (``air_gap_m``) when ``tvd_reference='kb'``
       - Shallow unlogged sediment compaction extrapolation from mudline to top-of-log:
           * ``'constant'`` (default, backwards-compatible): constant ``rhob[0]`` above top-of-log
-          * ``'amoco'``: power-law shallow compaction ``rho(z) = rho_ml + (rho_top - rho_ml) * (z / z_top)^alpha``
+          * ``'amoco'``: power-law shallow compaction
+            $\\rho(z)=\\rho_{ml}+(\\rho_{top}-\\rho_{ml})(z/z_{top})^\\alpha$
             where ``rho_ml`` defaults to ``1.95 g/cm3`` (or ``mudline_rhob``).
 
     Args:
@@ -155,6 +212,17 @@ def estimate_overburden_pressure(
 
     Returns:
         np.ndarray or float: Overburden stress [MPa].
+
+    Assumptions:
+        - Integrates bulk density (``g/cm³``) vertically over ``TVD`` (``m``,
+          never ``MD``) using explicit ``air_gap`` / ``water_depth`` offshore
+          datum parameters; output ``Sv`` in ``MPa``.
+        - Unlogged shallow section must be extrapolated accurately from mudline
+          or surface to avoid systematic offset in ``Sv``.
+
+    References:
+        Zoback, M.D. (2007). Reservoir Geomechanics. Cambridge University
+        Press, Ch. 2.
     """
     wd = float(water_depth_m) if water_depth_m is not None else float(water_depth)
     if wd < 0 or float(air_gap_m) < 0:
@@ -291,6 +359,18 @@ def estimate_log_stress_profile(
     Returns:
         dict[str, np.ndarray]: MD, vertical stress, pore pressure, dynamic Poisson's
             ratio, and equivalent effective confining stress, all stresses in psi.
+
+    Assumptions:
+        - Computes vertical effective stress ``sigma_v' = Sv - alpha * Pp`` and
+          mean effective confining stress assuming uniaxial strain (``K0 =
+          nu / (1 - nu)``) on a ``TVD``/``TVDSS`` depth datum; output in ``psi``.
+        - Intended for API RP 40 core stress-basis estimation (ambient vs. NOBP).
+
+    References:
+        Zoback, M.D. (2007). Reservoir Geomechanics. Cambridge University
+        Press, Ch. 2 & 9.
+        API RP 40 (1998). Recommended Practices for Core Analysis, 2nd ed.,
+        American Petroleum Institute.
     """
     md_arr = np.asarray(md, dtype=float)
     tvd_arr = np.asarray(tvd, dtype=float)
@@ -364,13 +444,13 @@ def estimate_normal_compaction_trend_dt(
 ):
     """Estimate the normal compaction trend (NCT) of sonic slowness from shale intervals.
 
-    Shale samples (``vshale >= vsh_threshold``) are fitted with
-    ``dtc_n = a * ln(depth) + b``. In a normally compacting shale ``a < 0`` (slowness
+    Shale samples ($V_{sh}\\geq V_{sh,threshold}$) are fitted with
+    $\\mathrm{DT}_{n}=a\\ln(z)+b$. In a normally compacting shale $a<0$ (slowness
     decreases with depth).
 
     The function always returns an array with the same shape as ``dtc``. When the trend
     cannot be fitted (fewer than 2 shale samples or a singular fit) it logs a warning and
-    returns a copy of ``dtc``, which makes Eaton's ratio ``dtc_n / dtc`` equal to 1 and
+    returns a copy of ``dtc``, which makes Eaton's ratio     $\\mathrm{DT}_{n}/\\mathrm{DT}$ equal to 1 and
     the pore pressure equal to hydrostatic. Warnings are also logged when the fit is
     poorly constrained: shale samples span less than ``min_depth_span``, slowness
     increases with depth, or the trend drops below ``min_dtc`` (faster than any
@@ -389,6 +469,16 @@ def estimate_normal_compaction_trend_dt(
 
     Returns:
         np.ndarray: The normal compaction trend over the entire depth range [us/ft].
+
+    Assumptions:
+        - Exponential shale compaction decay fitted strictly to clean,
+          normally pressured pure-shale intervals; transit time in ``us/ft``,
+          depth in consistent vertical units (``TVD``).
+        - Breaks down across major unconformities, uplift, or mineralogy shifts.
+
+    References:
+        Eaton, B.A. (1975). The Equation for Geopressure Prediction from Well
+        Logs. SPE Annual Fall Technical Conference and Exhibition, SPE 5544.
     """
     dtc = np.asarray(dtc, dtype=float)
     vshale = np.asarray(vshale, dtype=float)
@@ -473,6 +563,18 @@ def estimate_pore_pressure_dt(s, p_hyd, dtc, dtc_shale, x=3.0):
 
     Returns:
         np.ndarray or float: Estimated pore pressure [MPa].
+
+    Assumptions:
+        - Eaton sonic method for undercompaction-driven overpressure in shales;
+          requires overburden ``Sv``, hydrostatic pressure ``Ph``, and pore
+          pressure in ``MPa``, plus accurate normal compaction trend ``dt_nct``
+          in ``us/ft``.
+        - Underestimates overpressure generated by unloading mechanisms (e.g.,
+          hydrocarbon generation, aquathermal expansion) without recalibration.
+
+    References:
+        Eaton, B.A. (1975). The Equation for Geopressure Prediction from Well
+        Logs. SPE Annual Fall Technical Conference and Exhibition, SPE 5544.
     """
     logger.debug(f"Estimating pore pressure from sonic with exponent x={x}")
     pp = s - (s - p_hyd) * (dtc_shale / dtc) ** x
@@ -492,6 +594,16 @@ def estimate_pore_pressure_res(s, p_hyd, res, res_shale=None, x=1.2):
 
     Returns:
         np.ndarray or float: Estimated pore pressure [MPa].
+
+    Assumptions:
+        - Eaton resistivity method for undercompaction-driven overpressure in
+          pure, wet shales; pressures in ``MPa``, resistivities in ``ohm.m``.
+        - Sensitive to salinity variations, temperature, clay mineralogy, and
+          unloading overpressure mechanisms; requires calibrated exponent ``e``.
+
+    References:
+        Eaton, B.A. (1975). The Equation for Geopressure Prediction from Well
+        Logs. SPE Annual Fall Technical Conference and Exhibition, SPE 5544.
     """
     if res_shale is None:
         raise ValueError(
@@ -514,6 +626,18 @@ def estimate_fracture_pressure(pp, tvd):
 
     Returns:
         tuple[np.ndarray, np.ndarray]: Two estimations of fracture pressure [MPa].
+
+    Assumptions:
+        - Empirical effective-stress fracture-gradient correlations (Matthews &
+          Kelly / Eaton-style); pressures in ``MPa`` on a ``TVD`` depth datum.
+        - Should be calibrated to leak-off tests (LOT) or extended LOT (XLOT)
+          in the target field before drilling-window design.
+
+    References:
+        Matthews, W.R. and Kelly, J. (1967). How to Predict Formation Pressure
+        and Fracture Gradient. Oil and Gas Journal, 65(8), 92-106.
+        Eaton, B.A. (1969). Fracture Gradient Prediction and Its Application in
+        Oilfield Operations. Journal of Petroleum Technology, 21(10), 1353-1360.
     """
     logger.debug("Estimating fracture pressure using empirical relations")
     pf1 = 1 / 3 * (1 + 2 * pp / tvd)
@@ -533,6 +657,16 @@ def estimate_ucs(dtc):
 
     Returns:
         np.ndarray or float: Estimated UCS [MPa].
+
+    Assumptions:
+        - Empirical exponential correlation calibrated primarily on fine-grained
+          consolidated sedimentary rocks (Australian coal-measure strata);
+          ``dtc`` in ``us/ft``, output ``UCS`` in ``MPa``.
+        - Requires local triaxial core calibration for other lithologies.
+
+    References:
+        McNally, G.H. (1987). Estimation of Coal Measures Rock Strength Using
+        Sonic and Neutron Logs. Geoexploration, 24(4-5), 381-395.
     """
     logger.debug("Estimating UCS using McNally 1987 relation")
     ucs = 1200.0 * np.exp(-0.036 * np.asarray(dtc, dtype=float))
@@ -549,6 +683,15 @@ def estimate_friction_angle(gr):
 
     Returns:
         np.ndarray or float: Internal friction angle in degrees, bounded between 15 and 40.
+
+    Assumptions:
+        - Empirical gamma-ray proxy for clay-content effect on internal friction
+          angle (``gr`` in ``API``, output in degrees clipped to ``[15, 40]``).
+        - Should be calibrated against triaxial rock-mechanics core tests.
+
+    References:
+        Zoback, M.D. (2007). Reservoir Geomechanics. Cambridge University
+        Press, Ch. 4.
     """
     angle = np.clip(40 - 0.1875 * (np.asarray(gr, dtype=float) - 13.33), 15, 40)
     return _as_input_type(angle, gr)
@@ -557,8 +700,11 @@ def estimate_friction_angle(gr):
 def estimate_cohesion(ucs, friction_angle):
     """Estimate cohesion from UCS and internal friction angle (Mohr-Coulomb).
 
-    ``c = UCS * (1 - sin(phi)) / (2 cos(phi))``, equivalent to
-    ``UCS = 2c cos(phi) / (1 - sin(phi))``.
+    $$
+    c=\\frac{\\mathrm{UCS}(1-\\sin\\phi)}{2\\cos\\phi},
+    \\qquad
+    \\mathrm{UCS}=\\frac{2c\\cos\\phi}{1-\\sin\\phi}.
+    $$
 
     Args:
         ucs (np.ndarray or float): Unconfined compressive strength [MPa].
@@ -566,6 +712,15 @@ def estimate_cohesion(ucs, friction_angle):
 
     Returns:
         np.ndarray or float: Estimated cohesion [MPa].
+
+    Assumptions:
+        - Exact linear Mohr-Coulomb relation between ``UCS`` (``MPa``), cohesion
+          ``c`` (``MPa``), and internal friction angle ``phi`` (degrees).
+        - Assumes isotropic, intact rock obeying linear shear failure.
+
+    References:
+        Jaeger, J.C., Cook, N.G.W., and Zimmerman, R.W. (2007). Fundamentals of
+        Rock Mechanics, 4th ed., Blackwell Publishing, Ch. 4.
     """
     phi = np.radians(np.asarray(friction_angle, dtype=float))
     cohesion = np.asarray(ucs, dtype=float) * (1 - np.sin(phi)) / (2 * np.cos(phi))
@@ -590,6 +745,17 @@ def estimate_poisson_ratio(vp, vs):
 
     Returns:
         np.ndarray or float: Estimated dynamic Poisson's ratio (unitless).
+
+    Assumptions:
+        - Isotropic linear elastic medium; ``vp`` and ``vs`` in consistent
+          velocity units (``m/s``) with ``vp / vs > sqrt(2)`` for physical
+          ``0 < nu < 0.5``.
+        - Dynamic log-derived moduli differ from static core moduli, especially
+          in soft, unconsolidated, or clay-rich formations.
+
+    References:
+        Mavko, G., Mukerji, T., and Dvorkin, J. (2009). The Rock Physics
+        Handbook, 2nd ed., Cambridge University Press, Ch. 2.
     """
     logger.debug("Calculating dynamic Poisson's ratio from P and S wave velocities")
     vp_vs = vp / vs
@@ -611,6 +777,16 @@ def estimate_shear_modulus(rhob, vs):
 
     Returns:
         np.ndarray or float: Estimated dynamic shear modulus [Pa].
+
+    Assumptions:
+        - Isotropic linear elasticity (``G = rho * Vs^2``); bulk density
+          ``rhob`` in ``g/cm³`` (converted to ``kg/m³``), ``vs`` in ``m/s``,
+          output ``G`` in ``Pa``.
+        - Dynamic modulus exceeds static modulus in damaged or clay-rich rocks.
+
+    References:
+        Mavko, G., Mukerji, T., and Dvorkin, J. (2009). The Rock Physics
+        Handbook, 2nd ed., Cambridge University Press, Ch. 2.
     """
     logger.debug("Calculating dynamic shear modulus from density and S-wave velocity")
     shear_modulus = rhob * vs**2
@@ -632,6 +808,15 @@ def estimate_bulk_modulus(rhob, vp, vs):
 
     Returns:
         np.ndarray or float: Estimated dynamic Bulk modulus [Pa].
+
+    Assumptions:
+        - Isotropic linear elasticity (``K = rho * (Vp^2 - 4/3 * Vs^2)``);
+          ``rhob`` in ``g/cm³``, ``vp`` and ``vs`` in ``m/s``, output ``K`` in ``Pa``.
+        - Dynamic modulus; sensitive to fluid saturation and pore compliance.
+
+    References:
+        Mavko, G., Mukerji, T., and Dvorkin, J. (2009). The Rock Physics
+        Handbook, 2nd ed., Cambridge University Press, Ch. 2.
     """
     logger.debug("Calculating bulk modulus from density, P-wave and S-wave velocities")
     shear_modulus = estimate_shear_modulus(rhob, vs)
@@ -654,6 +839,16 @@ def estimate_young_modulus(rhob, vp, vs):
 
     Returns:
         np.ndarray or float: Estimated dynamic Young's modulus [Pa].
+
+    Assumptions:
+        - Isotropic linear elasticity (``E = 2 * G * (1 + nu)``); ``rhob`` in
+          ``g/cm³``, ``vp`` and ``vs`` in ``m/s``, output ``E`` in ``Pa``.
+        - Dynamic-to-static empirical conversion is required before use in
+          hydraulic fracturing or wellbore stability models.
+
+    References:
+        Mavko, G., Mukerji, T., and Dvorkin, J. (2009). The Rock Physics
+        Handbook, 2nd ed., Cambridge University Press, Ch. 2.
     """
     logger.debug("Calculating dynamic Young's modulus from density and wave velocities")
     shear_modulus = estimate_shear_modulus(rhob, vs)
@@ -672,7 +867,11 @@ def estimate_young_modulus(rhob, vp, vs):
 def estimate_shmin(vp, vs, rhob, gr, tvd, biot_coef=1, rhob_water=1.0):
     """Estimate total minimum horizontal stress (Shmin) with the uniaxial-strain model.
 
-    ``Shmin = nu / (1 - nu) * (Sv - alpha * Pp) + alpha * Pp``, where ``Sv`` is the
+    $$
+    S_{hmin}=\\frac{\\nu}{1-\\nu}(S_v-\\alpha P_p)+\\alpha P_p,
+    $$
+
+    where $S_v$ is the
     integrated overburden, ``Pp`` is Eaton sonic pore pressure against a shale normal
     compaction trend, and ``nu`` is the dynamic Poisson's ratio. All pressures are in MPa.
     Where no compaction trend can be fitted, pore pressure falls back to hydrostatic.
@@ -690,6 +889,19 @@ def estimate_shmin(vp, vs, rhob, gr, tvd, biot_coef=1, rhob_water=1.0):
 
     Returns:
         np.ndarray: Estimated total minimum horizontal stress (Shmin) [MPa].
+
+    Assumptions:
+        - Uniaxial-strain poroelastic model assuming zero lateral tectonic
+          strain; stresses and pore pressure in ``MPa``, Biot coefficient
+          ``alpha`` and Poisson's ratio ``nu`` dimensionless (``0 < nu < 0.5``).
+        - Does not include tectonic stress terms; calibrate to minifrac/DFIT
+          closure stress measurements when available.
+
+    References:
+        Eaton, B.A. (1969). Fracture Gradient Prediction and Its Application in
+        Oilfield Operations. Journal of Petroleum Technology, 21(10), 1353-1360.
+        Zoback, M.D. (2007). Reservoir Geomechanics. Cambridge University
+        Press, Ch. 4 & 9.
     """
     vp = np.asarray(vp, dtype=float)
     hydrostatic_pres = estimate_hydrostatic_pressure(tvd, rhob_water=rhob_water)
@@ -715,6 +927,14 @@ def estimate_mohrs_circle(sigma1, sigma3):
 
     Returns:
         tuple[np.ndarray, np.ndarray]: A tuple containing the shear and normal stresses defining the circle.
+
+    Assumptions:
+        - 2D plane-stress transformation with major principal stress
+          ``sigma1 >= sigma3`` in consistent stress units (e.g., ``MPa`` or ``psi``).
+
+    References:
+        Jaeger, J.C., Cook, N.G.W., and Zimmerman, R.W. (2007). Fundamentals of
+        Rock Mechanics, 4th ed., Blackwell Publishing, Ch. 2.
     """
     center = (sigma1 + sigma3) / 2
     radius = (sigma1 - sigma3) / 2
@@ -742,6 +962,16 @@ def estimate_mohrs_coulomb_failure(sigma1, sigma3, return_tangent_points=False):
     Returns:
         tuple: A tuple containing cohesion, friction angle, and optionally,
                the tangent points (normal stress, shear stress, beta angle).
+
+    Assumptions:
+        - Linear Mohr-Coulomb shear failure envelope fitted tangent to triaxial
+          stress circles (``sigma1 >= sigma3`` in consistent stress units).
+        - Valid for intact, isotropic rock within the tested confining-stress
+          range; ignores nonlinear curvature at high mean stress.
+
+    References:
+        Jaeger, J.C., Cook, N.G.W., and Zimmerman, R.W. (2007). Fundamentals of
+        Rock Mechanics, 4th ed., Blackwell Publishing, Ch. 4.
     """
     sigma1 = np.asarray(sigma1)
     sigma3 = np.asarray(sigma3)
@@ -869,6 +1099,17 @@ def estimate_rock_strength(sigma1, sigma3):
     Returns:
         tuple[float, float, float]: A tuple containing the cohesion, internal friction angle,
                                     and unconfined compressive strength (UCS).
+
+    Assumptions:
+        - Linear Mohr-Coulomb regression in principal-stress space
+          (``sigma1 = UCS + q * sigma3``) using consistent stress units
+          (e.g., ``MPa`` or ``psi``).
+        - Assumes isotropic intact rock and linear strength envelope across the
+          laboratory triaxial confining pressures.
+
+    References:
+        Jaeger, J.C., Cook, N.G.W., and Zimmerman, R.W. (2007). Fundamentals of
+        Rock Mechanics, 4th ed., Blackwell Publishing, Ch. 4.
     """
     n, ucs = np.polyfit(sigma3, sigma1, 1)
 

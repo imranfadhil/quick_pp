@@ -174,6 +174,20 @@ def apply_iman_conover_correlation(
 
     Preserves each column's exact marginal distribution by reordering values to match
     the ranks of Cholesky-correlated van der Waerden normal scores.
+
+    Assumptions:
+        - Input columns represent continuous marginal samples with finite values;
+          constant columns are left unchanged.
+        - Target Spearman rank-correlation matrix is symmetrized and clamped to
+          ``[-0.999, 0.999]``; non-positive-definite matrices are repaired via
+          eigenvalue flooring before Cholesky factorization.
+        - Exact target rank correlation is approximated asymptotically; small
+          sample sizes (``n < 20``) show sampling variance around the target.
+
+    References:
+        Iman, R.L. and Conover, W.J. (1982). A Distribution-Free Approach to
+        Inducing Rank Correlation Among Input Variables. Communications in
+        Statistics - Simulation and Computation, 11(3), 311-334.
     """
     if samples_df.empty or not correlations:
         return samples_df
@@ -241,6 +255,22 @@ def sample_lhs_parameters(
 ) -> pd.DataFrame:
     """Generate Latin Hypercube samples for a dictionary of parameter bounds,
     with optional Iman-Conover (1982) rank correlation across parameters.
+
+    Assumptions:
+        - Unit-hypercube draws are mapped independently via inverse CDFs to each
+          specified marginal distribution (uniform, triangular, truncated normal,
+          lognormal, or constant), clipped to ``[1e-9, 1 - 1e-9]`` to avoid
+          infinite quantiles.
+        - When ``correlations`` is provided, rank ordering is applied afterward
+          without altering any column's marginal distribution.
+
+    References:
+        McKay, M.D., Beckman, R.J., and Conover, W.J. (1979). A Comparison of
+        Three Methods for Selecting Values of Input Variables in the Analysis of
+        Output from a Computer Code. Technometrics, 21(2), 239-245.
+        Iman, R.L. and Conover, W.J. (1982). A Distribution-Free Approach to
+        Inducing Rank Correlation Among Input Variables. Communications in
+        Statistics - Simulation and Computation, 11(3), 311-334.
     """
     names = list(param_bounds.keys())
     d = len(names)
@@ -292,6 +322,26 @@ def mc_volumetric_uncertainty(
       - Fluid contact depth uncertainty (``contact_depth_bound`` + ``top_structure_depth_ft``)
       - Oil STOIIP (``7758 * A * h * NTG * phi * (1 - Sw) / Bo * RF * 1e-6`` MMbbl) and
         Gas GIIP (``43560 * A * h * NTG * phi * (1 - Sw) / Bg * RF * 1e-9`` Bscf)
+
+    Assumptions:
+        - Field-unit inputs: ``area`` in acres, ``thickness`` in ft, ``ntg``,
+          ``porosity``, ``water_saturation``, and ``recovery_factor`` in fraction
+          (``v/v``, clipped to ``[0, 1]``), ``Bo`` in rb/stb, ``Bg`` in rcf/scf.
+        - Outputs are STOIIP in ``MMbbl`` for ``fluid_type='oil'`` and GIIP in
+          ``Bscf`` for ``fluid_type='gas'``; reported percentiles (``P10/P50/P90``)
+          are statistical quantiles of the simulated sample array.
+        - Parameter dependence (e.g., negative ``phi``–``Sw`` correlation) is
+          captured only when explicitly passed via ``correlations``.
+
+    References:
+        SPE, WPC, AAPG, SPEE, SEG, SPWLA, and EAGE (2018). Petroleum Resources
+        Management System (PRMS), Version 1.01.
+        McKay, M.D., Beckman, R.J., and Conover, W.J. (1979). A Comparison of
+        Three Methods for Selecting Values of Input Variables in the Analysis of
+        Output from a Computer Code. Technometrics, 21(2), 239-245.
+        Iman, R.L. and Conover, W.J. (1982). A Distribution-Free Approach to
+        Inducing Rank Correlation Among Input Variables. Communications in
+        Statistics - Simulation and Computation, 11(3), 311-334.
     """
     percentile = percentile or [10, 50, 90]
     ftype = str(fluid_type or "oil").strip().lower()
@@ -665,6 +715,29 @@ def run_log_uncertainty(
         pd.DataFrame or tuple[pd.DataFrame, dict]: Copy of `df` enriched with P10/P50/P90 CPI log curves
         (`SW_P10`, `SW_P50`, `SW_P90`, `SWT_P10`, `SWT_P50`, `SWT_P90`, `PHIT_P10`, `PHIT_P50`, `PHIT_P90`,
         `VCLAY_P10`, `VCLAY_P50`, `VCLAY_P90`, `BVHC_P10`, `BVHC_P50`, `BVHC_P90`), plus realizations if requested.
+
+    Assumptions:
+        - Assumes petrophysical input parameters (``a, m, n, Rw, rho_ma, rho_sh``)
+          are constant within each Latin Hypercube realization across the well
+          interval (depth-correlated systematic uncertainty rather than independent
+          per-sample noise).
+        - Porosities, clay volumes, and saturations are in fraction (`v/v`);
+          densities in `g/cc`; resistivities in `ohm.m`; temperature in `degC`.
+        - Coal seams and badhole-reconstructed intervals are masked/propagated
+          according to flags present in ``df``.
+
+    References:
+        McKay, M.D., Beckman, R.J., and Conover, W.J. (1979). A Comparison of
+        Three Methods for Selecting Values of Input Variables in the Analysis of
+        Output from a Computer Code. Technometrics, 21(2), 239-245.
+        Archie, G.E. (1942). The Electrical Resistivity Log as an Aid in
+        Determining Some Reservoir Characteristics. Transactions of the AIME,
+        146(1), 54-62.
+        Waxman, M.H. and Smits, L.J.M. (1968). Electrical Conductivities in
+        Oil-Bearing Shaly Sands. Society of Petroleum Engineers Journal, 8(2), 107-122.
+        Clavier, C., Coates, G., and Dumanoir, J. (1984). Theoretical and
+        Experimental Bases for the Dual-Water Model for Interpretation of Shaly
+        Sands. Society of Petroleum Engineers Journal, 24(2), 153-168.
     """
     out_df = df.copy()
     n_rows = len(out_df)
@@ -1498,6 +1571,23 @@ def calc_stochastic_reservoir_summary(
             - `well_totals`: Aggregate single-well 1D HCPV thickness & net pay P90(Low)/P50/P10(High)
             - `sensitivity`: Ranked petrophysical parameter drivers of well HCPV thickness variance
             - `volumetrics`: Legacy zone-by-zone volumetric dict (populated when `area_bound` is provided)
+
+    Assumptions:
+        - Uses true vertical thickness (TVT) from ``TVD``/``TVDSS`` when
+          available; otherwise falls back to measured depth (MD) and records
+          ``thickness_basis``.
+        - Porosity, shale volume, and saturation cutoffs must match ``sat_basis``
+          (``'total'`` vs. ``'effective'``); water-leg intervals identified by
+          ``FLUID_TYPE`` and coal seams are excluded from net pay and HCPV.
+        - In ``hcpv_by_zone`` and ``well_totals``, PRMS-style ``P90``/``P50``/``P10``
+          exceedance labels map to statistical 10th/50th/90th percentiles respectively.
+
+    References:
+        McKay, M.D., Beckman, R.J., and Conover, W.J. (1979). A Comparison of
+        Three Methods for Selecting Values of Input Variables in the Analysis of
+        Output from a Computer Code. Technometrics, 21(2), 239-245.
+        SPE, WPC, AAPG, SPEE, SEG, SPWLA, and EAGE (2018). Petroleum Resources
+        Management System (PRMS), Version 1.01.
     """
     from quick_pp.ressum import _infer_sample_thickness_1d, calc_reservoir_summary
 

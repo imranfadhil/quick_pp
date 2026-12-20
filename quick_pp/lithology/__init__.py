@@ -41,11 +41,18 @@ def normalize_vsh_gr_transform(method: Optional[str]) -> str:
 def shale_volume_larinov_tertiary(igr):
     """Compute shale volume from gamma ray index using Larionov's (1969) Tertiary/young rock formula.
 
+    $$
+    V_{sh}=0.083\\left(2^{3.7I_{GR}}-1\\right)
+    $$
+
     Args:
         igr (np.ndarray or float): Normalized gamma ray index in ``[0, 1]``.
 
     Returns:
         np.ndarray or float: Shale volume fraction in ``[0, 1]``.
+
+    References:
+        Larionov (1969), Tertiary/young-rock gamma-ray transform.
     """
     logger.debug("Calculating shale volume using Larionov's method for tertiary rocks")
     is_scalar = np.ndim(igr) == 0
@@ -59,11 +66,18 @@ def shale_volume_larinov_tertiary(igr):
 def shale_volume_larinov_older(igr):
     """Compute shale volume from gamma ray index using Larionov's (1969) older/consolidated rock formula.
 
+    $$
+    V_{sh}=0.33\\left(2^{2I_{GR}}-1\\right)
+    $$
+
     Args:
         igr (np.ndarray or float): Normalized gamma ray index in ``[0, 1]``.
 
     Returns:
         np.ndarray or float: Shale volume fraction in ``[0, 1]``.
+
+    References:
+        Larionov (1969), older/consolidated-rock gamma-ray transform.
     """
     logger.debug("Calculating shale volume using Larionov's method for older rocks")
     is_scalar = np.ndim(igr) == 0
@@ -77,13 +91,18 @@ def shale_volume_larinov_older(igr):
 def shale_volume_clavier(igr):
     """Compute shale volume from gamma ray index using Clavier's (1971) empirical correlation.
 
-    Formula: ``Vsh = 1.7 - sqrt(3.38 - (IGR + 0.7)^2)``.
+    $$
+    V_{sh}=1.7-\\sqrt{3.38-(I_{GR}+0.7)^2}
+    $$
 
     Args:
         igr (np.ndarray or float): Normalized gamma ray index in ``[0, 1]``.
 
     Returns:
         np.ndarray or float: Shale volume fraction in ``[0, 1]``.
+
+    References:
+        Clavier (1971), empirical gamma-ray transform.
     """
     logger.debug("Calculating shale volume using Clavier's (1971) method")
     is_scalar = np.ndim(igr) == 0
@@ -98,11 +117,18 @@ def shale_volume_clavier(igr):
 def shale_volume_steiber(igr):
     """Compute shale volume from gamma ray index using Steiber's (1970) correlation.
 
+    $$
+    V_{sh}=\\frac{I_{GR}}{3-2I_{GR}}
+    $$
+
     Args:
         igr (np.ndarray or float): Normalized gamma ray index in ``[0, 1]``.
 
     Returns:
         np.ndarray or float: Shale volume fraction in ``[0, 1]``.
+
+    References:
+        Steiber (1970), empirical gamma-ray transform.
     """
     logger.debug("Calculating shale volume using Steiber's method")
     is_scalar = np.ndim(igr) == 0
@@ -116,8 +142,15 @@ def shale_volume_steiber(igr):
 def shale_volume_density_ratio(igr, rhob=None, rho_shale: float = 2.65):
     """Compute mass-to-volume density-corrected shale volume from gamma ray index.
 
+    The implementation applies the correction
+
+    $$
+    V_{sh}=\\operatorname{clip}\\!\\left(
+    I_{GR}\\frac{\\rho_b}{\\rho_{sh}},0,1\\right).
+    $$
+
     Gamma ray response is mass-weighted rather than volume-weighted; multiplying
-    ``IGR`` by ``RHOB / rho_shale`` corrects for density contrast between porous
+    $I_{GR}$ by $\\rho_b/\\rho_{sh}$ approximates density contrast between porous
     clean sand and denser shale. Falls back to linear ``IGR`` wherever ``RHOB``
     is missing or non-positive.
 
@@ -407,6 +440,16 @@ def gr_index(
 ):
     """Compute normalized gamma ray index in ``[0, 1]`` while preserving ``NaN`` entries.
 
+    With selected lower and upper endpoints, the normalized index is
+
+    $$
+    I_{GR}=\\operatorname{clip}\\!\\left(
+    \\frac{GR-GR_{low}}{GR_{high}-GR_{low}},0,1\\right).
+    $$
+
+    If percentile endpoints are omitted, the function instead min-max scales
+    the optionally detrended finite samples.
+
     Args:
         gr (np.ndarray or float): Gamma ray log in API units.
         p_low (float, optional): Lower percentile (e.g. ``5.0``) for robust endpoint
@@ -454,6 +497,13 @@ def gr_index(
 def spectral_cgr(thorium, potassium, thorium_coefficient, potassium_coefficient):
     """Calculate an estimated uranium-free gamma response (CGR) from Th and K logs.
 
+    $$
+    CGR_{syn}=c_{Th}\\,Th+c_K\\,K
+    $$
+
+    Coefficients are calibration inputs for the project's synthetic response,
+    not universal constants.
+
     Args:
         thorium (array-like): Thorium concentration in ppm.
         potassium (array-like): Potassium concentration in weight percent (%).
@@ -486,8 +536,12 @@ def shale_volume_sp(
 ):
     """Estimate linear shale volume (Vsh) from a Spontaneous Potential (SP) curve.
 
-    Computes:
-    ``Vsh_SP = clip((SP - SP_clean) / (SP_shale - SP_clean), 0, 1)``
+    Computes
+
+    $$
+    V_{sh,SP}=\\operatorname{clip}\\!\\left(
+    \\frac{SP-SP_{clean}}{SP_{shale}-SP_{clean}},0,1\\right).
+    $$
 
     Handles both normal SP polarity (``SP_clean < SP_shale``, typical WBM with
     ``Rmf > Rw``) and reversed SP polarity (``SP_clean > SP_shale``, salt mud

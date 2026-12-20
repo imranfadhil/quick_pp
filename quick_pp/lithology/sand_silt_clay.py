@@ -17,6 +17,8 @@ class SandSiltClay:
     neutron-density crossplot to estimate the volumetric fractions of sand,
     silt, and clay. Unlike the original binary model, this implementation
     considers reservoir sections as a combination of sand, silt, and clay.
+    Fractions are interpolated along a configured endpoint chart and satisfy
+    $V_{sand}+V_{silt}+V_{clay}=1$.
     """
 
     def __init__(
@@ -180,6 +182,28 @@ class SandSiltClay:
 
     def lithology_chart(self, proj_len, rock_len, res_ratio):
         """Estimate lithology fraction based on Kuttan's modified chart.
+
+        Let $L$ be the sand-to-clay endpoint distance, $r$ the reservoir-length
+        ratio, $p$ the projected distance from the sand endpoint, and
+        $\\eta=0.25$ the implementation's empirical silt split. In the reservoir
+        section ($p/L\\geq1-r$),
+
+        $$
+        V_{sand}=\\frac{p-(1-r)L}{rL},\\qquad
+        V_{silt}=\\eta\\frac{L-p}{rL},\\qquad
+        V_{clay}=(1-\\eta)\\frac{L-p}{rL}.
+        $$
+
+        In the non-reservoir section ($p/L<1-r$),
+
+        $$
+        V_{sand}=0,\\qquad
+        V_{silt}=\\eta\\frac{p}{(1-r)L},\\qquad
+        V_{clay}=1-V_{silt}.
+        $$
+
+        The coefficients and endpoint geometry describe this implementation;
+        they are not universal mineralogical constants.
 
         Args:
             proj_len (float or np.ndarray): The signed length of the projected point from the dry clay point along the rock line.

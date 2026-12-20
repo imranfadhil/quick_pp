@@ -22,6 +22,14 @@ def _project_fraction(
     Uses signed parametric projection along A -> C so points outside the
     A-C-D wedge clamp cleanly to [0, 1] instead of folding back positively.
 
+    For the line intersection $P$ of the input ray from $D$ with segment $AC$,
+    the component fraction is
+
+    $$
+    t=\\frac{(P-A)\\cdot(C-A)}{\\lVert C-A\\rVert^2},\\qquad
+    V_C=\\operatorname{clip}(t,0,1),\\qquad V_A=1-V_C
+    $$
+
     Returns:
         (frac_a, frac_c): Fractions of component A (t=0) and component C (t=1),
         with NaNs preserved wherever inputs or intersections are non-finite.
@@ -57,7 +65,7 @@ class Carbonate:
 
     This class implements methods for determining the volumetric fractions of
     calcite, dolomite, and clay using either neutron-density or density-PEF
-    (linearized via volumetric photoelectric cross-section U = PEF * RHOB by
+    (linearized via volumetric photoelectric cross-section $U=PEF\\,\\rho_b$ by
     default) crossplots. It supports both single-mineral (limestone or
     dolostone) and dual-mineral (limestone-dolomite) carbonate models.
     """
@@ -284,6 +292,12 @@ class Carbonate:
     ):
         """Estimate carbonate/clay or calcite/dolomite fractions from neutron-density crossplot.
 
+        Endpoint fractions are obtained by projecting each log point from the
+        fluid endpoint onto the relevant mineral endpoint line; see
+        ``_project_fraction``. The single-mineral mode projects clay against
+        the selected carbonate endpoint, while the double mode projects
+        calcite against dolomite.
+
         Args:
             nphi (np.ndarray or float): Neutron Porosity log [v/v].
             rhob (np.ndarray or float): Bulk Density log [g/cc].
@@ -334,13 +348,14 @@ class Carbonate:
         """Estimate calcite and dolomite fractions from density-PEF (or density-U) crossplot.
 
         When ``linearize_pef=True`` (default), converts non-linear PEF (b/e) into
-        volumetric photoelectric absorption index U = PEF * RHOB (b/cm^3), which
+        volumetric photoelectric absorption index $U=PEF\\,\\rho_b$ (b/cm$^3$), which
         mixes linearly by mineral and fluid volume fraction.
 
         Args:
             pef (np.ndarray or float): Photoelectric Factor log [barns/electron].
             rhob (np.ndarray or float): Bulk Density log [g/cc].
-            linearize_pef (bool, optional): Project in (U, RHOB) space where U = PEF * RHOB.
+            linearize_pef (bool, optional): Project in $(U,\\rho_b)$ space where
+                $U=PEF\\,\\rho_b$.
                                             Defaults to True.
             u_override (np.ndarray, optional): Pre-computed (e.g., clay-corrected) volumetric
                                                photoelectric cross-section U [b/cm^3].
@@ -389,6 +404,12 @@ class Carbonate:
 
         Safely masks points where ``vcld >= 0.98`` to prevent division by zero.
 
+        Each non-clay log response is normalized by the non-clay fraction:
+
+        $$
+        L_{corr}=\\frac{L_{bulk}-V_{clay}L_{clay}}{1-V_{clay}}
+        $$
+
         Args:
             vcld (np.ndarray or float): Volume of clay [v/v].
             nphi (np.ndarray or float): Neutron Porosity log [v/v].
@@ -427,7 +448,11 @@ class Carbonate:
         return nphicc, rhobcc, pefcc
 
     def clay_correction_u(self, vcld, nphi, rhob, pef):
-        """Apply linear volumetric clay correction to NPHI, RHOB, and U = PEF * RHOB.
+        """Apply linear volumetric clay correction to NPHI, RHOB, and $U=PEF\\,\\rho_b$.
+
+        $$
+        U_{corr}=\\frac{U_{bulk}-V_{clay}U_{clay}}{1-V_{clay}}
+        $$
 
         Args:
             vcld (np.ndarray or float): Volume of clay [v/v].
@@ -462,9 +487,35 @@ class Carbonate:
 
 def sep_vug_poro(phit, phis, dtc=None, model="base", alpha=2.0, p=0.1):
     """Separate vug porosity from total porosity and sonic porosity.
-    Base model (Lucia-Conti, 1987)
-    Power model (Wang-Lucia, 1993)
-    Quadratic model (Wang-Lucia, 1993)
+
+    The available forms implemented here are:
+
+    $$
+    \\begin{aligned}
+    \\text{base}:\\quad
+      &\\phi_{vug}=10^{4.09-0.145(\\Delta t_c-141.5\\phi_t)},\\\\
+    \\text{power}:\\quad
+      &\\phi_{vug}=\\left(\\frac{\\phi_t}{\\phi_s}\\right)^\\alpha
+       (\\phi_t-\\phi_s),\\\\
+    \\text{quadratic}:\\quad
+      &\\phi_{vug}=(\\phi_t-\\phi_s)+p(\\phi_t-\\phi_s)^2.
+    \\end{aligned}
+    $$
+
+    Each output is clipped to $[0,\\phi_t]$. In the base model,
+    $\\Delta t_c$ is compressional slowness in $\\mu s/ft$; $\\phi_t$ and
+    $\\phi_s$ are fractions. These are the named project parameterizations;
+    do not treat their empirical coefficients as universal.
+
+    References:
+        Lucia, F.J., and Conti, R.D. (1987). Rock Fabric, Permeability, and
+        Log Relationships in an Upward-Shoaling, Vuggy Carbonate Sequence.
+        Geological Circular 87-5, Bureau of Economic Geology, The University
+        of Texas at Austin. https://doi.org/10.23867/gc8705d
+
+    Note:
+        The exact primary source for the ``power`` and ``quadratic``
+        parameterizations and their coefficients has not been verified.
 
     Args:
         phit (np.ndarray or float): Total porosity [v/v].

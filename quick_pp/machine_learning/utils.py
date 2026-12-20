@@ -644,14 +644,18 @@ POST_PROCESSING = {
 def _conformal_quantile_level(alpha: float, n_cal: int) -> float:
     """Compute a guarded finite-sample conformal quantile level strictly monotonic in alpha.
 
-    When ``n_cal`` is small (e.g. ``n_cal < 10``), the naive formula
-    ``min((1 - alpha) * (1 + 1 / n_cal), 1.0)`` exceeds 1.0 and caps distinct ``alpha``
+    When $n_{cal}$ is small (e.g. $n_{cal}<10$), the naive formula
+    $\\min((1-\\alpha)(1+1/n_{cal}),1)$ exceeds 1 and caps distinct $\\alpha$
     values (such as ``alpha=0.10`` for P90 and ``alpha=0.20`` for P80) at 1.0, making their
     prediction intervals identical. Using the order-statistic finite-sample mapping
-    ``1 - alpha * (n_cal / (n_cal + 1))`` when the naive level would saturate (or for all
-    small ``n_cal``) guarantees:
-        1. ``1 - alpha < q_level < 1.0`` for all ``alpha in (0, 1)`` and ``n_cal >= 1``
-        2. Strict monotonicity: ``alpha_1 < alpha_2 => q_level(alpha_1) > q_level(alpha_2)``
+    $1-\\alpha(n_{cal}/(n_{cal}+1))$ when the naive level would saturate (or
+    for all small $n_{cal}$) guarantees:
+
+    $$
+    1-\\alpha<q_{level}<1,\\qquad
+    \\alpha_1<\\alpha_2\\Rightarrow
+    q_{level}(\\alpha_1)>q_{level}(\\alpha_2).
+    $$
     """
     alpha_clipped = float(np.clip(alpha, 1e-6, 1.0 - 1e-6))
     n_eff = max(int(n_cal), 1)
@@ -708,9 +712,13 @@ def _is_estimator_fitted(estimator) -> bool:
 class ConformalRegressor(BaseEstimator, RegressorMixin):
     """Locally Weighted Split Conformal Regressor with small-sample quantile guard.
 
-    Normalizes calibration residuals by the ensemble standard deviation :math:`\\sigma(x)`
-    across trees in ``RandomForestRegressor`` (Locally Weighted Conformal Prediction):
-        :math:`s_i = |y_i - \\hat{y}(x_i)| / \\hat{\\sigma}(x_i)`
+    Normalizes calibration residuals by the ensemble standard deviation
+    $\\sigma(x)$ across trees in ``RandomForestRegressor`` (locally weighted
+    conformal prediction):
+
+    $$
+    s_i=\\frac{|y_i-\\hat{y}(x_i)|}{\\hat{\\sigma}(x_i)}.
+    $$
     so that tight/washout intervals with high tree disagreement obtain wider uncertainty
     bands than clean homogeneous sands, while guarding ``n_cal`` so ``q_hat`` remains
     strictly monotonic across ``alpha`` values (e.g. P90 vs P80) even when ``n_cal < 10``.
@@ -862,7 +870,7 @@ class ConformalMultiOutputRegressor(BaseEstimator, RegressorMixin):
     """Multi-output Locally Weighted Conformal Prediction wrapper with physics constraints.
 
     Fits a locally weighted conformalized regressor per target column (normalizing residuals
-    by ensemble tree standard deviation :math:`\\sigma(x)` and guarding small ``n_cal`` sizes)
+    by ensemble tree standard deviation $\\sigma(x)$ and guarding small $n_{cal}$ sizes)
     to produce calibrated, heteroscedastic P10–P90 prediction intervals alongside physically
     constrained point predictions.
     """
