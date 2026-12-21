@@ -519,6 +519,7 @@
 	// Generic per-curve visibility toggles driven by clickable track-header legend chips
 	let hiddenCurves = $state<Record<string, boolean>>({});
 	let showSwirrCurve = $derived(!hiddenCurves['SWIRR']);
+	let showSwChooCurve = $derived(!hiddenCurves['SW_CHOO']);
 	// Paired toggle for badhole-reconstructed RHOB_DEN_CORR/SYN and NPHI_NEU_CORR/SYN on Track 3
 	let showBadholeRecon = $derived(!hiddenCurves['DEN_NEU_CORR']);
 
@@ -912,6 +913,7 @@
 	let hasActiveModelSw = $derived(hasCurveData([activeModelSat.sw]));
 	let hasSwirr = $derived(hasCurveData(['SWIRR', 'SWIRR_BUCKLES']));
 	let hasShf = $derived(hasCurveData(['SHF', 'SW_SHF']));
+	let hasSwChoo = $derived(hasCurveData(['SW_CHOO']));
 	let activeSxoMnem = $derived(
 		activeModelSat.basis === 'effective' && hasCurveData(['SXOE'])
 			? 'SXOE'
@@ -4738,6 +4740,20 @@
 				hovertemplate: `${shfMnem}: %{x:.3f} v/v<extra></extra>`
 			});
 		}
+		const swChoo = pick('SW_CHOO');
+		if (showSwChooCurve && swChoo.some((v) => v !== null)) {
+			traces.push({
+				type: 'scatter',
+				mode: 'lines',
+				name: 'SW_CHOO',
+				x: decimateSvg(swChoo),
+				y: svgDepth,
+				xaxis: 'x8',
+				yaxis: 'y',
+				line: { color: '#059669', width: 1.35, dash: '5px,2px,1px,2px' },
+				hovertemplate: `SW_CHOO (Choo SHF): %{x:.3f} v/v<extra></extra>`
+			});
+		}
 		const rawSwirr = pick('SWIRR');
 		const hasPrimarySwirr = rawSwirr.some((v) => v !== null);
 		const swirr = hasPrimarySwirr ? rawSwirr : pick('SWIRR_BUCKLES');
@@ -5325,6 +5341,7 @@
 		'PAY_PROB',
 		'SHF',
 		'SW_SHF',
+		'SW_CHOO',
 		'SWIRR',
 		'SWIRR_BUCKLES',
 		'PAY_FLAGS',
@@ -8051,6 +8068,19 @@
 							{#if hasShf}
 								<span class="text-[#DC2626] font-semibold" title="Saturation Height Model (dashed red)">· SHF</span>
 							{/if}
+							{#if hasSwChoo}
+								<button
+									type="button"
+									onclick={() => toggleCurveVisibility('SW_CHOO')}
+									aria-pressed={showSwChooCurve}
+									title={showSwChooCurve
+										? 'Hide SW_CHOO (Choo SHF cross-check) on Saturation track'
+										: 'Show SW_CHOO (Choo SHF cross-check) on Saturation track'}
+									class="cursor-pointer rounded-2xs px-0.5 font-semibold text-[#059669] transition-opacity hover:bg-emerald-100/70 focus-visible:ring-1 focus-visible:ring-emerald-500 focus-visible:outline-none {showSwChooCurve
+										? ''
+										: 'line-through opacity-45'}"
+								>· SW_CHOO</button>
+							{/if}
 							{#if showSxo && hasSxoCurve}
 								<span class="text-[#7C3AED] font-semibold" title="Flushed-Zone Water Saturation ({activeSxoMnem}, dashed purple)">· Sxo</span>
 							{/if}
@@ -8069,6 +8099,14 @@
 						{/if}
 						{#if hasShf}
 							<div class="h-0 flex-1 border-t-[1.5px] border-dashed border-[#DC2626]" title="SHF (dashed red)"></div>
+						{/if}
+						{#if hasSwChoo}
+							<div
+								class="h-0 flex-1 border-t-[1.5px] border-dashed border-[#059669] transition-opacity {showSwChooCurve
+									? ''
+									: 'opacity-25'}"
+								title={showSwChooCurve ? 'SW_CHOO (dash-dot green)' : 'SW_CHOO hidden'}
+							></div>
 						{/if}
 						{#if showSxo && hasSxoCurve}
 							<div class="h-0 flex-1 border-t-[1.5px] border-dashed border-[#7C3AED]" title="{activeSxoMnem} (dashed purple)"></div>
@@ -9991,6 +10029,12 @@
 								<span class="mono-num font-semibold"
 									>{fmtNum(readout.SHF ?? readout.SW_SHF, 3)}</span
 								>
+							</div>
+						{/if}
+						{#if showSwChooCurve && readout.SW_CHOO !== null && readout.SW_CHOO !== undefined}
+							<div class="flex items-center justify-between text-emerald-700">
+								<span class="font-bold">SW_CHOO</span>
+								<span class="mono-num font-semibold">{fmtNum(readout.SW_CHOO, 3)}</span>
 							</div>
 						{/if}
 						{#if showSwirrCurve && readout.SWIRR !== null && readout.SWIRR !== undefined}

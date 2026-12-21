@@ -11,12 +11,12 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
-from scipy.optimize import curve_fit, lsq_linear
+from scipy.optimize import curve_fit, lsq_linear, minimize_scalar
 from tqdm import tqdm
 
 from quick_pp import logger
 from quick_pp.config import Config
-from quick_pp.core.errors import PhysicalBoundsError
+from quick_pp.core.errors import InsufficientDataError, PhysicalBoundsError
 from quick_pp.core_description import UNCLASSIFIED, classify_core_descriptions
 from quick_pp.rock_type import estimate_pore_throat
 from quick_pp.utils import (
@@ -1869,6 +1869,240 @@ def sw_shf_choo(
 
     sw = np.where(valid, np.where(h_raw <= 0.0, 1.0, sw), np.nan)
     return float(sw) if is_scalar else sw
+
+
+def estimate_choo_fwl_from_swt(
+    perm,
+    phit,
+    phie,
+    tvdss,
+    swt,
+    ift: float,
+    theta: float,
+    gw: float,
+    ghc: float,
+    *,
+    b0: float = 0.4,
+    unit: str = "metric",
+    mask=None,
+    phit_min: float = 0.05,
+    max_below_deepest_hc: float | None = None,
+) -> dict:
+    """Estimate apparent Free Water Level (FWL) by fitting Choo (2010) SHF to total water saturation.
+
+    Holds the clean-rock desaturation exponent ``b0`` fixed (avoiding degenerate
+    ``FWL``–``b0`` trade-offs) and performs a bounded 1D search over positive-down
+    ``TVDSS`` minimizing RMSE between :func:`sw_shf_choo` and resistivity-derived
+    ``SWT`` across valid reservoir samples.
+
+    Args:
+        perm (np.ndarray): Absolute permeability $k$ [mD].
+        phit (np.ndarray): Total porosity $\\phi_t$ incl. CBW [v/v].
+        phie (np.ndarray): Effective porosity $\\phi_e$ excl. CBW [v/v].
+        tvdss (np.ndarray): True vertical depth subsea, positive downward [m or ft per ``unit``].
+        swt (np.ndarray): Log-derived total water saturation (CBW included) [v/v].
+        ift (float): Reservoir interfacial tension $\\sigma$ [dyne/cm].
+        theta (float): Reservoir contact angle $\\theta$ [degrees], 0 <= theta < 90.
+        gw (float): Formation water density [g/cm3].
+        ghc (float): Hydrocarbon density [g/cm3]; must be < ``gw``.
+        b0 (float, optional): Fixed clean-rock desaturation exponent $b_0$. Defaults to 0.4.
+        unit (str, optional): Depth unit, ``'metric'``/``'m'`` or ``'imperial'``/``'ft'``.
+            Defaults to ``'metric'``.
+        mask (np.ndarray, optional): Additional boolean inclusion mask (e.g. excluding
+            badhole, coal, or inactive zones).
+        phit_min (float, optional): Minimum total porosity cutoff [v/v] for fit samples.
+            Defaults to 0.05.
+        max_below_deepest_hc (float, optional): Maximum search extension below the deepest
+            hydrocarbon sample [same unit as ``tvdss``]. Defaults to 600 m (metric) or 2000 ft.
+
+    Returns:
+        dict: Keys ``fwl``, ``rmse``, ``mae``, ``bias``, ``n_fit``, ``n_transition``,
+        ``hit_bound``, ``poorly_constrained``, ``warnings``.
+
+    Raises:
+        PhysicalBoundsError: If fluid/exponent inputs violate Choo (2010) bounds.
+        InsufficientDataError: If fewer than 3 valid reservoir samples or no hydrocarbon
+            samples (``SWT < 0.95``) exist in the fit interval.
+
+    Assumptions:
+        - Single hydrodynamic compartment under primary drainage capillary equilibrium in
+          water-wet clastic rock (same assumptions as :func:`sw_shf_choo`).
+        - ``tvdss`` must be true vertical depth subsea (never measured depth).
+        - Because Leverett $J \\propto h\\sqrt{k/\\phi_t}$, a poorly constrained column
+          with no transition zone ($0.20 \\le S_{wt} \\le 0.80$) can trade off ``FWL``
+          against systematic ``PERM`` bias; such fits are explicitly flagged via
+          ``poorly_constrained``.
+
+    References:
+        Choo, C.F. (2010). State-of-the-Art Permeability Determination from Well Logs
+        to Predict Drainage Capillary Water Saturation in Clastic Rocks. SPWLA 51st
+        Annual Logging Symposium, Perth, Australia, paper SPWLA-2010-68417, eqs. 16-23.
+        Leverett, M.C. (1941). Capillary Behavior in Porous Solids. Trans. AIME, 142, 152-169.
+    """
+    ctx = {"ift": ift, "theta": theta, "gw": gw, "ghc": ghc, "b0": b0}
+    if not np.isfinite(float(ift)) or float(ift) <= 0.0:
+        raise PhysicalBoundsError(
+            "Interfacial tension must be > 0 dyne/cm.", context=ctx
+        )
+    if not (0.0 <= float(theta) < 90.0):
+        raise PhysicalBoundsError(
+            "Choo SHF assumes water-wet rock: contact angle must be in [0, 90) degrees.",
+            context=ctx,
+        )
+    if not (
+        np.isfinite(float(gw)) and np.isfinite(float(ghc)) and float(gw) > float(ghc)
+    ):
+        raise PhysicalBoundsError(
+            "Water density must be finite and exceed hydrocarbon density for buoyancy.",
+            context=ctx,
+        )
+    if not np.isfinite(float(b0)) or float(b0) <= 0.0:
+        raise PhysicalBoundsError("Desaturation exponent b0 must be > 0.", context=ctx)
+
+    k = np.asarray(perm, dtype=float).ravel()
+    pt = np.asarray(phit, dtype=float).ravel()
+    pe = np.asarray(phie, dtype=float).ravel()
+    z = np.asarray(tvdss, dtype=float).ravel()
+    sw = np.asarray(swt, dtype=float).ravel()
+
+    valid = (
+        np.isfinite(k)
+        & (k > 0.0)
+        & np.isfinite(pt)
+        & (pt >= float(phit_min))
+        & (pt < 1.0)
+        & np.isfinite(pe)
+        & (pe >= 0.0)
+        & (pe <= pt + 1e-6)
+        & np.isfinite(z)
+        & np.isfinite(sw)
+        & (sw > 0.0)
+        & (sw <= 1.0)
+    )
+    if mask is not None:
+        valid &= np.asarray(mask, dtype=bool).ravel()
+
+    n_fit = int(np.sum(valid))
+    if n_fit < 3:
+        raise InsufficientDataError(
+            f"Need at least 3 valid reservoir samples (PHIT >= {phit_min:.2f}, valid PERM/PHIE/TVDSS/SWT) to estimate FWL (found {n_fit}).",
+            context={"n_fit": n_fit, "phit_min": phit_min},
+        )
+
+    k_v = k[valid]
+    pt_v = pt[valid]
+    pe_v = pe[valid]
+    z_v = z[valid]
+    sw_v = sw[valid]
+
+    hc_mask = sw_v < 0.95
+    if not np.any(hc_mask):
+        raise InsufficientDataError(
+            "Interval appears fully water-bearing (all valid reservoir samples have SWT >= 0.95); cannot estimate an FWL from SWT.",
+            context={"n_fit": n_fit},
+        )
+
+    is_metric = str(unit).strip().lower() in ("metric", "m")
+    max_ext = (
+        float(max_below_deepest_hc)
+        if max_below_deepest_hc is not None
+        else (600.0 if is_metric else 2000.0)
+    )
+    z_min = float(np.min(z_v))
+    z_max = float(np.max(z_v))
+    z_deepest_hc = float(np.max(z_v[hc_mask]))
+    span_pad = 0.5 if is_metric else 1.5
+    near_pad = 30.0 if is_metric else 100.0
+    fwl_lo = z_min + span_pad
+    fwl_hi = max(z_max, z_deepest_hc) + max(max_ext, near_pad)
+
+    def _rmse(fwl_cand: float) -> float:
+        pred = np.asarray(
+            sw_shf_choo(
+                k_v,
+                pt_v,
+                pe_v,
+                z_v,
+                float(fwl_cand),
+                ift=ift,
+                theta=theta,
+                gw=gw,
+                ghc=ghc,
+                b0=b0,
+                unit=unit,
+            ),
+            dtype=float,
+        )
+        diff = pred - sw_v
+        ok = np.isfinite(diff)
+        if not np.any(ok):
+            return 1.0
+        return float(np.sqrt(np.mean(diff[ok] ** 2)))
+
+    mid_top = min(fwl_hi, max(z_max, z_deepest_hc) + near_pad)
+    grid_near = np.linspace(fwl_lo, mid_top, 45)
+    grid_far = (
+        mid_top + np.geomspace(1.0, max(fwl_hi - mid_top, 2.0), 35)
+        if fwl_hi > mid_top + 1.0
+        else np.array([], dtype=float)
+    )
+    grid = np.unique(np.clip(np.concatenate([grid_near, grid_far]), fwl_lo, fwl_hi))
+    losses = np.array([_rmse(float(g)) for g in grid], dtype=float)
+    best_i = int(np.argmin(losses))
+    br_lo = float(grid[max(0, best_i - 1)])
+    br_hi = float(grid[min(len(grid) - 1, best_i + 1)])
+    if br_hi > br_lo + 1e-6:
+        res = minimize_scalar(_rmse, bounds=(br_lo, br_hi), method="bounded")
+        fwl_opt = float(res.x)
+    else:
+        fwl_opt = float(grid[best_i])
+
+    pred_opt = np.asarray(
+        sw_shf_choo(
+            k_v,
+            pt_v,
+            pe_v,
+            z_v,
+            fwl_opt,
+            ift=ift,
+            theta=theta,
+            gw=gw,
+            ghc=ghc,
+            b0=b0,
+            unit=unit,
+        ),
+        dtype=float,
+    )
+    diff_opt = pred_opt - sw_v
+    rmse = float(np.sqrt(np.mean(diff_opt**2)))
+    mae = float(np.mean(np.abs(diff_opt)))
+    bias = float(np.mean(diff_opt))
+    n_transition = int(np.sum((sw_v >= 0.20) & (sw_v <= 0.80)))
+    tol_bound = max(0.01 * (fwl_hi - fwl_lo), 0.5)
+    hit_bound = bool((fwl_opt <= fwl_lo + tol_bound) or (fwl_opt >= fwl_hi - tol_bound))
+    poorly_constrained = bool(n_transition < 3 or hit_bound)
+
+    warnings: list[str] = []
+    if n_transition < 3:
+        warnings.append(
+            f"Only {n_transition} transition-zone sample(s) (0.20 <= SWT <= 0.80): FWL is weakly constrained and can trade off with PERM bias."
+        )
+    if hit_bound:
+        warnings.append(
+            "Estimated FWL reached the search boundary — verify PERM calibration, fluid densities, or known contacts."
+        )
+
+    return {
+        "fwl": round(fwl_opt, 2),
+        "rmse": round(rmse, 4),
+        "mae": round(mae, 4),
+        "bias": round(bias, 4),
+        "n_fit": n_fit,
+        "n_transition": n_transition,
+        "hit_bound": hit_bound,
+        "poorly_constrained": poorly_constrained,
+        "warnings": warnings,
+    }
 
 
 def autocorrelate_core_depth(
