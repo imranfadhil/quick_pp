@@ -35,6 +35,11 @@ PPG_PER_GCC: float = 8.34540445201933
 # Already embeds sqrt(9.869233e-12 cm^2 / mD) * 68947.57 (dyne/cm^2)/psi.
 LEVERETT_J_CONST: float = 0.2166
 
+# Permeability area equivalence (SI): 1 D = 9.869233e-13 m^2, hence
+# 1 mD = 9.869233e-16 m^2 = 986.9233 nm^2. Used to convert capillaric-model
+# permeability computed from radii in nm (e.g. Choo 2010 eq. 8/9) into mD.
+NM2_PER_MD: float = 986.9233
+
 # ---------------------------------------------------------------------------
 # Electrical / Water Resistivity Constants (Bateman-Konen Gen-9 & Arps)
 # ---------------------------------------------------------------------------
@@ -179,6 +184,7 @@ CITATIONS: Dict[str, str] = {
     "passey_dlogr": "Passey, Q.R. et al. (1990). A Practical Model for Organic Richness from Porosity and Resistivity Logs. AAPG Bulletin, 74(12), 1777-1794.",
     "gassmann": "Gassmann, F. (1951). Uber die Elastizitat poroser Medien. Vierteljahrsschrift der Naturforschenden Gesellschaft in Zurich, 96, 1-23.",
     "leverett_j": "Leverett, M.C. (1941). Capillary Behavior in Porous Solids. Trans. AIME, 142, 152-169.",
+    "choo_2010": "Choo, C.F. (2010). State-of-the-Art Permeability Determination from Well Logs to Predict Drainage Capillary Water Saturation in Clastic Rocks. SPWLA 51st Annual Logging Symposium, Perth, Australia, paper SPWLA-2010-68417.",
     "minimum_curvature": "Sawaryn, S.J. & Thorogood, J.L. (2005). A Compendium of Directional Calculations Based on the Minimum Curvature Method. SPE Drilling & Completion, 20(1), 24-36.",
 }
 
@@ -195,6 +201,7 @@ def get_constants_payload() -> Dict[str, Any]:
             "bar_to_psi": BAR_TO_PSI,
             "ppg_per_gcc": PPG_PER_GCC,
             "leverett_j_const": LEVERETT_J_CONST,
+            "nm2_per_md": NM2_PER_MD,
         },
         "electrical": {
             "arps_offset_c": ARPS_OFFSET_C,
@@ -271,6 +278,7 @@ __all__ = [
     "BAR_TO_PSI",
     "PPG_PER_GCC",
     "LEVERETT_J_CONST",
+    "NM2_PER_MD",
     "ARPS_OFFSET_C",
     "ARPS_OFFSET_F",
     "GEN9_RW_INTERCEPT",

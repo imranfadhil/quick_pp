@@ -75,7 +75,7 @@
 		</span>
 		{#if badge}
 			<span
-				class="mono-num rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 py-0.2 text-[10px] font-medium text-[var(--text-secondary)]"
+				class="mono-num shrink-0 whitespace-nowrap rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 py-0.2 text-[10px] font-medium text-[var(--text-secondary)]"
 			>
 				{badge}
 			</span>

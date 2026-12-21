@@ -55,6 +55,8 @@ CANONICAL_UNITS: Dict[str, str] = {
     "caliper": "in",
     "gamma": "gAPI",
     "pef": "b/e",
+    # Grain / pore-throat radius or diameter (e.g. Choo 2010 dominant grain radius r_g)
+    "grain_size": "um",
 }
 
 
@@ -391,6 +393,28 @@ _UNIT_SPECS: Tuple[UnitSpec, ...] = (
     ),
     UnitSpec(
         "ms/m", "slowness", *_scale(1e3 * M_PER_FT), 1e3 * M_PER_FT, ("ms/m", "msec/m")
+    ),
+    # --- Grain size (canonical: um) ---
+    UnitSpec(
+        "um",
+        "grain_size",
+        *_scale(1.0),
+        1.0,
+        ("um", "micron", "microns", "micrometer", "micrometre", "micrometers"),
+    ),
+    UnitSpec(
+        "nm",
+        "grain_size",
+        *_scale(1e-3),
+        1e-3,
+        ("nm", "nanometer", "nanometre", "nanometers"),
+    ),
+    UnitSpec(
+        "mm",
+        "grain_size",
+        *_scale(1e3),
+        1e3,
+        ("mm", "millimeter", "millimetre", "millimeters"),
     ),
     # --- Temperature (canonical: degC) ---
     UnitSpec(

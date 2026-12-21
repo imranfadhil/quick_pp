@@ -44,6 +44,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/permeability/projects/{project_id}/wells/{well_name}/choo-shf": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Evaluate Choo (2010) dual-water SHF cross-check against SWT
+         * @description Compute resistivity-independent SW_CHOO (Choo 2010 eqs. 16-23) and compare against SWT.
+         */
+        post: operations["evaluate_choo_shf_crosscheck_v1"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/projects/{project_id}/batch-evaluation/apply": {
         parameters: {
             query?: never;
@@ -6259,6 +6279,122 @@ export interface components {
              * @description 'user' or 'assistant'
              */
             role: string;
+        };
+        /**
+         * ChooShfCrossCheckRequest
+         * @description Request payload for Choo (2010) eqs. 16-23 capillary Sw cross-check against SWT.
+         */
+        ChooShfCrossCheckRequest: {
+            /**
+             * B0
+             * @description Choo (2010) clean-rock desaturation exponent b0 (paper range 0.3-0.5)
+             * @default 0.4
+             */
+            b0: number;
+            /**
+             * Depths
+             * @description Optional client-side DEPTH array [m]
+             */
+            depths?: (number | null)[] | null;
+            /**
+             * Estimate Fwl
+             * @description When True, estimate apparent FWL by 1D bounded fit of sw_shf_choo to SWT holding b0 fixed
+             * @default false
+             */
+            estimate_fwl: boolean;
+            /**
+             * Fwl By Zone
+             * @description Optional per-zone or per-pressure-system FWL map [m TVDSS, positive downward]
+             */
+            fwl_by_zone?: {
+                [key: string]: number;
+            } | null;
+            /**
+             * Fwl Tvdss
+             * @description Free Water Level [m TVDSS, positive downward] for single-FWL evaluation or fallback
+             */
+            fwl_tvdss?: number | null;
+            /**
+             * Ghc
+             * @description Hydrocarbon density [g/cm3] (must be < gw)
+             * @default 0.75
+             */
+            ghc: number;
+            /**
+             * Group By Zone
+             * @description When True, evaluate or estimate FWL separately per pressure system (if tagged on tops) or per zone
+             * @default false
+             */
+            group_by_zone: boolean;
+            /**
+             * Gw
+             * @description Formation water density [g/cm3]
+             * @default 1
+             */
+            gw: number;
+            /**
+             * Ift
+             * @description Reservoir interfacial tension [dyne/cm]
+             * @default 30
+             */
+            ift: number;
+            /**
+             * Max Depth
+             * @description Optional maximum MD depth filter [m]
+             */
+            max_depth?: number | null;
+            /**
+             * Min Depth
+             * @description Optional minimum MD depth filter [m]
+             */
+            min_depth?: number | null;
+            /**
+             * Perm Method
+             * @description Active permeability method name (used to warn on Swirr circularity for non-Choo models)
+             */
+            perm_method?: string | null;
+            /**
+             * Perm Values
+             * @description Optional client-side PERM array [mD]
+             */
+            perm_values?: (number | null)[] | null;
+            /**
+             * Phie Values
+             * @description Optional client-side PHIE array [v/v]
+             */
+            phie_values?: (number | null)[] | null;
+            /**
+             * Phit Values
+             * @description Optional client-side PHIT array [v/v]
+             */
+            phit_values?: (number | null)[] | null;
+            /**
+             * Save
+             * @description When True, persist SW_CHOO curve to well data (never overwrites SWT or SW_SHF)
+             * @default false
+             */
+            save: boolean;
+            /**
+             * Swt Values
+             * @description Optional client-side SWT array [v/v]
+             */
+            swt_values?: (number | null)[] | null;
+            /**
+             * Theta
+             * @description Reservoir contact angle [degrees] (< 90 for water-wet rock)
+             * @default 0
+             */
+            theta: number;
+            /**
+             * Tvdss Values
+             * @description Optional client-side TVDSS array [m]
+             */
+            tvdss_values?: (number | null)[] | null;
+            /**
+             * Zones
+             * @description Optional list of zone names to evaluate
+             */
+            zones?: string[] | null;
         };
         /**
          * CoreBasisSummary
@@ -16132,6 +16268,13 @@ export interface components {
              */
             c_silt: number;
             /**
+             * Choo Prefactor Source
+             * @description Choo prefactor source: 'A' (constant A in mD), 'rg_constant' (A = 0.125 rg^2/10 from constant grain radius rg_um, Choo 2010 eq. 9), or 'rg_curve' (depth-varying A(z) from a grain-size curve)
+             * @default A
+             * @enum {string}
+             */
+            choo_prefactor_source: "A" | "rg_constant" | "rg_curve";
+            /**
              * Coates A
              * @description Coates (1974) constant a
              * @default 1
@@ -16254,6 +16397,41 @@ export interface components {
              * @description Optional pressure system filter
              */
             pressure_systems?: string[] | null;
+            /**
+             * Rg Curve
+             * @description Grain-size curve mnemonic for 'rg_curve' (e.g. RG, GRAIN_SIZE)
+             */
+            rg_curve?: string | null;
+            /**
+             * Rg Curve Is Diameter
+             * @description True when rg_curve holds grain DIAMETER (converted to radius = d/2 for Choo eq. 9)
+             * @default false
+             */
+            rg_curve_is_diameter: boolean;
+            /**
+             * Rg Curve Unit
+             * @description Declared unit of rg_curve ('um', 'nm', 'mm') used when the stored curve unit is missing; a stored unit takes precedence
+             * @default um
+             */
+            rg_curve_unit: string;
+            /**
+             * Rg Fallback
+             * @description Null/invalid rg_curve rows: 'constant' (use rg_um) or 'null' (PERM left null)
+             * @default constant
+             * @enum {string}
+             */
+            rg_fallback: "constant" | "null";
+            /**
+             * Rg Um
+             * @description Dominant grain RADIUS rg (um) for 'rg_constant', and fallback for null rows in 'rg_curve' when rg_fallback='constant' (Choo 2010 field example: 200 um)
+             * @default 200
+             */
+            rg_um: number;
+            /**
+             * Rg Values
+             * @description Optional client-side rg_curve array fallback (same unit as rg_curve_unit)
+             */
+            rg_values?: (number | null)[] | null;
             /**
              * Rt
              * @description Optional client-side RT (resistivity) array fallback
@@ -16454,6 +16632,13 @@ export interface components {
              */
             c_silt: number;
             /**
+             * Choo Prefactor Source
+             * @description Choo prefactor source: 'A' (constant A in mD), 'rg_constant' (A = 0.125 rg^2/10 from constant grain radius rg_um, Choo 2010 eq. 9), or 'rg_curve' (depth-varying A(z) from a grain-size curve)
+             * @default A
+             * @enum {string}
+             */
+            choo_prefactor_source: "A" | "rg_constant" | "rg_curve";
+            /**
              * Coates A
              * @description Coates (1974) constant a
              * @default 1
@@ -16570,6 +16755,41 @@ export interface components {
              * @description Optional pressure system filter
              */
             pressure_systems?: string[] | null;
+            /**
+             * Rg Curve
+             * @description Grain-size curve mnemonic for 'rg_curve' (e.g. RG, GRAIN_SIZE)
+             */
+            rg_curve?: string | null;
+            /**
+             * Rg Curve Is Diameter
+             * @description True when rg_curve holds grain DIAMETER (converted to radius = d/2 for Choo eq. 9)
+             * @default false
+             */
+            rg_curve_is_diameter: boolean;
+            /**
+             * Rg Curve Unit
+             * @description Declared unit of rg_curve ('um', 'nm', 'mm') used when the stored curve unit is missing; a stored unit takes precedence
+             * @default um
+             */
+            rg_curve_unit: string;
+            /**
+             * Rg Fallback
+             * @description Null/invalid rg_curve rows: 'constant' (use rg_um) or 'null' (PERM left null)
+             * @default constant
+             * @enum {string}
+             */
+            rg_fallback: "constant" | "null";
+            /**
+             * Rg Um
+             * @description Dominant grain RADIUS rg (um) for 'rg_constant', and fallback for null rows in 'rg_curve' when rg_fallback='constant' (Choo 2010 field example: 200 um)
+             * @default 200
+             */
+            rg_um: number;
+            /**
+             * Rg Values
+             * @description Optional client-side rg_curve array fallback (same unit as rg_curve_unit)
+             */
+            rg_values?: (number | null)[] | null;
             /**
              * Rt
              * @description Optional client-side RT (resistivity) array fallback
@@ -20818,6 +21038,46 @@ export interface operations {
                     "application/json": {
                         [key: string]: unknown;
                     };
+                };
+            };
+        };
+    };
+    evaluate_choo_shf_crosscheck_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Target well name */
+                well_name: string;
+                /** @description Target project ID */
+                project_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ChooShfCrossCheckRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };

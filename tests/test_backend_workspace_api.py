@@ -703,6 +703,86 @@ def test_permeability_comparison_reports_per_method_errors(
     assert "VCLAY" in body["errors"]["choo"]
 
 
+def test_choo_grain_radius_prefactor_modes(client_and_project):
+    """Choo (2010) eq. 9 prefactor from constant rg and from a depth-varying rg curve."""
+    from quick_pp.permeability import choo_prefactor_from_grain_radius
+
+    client, pid = client_and_project
+    base = f"/quick_pp/workspace/projects/{pid}/wells/Well-A"
+    common = {
+        "method": "choo",
+        "B": 2.5,
+        "depths": list(np.linspace(1000, 1009, 10)),
+        "phit": [0.2] * 10,
+        "vclay": [0.1] * 10,
+        "vsilt": [0.05] * 10,
+    }
+    rg_um = 150.0
+
+    def perm(payload):
+        r = client.post(f"{base}/permeability", json={**common, **payload})
+        assert r.status_code == 200, r.text
+        return r.json()
+
+    a_mode = perm({"A": choo_prefactor_from_grain_radius(rg_um * 1000.0)})
+    rg_const = perm({"choo_prefactor_source": "rg_constant", "rg_um": rg_um})
+    assert rg_const["data"]["PERM"] == pytest.approx(a_mode["data"]["PERM"])
+    assert rg_const["choo_rg_info"]["source"] == "rg_constant"
+
+    # Diameter curve in mm (0.3 mm diameter == 150 um radius); one null row.
+    rg_diam_mm = [0.3] * 10
+    rg_diam_mm[3] = None
+    curve_payload = {
+        "choo_prefactor_source": "rg_curve",
+        "rg_curve": "RG_TEST",
+        "rg_curve_unit": "mm",
+        "rg_curve_is_diameter": True,
+        "rg_values": rg_diam_mm,
+    }
+    filled = perm({**curve_payload, "rg_fallback": "constant", "rg_um": rg_um})
+    assert filled["data"]["PERM"] == pytest.approx(a_mode["data"]["PERM"])
+    info = filled["choo_rg_info"]
+    assert info["unit"] == "mm" and info["unit_origin"] == "declared"
+    assert info["rg_um_p50"] == pytest.approx(rg_um)
+    assert info["coverage_pct"] == pytest.approx(90.0)
+
+    nulled = perm({**curve_payload, "rg_fallback": "null"})
+    perm_n = nulled["data"]["PERM"]
+    depth_n = nulled["data"]["DEPTH"]
+    idx = int(np.argmin(np.abs(np.asarray(depth_n, dtype=float) - common["depths"][3])))
+    assert perm_n[idx] is None
+
+    bad_unit = client.post(
+        f"{base}/permeability",
+        json={**common, **curve_payload, "rg_curve_unit": "furlongs"},
+    )
+    assert bad_unit.status_code == 400
+
+    cal = client.post(
+        f"{base}/permeability/calibrate", json={**common, **curve_payload}
+    )
+    assert cal.status_code == 400
+    assert "grain-size curve" in cal.json()["detail"]
+
+    # LAS unitless placeholder ("NONE") falls back to declared rg_curve_unit instead of failing.
+    from quick_pp.app.backend.services import workspace as ws_service
+
+    key = (pid, "Well-A")
+    prev_hdr = ws_service._ephemeral_well_headers.get(key)
+    ws_service._ephemeral_well_headers[key] = {"curve_units": {"RG_TEST": "NONE"}}
+    try:
+        placeholder = perm({**curve_payload, "rg_fallback": "constant", "rg_um": rg_um})
+        assert placeholder["data"]["PERM"] == pytest.approx(a_mode["data"]["PERM"])
+        assert placeholder["choo_rg_info"]["unit"] == "mm"
+        assert placeholder["choo_rg_info"]["unit_origin"] == "declared"
+        assert placeholder["provenance"]["units"]["choo_rg_um_p50"] == "um"
+    finally:
+        if prev_hdr is None:
+            ws_service._ephemeral_well_headers.pop(key, None)
+        else:
+            ws_service._ephemeral_well_headers[key] = prev_hdr
+
+
 def test_project_summary_endpoint(client_and_project):
     client, pid = client_and_project
     r = client.get(f"/quick_pp/database/projects/{pid}/summary")

@@ -14,13 +14,29 @@
 	import { wellData } from '$lib/state/wellData.svelte';
 	import { workbench } from '$lib/state/workbench.svelte';
 	import { depthDisplay } from '$lib/state/depthDisplay.svelte';
-	import { depthFromMeters, khFromMdMeters, khUnitLabel } from '$lib/utils/depthUnits';
+	import {
+		depthFromMeters,
+		depthToMeters,
+		formatDepthInput,
+		khFromMdMeters,
+		khUnitLabel
+	} from '$lib/utils/depthUnits';
+	import {
+		CHOO_SHF_FLUID_PRESETS,
+		deriveChooShfGroups,
+		seedChooShfFwlM,
+		type ChooShfFluidPresetKey
+	} from '$lib/utils/chooShf';
+	import { toFiniteOrNull } from '$lib/utils/numericGuards';
 	import { fmtNum } from '$lib/utils/formatters';
 	import { thomasStieberAvailable } from '$lib/utils/lithology';
 	import {
 		buildPermRequestPayload,
 		calculateMethodComparison,
+		detectGrainSizeCurves,
 		detectSwirrCurves,
+		isLikelyGrainSizeCurve,
+		resolveChooRgCurve,
 		type PermSwirrInfo
 	} from '$lib/utils/methodComparison';
 	import { computePermBucklesAnalysis } from '$lib/utils/permBuckles';
@@ -73,6 +89,52 @@
 			pp.swirrCurve = availableSwirrCurves[0];
 		}
 	});
+
+	// Choo (2010) eq. 9 grain-radius prefactor: candidate grain-size curves on this well
+	let availableGrainCurves = $derived(detectGrainSizeCurves(wellData.curves));
+	let likelyGrainCurves = $derived(availableGrainCurves.filter(isLikelyGrainSizeCurve));
+	$effect(() => {
+		if (pp.chooPrefactorSource !== 'rg_curve') return;
+		if (pp.rgCurve && !availableGrainCurves.includes(pp.rgCurve)) {
+			pp.rgCurve = likelyGrainCurves[0] ?? '';
+		} else if (!pp.rgCurve && likelyGrainCurves.length > 0) {
+			pp.rgCurve = likelyGrainCurves[0];
+		}
+	});
+
+	function handleChooPrefactorSourceChange() {
+		if (pp.chooPrefactorSource === 'rg_curve') {
+			if (!pp.rgCurve || !availableGrainCurves.includes(pp.rgCurve)) {
+				pp.rgCurve = likelyGrainCurves[0] ?? '';
+			}
+			if (!pp.rgCurve) {
+				lastChooRgInfo = null;
+				return;
+			}
+		}
+		void executePerm(false);
+	}
+
+	function handleChooRgSubControlChange() {
+		if (pp.chooPrefactorSource === 'rg_curve' && !resolveChooRgCurve(pp.rgCurve, wellData.curves)) {
+			return;
+		}
+		void executePerm(false);
+	}
+
+	type ChooRgInfo = {
+		source: 'rg_constant' | 'rg_curve';
+		curve?: string;
+		unit?: string;
+		unit_origin?: 'stored' | 'declared';
+		is_diameter?: boolean;
+		coverage_pct?: number;
+		rg_um_p10?: number | null;
+		rg_um_p50?: number | null;
+		rg_um_p90?: number | null;
+		a_md_p50?: number | null;
+	};
+	let lastChooRgInfo = $state<ChooRgInfo | null>(null);
 
 	// Continuous cementation exponent M_CALC availability & stats (from Step 4 Saturation)
 	let mCalcStats = $derived.by(() => {
@@ -258,6 +320,7 @@
 		void workbench.wellId;
 		lastSwirrInfo = null;
 		lastMbFluidSummary = null;
+		lastChooRgInfo = null;
 		calMessage = null;
 		calError = null;
 	});
@@ -270,6 +333,11 @@
 			pp.C = 1.78;
 			pp.autoB = true;
 			pp.useContinuousM = false;
+			pp.chooPrefactorSource = 'A';
+			pp.rgUm = 200.0;
+			pp.rgCurveUnit = 'um';
+			pp.rgCurveIsDiameter = false;
+			pp.rgFallback = 'constant';
 			pp.cClay = 6.0;
 			pp.cSilt = 3.0;
 		} else if (pp.method === 'kozeny_carman') {
@@ -316,7 +384,12 @@
 				payload
 			);
 			const cp = res.calibrated_params ?? {};
-			if (typeof cp.A === 'number') pp.A = cp.A;
+			if (pp.method === 'choo' && pp.chooPrefactorSource === 'rg_constant') {
+				// Backend expresses calibrated A as an apparent grain radius (Choo 2010 eq. 9)
+				if (typeof cp.rg_um === 'number') pp.rgUm = cp.rg_um;
+			} else if (typeof cp.A === 'number') {
+				pp.A = cp.A;
+			}
 			if (typeof cp.B === 'number') pp.B = cp.B;
 			if (typeof cp.auto_B === 'boolean') pp.autoB = cp.auto_B;
 			if (typeof cp.s === 'number') pp.s = cp.s;
@@ -345,6 +418,14 @@
 
 	async function executePerm(persist: boolean = false) {
 		if (!workbench.projectId || !workbench.wellId) return;
+		if (
+			pp.method === 'choo' &&
+			pp.chooPrefactorSource === 'rg_curve' &&
+			!resolveChooRgCurve(pp.rgCurve, wellData.curves)
+		) {
+			wellData.lastError = 'Select a grain-size curve before computing Choo permeability.';
+			return;
+		}
 		const selectionIndices = wellData.getBrushedCalculationIndices();
 		if (selectionIndices && selectionIndices.size === 0) {
 			wellData.lastError = 'The selection contains no rows in the active depth/zone filter.';
@@ -373,6 +454,7 @@
 			const anyData = data as any;
 			lastSwirrInfo = anyData.swirr_info ?? null;
 			lastMbFluidSummary = anyData.mb_fluid_summary ?? null;
+			lastChooRgInfo = (anyData.choo_rg_info as ChooRgInfo | null) ?? null;
 			if (anyData.provenance) {
 				wellData.setModuleProvenance('permeability', anyData.provenance);
 			}
@@ -624,6 +706,234 @@
 		const k = dstRowKey(row);
 		dstExpanded[k] = !dstExpanded[k];
 	}
+
+	// --- Choo (2010) SHF Cross-Check (SW_CHOO vs SWT; independent of SCAL curve fitting) ---
+	interface ChooShfGroupResult {
+		group: string;
+		zones: string[];
+		fwl_m: number | null;
+		contact_fwl_m: number | null;
+		delta_fwl_m: number | null;
+		estimated: boolean;
+		n_fit: number;
+		n_transition: number | null;
+		poorly_constrained: boolean;
+		rmse: number | null;
+		mae: number | null;
+		bias: number | null;
+		warnings: string[];
+	}
+
+	interface ChooShfResponse {
+		well_name: string;
+		tvdss_source: string;
+		group_mode: 'single' | 'pressure_system' | 'zone';
+		fwl_used_m: number | null;
+		fwl_by_group_m: Record<string, number | null>;
+		group_results: ChooShfGroupResult[];
+		metrics: {
+			count: number;
+			rmse: number | null;
+			mae: number | null;
+			bias: number | null;
+			r2: number | null;
+			within_10su_pct: number | null;
+			basis: string;
+			sw_curve: string;
+		};
+		warnings: string[];
+		saved: boolean;
+		saved_rows: number;
+		stats?: Record<string, any>;
+		data?: Record<string, (number | null)[]>;
+	}
+
+	let chooShfFluidPreset = $state<ChooShfFluidPresetKey>('oil');
+	let chooShfB0 = $state(0.4);
+	let chooShfGw = $state(CHOO_SHF_FLUID_PRESETS.oil.gw);
+	let chooShfGhc = $state(CHOO_SHF_FLUID_PRESETS.oil.ghc);
+	let chooShfIft = $state(CHOO_SHF_FLUID_PRESETS.oil.ift);
+	let chooShfTheta = $state(CHOO_SHF_FLUID_PRESETS.oil.theta);
+	let chooShfGroupByZone = $state(false);
+	let chooShfFwlInput = $state('');
+	let chooShfFwlByGroupInput = $state<Record<string, string>>({});
+	let chooShfLoading = $state(false);
+	let chooShfError = $state<string | null>(null);
+	let chooShfMessage = $state<string | null>(null);
+	let chooShfResult = $state<ChooShfResponse | null>(null);
+
+	let hasTvdssAvailable = $derived.by(() => {
+		const c = wellData.curves;
+		for (const k of ['TVDSS', 'TVD_SS', 'DEPT_TVDSS', 'DEPTH_TVDSS', 'TVD']) {
+			if (Array.isArray(c[k]) && c[k].some((v) => Number.isFinite(v))) return true;
+		}
+		return (wellData.survey?.length ?? 0) >= 2;
+	});
+	let hasPermForShf = $derived(
+		Boolean(wellData.curves['PERM']?.some((v) => Number.isFinite(v) && v > 0))
+	);
+	let hasSwtForShf = $derived(
+		Boolean(wellData.curves['SWT']?.some((v) => Number.isFinite(v)))
+	);
+	let chooShfCompartments = $derived(
+		deriveChooShfGroups(wellData.tops ?? [], workbench.selectedZones ?? [])
+	);
+	let hasMultiCompartments = $derived(chooShfCompartments.groups.length > 1);
+
+	let chooShfSeededKey = '';
+	$effect(() => {
+		const unit = depthDisplay.unit;
+		const key = `${workbench.projectId ?? ''}:${workbench.wellId ?? ''}:${unit}:${chooShfCompartments.groups.map((g) => g.name).join(',')}`;
+		if (key === chooShfSeededKey) return;
+		chooShfSeededKey = key;
+		seedChooShfInputsFromContext();
+		chooShfResult = null;
+		chooShfError = null;
+		chooShfMessage = null;
+	});
+
+	function applyChooShfFluidPreset(preset: 'oil' | 'gas') {
+		chooShfFluidPreset = preset;
+		const p = CHOO_SHF_FLUID_PRESETS[preset];
+		chooShfGw = p.gw;
+		chooShfGhc = p.ghc;
+		chooShfIft = p.ift;
+		chooShfTheta = p.theta;
+	}
+
+	function seedChooShfInputsFromContext() {
+		const unit = depthDisplay.unit;
+		const shfByZone = projectData.shfParams?.fwlByZone ?? {};
+		const shfFallback = projectData.shfParams?.fwl ?? null;
+		const primaryGrp = chooShfCompartments.groups[0] ?? { name: 'ALL', zones: [] };
+		const seededSingle = seedChooShfFwlM(
+			primaryGrp.name,
+			primaryGrp.zones,
+			wellData.contacts ?? [],
+			shfByZone,
+			shfFallback
+		);
+		chooShfFwlInput = seededSingle !== null ? formatDepthInput(seededSingle, unit, 2) : '';
+		const nextMap: Record<string, string> = {};
+		for (const grp of chooShfCompartments.groups) {
+			const val = seedChooShfFwlM(
+				grp.name,
+				grp.zones,
+				wellData.contacts ?? [],
+				shfByZone,
+				shfFallback
+			);
+			nextMap[grp.name] = val !== null ? formatDepthInput(val, unit, 2) : '';
+		}
+		chooShfFwlByGroupInput = nextMap;
+	}
+
+	function resetChooShf() {
+		applyChooShfFluidPreset('oil');
+		chooShfB0 = 0.4;
+		chooShfGroupByZone = false;
+		seedChooShfInputsFromContext();
+		chooShfResult = null;
+		chooShfError = null;
+		chooShfMessage = null;
+	}
+
+	function parseFwlInputToMeters(raw: string | undefined): number | null {
+		const trimmed = String(raw ?? '').trim();
+		if (!trimmed) return null;
+		const num = toFiniteOrNull(Number(trimmed));
+		if (num === null) return null;
+		return depthToMeters(num, depthDisplay.unit);
+	}
+
+	async function runChooShfCrossCheck(options: { estimateFwl?: boolean; save?: boolean } = {}) {
+		if (!workbench.projectId || !workbench.wellId) return;
+		const estimateFwl = Boolean(options.estimateFwl);
+		const save = Boolean(options.save);
+		const unit = depthDisplay.unit;
+		const singleFwlM = parseFwlInputToMeters(chooShfFwlInput);
+		const usePerZone = Boolean(chooShfGroupByZone && hasMultiCompartments);
+		const fwlByZoneM: Record<string, number> = {};
+		if (usePerZone) {
+			for (const grp of chooShfCompartments.groups) {
+				const parsed = parseFwlInputToMeters(chooShfFwlByGroupInput[grp.name]);
+				if (parsed !== null) fwlByZoneM[grp.name] = parsed;
+			}
+		}
+
+		if (!estimateFwl && !usePerZone && singleFwlM === null) {
+			chooShfError = `Enter FWL (${unit} TVDSS) or click "Estimate FWL from SWT".`;
+			return;
+		}
+		if (!estimateFwl && usePerZone && Object.keys(fwlByZoneM).length === 0 && singleFwlM === null) {
+			chooShfError = `Enter at least one compartment FWL (${unit} TVDSS) or click "Estimate from SWT".`;
+			return;
+		}
+
+		chooShfLoading = true;
+		chooShfError = null;
+		chooShfMessage = null;
+		const curves = wellData.curves;
+		const clean = (arr: number[] | undefined) =>
+			arr?.length ? arr.map((v) => (Number.isFinite(v) ? v : null)) : undefined;
+		const tvdssKey = ['TVDSS', 'TVD_SS', 'DEPT_TVDSS', 'DEPTH_TVDSS'].find(
+			(k) => Array.isArray(curves[k]) && curves[k].length > 0
+		);
+		try {
+			const res = await postJson<ChooShfResponse>(
+				`/api/v1/permeability/projects/${encodeURIComponent(String(workbench.projectId))}/wells/${encodeURIComponent(workbench.wellId)}/choo-shf`,
+				{
+					min_depth: workbench.depthFilter?.min ?? null,
+					max_depth: workbench.depthFilter?.max ?? null,
+					zones: workbench.selectedZones.length ? [...workbench.selectedZones] : null,
+					fwl_tvdss: singleFwlM,
+					fwl_by_zone: usePerZone && Object.keys(fwlByZoneM).length > 0 ? fwlByZoneM : null,
+					group_by_zone: usePerZone,
+					estimate_fwl: estimateFwl,
+					b0: chooShfB0,
+					gw: chooShfGw,
+					ghc: chooShfGhc,
+					ift: chooShfIft,
+					theta: chooShfTheta,
+					perm_method: pp.method,
+					depths: clean(curves['DEPT'] ?? curves['DEPTH']),
+					perm_values: clean(curves['PERM']),
+					phit_values: clean(curves['PHIT']),
+					phie_values: clean(curves['PHIE']),
+					swt_values: clean(curves['SWT']),
+					tvdss_values: tvdssKey ? clean(curves[tvdssKey]) : undefined,
+					save
+				}
+			);
+			chooShfResult = res;
+			if (estimateFwl) {
+				if (res.fwl_used_m !== null && Number.isFinite(res.fwl_used_m)) {
+					chooShfFwlInput = formatDepthInput(res.fwl_used_m, unit, 2);
+				}
+				if (usePerZone && res.fwl_by_group_m) {
+					const updated = { ...chooShfFwlByGroupInput };
+					for (const [g, val] of Object.entries(res.fwl_by_group_m)) {
+						if (typeof val === 'number' && Number.isFinite(val)) {
+							updated[g] = formatDepthInput(val, unit, 2);
+						}
+					}
+					chooShfFwlByGroupInput = updated;
+				}
+			}
+			if (res.data) {
+				wellData.mergeComputedCurves(res.data, res.stats);
+			}
+			if (save) {
+				chooShfMessage = `Saved SW_CHOO (${res.saved_rows} rows) — SWT and SW_SHF untouched.`;
+			} else if (estimateFwl) {
+				chooShfMessage = `Estimated FWL from SWT (b₀=${chooShfB0.toFixed(2)}) and plotted SW_CHOO preview.`;
+			}
+		} catch (e: unknown) {
+			chooShfError = e instanceof Error ? e.message : String(e);
+		} finally {
+			chooShfLoading = false;
+		}
+	}
 </script>
 
 <div class="flex h-full flex-col overflow-hidden bg-[var(--bg-surface)]">
@@ -709,15 +1019,138 @@
 			{/if}
 
 			{#if pp.method === 'choo'}
-				<NumericScrubber
-					label="Prefactor A"
-					bind:value={pp.A}
-					min={100}
-					max={1e9}
-					step={10000}
-					decimals={0}
-					onrun={() => executePerm(false)}
-				/>
+				<div class="grid grid-cols-[1fr_132px] items-center gap-x-2 py-0.5">
+					<label
+						for="choo-prefactor-source"
+						class="text-[11px] font-medium text-[var(--text-primary)]"
+						title="Choo (2010) eq. 9: A = 0.125·r_g²/10 (r_g = dominant grain radius, nm² converted to mD). Use a constant A, a constant r_g, or a depth-varying grain-size curve r_g(z)."
+					>
+						Prefactor Source
+					</label>
+					<select
+						id="choo-prefactor-source"
+						bind:value={pp.chooPrefactorSource}
+						onchange={handleChooPrefactorSourceChange}
+						class="h-6 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 text-[10.5px] text-[var(--text-primary)]"
+					>
+						<option value="A">Constant A (mD)</option>
+						<option value="rg_constant">Constant r_g (µm)</option>
+						<option value="rg_curve" disabled={availableGrainCurves.length === 0}>
+							Grain-size curve r_g(z)
+						</option>
+					</select>
+				</div>
+				{#if pp.chooPrefactorSource === 'A'}
+					<NumericScrubber
+						label="Prefactor A"
+						hint="Extrapolated clean-rock permeability scale at φt → 1 [mD]; A = 0.125·r_g² / (10 · 986.9233)."
+						bind:value={pp.A}
+						unit="mD"
+						min={100}
+						max={1e9}
+						step={10000}
+						decimals={0}
+						onrun={() => executePerm(false)}
+					/>
+				{:else}
+					<div class="my-1 space-y-0.5 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] px-2 py-1.5 text-[10px]">
+						{#if pp.chooPrefactorSource === 'rg_curve'}
+							<div class="grid grid-cols-[1fr_110px] items-center gap-x-2">
+								<label for="choo-rg-curve" class="text-[10.5px] font-medium text-[var(--text-secondary)]">
+									Grain-size Curve
+								</label>
+								<select
+									id="choo-rg-curve"
+									bind:value={pp.rgCurve}
+									onchange={() => {
+										if (pp.rgCurve) void executePerm(false);
+									}}
+									class="h-6 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 font-mono text-[10.5px] text-[var(--text-primary)]"
+								>
+									<option value="">— Select curve —</option>
+									{#each availableGrainCurves as cname (cname)}
+										<option value={cname}>{cname}</option>
+									{/each}
+								</select>
+							</div>
+							<div class="grid grid-cols-[1fr_110px] items-center gap-x-2">
+								<label
+									for="choo-rg-unit"
+									class="text-[10.5px] font-medium text-[var(--text-secondary)]"
+									title="Used only when the curve has no stored unit; a stored LAS/DB unit always takes precedence"
+								>
+									Curve Unit
+								</label>
+								<select
+									id="choo-rg-unit"
+									bind:value={pp.rgCurveUnit}
+									onchange={handleChooRgSubControlChange}
+									class="h-6 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 text-[10.5px] text-[var(--text-primary)]"
+								>
+									<option value="um">µm</option>
+									<option value="mm">mm</option>
+									<option value="nm">nm</option>
+								</select>
+							</div>
+							<label class="flex cursor-pointer items-center justify-between gap-2 py-0.5 text-[10.5px] font-medium text-[var(--text-secondary)]">
+								<span title="Grain-size logs and sieve D50 usually report DIAMETER; Choo eq. 9 uses RADIUS (r = d/2)">
+									Curve is grain diameter (r = d/2)
+								</span>
+								<input
+									type="checkbox"
+									bind:checked={pp.rgCurveIsDiameter}
+									onchange={handleChooRgSubControlChange}
+									class="h-3.5 w-3.5"
+								/>
+							</label>
+							<div class="grid grid-cols-[1fr_110px] items-center gap-x-2">
+								<label for="choo-rg-fallback" class="text-[10.5px] font-medium text-[var(--text-secondary)]">
+									Null Gaps
+								</label>
+								<select
+									id="choo-rg-fallback"
+									bind:value={pp.rgFallback}
+									onchange={handleChooRgSubControlChange}
+									class="h-6 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 text-[10.5px] text-[var(--text-primary)]"
+								>
+									<option value="constant">Fill w/ Constant r_g</option>
+									<option value="null">Leave Null</option>
+								</select>
+							</div>
+						{/if}
+						{#if pp.chooPrefactorSource === 'rg_constant' || pp.rgFallback === 'constant'}
+							<NumericScrubber
+								label={pp.chooPrefactorSource === 'rg_curve' ? 'Fallback r_g (radius)' : 'Grain radius r_g'}
+								bind:value={pp.rgUm}
+								unit="µm"
+								min={1}
+								max={10000}
+								step={5}
+								decimals={1}
+								onrun={handleChooRgSubControlChange}
+							/>
+						{/if}
+						<div class="text-[9.5px] leading-snug text-[var(--text-muted)]">
+							<span class="mono-num">A = 0.125·r_g²/10</span> (Choo 2010 eq. 9; nm² → mD).
+							{#if lastChooRgInfo && lastChooRgInfo.source === pp.chooPrefactorSource}
+								<span class="text-[var(--text-secondary)]">
+									Applied A
+									{lastChooRgInfo.source === 'rg_curve' ? 'P50' : ''}
+									<span class="mono-num font-semibold">{fmtNum(lastChooRgInfo.a_md_p50 ?? null, 0)}</span> mD
+									{#if lastChooRgInfo.source === 'rg_curve'}
+										· r_g P10–P90
+										<span class="mono-num font-semibold">
+											{fmtNum(lastChooRgInfo.rg_um_p10 ?? null, 1)}–{fmtNum(lastChooRgInfo.rg_um_p90 ?? null, 1)}
+										</span>
+										µm · {fmtNum(lastChooRgInfo.coverage_pct ?? null, 0)}% valid · unit
+										<span class="mono-num">{lastChooRgInfo.unit ?? '—'}</span>
+										({lastChooRgInfo.unit_origin === 'stored' ? 'stored' : 'declared'})
+									{/if}
+								</span>
+							{/if}
+						</div>
+					</div>
+				{/if}
 				<label class="mt-1 flex items-center justify-between gap-2 py-0.5 text-[11px] font-medium text-[var(--text-primary)] cursor-pointer">
 					<span title="Compute porosity exponent B = m·((2/C) + 1) + 2 from cementation m and Choo geometry constant C">
 						Auto-compute B from (m, C)
@@ -799,7 +1232,7 @@
 						{/if}
 					{/if}
 					<NumericScrubber
-						label="Pore Geometry C"
+						label="Compaction Factor C"
 						bind:value={pp.C}
 						min={0.5}
 						max={5.0}
@@ -1447,7 +1880,13 @@
 					</div>
 					<button
 						type="button"
-						disabled={isCalibrating || wellData.isCalculating || kCount === 0}
+						disabled={isCalibrating ||
+							wellData.isCalculating ||
+							kCount === 0 ||
+							(pp.method === 'choo' && pp.chooPrefactorSource === 'rg_curve')}
+						title={pp.method === 'choo' && pp.chooPrefactorSource === 'rg_curve'
+							? 'Calibration fits a constant prefactor A; switch Choo prefactor source to constant A or constant r_g'
+							: undefined}
 						onclick={calibrateToCore}
 						class="h-6 w-full rounded-xs border border-emerald-300 bg-emerald-50 px-2 text-[10.5px] font-semibold text-emerald-800 hover:bg-emerald-100 disabled:cursor-not-allowed disabled:opacity-45"
 					>
@@ -1676,6 +2115,287 @@
 					<div class="mt-1 text-[10px] text-[var(--status-ok)]">{dstMessage}</div>
 				{/if}
 			{/if}
+		</ParameterSection>
+
+		<ParameterSection
+			title="Capillary Sw Cross-Check (Choo SHF)"
+			badge={chooShfResult?.metrics?.rmse !== null && chooShfResult?.metrics?.rmse !== undefined
+				? `RMSE ${fmtNum(chooShfResult.metrics.rmse, 3)}`
+				: !hasTvdssAvailable
+					? 'no TVDSS'
+					: hasPermForShf
+						? 'ready'
+						: 'need PERM'}
+			defaultOpen={false}
+		>
+			{#if isCarbonateModel}
+				<div class="mb-1.5 rounded-xs border border-amber-200 bg-amber-50/80 px-2 py-1 text-[9.5px] leading-snug text-amber-950">
+					Choo (2010) SHF was developed for water-wet clastic rocks; results in carbonates or vuggy/fractured systems are screening-only.
+				</div>
+			{/if}
+			{#if !hasTvdssAvailable}
+				<div class="mb-1.5 rounded-xs border border-amber-200 bg-amber-50/80 px-2 py-1 text-[9.5px] leading-snug text-amber-950">
+					Requires a <span class="mono-num font-semibold">TVDSS</span> curve (or directional survey / TVD with KB elevation). Measured depth (MD) is never substituted silently.
+				</div>
+			{/if}
+
+			<div class="flex items-center justify-between gap-1 pb-1">
+				<span class="text-[10.5px] font-medium text-[var(--text-secondary)]">Fluid Preset</span>
+				<div class="flex items-center gap-1.5">
+					<div class="grid grid-cols-2 gap-1">
+						<button
+							type="button"
+							onclick={() => applyChooShfFluidPreset('oil')}
+							class="h-5 rounded-2xs border px-2 text-[9.5px] font-semibold transition-colors {chooShfFluidPreset === 'oil'
+								? 'border-[var(--accent-primary)] bg-[var(--accent-primary)] text-white'
+								: 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'}"
+						>
+							Oil–Water
+						</button>
+						<button
+							type="button"
+							onclick={() => applyChooShfFluidPreset('gas')}
+							class="h-5 rounded-2xs border px-2 text-[9.5px] font-semibold transition-colors {chooShfFluidPreset === 'gas'
+								? 'border-[var(--accent-primary)] bg-[var(--accent-primary)] text-white'
+								: 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'}"
+						>
+							Gas–Water
+						</button>
+					</div>
+					<button
+						type="button"
+						onclick={resetChooShf}
+						title="Reset fluid preset, b₀, and FWL inputs back to well contacts / defaults"
+						class="text-[9.5px] font-medium text-[var(--text-muted)] hover:text-[var(--accent-primary)]"
+					>
+						Reset
+					</button>
+				</div>
+			</div>
+
+			<NumericScrubber
+				label="Clean Exponent b₀"
+				hint="Choo (2010) clean-rock desaturation exponent (paper range 0.3–0.5); held fixed during FWL fit."
+				bind:value={chooShfB0}
+				min={0.2}
+				max={0.7}
+				step={0.02}
+				decimals={2}
+			/>
+
+			<div class="mt-1 grid grid-cols-2 gap-x-2 gap-y-1 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] px-2 py-1.5 text-[10px]">
+				<label class="flex items-center justify-between gap-1 text-[var(--text-secondary)]">
+					<span>ρw (g/cm³)</span>
+					<input
+						type="number"
+						step="0.01"
+						min="0.8"
+						max="1.4"
+						bind:value={chooShfGw}
+						oninput={() => (chooShfFluidPreset = 'custom')}
+						class="mono-num h-5 w-16 rounded-2xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1 text-right text-[10px] text-[var(--text-primary)]"
+					/>
+				</label>
+				<label class="flex items-center justify-between gap-1 text-[var(--text-secondary)]">
+					<span>ρhc (g/cm³)</span>
+					<input
+						type="number"
+						step="0.01"
+						min="0.05"
+						max="1.2"
+						bind:value={chooShfGhc}
+						oninput={() => (chooShfFluidPreset = 'custom')}
+						class="mono-num h-5 w-16 rounded-2xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1 text-right text-[10px] text-[var(--text-primary)]"
+					/>
+				</label>
+				<label class="flex items-center justify-between gap-1 text-[var(--text-secondary)]">
+					<span>σ (dyne/cm)</span>
+					<input
+						type="number"
+						step="1"
+						min="1"
+						max="90"
+						bind:value={chooShfIft}
+						oninput={() => (chooShfFluidPreset = 'custom')}
+						class="mono-num h-5 w-16 rounded-2xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1 text-right text-[10px] text-[var(--text-primary)]"
+					/>
+				</label>
+				<label class="flex items-center justify-between gap-1 text-[var(--text-secondary)]">
+					<span>θ (deg)</span>
+					<input
+						type="number"
+						step="1"
+						min="0"
+						max="85"
+						bind:value={chooShfTheta}
+						oninput={() => (chooShfFluidPreset = 'custom')}
+						class="mono-num h-5 w-16 rounded-2xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1 text-right text-[10px] text-[var(--text-primary)]"
+					/>
+				</label>
+			</div>
+
+			{#if hasMultiCompartments}
+				<label class="mt-1.5 flex cursor-pointer items-center justify-between gap-2 py-0.5 text-[10.5px] font-medium text-[var(--text-primary)]">
+					<span title="Assign or estimate FWL separately per pressure system (when tagged on tops) or per zone">
+						Per-{chooShfCompartments.mode === 'pressure_system' ? 'pressure-system' : 'zone'} FWL ({chooShfCompartments.groups.length})
+					</span>
+					<input type="checkbox" bind:checked={chooShfGroupByZone} class="h-3.5 w-3.5" />
+				</label>
+			{/if}
+
+			{#if chooShfGroupByZone && hasMultiCompartments}
+				<div class="mt-1 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] p-1.5">
+					<table class="w-full border-collapse text-[10px]">
+						<thead>
+							<tr class="text-left text-[var(--text-muted)]">
+								<th class="px-1 py-0.5">{chooShfCompartments.mode === 'pressure_system' ? 'System' : 'Zone'}</th>
+								<th class="px-1 py-0.5 text-right">FWL ({depthDisplay.unit} TVDSS)</th>
+								<th class="px-1 py-0.5 text-right">RMSE</th>
+							</tr>
+						</thead>
+						<tbody>
+							{#each chooShfCompartments.groups as grp (grp.name)}
+								{@const gRes = chooShfResult?.group_results?.find((r) => r.group === grp.name)}
+								<tr class="border-t border-[var(--border-hairline)]/70">
+									<td class="px-1 py-0.5 font-medium text-[var(--text-primary)]" title={grp.zones.join(', ')}>
+										{grp.name}
+									</td>
+									<td class="px-1 py-0.5 text-right">
+										<input
+											type="number"
+											step="0.5"
+											aria-label={`FWL for ${grp.name} (${depthDisplay.unit} TVDSS)`}
+											placeholder="—"
+											bind:value={chooShfFwlByGroupInput[grp.name]}
+											class="mono-num h-5 w-20 rounded-2xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1 text-right text-[10px] text-[var(--text-primary)]"
+										/>
+									</td>
+									<td class="mono-num px-1 py-0.5 text-right text-[var(--text-secondary)]">
+										{gRes?.rmse !== null && gRes?.rmse !== undefined ? fmtNum(gRes.rmse, 3) : '—'}
+									</td>
+								</tr>
+							{/each}
+						</tbody>
+					</table>
+				</div>
+			{:else}
+				<div class="mt-1.5 grid grid-cols-[1fr_116px] items-center gap-x-2">
+					<label
+						for="choo-shf-fwl"
+						class="text-[11px] font-medium text-[var(--text-primary)]"
+						title="Free Water Level in positive-down TVDSS"
+					>
+						FWL ({depthDisplay.unit} TVDSS)
+					</label>
+					<input
+						id="choo-shf-fwl"
+						type="number"
+						step="0.5"
+						placeholder="e.g. 2500"
+						bind:value={chooShfFwlInput}
+						class="mono-num h-6 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 text-right text-[10.5px] text-[var(--text-primary)]"
+					/>
+				</div>
+			{/if}
+
+			<div class="mt-1.5 grid grid-cols-2 gap-1">
+				<button
+					type="button"
+					disabled={chooShfLoading || !hasPermForShf || !hasTvdssAvailable}
+					onclick={() => runChooShfCrossCheck({ estimateFwl: false, save: false })}
+					class="h-6 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 text-[10px] font-semibold text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] disabled:cursor-not-allowed disabled:opacity-45"
+				>
+					{chooShfLoading ? 'Running...' : 'Evaluate SW_CHOO'}
+				</button>
+				<button
+					type="button"
+					disabled={chooShfLoading || !hasPermForShf || !hasSwtForShf || !hasTvdssAvailable}
+					title={hasSwtForShf
+						? '1D bounded fit of FWL to SWT holding b₀ fixed (never modifies stored contacts automatically)'
+						: 'Run Saturation (Step 4) to produce SWT before estimating FWL'}
+					onclick={() => runChooShfCrossCheck({ estimateFwl: true, save: false })}
+					class="h-6 rounded-xs border border-blue-200 bg-blue-50/80 px-2 text-[10px] font-semibold text-blue-700 hover:bg-blue-100 disabled:cursor-not-allowed disabled:opacity-45"
+				>
+					{chooShfGroupByZone && hasMultiCompartments ? 'Estimate FWLs (SWT)' : 'Estimate FWL (SWT)'}
+				</button>
+			</div>
+
+			{#if chooShfError}
+				<div class="mt-1.5 rounded-xs border border-red-200 bg-red-50 px-2 py-1 text-[10px] text-[var(--status-error)]">
+					{chooShfError}
+				</div>
+			{/if}
+
+			{#if chooShfResult}
+				<div class="mt-1.5 space-y-1.5">
+					<div class="grid grid-cols-3 gap-1 text-center">
+						<div class="rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] px-1 py-1">
+							<div class="text-[8.5px] font-semibold uppercase text-[var(--text-muted)]">SWT RMSE</div>
+							<div class="mono-num text-[11px] font-bold text-[var(--text-primary)]">
+								{chooShfResult.metrics.rmse !== null ? `${fmtNum(chooShfResult.metrics.rmse, 3)}` : '—'}
+							</div>
+							<div class="text-[8.5px] text-[var(--text-muted)]">v/v (n={chooShfResult.metrics.count})</div>
+						</div>
+						<div class="rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] px-1 py-1">
+							<div class="text-[8.5px] font-semibold uppercase text-[var(--text-muted)]">Bias</div>
+							<div class="mono-num text-[11px] font-bold text-[var(--text-primary)]">
+								{chooShfResult.metrics.bias !== null
+									? `${chooShfResult.metrics.bias >= 0 ? '+' : ''}${fmtNum(chooShfResult.metrics.bias, 3)}`
+									: '—'}
+							</div>
+							<div class="text-[8.5px] text-[var(--text-muted)]">CHOO − SWT</div>
+						</div>
+						<div class="rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] px-1 py-1">
+							<div class="text-[8.5px] font-semibold uppercase text-[var(--text-muted)]">±10 s.u.</div>
+							<div class="mono-num text-[11px] font-bold text-[var(--text-primary)]">
+								{chooShfResult.metrics.within_10su_pct !== null
+									? `${fmtNum(chooShfResult.metrics.within_10su_pct, 0)}%`
+									: '—'}
+							</div>
+							<div class="text-[8.5px] text-[var(--text-muted)]">Total basis</div>
+						</div>
+					</div>
+
+					{#each chooShfResult.group_results as gr (gr.group)}
+						{#if gr.delta_fwl_m !== null || gr.warnings.length > 0}
+							<div class="rounded-xs border border-amber-200 bg-amber-50/80 px-1.5 py-1 text-[9.5px] leading-snug text-amber-950">
+								<span class="font-semibold">{gr.group}:</span>
+								{#if gr.delta_fwl_m !== null}
+									<span class="mono-num">
+										ΔFWL vs contact = {gr.delta_fwl_m >= 0 ? '+' : ''}{fmtNum(depthFromMeters(gr.delta_fwl_m, depthDisplay.unit), 1)} {depthDisplay.unit}
+									</span>
+									{#if gr.warnings.length > 0} · {/if}
+								{/if}
+								{gr.warnings.join(' ')}
+							</div>
+						{/if}
+					{/each}
+
+					{#if chooShfResult.warnings.length > 0}
+						<div class="rounded-xs border border-amber-200 bg-amber-50/80 px-1.5 py-1 text-[9.5px] leading-snug text-amber-950">
+							{chooShfResult.warnings.join(' ')}
+						</div>
+					{/if}
+
+					<button
+						type="button"
+						disabled={chooShfLoading}
+						onclick={() => runChooShfCrossCheck({ estimateFwl: false, save: true })}
+						title="Save SW_CHOO curve to well data (never overwrites SWT or Multi-Well SW_SHF)"
+						class="h-6 w-full rounded-xs border border-emerald-300 bg-emerald-50 px-2 text-[10px] font-semibold text-emerald-800 hover:bg-emerald-100 disabled:cursor-not-allowed disabled:opacity-45"
+					>
+						Save SW_CHOO Curve
+					</button>
+				</div>
+			{/if}
+
+			{#if chooShfMessage}
+				<div class="mt-1 text-[9.5px] font-medium text-[var(--status-ok)]">{chooShfMessage}</div>
+			{/if}
+
+			<p class="mt-1 text-[9px] leading-snug text-[var(--text-muted)]">
+				Choo (2010) eqs. 16–23 · water-wet clastics, primary drainage · total-porosity basis (compares against SWT; never overwrites SWT or SW_SHF).
+			</p>
 		</ParameterSection>
 
 		<div class="m-2">

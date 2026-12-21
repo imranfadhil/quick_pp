@@ -11,6 +11,9 @@ import numpy as np
 from scipy.optimize import lsq_linear
 
 from quick_pp import logger
+from quick_pp.constants import NM2_PER_MD
+from quick_pp.core.errors import PhysicalBoundsError
+from quick_pp.core.units import convert_unit
 
 
 def _log_range(label: str, values, fmt: str = ".3e", unit: str = "") -> None:
@@ -45,53 +48,93 @@ def choo_permeability(
     m: Any = 2.0,
     c_clay: float = 6.0,
     c_silt: float = 3.0,
+    rg_nm: Optional[Any] = None,
 ):
-    """Estimate permeability using Choo's equation. Suitable for shaly sand
-    formations.
+    """Estimate permeability with the Choo (2010) dual-rock (load-bearing frame
+    plus non-load-bearing pore fill) model for shaly clastics.
 
-    $$k = \\frac{A \\cdot \\phi_t^B}{10^{c_{clay} V_{clay} + c_{silt} V_{silt}}}$$
-
-    When $B$ is None, it is computed from cementation exponent $m$ (scalar or
-    depth-varying array, e.g. ``M_CALC``) and Choo pore-geometry constant $C$:
+    Choo (2010) eq. 9:
 
     $$
-    B=m\\left(\\frac{2}{C}+1\\right)+2
+    k=0.125\\,\\frac{r_g^2\\,\\phi_t^{\\,m(2/c+1)+2}}{10^{(6V_{cl}+3V_{si}+1)}}
     $$
+
+    implemented as
+
+    $$
+    k=\\frac{A\\,\\phi_t^{B}}{10^{c_{clay}V_{clay}+c_{silt}V_{silt}}},\\qquad
+    A=\\frac{0.125\\,r_g^2}{10},\\qquad B=m\\left(\\frac{2}{C}+1\\right)+2
+    $$
+
+    where the paper's ``+1`` in the denominator exponent is folded into $A$, and
+    $C$ is the paper's natural reservoir compaction factor $c$ (eq. 7). The
+    exponent $B$ follows from substituting eq. 7, $r_{eff}=r_g\\,\\phi^{m/c}$,
+    into the capillaric Kozeny-Carman form $k=r^2\\phi^{m+2}/8$ (eq. 5).
+
+    Pass ``rg_nm`` (scalar or depth-varying array) to evaluate $A$ per sample
+    from the dominant grain radius, or use :func:`choo_prefactor_from_grain_radius`
+    for a scalar ``A`` [mD]. :func:`choo_compaction_factor` derives ``C`` from
+    $r_g$, $r_{eff}$ and $m$ (eq. 7) instead of the legacy default.
 
     Args:
-        vclay (np.ndarray or float): Volume of clay in fraction.
-        vsilt (np.ndarray or float): Volume of silt in fraction.
-        phit (np.ndarray or float): Total porosity in fraction.
+        vclay (np.ndarray or float): Total wet clay volume (includes clay-bound water),
+            fraction of bulk volume [v/v], from a sand-silt-clay density-neutron model.
+        vsilt (np.ndarray or float): Silt volume, fraction of bulk volume [v/v].
+        phit (np.ndarray or float): Total porosity (includes CBW) [v/v].
         B (np.ndarray or float, optional): Porosity exponent. If None, calculated from ``m`` and ``C``.
-        A (float, optional): Prefactor constant based on
-            $0.125\\,r_g^2/10$. Defaults to 1.65e7.
-        C (float, optional): Choo pore-geometry constant used when ``B`` is None. Defaults to 1.78.
-        m (np.ndarray or float, optional): Cementation exponent (scalar or continuous array) used when
-            ``B`` is None. Defaults to 2.0.
-        c_clay (float, optional): Clay log10 attenuation coefficient. Defaults to 6.0.
-        c_silt (float, optional): Silt log10 attenuation coefficient. Defaults to 3.0.
+        A (float, optional): Prefactor $0.125\\,r_g^2/10$ expressed in mD. Defaults to
+            1.65e7 (legacy quick_pp default, see Assumptions).
+        C (float, optional): Compaction factor $c$ of Choo (2010) eq. 7, used when ``B``
+            is None. Defaults to 1.78 (legacy quick_pp default, see Assumptions).
+        m (np.ndarray or float, optional): Cementation exponent of the load-bearing frame
+            ($F=\\phi^{-m}$, eq. 6, implied $a=1$), scalar or continuous array (``M_CALC``),
+            used when ``B`` is None. Defaults to 2.0.
+        c_clay (float, optional): Clay log10 attenuation coefficient. Defaults to 6.0 (Choo 2010 eq. 9).
+        c_silt (float, optional): Silt log10 attenuation coefficient. Defaults to 3.0 (Choo 2010 eq. 9).
+        rg_nm (np.ndarray or float, optional): Dominant grain RADIUS $r_g$ [nm], scalar or
+            depth-varying. When given, $A(z) = 0.125\\,r_g(z)^2/10$ converted nm²→mD, and
+            ``A`` must be None. Non-finite or non-positive rows return ``np.nan``.
 
     Returns:
         np.ndarray or float: Choo's permeability in mD.
 
+    Raises:
+        ValueError: If both ``A`` and ``rg_nm`` are given, or ``C <= 0``.
+
     Assumptions:
-        - Shaly sandstone formations; porosity ``phit`` and volume fractions
-          ``vclay``, ``vsilt`` are in fraction (`v/v`) with ``phit > 0``.
-        - ``C > 0``; when ``B`` is omitted, ``m`` is a clean- or continuous-rock
-          cementation exponent (dimensionless).
-        - Clay and silt attenuation coefficients (``c_clay``, ``c_silt``) are
-          empirical and should be calibrated to core permeability in the target field.
-        - Non-finite inputs or ``phit <= 0`` propagate as ``np.nan``.
+        - Water-wet siliciclastic sand-silt-clay rock; Choo (2010) validated on fluvial,
+          deltaic, turbidite and unconsolidated heavy-oil sands, not on carbonates.
+        - ``vclay`` is WET total clay (Choo 2010 nomenclature: "relative total clay
+          (wet) volume"); feeding dry-clay volume under-penalises clay.
+        - Valid inputs satisfy ``0 < phit < 1`` and ``0 <= vclay, vsilt <= 1``; values
+          outside these bounds or non-finite inputs propagate as ``np.nan``.
+        - The coefficients 6 and 3 are semi-empirical fits to core in the paper and
+          should be re-calibrated to core permeability in the target field.
+        - The defaults ``A = 1.65e7`` and ``C = 1.78`` are NOT given in Choo (2010); they
+          are legacy quick_pp tuning values kept for backward compatibility of
+          persisted projects. The paper gives no generic value for ``c``. Calibrate
+          ``A`` to core, or derive ``A`` and ``C`` from measured $r_g$, $r_{eff}$.
 
     References:
-        Choo (2010) empirical shaly-sand permeability correlation (see
-        ``docs/workflows/methods/permeability_and_dst.md``). Full bibliographic
-        details should be verified against the original source if cited externally.
+        Choo, C.F. (2010). State-of-the-Art Permeability Determination from Well Logs
+        to Predict Drainage Capillary Water Saturation in Clastic Rocks. SPWLA 51st
+        Annual Logging Symposium, Perth, Australia, paper SPWLA-2010-68417, eqs. 5-9.
     """
-    A_val = 1.65e7 if A is None else float(A)
+    if rg_nm is not None and A is not None:
+        raise ValueError("Pass either Choo prefactor A or grain radius rg_nm, not both")
+    if rg_nm is not None:
+        rg_arr = np.asarray(rg_nm, dtype=float)
+        with np.errstate(invalid="ignore"):
+            rg_ok = np.isfinite(rg_arr) & (rg_arr > 0.0)
+        A_val: Any = np.where(
+            rg_ok, _choo_prefactor_md(np.where(rg_ok, rg_arr, 1.0)), np.nan
+        )
+    else:
+        A_val = 1.65e7 if A is None else float(A)
+    a_arr = np.asarray(A_val, dtype=float)
     C_val = 1.78 if C is None else float(C)
-    if C_val <= 0:
-        raise ValueError("Choo constant C must be > 0")
+    if not np.isfinite(C_val) or C_val <= 0:
+        raise ValueError("Choo constant C must be finite and > 0")
     if B is None:
         if np.ndim(m) == 0:
             B_val: Any = float(m) * ((2.0 / C_val) + 1.0) + 2.0
@@ -111,29 +154,212 @@ def choo_permeability(
             else "nan"
         )
     )
+    a_finite = a_arr[np.isfinite(a_arr)]
+    a_log = (
+        f"{float(a_finite[0]):.4g}"
+        if a_arr.ndim == 0 and a_finite.size == 1
+        else (
+            f"median={float(np.median(a_finite)):.4g} (from rg_nm)"
+            if a_finite.size > 0
+            else "nan"
+        )
+    )
     logger.debug(
-        f"Calculating Choo permeability with A={A_val}, B={b_log}, C={C_val}, "
+        f"Calculating Choo permeability with A={a_log}, B={b_log}, C={C_val}, "
         f"c_clay={c_clay}, c_silt={c_silt}"
     )
     vc = np.asarray(vclay, dtype=float)
     vs = np.asarray(vsilt, dtype=float)
     phi = np.asarray(phit, dtype=float)
-    valid = (
-        np.isfinite(vc)
-        & np.isfinite(vs)
-        & np.isfinite(phi)
-        & (phi > 0.0)
-        & np.isfinite(b_arr)
-    )
+    with np.errstate(invalid="ignore"):
+        valid = (
+            np.isfinite(vc)
+            & np.isfinite(vs)
+            & np.isfinite(phi)
+            & (phi > 0.0)
+            & (phi < 1.0)
+            & (vc >= 0.0)
+            & (vc <= 1.0)
+            & (vs >= 0.0)
+            & (vs <= 1.0)
+            & np.isfinite(b_arr)
+            & np.isfinite(a_arr)
+            & (a_arr > 0.0)
+        )
     safe_phi = np.where(valid, phi, 0.1)
     safe_vc = np.where(valid, vc, 0.0)
     safe_vs = np.where(valid, vs, 0.0)
     safe_b = np.where(valid, b_arr, 3.0)
+    safe_a = np.where(valid, a_arr, 1.0)
     exponent = np.clip(float(c_clay) * safe_vc + float(c_silt) * safe_vs, -20.0, 20.0)
-    raw = A_val * np.power(safe_phi, safe_b) / np.power(10.0, exponent)
+    raw = safe_a * np.power(safe_phi, safe_b) / np.power(10.0, exponent)
     permeability = np.where(valid, raw, np.nan)
     _log_range("Choo permeability", permeability, unit="mD")
-    return _return_like(permeability, vclay, vsilt, phit, m if B is None else B)
+    return _return_like(permeability, vclay, vsilt, phit, m if B is None else B, rg_nm)
+
+
+def _choo_prefactor_md(rg_nm):
+    """Choo (2010) eq. 9 prefactor 0.125 * rg^2 / 10, converted from nm^2 to mD."""
+    return 0.125 * np.square(rg_nm) / 10.0 / NM2_PER_MD
+
+
+def choo_prefactor_from_grain_radius(rg_nm: float) -> float:
+    """Choo (2010) eq. 9 prefactor $A$ in mD from the dominant grain radius.
+
+    $$
+    A=\\frac{0.125\\,r_g^2}{10}\\cdot\\frac{1}{986.9233\\ \\mathrm{nm^2/mD}}
+    $$
+
+    Eq. 8/9 is a capillaric (Hagen-Poiseuille) result, so with $r_g$ in nm it
+    yields permeability in nm$^2$; the factor ``NM2_PER_MD`` converts it to mD.
+
+    Args:
+        rg_nm (float): Dominant rock-grain radius $r_g$ [nm] of the cleanest
+            load-bearing rock (e.g. thin-section grain-size analysis). Choo (2010)
+            reports a field average of 200,000 nm.
+
+    Returns:
+        float: Prefactor ``A`` [mD] for :func:`choo_permeability`.
+
+    Raises:
+        PhysicalBoundsError: If ``rg_nm`` is not finite and positive.
+
+    Assumptions:
+        - The paper's nomenclature lists k as "mD, or nm^2"; these are not equal
+          (1 mD = 986.9233 nm^2). This helper applies the dimensionally consistent
+          SI conversion, so results differ from any workflow that read nm^2 as mD.
+        - Clean, water-wet siliciclastic load-bearing frame; the ``1/10`` is the
+          paper's ``+1`` term in the eq. 9 denominator exponent.
+
+    References:
+        Choo, C.F. (2010). SPWLA 51st Annual Logging Symposium, paper
+        SPWLA-2010-68417, eqs. 8-9.
+    """
+    rg = float(rg_nm)
+    if not np.isfinite(rg) or rg <= 0.0:
+        raise PhysicalBoundsError(
+            f"Choo grain radius rg_nm must be finite and > 0 (got {rg_nm!r}).",
+            context={"rg_nm": rg_nm},
+        )
+    return float(_choo_prefactor_md(rg))
+
+
+def choo_grain_radius_from_prefactor(A_md: float) -> float:
+    """Inverse of :func:`choo_prefactor_from_grain_radius`: grain radius [um] for a prefactor A [mD].
+
+    $$
+    r_g=\\sqrt{\\frac{10\\,A\\cdot 986.9233}{0.125}}\\ \\mathrm{nm}
+    $$
+
+    Args:
+        A_md (float): Choo prefactor ``A`` [mD] (e.g. calibrated to core).
+
+    Returns:
+        float: Equivalent dominant grain radius $r_g$ [um].
+
+    Raises:
+        PhysicalBoundsError: If ``A_md`` is not finite and positive.
+
+    Assumptions:
+        - Same SI nm^2 -> mD convention as :func:`choo_prefactor_from_grain_radius`.
+        - A calibrated ``A`` also absorbs errors in ``c``, ``m`` and the clay/silt
+          coefficients, so the back-computed radius is an apparent value.
+
+    References:
+        Choo, C.F. (2010). SPWLA 51st Annual Logging Symposium, paper
+        SPWLA-2010-68417, eq. 9.
+    """
+    a = float(A_md)
+    if not np.isfinite(a) or a <= 0.0:
+        raise PhysicalBoundsError(
+            f"Choo prefactor A must be finite and > 0 (got {A_md!r}).",
+            context={"A_md": A_md},
+        )
+    return float(np.sqrt(10.0 * a * NM2_PER_MD / 0.125) / 1000.0)
+
+
+def grain_radius_to_nm(
+    values, unit: str, *, is_diameter: bool = False, curve_name: str = ""
+):
+    """Convert grain-size values (radius or diameter) in a declared unit to radius in nm.
+
+    Args:
+        values (array-like or float): Grain size values.
+        unit (str): Unit of ``values`` within the ``grain_size`` dimension of
+            ``quick_pp.core.units`` (``um``, ``nm``, ``mm``).
+        is_diameter (bool, optional): True when ``values`` are grain diameters; they are
+            halved to the radius used by Choo (2010) eq. 9. Defaults to False.
+        curve_name (str, optional): Curve mnemonic for error messages.
+
+    Returns:
+        np.ndarray: Grain radius [nm]; non-finite inputs stay ``np.nan``.
+
+    Raises:
+        UnrecognizedUnitError: If ``unit`` is not a recognized grain-size unit.
+
+    Assumptions:
+        - Linear length units only; logarithmic phi-scale (Krumbein) grain sizes must be
+          converted to length before use.
+
+    References:
+        Choo, C.F. (2010). SPWLA 51st Annual Logging Symposium, paper
+        SPWLA-2010-68417 (r_g is the dominant grain radius in eq. 7-9).
+    """
+    um = convert_unit(values, unit, "um", "grain_size", curve_name=curve_name)
+    radius_um = um / 2.0 if is_diameter else um
+    return radius_um * 1000.0
+
+
+def choo_compaction_factor(
+    m: float, phi_ref: float, rg_nm: float, reff_nm: float
+) -> float:
+    """Choo (2010) natural reservoir compaction factor $c$ from eq. 7.
+
+    Eq. 7 links the formation factor to the grain/pore-throat radius ratio,
+    $F=\\phi^{-m}=(r_g/r_{eff})^{c}$, so for a reference sample
+
+    $$
+    c=\\frac{m\\,\\ln(1/\\phi_{ref})}{\\ln(r_g/r_{eff})}
+    $$
+
+    Pass the result as ``C`` to :func:`choo_permeability`.
+
+    Args:
+        m (float): Cementation exponent of the clean load-bearing rock [-].
+        phi_ref (float): Porosity [v/v] of the clean reference rock at which
+            ``rg_nm`` and ``reff_nm`` were measured.
+        rg_nm (float): Dominant rock-grain radius [nm].
+        reff_nm (float): Effective pore-throat radius [nm] (e.g. from mercury injection).
+
+    Returns:
+        float: Compaction factor ``c`` (dimensionless, > 0).
+
+    Raises:
+        PhysicalBoundsError: If ``m <= 0``, ``phi_ref`` is outside (0, 1), or
+            ``rg_nm <= reff_nm`` / non-positive radii.
+
+    Assumptions:
+        - The paper treats ``c`` as a reservoir constant; this helper evaluates eq. 7
+          at one clean reference porosity (Choo 2010 conclusions: rg and reff are
+          taken from the cleanest formation available).
+        - Radii share one length unit; only their ratio enters.
+
+    References:
+        Choo, C.F. (2010). SPWLA 51st Annual Logging Symposium, paper
+        SPWLA-2010-68417, eqs. 6-8.
+    """
+    m_val, phi_val = float(m), float(phi_ref)
+    rg, reff = float(rg_nm), float(reff_nm)
+    ctx = {"m": m, "phi_ref": phi_ref, "rg_nm": rg_nm, "reff_nm": reff_nm}
+    if not np.isfinite(m_val) or m_val <= 0.0:
+        raise PhysicalBoundsError("Cementation exponent m must be > 0.", context=ctx)
+    if not np.isfinite(phi_val) or not (0.0 < phi_val < 1.0):
+        raise PhysicalBoundsError("Reference porosity must be in (0, 1).", context=ctx)
+    if not (np.isfinite(rg) and np.isfinite(reff)) or reff <= 0.0 or rg <= reff:
+        raise PhysicalBoundsError(
+            "Choo eq. 7 requires 0 < reff_nm < rg_nm.", context=ctx
+        )
+    return float(m_val * np.log(1.0 / phi_val) / np.log(rg / reff))
 
 
 def kozeny_carman_permeability(phit, S: float = 0.01):

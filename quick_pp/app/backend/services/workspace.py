@@ -140,9 +140,12 @@ from quick_pp.machine_learning.feature_engineering import (
 from quick_pp.permeability import (
     buckles_swirr,
     calibrate_empirical_permeability,
+    choo_grain_radius_from_prefactor,
     choo_permeability,
+    choo_prefactor_from_grain_radius,
     coates_permeability,
     convert_swirr_basis,
+    grain_radius_to_nm,
     kozeny_carman_permeability,
     morris_biggs_modified_permeability,
     morris_biggs_permeability,
@@ -5365,6 +5368,36 @@ class WorkspacePermeabilityRequest(WorkspaceFilterBase):
     use_continuous_m: bool = Field(
         False,
         description="When auto_B is True and M_CALC is available from Step 4 Saturation, use depth-varying M_CALC instead of constant m (falling back to m on null/invalid rows)",
+    )
+    choo_prefactor_source: Literal["A", "rg_constant", "rg_curve"] = Field(
+        "A",
+        description="Choo prefactor source: 'A' (constant A in mD), 'rg_constant' (A = 0.125 rg^2/10 from constant grain radius rg_um, Choo 2010 eq. 9), or 'rg_curve' (depth-varying A(z) from a grain-size curve)",
+    )
+    rg_um: float = Field(
+        200.0,
+        gt=0.0,
+        le=10000.0,
+        description="Dominant grain RADIUS rg (um) for 'rg_constant', and fallback for null rows in 'rg_curve' when rg_fallback='constant' (Choo 2010 field example: 200 um)",
+    )
+    rg_curve: Optional[str] = Field(
+        None,
+        description="Grain-size curve mnemonic for 'rg_curve' (e.g. RG, GRAIN_SIZE)",
+    )
+    rg_curve_unit: str = Field(
+        "um",
+        description="Declared unit of rg_curve ('um', 'nm', 'mm') used when the stored curve unit is missing; a stored unit takes precedence",
+    )
+    rg_curve_is_diameter: bool = Field(
+        False,
+        description="True when rg_curve holds grain DIAMETER (converted to radius = d/2 for Choo eq. 9)",
+    )
+    rg_fallback: Literal["constant", "null"] = Field(
+        "constant",
+        description="Null/invalid rg_curve rows: 'constant' (use rg_um) or 'null' (PERM left null)",
+    )
+    rg_values: Optional[List[Optional[float]]] = Field(
+        None,
+        description="Optional client-side rg_curve array fallback (same unit as rg_curve_unit)",
     )
     c_clay: float = Field(6.0, description="Choo clay log10 attenuation coefficient")
     c_silt: float = Field(3.0, description="Choo silt log10 attenuation coefficient")
@@ -17016,6 +17049,95 @@ def _resolve_morris_biggs_c(
     return c_arr, label
 
 
+_STORED_UNIT_PLACEHOLDERS = frozenset(
+    {
+        "",
+        "none",
+        "unitless",
+        "unknown",
+        "-",
+        "--",
+        "n/a",
+        "na",
+        "null",
+        "dimless",
+        "dimensionless",
+    }
+)
+
+
+def _effective_stored_unit(raw_unit: Any) -> str:
+    """Return a stored curve unit string, or '' when it is a LAS unitless placeholder."""
+    text = str(raw_unit or "").strip()
+    return "" if text.lower() in _STORED_UNIT_PLACEHOLDERS else text
+
+
+def _resolve_choo_grain_radius(
+    project_id: int,
+    well_name: str,
+    df: pd.DataFrame,
+    req: WorkspacePermeabilityRequest,
+) -> Tuple[Optional[pd.Series], Optional[Dict[str, Any]]]:
+    """Resolve Choo (2010) grain radius r_g [nm] per row, or (None, None) for constant-A mode."""
+    source = str(req.choo_prefactor_source or "A")
+    if source == "A":
+        return None, None
+    rg_const_nm = float(req.rg_um) * 1000.0
+    if source == "rg_constant":
+        rg_s = pd.Series(rg_const_nm, index=df.index, dtype=float)
+        a_md = choo_prefactor_from_grain_radius(rg_const_nm)
+        return rg_s, {
+            "source": "rg_constant",
+            "rg_um_p10": float(req.rg_um),
+            "rg_um_p50": float(req.rg_um),
+            "rg_um_p90": float(req.rg_um),
+            "a_md_p50": round(a_md, 1),
+        }
+
+    curve = str(req.rg_curve or "").strip()
+    if not curve:
+        raise ValueError(
+            "Select a grain-size curve (rg_curve) for Choo prefactor source 'rg_curve'."
+        )
+    col = next((c for c in df.columns if str(c).upper() == curve.upper()), None)
+    if col is None:
+        raise ValueError(f"Grain-size curve '{curve}' not found in well data.")
+    _, stored_units = _load_well_depth_and_curve_units(project_id, well_name)
+    stored_unit = _effective_stored_unit(stored_units.get(curve.upper(), ""))
+    unit_used = stored_unit or str(req.rg_curve_unit or "").strip()
+    if not unit_used:
+        raise ValueError(
+            f"Grain-size curve '{curve}' has no stored unit; declare rg_curve_unit (um, nm or mm)."
+        )
+    rg_nm = grain_radius_to_nm(
+        pd.to_numeric(df[col], errors="coerce").to_numpy(dtype=float),
+        unit_used,
+        is_diameter=bool(req.rg_curve_is_diameter),
+        curve_name=curve,
+    )
+    with np.errstate(invalid="ignore"):
+        ok = np.isfinite(rg_nm) & (rg_nm > 0.0)
+    if not ok.any():
+        raise ValueError(f"Grain-size curve '{curve}' has no valid positive values.")
+    fill = rg_const_nm if req.rg_fallback == "constant" else np.nan
+    rg_s = pd.Series(np.where(ok, rg_nm, fill), index=df.index, dtype=float)
+    rg_um_valid = rg_nm[ok] / 1000.0
+    p10, p50, p90 = np.percentile(rg_um_valid, [10, 50, 90])
+    return rg_s, {
+        "source": "rg_curve",
+        "curve": curve,
+        "unit": unit_used,
+        "unit_origin": "stored" if stored_unit else "declared",
+        "is_diameter": bool(req.rg_curve_is_diameter),
+        "fallback": req.rg_fallback,
+        "coverage_pct": round(float(ok.mean()) * 100.0, 1),
+        "rg_um_p10": round(float(p10), 2),
+        "rg_um_p50": round(float(p50), 2),
+        "rg_um_p90": round(float(p90), 2),
+        "a_md_p50": round(choo_prefactor_from_grain_radius(float(p50) * 1000.0), 1),
+    }
+
+
 def _prepare_perm_context(
     project_id: int, well_name: str, req: WorkspacePermeabilityRequest
 ) -> Dict[str, Any]:
@@ -17029,22 +17151,24 @@ def _prepare_perm_context(
     )
     basis_contract = _resolve_project_basis_contract(project_id, req.sat_basis)
     swirr_target_col = str(req.swirr_curve or "SWIRR").strip() or "SWIRR"
+    fallback_arrays: Dict[str, Any] = {
+        "PHIT": req.phit,
+        "PHIE": req.phie,
+        "VCLAY": req.vclay,
+        "VSHALE": req.vshale,
+        "VSILT": req.vsilt,
+        "PHIT_SAND": req.phit_sand,
+        "VSH_LAM": req.vsh_lam,
+        "VSH_DIS": req.vsh_dis,
+        "VSH_STR": req.vsh_str,
+        "M_CALC": req.m_calc,
+        swirr_target_col: req.swirr_values,
+    }
+    rg_target_col = str(req.rg_curve or "").strip()
+    if rg_target_col and rg_target_col not in fallback_arrays:
+        fallback_arrays[rg_target_col] = req.rg_values
     df = _merge_request_fallback_curves(
-        df,
-        depths=req.depths,
-        curve_arrays={
-            "PHIT": req.phit,
-            "PHIE": req.phie,
-            "VCLAY": req.vclay,
-            "VSHALE": req.vshale,
-            "VSILT": req.vsilt,
-            "PHIT_SAND": req.phit_sand,
-            "VSH_LAM": req.vsh_lam,
-            "VSH_DIS": req.vsh_dis,
-            "VSH_STR": req.vsh_str,
-            "M_CALC": req.m_calc,
-            swirr_target_col: req.swirr_values,
-        },
+        df, depths=req.depths, curve_arrays=fallback_arrays
     )
     method = req.method.lower()
     if (
@@ -17153,6 +17277,12 @@ def _prepare_perm_context(
             m_calc_s = raw_m.where(valid_m, float(req.m))
             choo_continuous_m_used = True
 
+    rg_nm_s, choo_rg_info = (
+        _resolve_choo_grain_radius(project_id, well_name, df, req)
+        if method == "choo"
+        else (None, None)
+    )
+
     return {
         "df": df,
         "method": method,
@@ -17171,6 +17301,8 @@ def _prepare_perm_context(
         "swirr_info": swirr_info,
         "m_calc_s": m_calc_s,
         "choo_continuous_m_used": choo_continuous_m_used,
+        "rg_nm_s": rg_nm_s,
+        "choo_rg_info": choo_rg_info,
     }
 
 
@@ -17205,6 +17337,13 @@ def workspace_permeability(
         choo_b_p90: Optional[float] = None
         choo_continuous_m_used = bool(ctx.get("choo_continuous_m_used", False))
         m_calc_s: Optional[pd.Series] = ctx.get("m_calc_s")
+        rg_nm_s: Optional[pd.Series] = ctx.get("rg_nm_s")
+        choo_rg_info: Optional[Dict[str, Any]] = ctx.get("choo_rg_info")
+
+        def choo_prefactor_kw(mask: pd.Series) -> Dict[str, Any]:
+            if rg_nm_s is None:
+                return {"A": req.A}
+            return {"A": None, "rg_nm": rg_nm_s[mask].to_numpy(dtype=float)}
 
         if method == "choo":
             if "VCLAY" not in df.columns and "VSHALE" in df.columns:
@@ -17247,7 +17386,7 @@ def workspace_permeability(
                         vsilt[valid_mask].to_numpy(dtype=float),
                         phit_eval[valid_mask].to_numpy(dtype=float),
                         m=m_calc_s[valid_mask].to_numpy(dtype=float),
-                        A=req.A,
+                        **choo_prefactor_kw(valid_mask),
                         B=None,
                         C=req.C,
                         c_clay=req.c_clay,
@@ -17267,7 +17406,7 @@ def workspace_permeability(
                         vsilt[valid_mask].to_numpy(dtype=float),
                         phit_eval[valid_mask].to_numpy(dtype=float),
                         m=req.m,
-                        A=req.A,
+                        **choo_prefactor_kw(valid_mask),
                         B=b_arg,
                         C=req.C,
                         c_clay=req.c_clay,
@@ -17507,6 +17646,7 @@ def workspace_permeability(
                     "choo_b_p10": choo_b_p10,
                     "choo_b_p90": choo_b_p90,
                     "choo_continuous_m_used": choo_continuous_m_used,
+                    "choo_rg_info": choo_rg_info,
                     "mb_fluid_summary": mb_fluid_summary,
                 },
             },
@@ -17527,6 +17667,8 @@ def workspace_permeability(
                 ),
                 swirr_s,
             )
+        if rg_nm_s is not None and choo_rg_info and choo_rg_info.get("curve"):
+            perm_inputs["grain_radius"] = (str(choo_rg_info["curve"]), rg_nm_s / 1000.0)
         if "VCLAY" in df.columns:
             perm_inputs["clay_volume"] = ("VCLAY", df["VCLAY"])
         elif "VSHALE" in df.columns:
@@ -17575,6 +17717,15 @@ def workspace_permeability(
                 "value": round(float(choo_b_effective), 4),
                 "origin": "calibrated" if choo_continuous_m_used else "user",
             }
+        if choo_rg_info:
+            perm_params_used["choo_prefactor_source"] = {
+                "value": choo_rg_info.get("source"),
+                "origin": "user",
+            }
+            perm_params_used["choo_rg_um_p50"] = {
+                "value": choo_rg_info.get("rg_um_p50"),
+                "origin": "calibrated" if choo_rg_info.get("curve") else "user",
+            }
         if mb_fluid_summary:
             perm_params_used["mb_fluid_phase"] = {
                 "value": (
@@ -17597,7 +17748,12 @@ def workspace_permeability(
             input_series=perm_inputs,
             output_series={"PERM": perm_s},
             output_curve_names=[c for c in save_cols if c != "DEPTH"],
-            units={"PERM": "mD", "porosity_curve": "v/v"},
+            units={
+                "PERM": "mD",
+                "porosity_curve": "v/v",
+                "grain_radius": "um",
+                "choo_rg_um_p50": "um",
+            },
             qc=compute_qc_counts(perm_s, clip_min=1e-4, clip_max=1e5),
             warnings=perm_warnings,
             basis=basis_contract.basis,
@@ -17622,6 +17778,7 @@ def workspace_permeability(
                 "choo_b_p10": choo_b_p10,
                 "choo_b_p90": choo_b_p90,
                 "choo_continuous_m_used": choo_continuous_m_used,
+                "choo_rg_info": choo_rg_info,
                 "mb_fluid_summary": mb_fluid_summary,
                 "swirr_info": swirr_info,
                 "swirr_used": swirr_s.tolist() if swirr_s is not None else None,
@@ -17650,6 +17807,12 @@ def workspace_permeability_calibrate(
 ) -> Dict[str, Any]:
     """Fit empirical permeability constants to core permeability (CPERM) on non-coal, non-badhole samples."""
     try:
+        if req.method.lower() == "choo" and req.choo_prefactor_source == "rg_curve":
+            raise ValueError(
+                "Core calibration fits a constant Choo prefactor A; it is not available "
+                "with a depth-varying grain-size curve. Switch the prefactor source to "
+                "'A' or constant rg to calibrate."
+            )
         ctx = _prepare_perm_context(project_id, well_name, req)
         df = ctx["df"]
         method = ctx["method"]
@@ -17748,7 +17911,11 @@ def workspace_permeability_calibrate(
             fit_exponents=bool(req.fit_exponents),
             current_params={
                 "m": req.m,
-                "A": req.A,
+                "A": (
+                    choo_prefactor_from_grain_radius(float(req.rg_um) * 1000.0)
+                    if method == "choo" and req.choo_prefactor_source == "rg_constant"
+                    else req.A
+                ),
                 "B": req.B,
                 "C": req.C,
                 "auto_B": req.auto_B,
@@ -17772,6 +17939,17 @@ def workspace_permeability_calibrate(
         )
         if method == "morris_biggs" and "mb_c" in cal.get("calibrated_params", {}):
             cal["calibrated_params"]["mb_fluid"] = "custom"
+        cal_params = cal.get("calibrated_params", {})
+        if (
+            method == "choo"
+            and req.choo_prefactor_source == "rg_constant"
+            and isinstance(cal_params.get("A"), (int, float))
+            and cal_params["A"] > 0
+        ):
+            # Express the calibrated prefactor as an apparent grain radius (Choo 2010 eq. 9)
+            cal_params["rg_um"] = round(
+                choo_grain_radius_from_prefactor(float(cal_params["A"])), 2
+            )
 
         return _sanitize_for_json(
             {
@@ -18054,6 +18232,14 @@ def workspace_permeability_comparison(
             raise ValueError(
                 "Duplicate depths prevent reliable permeability comparison"
             )
+        if req.choo_prefactor_source == "rg_curve" and req.rg_curve:
+            # Isolated evaluations skip DB unit lookup, so pin the stored rg unit here.
+            _, stored_units = _load_well_depth_and_curve_units(project_id, well_name)
+            stored_rg_unit = _effective_stored_unit(
+                stored_units.get(str(req.rg_curve).strip().upper(), "")
+            )
+            if stored_rg_unit:
+                req = req.model_copy(update={"rg_curve_unit": stored_rg_unit})
         curves: Dict[str, Any] = {}
         errors: Dict[str, str] = {}
         phit_out: Optional[List[Any]] = None

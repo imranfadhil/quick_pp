@@ -13,12 +13,19 @@ from fastapi.testclient import TestClient
 
 from quick_pp.app.backend.main import app
 from quick_pp.app.backend.services import workspace as ws_service
+from quick_pp.constants import NM2_PER_MD
+from quick_pp.core.errors import PhysicalBoundsError
+from quick_pp.core.units import UnrecognizedUnitError
 from quick_pp.permeability import (
     buckles_swirr,
     calibrate_empirical_permeability,
+    choo_compaction_factor,
+    choo_grain_radius_from_prefactor,
     choo_permeability,
+    choo_prefactor_from_grain_radius,
     coates_permeability,
     convert_swirr_basis,
+    grain_radius_to_nm,
     kozeny_carman_permeability,
     morris_biggs_modified_permeability,
     morris_biggs_permeability,
@@ -48,6 +55,106 @@ def test_choo_auto_b_and_custom_attenuation():
     k_high_clay = choo_permeability(vcl, vsi, phi, B=3.0, A=1e6, c_clay=8.0, c_silt=3.0)
     k_def_clay = choo_permeability(vcl, vsi, phi, B=3.0, A=1e6, c_clay=6.0, c_silt=3.0)
     assert np.all(k_high_clay < k_def_clay)
+
+
+def test_choo_prefactor_matches_paper_eq9_with_si_unit_conversion():
+    # Choo (2010) example: rg = 200,000 nm -> 0.125 * rg^2 / 10 = 5e8 nm^2
+    a_md = choo_prefactor_from_grain_radius(200_000.0)
+    assert a_md == pytest.approx(5e8 / 986.9233, rel=1e-12)
+    assert NM2_PER_MD == pytest.approx(9.869233e-16 / 1e-18, rel=1e-12)
+    with pytest.raises(PhysicalBoundsError):
+        choo_prefactor_from_grain_radius(0.0)
+
+
+def test_choo_compaction_factor_satisfies_eq7():
+    m, phi_ref, rg, reff = 2.0, 0.25, 200_000.0, 6_000.0
+    c = choo_compaction_factor(m, phi_ref, rg, reff)
+    # Eq. 7: phi^-m = (rg / reff)^c
+    assert phi_ref**-m == pytest.approx((rg / reff) ** c, rel=1e-12)
+    with pytest.raises(PhysicalBoundsError):
+        choo_compaction_factor(m, phi_ref, 6_000.0, 200_000.0)
+    with pytest.raises(PhysicalBoundsError):
+        choo_compaction_factor(m, 1.0, rg, reff)
+
+
+def test_choo_permeability_reproduces_paper_eq9_and_eq5_limit():
+    m, phi_ref, rg, reff = 2.0, 0.25, 200_000.0, 6_000.0
+    c = choo_compaction_factor(m, phi_ref, rg, reff)
+    a_md = choo_prefactor_from_grain_radius(rg)
+
+    phi = np.array([0.12, 0.25, 0.32])
+    vcl = np.array([0.20, 0.05, 0.0])
+    vsi = np.array([0.30, 0.10, 0.0])
+    k = choo_permeability(vcl, vsi, phi, A=a_md, C=c, m=m)
+
+    # Independent evaluation of Choo (2010) eq. 9, nm^2 -> mD
+    expected = (
+        0.125
+        * rg**2
+        * phi ** (m * (2.0 / c + 1.0) + 2.0)
+        / 10.0 ** (6.0 * vcl + 3.0 * vsi + 1.0)
+        / NM2_PER_MD
+    )
+    np.testing.assert_allclose(k, expected, rtol=1e-12)
+
+    # Clean rock at the reference porosity: eq. 9 * 10 collapses to eq. 5 with r = reff
+    k_clean = choo_permeability(0.0, 0.0, phi_ref, A=a_md, C=c, m=m)
+    eq5 = reff**2 / 8.0 * phi_ref ** (m + 2.0) / NM2_PER_MD
+    assert k_clean * 10.0 == pytest.approx(eq5, rel=1e-12)
+
+
+def test_choo_permeability_continuous_grain_radius():
+    phi = np.array([0.15, 0.22, 0.28, 0.25])
+    vcl = np.array([0.10, 0.05, 0.02, 0.05])
+    vsi = np.array([0.10, 0.05, 0.02, 0.05])
+    rg_nm = np.array([60_000.0, 150_000.0, 300_000.0, np.nan])
+    k = choo_permeability(vcl, vsi, phi, B=None, C=1.78, m=2.0, rg_nm=rg_nm)
+    for i in range(3):
+        k_scalar = choo_permeability(
+            vcl[i],
+            vsi[i],
+            phi[i],
+            B=None,
+            C=1.78,
+            m=2.0,
+            A=choo_prefactor_from_grain_radius(rg_nm[i]),
+        )
+        assert k[i] == pytest.approx(k_scalar, rel=1e-12)
+    assert np.isnan(k[3])  # null rg -> null k, never a silent default
+    # k scales with rg^2 (eq. 9) at fixed rock
+    k_a = choo_permeability(0.05, 0.05, 0.22, B=3.0, rg_nm=100_000.0)
+    k_b = choo_permeability(0.05, 0.05, 0.22, B=3.0, rg_nm=200_000.0)
+    assert k_b / k_a == pytest.approx(4.0, rel=1e-12)
+    with pytest.raises(ValueError):
+        choo_permeability(0.05, 0.05, 0.22, A=1e6, rg_nm=100_000.0)
+
+
+def test_grain_radius_unit_and_diameter_conversion():
+    np.testing.assert_allclose(grain_radius_to_nm([200.0], "um"), [200_000.0])
+    np.testing.assert_allclose(
+        grain_radius_to_nm([0.4], "MM", is_diameter=True), [200_000.0]
+    )
+    np.testing.assert_allclose(grain_radius_to_nm([5e5], "µm") / 1e3, [5e5])
+    with pytest.raises(UnrecognizedUnitError):
+        grain_radius_to_nm([1.0], "phi")
+    a = choo_prefactor_from_grain_radius(123_000.0)
+    assert choo_grain_radius_from_prefactor(a) == pytest.approx(123.0, rel=1e-12)
+
+
+def test_choo_permeability_out_of_bounds_inputs_are_nan():
+    k = choo_permeability(
+        np.array([0.05, 1.2, -0.1, 0.05, np.nan]),
+        np.array([0.10, 0.10, 0.10, 0.10, 0.10]),
+        np.array([0.25, 0.25, 0.25, 1.0, 0.25]),
+    )
+    assert np.isfinite(k[0]) and k[0] > 0.0
+    assert np.all(np.isnan(k[1:]))
+    assert np.isnan(choo_permeability(0.05, 0.10, 0.25, A=-100.0))
+    assert np.isnan(choo_permeability(0.05, 0.10, 0.25, A=0.0))
+    with pytest.raises(ValueError):
+        choo_permeability(0.05, 0.10, 0.25, C=float("nan"))
+    with pytest.raises(ValueError):
+        choo_permeability(0.05, 0.10, 0.25, C=float("inf"))
 
 
 def test_kozeny_carman_scalar_and_bounds():

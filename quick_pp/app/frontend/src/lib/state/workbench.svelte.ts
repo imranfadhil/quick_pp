@@ -869,6 +869,14 @@ export interface PermModelParams {
 	C: number;
 	autoB: boolean;
 	useContinuousM: boolean;
+	/** Choo (2010) eq. 9 prefactor source: constant A [mD], constant grain radius, or grain-size curve. */
+	chooPrefactorSource: 'A' | 'rg_constant' | 'rg_curve';
+	/** Dominant grain RADIUS r_g [µm] (constant mode, and null-row fallback in curve mode). */
+	rgUm: number;
+	rgCurve: string;
+	rgCurveUnit: 'um' | 'nm' | 'mm';
+	rgCurveIsDiameter: boolean;
+	rgFallback: 'constant' | 'null';
 	cClay: number;
 	cSilt: number;
 	s: number;
@@ -2251,6 +2259,12 @@ class WorkbenchState {
 		C: 1.78,
 		autoB: false,
 		useContinuousM: false,
+		chooPrefactorSource: 'A',
+		rgUm: 200.0,
+		rgCurve: '',
+		rgCurveUnit: 'um',
+		rgCurveIsDiameter: false,
+		rgFallback: 'constant',
 		cClay: 6.0,
 		cSilt: 3.0,
 		s: 0.01,

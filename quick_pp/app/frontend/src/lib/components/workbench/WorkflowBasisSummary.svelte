@@ -214,7 +214,14 @@
 			'fluid_type'
 		],
 		saturation: ['a', 'm_p50', 'm', 'n', 'rw_p50', 'rw', 'water_salinity_ppm', 'fluid_typing_method'],
-		permeability: ['porosity_curve', 'choo_b_effective', 'matrix_porosity_only', 'use_thomas_stieber']
+		permeability: [
+			'porosity_curve',
+			'choo_prefactor_source',
+			'choo_rg_um_p50',
+			'choo_b_effective',
+			'matrix_porosity_only',
+			'use_thomas_stieber'
+		]
 	};
 
 	function getStageParamSummary(stage: WorkflowBasisStage): string {
