@@ -10912,10 +10912,6 @@ export interface components {
         };
         /** ValidationError */
         ValidationError: {
-            /** Context */
-            ctx?: Record<string, never>;
-            /** Input */
-            input?: unknown;
             /** Location */
             loc: (string | number)[];
             /** Message */
@@ -16132,6 +16128,13 @@ export interface components {
              */
             c_silt: number;
             /**
+             * Choo Prefactor Source
+             * @description Choo prefactor source: 'A' (constant A in mD), 'rg_constant' (A = 0.125 rg^2/10 from constant grain radius rg_um, Choo 2010 eq. 9), or 'rg_curve' (depth-varying A(z) from a grain-size curve)
+             * @default A
+             * @enum {string}
+             */
+            choo_prefactor_source: "A" | "rg_constant" | "rg_curve";
+            /**
              * Coates A
              * @description Coates (1974) constant a
              * @default 1
@@ -16254,6 +16257,41 @@ export interface components {
              * @description Optional pressure system filter
              */
             pressure_systems?: string[] | null;
+            /**
+             * Rg Curve
+             * @description Grain-size curve mnemonic for 'rg_curve' (e.g. RG, GRAIN_SIZE)
+             */
+            rg_curve?: string | null;
+            /**
+             * Rg Curve Is Diameter
+             * @description True when rg_curve holds grain DIAMETER (converted to radius = d/2 for Choo eq. 9)
+             * @default false
+             */
+            rg_curve_is_diameter: boolean;
+            /**
+             * Rg Curve Unit
+             * @description Declared unit of rg_curve ('um', 'nm', 'mm') used when the stored curve unit is missing; a stored unit takes precedence
+             * @default um
+             */
+            rg_curve_unit: string;
+            /**
+             * Rg Fallback
+             * @description Null/invalid rg_curve rows: 'constant' (use rg_um) or 'null' (PERM left null)
+             * @default constant
+             * @enum {string}
+             */
+            rg_fallback: "constant" | "null";
+            /**
+             * Rg Um
+             * @description Dominant grain RADIUS rg (um) for 'rg_constant', and fallback for null rows in 'rg_curve' when rg_fallback='constant' (Choo 2010 field example: 200 um)
+             * @default 200
+             */
+            rg_um: number;
+            /**
+             * Rg Values
+             * @description Optional client-side rg_curve array fallback (same unit as rg_curve_unit)
+             */
+            rg_values?: (number | null)[] | null;
             /**
              * Rt
              * @description Optional client-side RT (resistivity) array fallback
@@ -16454,6 +16492,13 @@ export interface components {
              */
             c_silt: number;
             /**
+             * Choo Prefactor Source
+             * @description Choo prefactor source: 'A' (constant A in mD), 'rg_constant' (A = 0.125 rg^2/10 from constant grain radius rg_um, Choo 2010 eq. 9), or 'rg_curve' (depth-varying A(z) from a grain-size curve)
+             * @default A
+             * @enum {string}
+             */
+            choo_prefactor_source: "A" | "rg_constant" | "rg_curve";
+            /**
              * Coates A
              * @description Coates (1974) constant a
              * @default 1
@@ -16570,6 +16615,41 @@ export interface components {
              * @description Optional pressure system filter
              */
             pressure_systems?: string[] | null;
+            /**
+             * Rg Curve
+             * @description Grain-size curve mnemonic for 'rg_curve' (e.g. RG, GRAIN_SIZE)
+             */
+            rg_curve?: string | null;
+            /**
+             * Rg Curve Is Diameter
+             * @description True when rg_curve holds grain DIAMETER (converted to radius = d/2 for Choo eq. 9)
+             * @default false
+             */
+            rg_curve_is_diameter: boolean;
+            /**
+             * Rg Curve Unit
+             * @description Declared unit of rg_curve ('um', 'nm', 'mm') used when the stored curve unit is missing; a stored unit takes precedence
+             * @default um
+             */
+            rg_curve_unit: string;
+            /**
+             * Rg Fallback
+             * @description Null/invalid rg_curve rows: 'constant' (use rg_um) or 'null' (PERM left null)
+             * @default constant
+             * @enum {string}
+             */
+            rg_fallback: "constant" | "null";
+            /**
+             * Rg Um
+             * @description Dominant grain RADIUS rg (um) for 'rg_constant', and fallback for null rows in 'rg_curve' when rg_fallback='constant' (Choo 2010 field example: 200 um)
+             * @default 200
+             */
+            rg_um: number;
+            /**
+             * Rg Values
+             * @description Optional client-side rg_curve array fallback (same unit as rg_curve_unit)
+             */
+            rg_values?: (number | null)[] | null;
             /**
              * Rt
              * @description Optional client-side RT (resistivity) array fallback

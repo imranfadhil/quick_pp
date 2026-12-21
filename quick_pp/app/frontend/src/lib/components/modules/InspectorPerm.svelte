@@ -20,7 +20,10 @@
 	import {
 		buildPermRequestPayload,
 		calculateMethodComparison,
+		detectGrainSizeCurves,
 		detectSwirrCurves,
+		isLikelyGrainSizeCurve,
+		resolveChooRgCurve,
 		type PermSwirrInfo
 	} from '$lib/utils/methodComparison';
 	import { computePermBucklesAnalysis } from '$lib/utils/permBuckles';
@@ -73,6 +76,52 @@
 			pp.swirrCurve = availableSwirrCurves[0];
 		}
 	});
+
+	// Choo (2010) eq. 9 grain-radius prefactor: candidate grain-size curves on this well
+	let availableGrainCurves = $derived(detectGrainSizeCurves(wellData.curves));
+	let likelyGrainCurves = $derived(availableGrainCurves.filter(isLikelyGrainSizeCurve));
+	$effect(() => {
+		if (pp.chooPrefactorSource !== 'rg_curve') return;
+		if (pp.rgCurve && !availableGrainCurves.includes(pp.rgCurve)) {
+			pp.rgCurve = likelyGrainCurves[0] ?? '';
+		} else if (!pp.rgCurve && likelyGrainCurves.length > 0) {
+			pp.rgCurve = likelyGrainCurves[0];
+		}
+	});
+
+	function handleChooPrefactorSourceChange() {
+		if (pp.chooPrefactorSource === 'rg_curve') {
+			if (!pp.rgCurve || !availableGrainCurves.includes(pp.rgCurve)) {
+				pp.rgCurve = likelyGrainCurves[0] ?? '';
+			}
+			if (!pp.rgCurve) {
+				lastChooRgInfo = null;
+				return;
+			}
+		}
+		void executePerm(false);
+	}
+
+	function handleChooRgSubControlChange() {
+		if (pp.chooPrefactorSource === 'rg_curve' && !resolveChooRgCurve(pp.rgCurve, wellData.curves)) {
+			return;
+		}
+		void executePerm(false);
+	}
+
+	type ChooRgInfo = {
+		source: 'rg_constant' | 'rg_curve';
+		curve?: string;
+		unit?: string;
+		unit_origin?: 'stored' | 'declared';
+		is_diameter?: boolean;
+		coverage_pct?: number;
+		rg_um_p10?: number | null;
+		rg_um_p50?: number | null;
+		rg_um_p90?: number | null;
+		a_md_p50?: number | null;
+	};
+	let lastChooRgInfo = $state<ChooRgInfo | null>(null);
 
 	// Continuous cementation exponent M_CALC availability & stats (from Step 4 Saturation)
 	let mCalcStats = $derived.by(() => {
@@ -258,6 +307,7 @@
 		void workbench.wellId;
 		lastSwirrInfo = null;
 		lastMbFluidSummary = null;
+		lastChooRgInfo = null;
 		calMessage = null;
 		calError = null;
 	});
@@ -270,6 +320,11 @@
 			pp.C = 1.78;
 			pp.autoB = true;
 			pp.useContinuousM = false;
+			pp.chooPrefactorSource = 'A';
+			pp.rgUm = 200.0;
+			pp.rgCurveUnit = 'um';
+			pp.rgCurveIsDiameter = false;
+			pp.rgFallback = 'constant';
 			pp.cClay = 6.0;
 			pp.cSilt = 3.0;
 		} else if (pp.method === 'kozeny_carman') {
@@ -316,7 +371,12 @@
 				payload
 			);
 			const cp = res.calibrated_params ?? {};
-			if (typeof cp.A === 'number') pp.A = cp.A;
+			if (pp.method === 'choo' && pp.chooPrefactorSource === 'rg_constant') {
+				// Backend expresses calibrated A as an apparent grain radius (Choo 2010 eq. 9)
+				if (typeof cp.rg_um === 'number') pp.rgUm = cp.rg_um;
+			} else if (typeof cp.A === 'number') {
+				pp.A = cp.A;
+			}
 			if (typeof cp.B === 'number') pp.B = cp.B;
 			if (typeof cp.auto_B === 'boolean') pp.autoB = cp.auto_B;
 			if (typeof cp.s === 'number') pp.s = cp.s;
@@ -345,6 +405,14 @@
 
 	async function executePerm(persist: boolean = false) {
 		if (!workbench.projectId || !workbench.wellId) return;
+		if (
+			pp.method === 'choo' &&
+			pp.chooPrefactorSource === 'rg_curve' &&
+			!resolveChooRgCurve(pp.rgCurve, wellData.curves)
+		) {
+			wellData.lastError = 'Select a grain-size curve before computing Choo permeability.';
+			return;
+		}
 		const selectionIndices = wellData.getBrushedCalculationIndices();
 		if (selectionIndices && selectionIndices.size === 0) {
 			wellData.lastError = 'The selection contains no rows in the active depth/zone filter.';
@@ -373,6 +441,7 @@
 			const anyData = data as any;
 			lastSwirrInfo = anyData.swirr_info ?? null;
 			lastMbFluidSummary = anyData.mb_fluid_summary ?? null;
+			lastChooRgInfo = (anyData.choo_rg_info as ChooRgInfo | null) ?? null;
 			if (anyData.provenance) {
 				wellData.setModuleProvenance('permeability', anyData.provenance);
 			}
@@ -709,15 +778,137 @@
 			{/if}
 
 			{#if pp.method === 'choo'}
-				<NumericScrubber
-					label="Prefactor A"
-					bind:value={pp.A}
-					min={100}
-					max={1e9}
-					step={10000}
-					decimals={0}
-					onrun={() => executePerm(false)}
-				/>
+				<div class="grid grid-cols-[1fr_132px] items-center gap-x-2 py-0.5">
+					<label
+						for="choo-prefactor-source"
+						class="text-[11px] font-medium text-[var(--text-primary)]"
+						title="Choo (2010) eq. 9: A = 0.125·r_g²/10 (r_g = dominant grain radius, nm² converted to mD). Use a constant A, a constant r_g, or a depth-varying grain-size curve r_g(z)."
+					>
+						Prefactor Source
+					</label>
+					<select
+						id="choo-prefactor-source"
+						bind:value={pp.chooPrefactorSource}
+						onchange={handleChooPrefactorSourceChange}
+						class="h-6 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 text-[10.5px] text-[var(--text-primary)]"
+					>
+						<option value="A">Constant A (mD)</option>
+						<option value="rg_constant">Constant r_g (µm)</option>
+						<option value="rg_curve" disabled={availableGrainCurves.length === 0}>
+							Grain-size curve r_g(z)
+						</option>
+					</select>
+				</div>
+				{#if pp.chooPrefactorSource === 'A'}
+					<NumericScrubber
+						label="Prefactor A"
+						bind:value={pp.A}
+						unit="mD"
+						min={100}
+						max={1e9}
+						step={10000}
+						decimals={0}
+						onrun={() => executePerm(false)}
+					/>
+				{:else}
+					<div class="my-1 space-y-0.5 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] px-2 py-1.5 text-[10px]">
+						{#if pp.chooPrefactorSource === 'rg_curve'}
+							<div class="grid grid-cols-[1fr_110px] items-center gap-x-2">
+								<label for="choo-rg-curve" class="text-[10.5px] font-medium text-[var(--text-secondary)]">
+									Grain-size Curve
+								</label>
+								<select
+									id="choo-rg-curve"
+									bind:value={pp.rgCurve}
+									onchange={() => {
+										if (pp.rgCurve) void executePerm(false);
+									}}
+									class="h-6 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 font-mono text-[10.5px] text-[var(--text-primary)]"
+								>
+									<option value="">— Select curve —</option>
+									{#each availableGrainCurves as cname (cname)}
+										<option value={cname}>{cname}</option>
+									{/each}
+								</select>
+							</div>
+							<div class="grid grid-cols-[1fr_110px] items-center gap-x-2">
+								<label
+									for="choo-rg-unit"
+									class="text-[10.5px] font-medium text-[var(--text-secondary)]"
+									title="Used only when the curve has no stored unit; a stored LAS/DB unit always takes precedence"
+								>
+									Curve Unit
+								</label>
+								<select
+									id="choo-rg-unit"
+									bind:value={pp.rgCurveUnit}
+									onchange={handleChooRgSubControlChange}
+									class="h-6 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 text-[10.5px] text-[var(--text-primary)]"
+								>
+									<option value="um">µm</option>
+									<option value="mm">mm</option>
+									<option value="nm">nm</option>
+								</select>
+							</div>
+							<label class="flex cursor-pointer items-center justify-between gap-2 py-0.5 text-[10.5px] font-medium text-[var(--text-secondary)]">
+								<span title="Grain-size logs and sieve D50 usually report DIAMETER; Choo eq. 9 uses RADIUS (r = d/2)">
+									Curve is grain diameter (r = d/2)
+								</span>
+								<input
+									type="checkbox"
+									bind:checked={pp.rgCurveIsDiameter}
+									onchange={handleChooRgSubControlChange}
+									class="h-3.5 w-3.5"
+								/>
+							</label>
+							<div class="grid grid-cols-[1fr_110px] items-center gap-x-2">
+								<label for="choo-rg-fallback" class="text-[10.5px] font-medium text-[var(--text-secondary)]">
+									Null Gaps
+								</label>
+								<select
+									id="choo-rg-fallback"
+									bind:value={pp.rgFallback}
+									onchange={handleChooRgSubControlChange}
+									class="h-6 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 text-[10.5px] text-[var(--text-primary)]"
+								>
+									<option value="constant">Fill w/ Constant r_g</option>
+									<option value="null">Leave Null</option>
+								</select>
+							</div>
+						{/if}
+						{#if pp.chooPrefactorSource === 'rg_constant' || pp.rgFallback === 'constant'}
+							<NumericScrubber
+								label={pp.chooPrefactorSource === 'rg_curve' ? 'Fallback r_g (radius)' : 'Grain radius r_g'}
+								bind:value={pp.rgUm}
+								unit="µm"
+								min={1}
+								max={10000}
+								step={5}
+								decimals={1}
+								onrun={handleChooRgSubControlChange}
+							/>
+						{/if}
+						<div class="text-[9.5px] leading-snug text-[var(--text-muted)]">
+							<span class="mono-num">A = 0.125·r_g²/10</span> (Choo 2010 eq. 9; nm² → mD).
+							{#if lastChooRgInfo && lastChooRgInfo.source === pp.chooPrefactorSource}
+								<span class="text-[var(--text-secondary)]">
+									Applied A
+									{lastChooRgInfo.source === 'rg_curve' ? 'P50' : ''}
+									<span class="mono-num font-semibold">{fmtNum(lastChooRgInfo.a_md_p50 ?? null, 0)}</span> mD
+									{#if lastChooRgInfo.source === 'rg_curve'}
+										· r_g P10–P90
+										<span class="mono-num font-semibold">
+											{fmtNum(lastChooRgInfo.rg_um_p10 ?? null, 1)}–{fmtNum(lastChooRgInfo.rg_um_p90 ?? null, 1)}
+										</span>
+										µm · {fmtNum(lastChooRgInfo.coverage_pct ?? null, 0)}% valid · unit
+										<span class="mono-num">{lastChooRgInfo.unit ?? '—'}</span>
+										({lastChooRgInfo.unit_origin === 'stored' ? 'stored' : 'declared'})
+									{/if}
+								</span>
+							{/if}
+						</div>
+					</div>
+				{/if}
 				<label class="mt-1 flex items-center justify-between gap-2 py-0.5 text-[11px] font-medium text-[var(--text-primary)] cursor-pointer">
 					<span title="Compute porosity exponent B = m·((2/C) + 1) + 2 from cementation m and Choo geometry constant C">
 						Auto-compute B from (m, C)
@@ -799,7 +990,7 @@
 						{/if}
 					{/if}
 					<NumericScrubber
-						label="Pore Geometry C"
+						label="Compaction Factor C"
 						bind:value={pp.C}
 						min={0.5}
 						max={5.0}
@@ -1447,7 +1638,13 @@
 					</div>
 					<button
 						type="button"
-						disabled={isCalibrating || wellData.isCalculating || kCount === 0}
+						disabled={isCalibrating ||
+							wellData.isCalculating ||
+							kCount === 0 ||
+							(pp.method === 'choo' && pp.chooPrefactorSource === 'rg_curve')}
+						title={pp.method === 'choo' && pp.chooPrefactorSource === 'rg_curve'
+							? 'Calibration fits a constant prefactor A; switch Choo prefactor source to constant A or constant r_g'
+							: undefined}
 						onclick={calibrateToCore}
 						class="h-6 w-full rounded-xs border border-emerald-300 bg-emerald-50 px-2 text-[10.5px] font-semibold text-emerald-800 hover:bg-emerald-100 disabled:cursor-not-allowed disabled:opacity-45"
 					>

@@ -16,6 +16,7 @@ from tqdm import tqdm
 
 from quick_pp import logger
 from quick_pp.config import Config
+from quick_pp.core.errors import PhysicalBoundsError
 from quick_pp.core_description import UNCLASSIFIED, classify_core_descriptions
 from quick_pp.rock_type import estimate_pore_throat
 from quick_pp.utils import (
@@ -1737,37 +1738,137 @@ def sw_shf_lambda(depth, fwl, gw, ghc, a, lam, b, unit="imperial", clip=True):
     return float(sw) if np.ndim(sw) == 0 else sw
 
 
-def sw_shf_choo(perm, phit, phie, depth, fwl, ift, theta, gw, ghc, b0=0.4):
-    """Estimate water saturation based on Choo's saturation height function.
+#: Choo (2010) eq. 22 lower bound on clay-bound-water saturation. At this floor
+#: eq. 20 returns exactly b = b0 (log10(1 + 1/0.001) ~= 3), i.e. clean rock.
+CHOO_SWB_MIN = 0.001
+
+
+def sw_shf_choo(
+    perm, phit, phie, depth, fwl, ift, theta, gw, ghc, b0=0.4, unit="imperial"
+):
+    """Capillary water saturation from the Choo (2010) dual-water saturation-height function.
+
+    Leverett J (eq. 17), with $P_c = P_b = h(\\rho_w-\\rho_{hc})c_{unit}$ (eq. 16):
+
+    $$
+    J=0.2166\\,\\frac{P_c}{\\sigma\\cos\\theta}\\sqrt{\\frac{k}{\\phi_t}}
+    $$
+
+    Clay-bound-water saturation (eqs. 21-22):
+
+    $$
+    S_{wb}=1-\\frac{\\phi_e}{\\phi_t},\\qquad 0.001\\le S_{wb}\\le 1
+    $$
+
+    Entry J and desaturation exponent (eqs. 19-20):
+
+    $$
+    \\log J_e=(2b_0-1)\\log(1+S_{wb}^{-1})+\\log(1+S_{wb}),\\qquad
+    b=b_0\\,\\frac{\\log(1+S_{wb}^{-1})}{3}
+    $$
+
+    Capillary water saturation (eqs. 18, 23):
+
+    $$
+    S_{w,cap}=\\min\\left(1,\\ \\frac{J_e}{J^{\\,b}}\\right)
+    $$
 
     Args:
-        perm (float or np.ndarray): Permeability (mD).
-        phit (float or np.ndarray): Total porosity (frac).
-        phie (float or np.ndarray): Effective porosity (frac).
-        depth (float or np.ndarray): True vertical depth (ft).
-        fwl (float): Free water level in true vertical depth (ft).
-        ift (float): Interfacial tension (dynes/cm).
-        theta (float): Wetting angle (degree).
-        gw (float): Water density (g/cc).
-        ghc (float): Hydrocarbon density (g/cc).
-        b0 (float): Exponent constant. Defaults to 0.4.
+        perm (float or np.ndarray): Absolute permeability $k$ [mD] (e.g. Choo 2010 eq. 9).
+        phit (float or np.ndarray): Total porosity $\\phi_t$ incl. CBW [v/v].
+        phie (float or np.ndarray): Effective porosity $\\phi_e$ excl. CBW [v/v].
+        depth (float or np.ndarray): Sample depth, TVDSS [ft or m per ``unit``].
+        fwl (float): Free water level, TVDSS [same unit as ``depth``].
+        ift (float): Reservoir interfacial tension $\\sigma$ [dyne/cm].
+        theta (float): Reservoir contact angle $\\theta$ [degrees], 0 <= theta < 90.
+        gw (float): Water density [g/cm3].
+        ghc (float): Hydrocarbon density [g/cm3]; must be < ``gw``.
+        b0 (float): Clean-rock desaturation exponent $b_0$. Defaults to 0.4
+            (paper range 0.3-0.5 for clean, homogeneous samples).
+        unit (str, optional): Depth unit, ``'imperial'``/``'ft'`` or ``'metric'``/``'m'``.
+            Defaults to ``'imperial'``.
 
     Returns:
-        float or np.ndarray: Water saturation from saturation height function.
+        float or np.ndarray: Capillary water saturation [v/v of total pore volume].
+        1.0 at or below the FWL; ``np.nan`` where inputs are missing or invalid.
+
+    Raises:
+        PhysicalBoundsError: If ``ift <= 0``, ``theta`` outside [0, 90), ``gw <= ghc``
+            or ``b0 <= 0``.
+
+    Assumptions:
+        - Drainage capillary equilibrium in a water-wet clastic rock; imbibition,
+          hysteresis and mixed/oil-wet rock are out of scope.
+        - ``depth`` and ``fwl`` must share the same TVDSS datum; MD gives wrong heights.
+        - Output is on a total-pore-volume basis (CBW included); compare against total
+          water saturation (e.g. Waxman-Smits ``SWT``) as in Choo (2010) Fig. 9.
+        - Clay-bound water does not desaturate with buoyancy (paper's dual-water premise);
+          ``phie > phit`` (beyond 1e-6 rounding), ``phit`` outside (0, 1) or ``perm <= 0``
+          are treated as invalid and return ``np.nan``.
+        - $J_e/J^{b} > 1$ means the height is below the entry pressure, so the result
+          is set to 1.0 (fully water saturated) rather than clipped silently.
+
+    References:
+        Choo, C.F. (2010). State-of-the-Art Permeability Determination from Well Logs
+        to Predict Drainage Capillary Water Saturation in Clastic Rocks. SPWLA 51st
+        Annual Logging Symposium, Perth, Australia, paper SPWLA-2010-68417, eqs. 16-23.
+        Leverett, M.C. (1941). Capillary Behavior in Porous Solids. Trans. AIME, 142, 152-169.
     """
-    swb = np.clip(1.0 - (phie / np.maximum(phit, 1e-6)), 1e-6, 1.0 - 1e-6)
-    h = np.maximum(fwl - depth, 0.0)
-    pc = h * (gw - ghc) * 0.433
-    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
-        shf = 10 ** ((2 * b0 - 1) * np.log10(1 + swb**-1) + np.log10(1 + swb)) / (
-            (
-                Config.LEVERETT_J_CONST
-                * (pc / (ift * abs(np.cos(np.radians(theta)))))
-                * (perm / phit) ** (0.5)
-            )
-            ** (b0 * np.log10(1 + swb**-1) / 3)
+    ctx = {"ift": ift, "theta": theta, "gw": gw, "ghc": ghc, "b0": b0}
+    if not np.isfinite(float(ift)) or float(ift) <= 0.0:
+        raise PhysicalBoundsError(
+            "Interfacial tension must be > 0 dyne/cm.", context=ctx
         )
-    return np.where(h <= 0, 1.0, np.clip(shf, 0.0, 1.0))
+    if not (0.0 <= float(theta) < 90.0):
+        raise PhysicalBoundsError(
+            "Choo SHF assumes water-wet rock: contact angle must be in [0, 90) degrees.",
+            context=ctx,
+        )
+    if not (
+        np.isfinite(float(gw)) and np.isfinite(float(ghc)) and float(gw) > float(ghc)
+    ):
+        raise PhysicalBoundsError(
+            "Water density must be finite and exceed hydrocarbon density for buoyancy.",
+            context=ctx,
+        )
+    if not np.isfinite(float(b0)) or float(b0) <= 0.0:
+        raise PhysicalBoundsError("Desaturation exponent b0 must be > 0.", context=ctx)
+
+    is_scalar = all(np.ndim(x) == 0 for x in (perm, phit, phie, depth))
+    k = np.asarray(perm, dtype=float)
+    pt = np.asarray(phit, dtype=float)
+    pe = np.asarray(phie, dtype=float)
+    h_raw = np.asarray(fwl, dtype=float) - np.asarray(depth, dtype=float)
+    pc = _height_to_pc(depth, fwl, gw, ghc, unit)  # psi; NaN propagates
+
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+        valid = (
+            np.isfinite(k)
+            & (k > 0.0)
+            & np.isfinite(pt)
+            & (pt > 0.0)
+            & (pt < 1.0)
+            & np.isfinite(pe)
+            & (pe >= 0.0)
+            & (pe <= pt + 1e-6)
+            & np.isfinite(h_raw)
+        )
+        safe_pt = np.where(valid, pt, 0.5)
+        safe_pe = np.where(valid, np.minimum(pe, pt), 0.25)
+        swb = np.clip(1.0 - safe_pe / safe_pt, CHOO_SWB_MIN, 1.0)
+        log_inv = np.log10(1.0 + 1.0 / swb)
+        je = 10.0 ** ((2.0 * b0 - 1.0) * log_inv + np.log10(1.0 + swb))
+        b = b0 * log_inv / 3.0
+        j = (
+            Config.LEVERETT_J_CONST
+            * pc
+            / (float(ift) * np.cos(np.radians(float(theta))))
+            * np.sqrt(np.where(valid, k, 1.0) / safe_pt)
+        )
+        sw = np.where(j > 0.0, np.minimum(je / j**b, 1.0), 1.0)
+
+    sw = np.where(valid, np.where(h_raw <= 0.0, 1.0, sw), np.nan)
+    return float(sw) if is_scalar else sw
 
 
 def autocorrelate_core_depth(

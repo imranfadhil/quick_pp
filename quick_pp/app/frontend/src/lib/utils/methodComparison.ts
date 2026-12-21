@@ -55,6 +55,14 @@ export interface MethodComparison {
 
 const SWIRR_CURVE_PRIORITY = ['SWIRR', 'SWI', 'SW_IRR', 'SWIR'];
 
+import {
+	detectGrainSizeCurves,
+	isLikelyGrainSizeCurve,
+	resolveChooRgCurve
+} from '$lib/utils/chooGrainSize';
+
+export { detectGrainSizeCurves, isLikelyGrainSizeCurve, resolveChooRgCurve };
+
 export function detectSwirrCurves(curves: Record<string, number[]>): string[] {
 	const found: string[] = [];
 	for (const name of SWIRR_CURVE_PRIORITY) {
@@ -98,6 +106,8 @@ export function buildPermRequestPayload(options?: { save?: boolean }) {
 			: (availSwirr[0] ?? pp.swirrCurve) || null;
 	const swirrArr =
 		pp.swirrMode === 'curve' && resolvedSwirrCurve ? clean(curves[resolvedSwirrCurve]) : undefined;
+	const resolvedRgCurve =
+		pp.chooPrefactorSource === 'rg_curve' ? resolveChooRgCurve(pp.rgCurve, curves) : null;
 
 	return {
 		method: pp.method,
@@ -108,6 +118,13 @@ export function buildPermRequestPayload(options?: { save?: boolean }) {
 		C: pp.C,
 		auto_B: pp.autoB,
 		use_continuous_m: pp.useContinuousM,
+		choo_prefactor_source: pp.chooPrefactorSource,
+		rg_um: pp.rgUm,
+		rg_curve: resolvedRgCurve,
+		rg_curve_unit: pp.rgCurveUnit,
+		rg_curve_is_diameter: pp.rgCurveIsDiameter,
+		rg_fallback: pp.rgFallback,
+		rg_values: resolvedRgCurve ? clean(curves[resolvedRgCurve]) : undefined,
 		c_clay: pp.cClay,
 		c_silt: pp.cSilt,
 		s: pp.s,

@@ -615,6 +615,8 @@ function classifyParamGroup(key: string): string {
 		k === 'fluid_typing_method' ||
 		k === 'porosity_curve' ||
 		k === 'choo_b_effective' ||
+		k === 'choo_prefactor_source' ||
+		k === 'choo_rg_um_p50' ||
 		k === 'matrix_porosity_only' ||
 		k === 'use_thomas_stieber'
 	) {

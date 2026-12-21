@@ -69,10 +69,13 @@ def _find_npm() -> str:
 
 
 def _find_openapi_ts_cmd(schema_json: Path, ts_out: Path) -> List[str]:
-    local_bins = [
-        FRONTEND_DIR / "node_modules" / ".bin" / "openapi-typescript",
-        FRONTEND_DIR / "node_modules" / ".bin" / "openapi-typescript.cmd",
-    ]
+    bin_dir = FRONTEND_DIR / "node_modules" / ".bin"
+    # On Windows the extensionless shim is a POSIX shell script (WinError 193); use .cmd.
+    local_bins = (
+        [bin_dir / "openapi-typescript.cmd", bin_dir / "openapi-typescript"]
+        if os.name == "nt"
+        else [bin_dir / "openapi-typescript", bin_dir / "openapi-typescript.cmd"]
+    )
     for bin_path in local_bins:
         if bin_path.is_file():
             return [str(bin_path), str(schema_json), "-o", str(ts_out)]
