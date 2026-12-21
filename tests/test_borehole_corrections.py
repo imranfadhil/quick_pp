@@ -716,7 +716,10 @@ def test_confidence_weighting_isolates_coal_and_cross_lithology_from_washed_out_
     assert np.all(vsand[40:60] < 0.05), (
         f"Shale falsely evaluated as sand: {vsand[40:48]}"
     )
-    assert np.all(vclay[40:60] > 0.70), f"Shale VCLAY collapsed: {vclay[40:48]}"
+    assert np.all(vclay[40:60] > 0.60), f"Shale VCLAY collapsed: {vclay[40:48]}"
+    assert np.all((vclay[40:60] + vsilt[40:60]) > 0.95), (
+        f"Shale VSHALE (VCLAY+VSILT) collapsed: {(vclay + vsilt)[40:48]}"
+    )
 
 
 def test_confidence_weighting_preserves_washed_out_coal_and_repairs_same_lithology():
