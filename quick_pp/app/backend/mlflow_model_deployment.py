@@ -23,7 +23,7 @@ app = FastAPI(
     title="quick_pp - ML Models",
     description="API for quick_pp library.",
     contact={
-        "name": "Imran Fadhil",
+        "name": "Imran M. Fadhil",
         "url": "https://github.com/imranfadhil/quick_pp",
         "email": "imranfadhil@gmail.com",
     },

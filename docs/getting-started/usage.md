@@ -55,6 +55,22 @@ quick_pp --help
 
 ## Citation & Publication
 
+If you use `quick_pp` in your research, coursework, or technical evaluations, please cite the software as:
+
+> Fadhil, I. M. (2026). *quick_pp: An Open-Source Python Package and Platform for Integrated Petrophysical Evaluation* (Version 0.3.11) [Computer software]. https://github.com/imranfadhil/quick_pp
+
+```bibtex
+@software{quick_pp2026,
+  author       = {Fadhil, Imran M.},
+  title        = {{quick\_pp: An Open-Source Python Package and Platform for Integrated Petrophysical Evaluation}},
+  year         = {2026},
+  publisher    = {GitHub},
+  journal      = {GitHub repository},
+  howpublished = {\url{https://github.com/imranfadhil/quick_pp}},
+  version      = {0.3.11}
+}
+```
+
 An article demonstrating the use of `quick_pp` was published in *Petrophysics Journal* — Vol. 66, No. 5 (October 2025), pp. 807–838:
 
 > Fadhil, I. (2025). [*Enhanced Learning Experience for New Petrophysicists Using Open-Source Carbonate Data and Python Programming*](https://www.researchgate.net/publication/396099755_Enhanced_Learning_Experience_for_New_Petrophysicists_Using_Open-Source_Carbonate_Data_and_Python_Programming). *Petrophysics*, 66(5), 807–838.

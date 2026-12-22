@@ -1,6 +1,6 @@
 cff-version: 1.2.0
 message: "If you use quick_pp in your research, coursework, or subsurface workflows, please cite it using this metadata."
-title: "quick_pp: Practical Open-Source Petrophysics, Special Core Analysis (SCAL), and Subsurface Machine Learning"
+title: "quick_pp: An Open-Source Python Package and Platform for Integrated Petrophysical Evaluation"
 abstract: >-
   quick_pp is an open-source scientific Python package and full-stack workstation
   for deterministic and probabilistic petrophysical evaluation, Special Core Analysis (SCAL)
@@ -10,7 +10,7 @@ abstract: >-
 type: software
 authors:
   - family-names: Fadhil
-    given-names: Imran
+    given-names: Imran M.
     orcid: "https://orcid.org/0000-0001-9392-8083"
     email: "imranfadhil@gmail.com"
 repository-code: "https://github.com/imranfadhil/quick_pp"
@@ -37,10 +37,10 @@ keywords:
   - conformal-prediction
 preferred-citation:
   type: software
-  title: "quick_pp: Practical Open-Source Petrophysics, Special Core Analysis (SCAL), and Subsurface Machine Learning"
+  title: "quick_pp: An Open-Source Python Package and Platform for Integrated Petrophysical Evaluation"
   authors:
     - family-names: Fadhil
-      given-names: Imran
+      given-names: Imran M.
       orcid: "https://orcid.org/0000-0001-9392-8083"
   year: 2026
   url: "https://github.com/imranfadhil/quick_pp"

@@ -326,8 +326,8 @@ If you use `quick_pp` in your academic research, coursework, publications, or te
 
 ```bibtex
 @software{quick_pp2026,
-  author       = {Fadhil, Imran},
-  title        = {{quick\_pp: Practical Open-Source Petrophysics, Special Core Analysis (SCAL), and Subsurface Machine Learning}},
+  author       = {Fadhil, Imran M.},
+  title        = {{quick\_pp: An Open-Source Python Package and Platform for Integrated Petrophysical Evaluation}},
   year         = {2026},
   publisher    = {GitHub},
   journal      = {GitHub repository},

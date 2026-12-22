@@ -2,7 +2,7 @@
 
 ## Development Lead
 
-- **Imran Fadhil** (<imranfadhil@gmail.com>)
+- **Imran M. Fadhil** (<imranfadhil@gmail.com>)
 
 ## Contributors
 
