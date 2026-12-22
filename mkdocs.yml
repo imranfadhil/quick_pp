@@ -1,6 +1,6 @@
 site_name: quick_pp
 site_description: Comprehensive Python package and web platform for deterministic and probabilistic petrophysical evaluation, SCAL & relative permeability modeling, multi-well FWL optimization, stratigraphic normalization, and geomodel log upscaling.
-site_author: Imran Fadhil
+site_author: Imran M. Fadhil
 site_url: https://quick-pp.readthedocs.io/
 repo_url: https://github.com/imranfadhil/quick_pp
 repo_name: imranfadhil/quick_pp

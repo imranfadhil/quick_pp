@@ -75,6 +75,42 @@ export function applyVshGrTransform(
 	}
 }
 
+export function inverseVshGrTransform(
+	vsh: number,
+	transform: VshGrTransform | string = 'linear',
+	rhob?: number | null,
+	rhoShale = 2.65
+): number {
+	if (!Number.isFinite(vsh)) return Number.NaN;
+	const y = Math.max(0, Math.min(1, vsh));
+	switch (transform) {
+		case 'larionov_tertiary':
+			return Math.max(0, Math.min(1, Math.log2(y / 0.083 + 1) / 3.7));
+		case 'larionov_older':
+			return Math.max(0, Math.min(1, Math.log2(y / 0.33 + 1) / 2));
+		case 'clavier': {
+			const rad = Math.max(0, 3.38 - (1.7 - y) ** 2);
+			return Math.max(0, Math.min(1, Math.sqrt(rad) - 0.7));
+		}
+		case 'steiber':
+			return Math.max(0, Math.min(1, (3 * y) / (1 + 2 * y)));
+		case 'density_ratio': {
+			if (
+				rhob != null &&
+				Number.isFinite(rhob) &&
+				rhob > 0.5 &&
+				Number.isFinite(rhoShale) &&
+				rhoShale > 0
+			) {
+				return Math.max(0, Math.min(1, y * (rhoShale / rhob)));
+			}
+			return y;
+		}
+		default:
+			return y;
+	}
+}
+
 type GammaParams = Pick<
 	LithoEndpointParams,
 	| 'model'
@@ -341,65 +377,168 @@ export function evaluateGammaBaselines(
 	return { cleanLine, shaleLine, transforms };
 }
 
+export interface CalibrateGammaOptions {
+	/** Full good-hole gamma distribution for physical span guardrails. */
+	allGoodGamma?: number[];
+	/** Allow negative clean/shale endpoints (e.g., SP logs in mV). Defaults to false (GR/CGR >= 0). */
+	allowNegative?: boolean;
+}
+
+function sortedPercentile(sorted: number[], p: number): number {
+	if (sorted.length === 0) return Number.NaN;
+	const idx = (sorted.length - 1) * Math.max(0, Math.min(1, p));
+	const lo = Math.floor(idx);
+	const hi = Math.ceil(idx);
+	return sorted[lo] + (sorted[hi] - sorted[lo]) * (idx - lo);
+}
+
+/**
+ * Calibrate clean and shale gamma endpoints against reference `VSH_DN` using
+ * weighted Huber IRLS in unclamped inverse-transform space (`GR ≈ clean + span · f⁻¹(VSH_DN)`).
+ *
+ * Operating in unclamped inverse-transform space avoids the clamping-saturation degeneracy
+ * where `GR_shale` collapses toward `GR_clean` on shale-only or bimodal (shale + sand) subsets.
+ */
 export function calibrateGamma(
 	groups: { points: { GR: number; VSH_DN: number; RHOB?: number | null }[]; weight: number }[],
 	current: { clean: number; shale: number },
 	holdClean: boolean,
 	transform: VshGrTransform = 'linear',
-	rhoShale = 2.65
+	rhoShale = 2.65,
+	options: CalibrateGammaOptions = {}
 ): { clean: number; shale: number } {
-	const points = groups.flatMap((group) => group.points);
-	if (points.length === 0) return { ...current };
-	const minGamma = points.reduce((min, point) => Math.min(min, point.GR), Infinity);
-	const maxGamma = points.reduce((max, point) => Math.max(max, point.GR), 0);
-	const minSpan = Math.max(0.1, (maxGamma - minGamma) * 0.01);
-	const maxClean = Math.max(maxGamma, 0.1);
-	const maxShale = Math.max(maxGamma * 1.5 + 1, current.clean + minSpan * 2);
-	const score = (clean: number, shale: number) => {
-		if (shale - clean < minSpan) return Infinity;
-		return groups.reduce((sum, group) => {
-			if (group.points.length === 0) return sum;
-			const mse = group.points.reduce((acc, point) => {
-				const igr = Math.max(0, Math.min(1, (point.GR - clean) / (shale - clean)));
-				const vsh = applyVshGrTransform(igr, transform, point.RHOB, rhoShale);
-				return acc + (vsh - point.VSH_DN) ** 2;
-			}, 0) / group.points.length;
-			return sum + group.weight * mse;
-		}, 0);
-	};
-	let best = { ...current };
-	let bestScore = score(best.clean, best.shale);
-	const cleanStep = maxClean / 40;
-	const shaleStep = maxShale / 80;
-	for (let i = 0; i <= (holdClean ? 0 : 40); i++) {
-		const clean = holdClean ? current.clean : i * cleanStep;
-		for (let j = 1; j <= 80; j++) {
-			const shale = j * shaleStep;
-			const mse = score(clean, shale);
-			if (mse < bestScore) {
-				best = { clean, shale };
-				bestScore = mse;
-			}
+	const allowNegative = options.allowNegative ?? false;
+	const samples: { gr: number; x: number; baseW: number }[] = [];
+	for (const group of groups) {
+		if (!(group.weight > 0) || group.points.length === 0) continue;
+		const valid: { gr: number; x: number }[] = [];
+		for (const point of group.points) {
+			if (!Number.isFinite(point.GR) || !Number.isFinite(point.VSH_DN)) continue;
+			const x = inverseVshGrTransform(point.VSH_DN, transform, point.RHOB, rhoShale);
+			if (!Number.isFinite(x)) continue;
+			valid.push({ gr: point.GR, x });
+		}
+		if (valid.length === 0) continue;
+		const w = group.weight / valid.length;
+		for (const v of valid) {
+			samples.push({ gr: v.gr, x: v.x, baseW: w });
 		}
 	}
-	for (let level = 1; level <= 3; level++) {
-		const centre = { ...best };
-		const cStep = cleanStep / 4 ** level;
-		const sStep = shaleStep / 4 ** level;
-		for (let i = holdClean ? 0 : -4; i <= (holdClean ? 0 : 4); i++) {
-			for (let j = -4; j <= 4; j++) {
-				const clean = Math.max(0, centre.clean + i * cStep);
-				const shale = centre.shale + j * sStep;
-				const mse = score(clean, shale);
-				if (mse < bestScore) {
-					best = { clean, shale };
-					bestScore = mse;
+	if (samples.length === 0) return { ...current };
+
+	const refGammas = (
+		options.allGoodGamma && options.allGoodGamma.length >= 2
+			? options.allGoodGamma.filter(Number.isFinite)
+			: samples.map((s) => s.gr)
+	).sort((a, b) => a - b);
+	const refSpan =
+		refGammas.length >= 2
+			? Math.max(0.1, sortedPercentile(refGammas, 0.95) - sortedPercentile(refGammas, 0.05))
+			: 0.1;
+	const minSpan = Math.max(0.1, refSpan * 0.15);
+
+	// Check identifiability of two-parameter slope+intercept fit
+	let totalBaseW = 0;
+	let meanX0 = 0;
+	for (const s of samples) {
+		totalBaseW += s.baseW;
+		meanX0 += s.baseW * s.x;
+	}
+	if (totalBaseW <= 0) return { ...current };
+	meanX0 /= totalBaseW;
+
+	let varX0 = 0;
+	for (const s of samples) {
+		varX0 += s.baseW * (s.x - meanX0) ** 2;
+	}
+	varX0 /= totalBaseW;
+
+	let effectiveHoldClean = holdClean;
+	if (!effectiveHoldClean && varX0 < 1e-4) {
+		if (meanX0 >= 0.5) {
+			effectiveHoldClean = true;
+		} else {
+			return { ...current };
+		}
+	}
+
+	const heldClean = allowNegative ? current.clean : Math.max(0, current.clean);
+	let clean = heldClean;
+	let span = Math.max(minSpan, current.shale - heldClean);
+	const huberWeights = new Array<number>(samples.length).fill(1);
+
+	for (let iter = 0; iter < 6; iter++) {
+		let sumW = 0;
+		let sumWX = 0;
+		let sumWG = 0;
+		for (let i = 0; i < samples.length; i++) {
+			const w = samples[i].baseW * huberWeights[i];
+			sumW += w;
+			sumWX += w * samples[i].x;
+			sumWG += w * samples[i].gr;
+		}
+		if (sumW <= 0) break;
+
+		if (effectiveHoldClean) {
+			clean = heldClean;
+			let num = 0;
+			let den = 0;
+			for (let i = 0; i < samples.length; i++) {
+				const w = samples[i].baseW * huberWeights[i];
+				num += w * samples[i].x * (samples[i].gr - clean);
+				den += w * samples[i].x * samples[i].x;
+			}
+			if (den < 1e-9) return { ...current };
+			span = Math.max(minSpan, num / den);
+		} else {
+			const meanX = sumWX / sumW;
+			const meanG = sumWG / sumW;
+			let cov = 0;
+			let varX = 0;
+			for (let i = 0; i < samples.length; i++) {
+				const w = samples[i].baseW * huberWeights[i];
+				const dx = samples[i].x - meanX;
+				cov += w * dx * (samples[i].gr - meanG);
+				varX += w * dx * dx;
+			}
+			if (varX < 1e-9) break;
+			span = cov / varX;
+			clean = meanG - span * meanX;
+			if (!allowNegative && clean < 0) {
+				clean = 0;
+				let num = 0;
+				let den = 0;
+				for (let i = 0; i < samples.length; i++) {
+					const w = samples[i].baseW * huberWeights[i];
+					num += w * samples[i].x * samples[i].gr;
+					den += w * samples[i].x * samples[i].x;
 				}
+				span = den > 1e-9 ? num / den : minSpan;
+			}
+			if (span < minSpan) {
+				span = minSpan;
+				clean = meanG - span * meanX;
+				if (!allowNegative && clean < 0) clean = 0;
 			}
 		}
+
+		// Update Huber IRLS weights using MAD scale of residuals
+		const absRes = samples.map((s) => Math.abs(s.gr - (clean + span * s.x))).sort((a, b) => a - b);
+		const mad = sortedPercentile(absRes, 0.5);
+		const scale = Math.max(1e-3, 1.4826 * mad);
+		const delta = 1.345 * scale;
+		for (let i = 0; i < samples.length; i++) {
+			const r = Math.abs(samples[i].gr - (clean + span * samples[i].x));
+			huberWeights[i] = r <= delta ? 1 : delta / r;
+		}
 	}
-	const clean = Number(best.clean.toFixed(1));
-	return { clean, shale: Math.max(Number((clean + 0.1).toFixed(1)), Number(best.shale.toFixed(1))) };
+
+	const finalClean = Number((allowNegative ? clean : Math.max(0, clean)).toFixed(1));
+	const finalShale = Math.max(
+		Number((finalClean + 0.1).toFixed(1)),
+		Number((finalClean + span).toFixed(1))
+	);
+	return { clean: finalClean, shale: finalShale };
 }
 
 export function thomasStieberAvailable(lithologyModel: string, hasThomasStieber: boolean): boolean {

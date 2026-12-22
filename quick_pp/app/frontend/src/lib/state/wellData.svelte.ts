@@ -6753,13 +6753,18 @@ class WellDataState {
 		const scope = overrideScope ?? workbench.vshCalibScope;
 		const lp = workbench.lithoParams;
 		const vc = this.vshComparison;
-		const shaleRows = vc.rows.filter((r) => r.REGIME === 'clean_shale');
 		const sandRows = vc.rows.filter((r) => r.REGIME === 'clean_sand');
 		const goodRows = vc.rows.filter((r) => r.REGIME !== 'excluded');
 		const brushed = workbench.brushedDepthIndices;
-		const brushedRows = brushed.size > 0 ? vc.rows.filter((r) => brushed.has(r.logIndex)) : [];
-		const activeTransform: VshGrTransform = lp.vshGrTransform ?? 'linear';
+		const isSp = lp.gammaSource === 'sp';
+		const activeTransform: VshGrTransform = isSp ? 'linear' : (lp.vshGrTransform ?? 'linear');
 		const rhoShale = Number.isFinite(lp.vshGrRhoShale) ? lp.vshGrRhoShale : 2.65;
+		const unitLabel = isSp ? 'mV' : 'gAPI';
+		const allGoodGamma = goodRows.map((r) => r.GR);
+		const heldCleanNote =
+			scope === 'shale_sand' && sandRows.length < 3
+				? ' — no clean water sand, clean endpoint held'
+				: '';
 
 		if (goodRows.length < 3) {
 			appStatus.info(
@@ -6795,7 +6800,12 @@ class WellDataState {
 							}
 						];
 			if (groups.every((g) => g.points.length < 2)) return seed;
-			return calibrateGamma(groups, seed, holdClean, tr, rhoShale);
+			const effectiveTr: VshGrTransform = isSp ? 'linear' : tr;
+			const refGamma = subGood.length >= 2 ? subGood.map((r) => r.GR) : allGoodGamma;
+			return calibrateGamma(groups, seed, holdClean, effectiveTr, rhoShale, {
+				allGoodGamma: refGamma,
+				allowNegative: isSp
+			});
 		};
 
 		if (lp.vshGrBaselineMode === 'intervals' && lp.vshGrIntervals.length > 0) {
@@ -6842,7 +6852,7 @@ class WellDataState {
 			});
 			this.applyLiveVshGr();
 			appStatus.success(
-				`Calibrated ${lp.vshGrIntervals.length} ${gammaLabel(lp)} intervals (${activeTransform}) → RMSE = ${this.vshComparison.active.rmse ?? '—'}`,
+				`Calibrated ${lp.vshGrIntervals.length} ${gammaLabel(lp)} intervals (${activeTransform}${heldCleanNote}) → RMSE = ${this.vshComparison.active.rmse ?? '—'}`,
 				workbench.wellId ?? undefined
 			);
 			return;
@@ -6859,7 +6869,7 @@ class WellDataState {
 			setGammaBottomEndpoints(lp, botFit.clean, botFit.shale);
 			this.applyLiveVshGr();
 			appStatus.success(
-				`Calibrated ${gammaLabel(lp)} top→bottom (${activeTransform}): clean ${topFit.clean}→${botFit.clean}, shale ${topFit.shale}→${botFit.shale} gAPI (RMSE = ${this.vshComparison.active.rmse ?? '—'})`,
+				`Calibrated ${gammaLabel(lp)} top→bottom (${activeTransform}${heldCleanNote}): clean ${topFit.clean}→${botFit.clean}, shale ${topFit.shale}→${botFit.shale} ${unitLabel} (RMSE = ${this.vshComparison.active.rmse ?? '—'})`,
 				workbench.wellId ?? undefined
 			);
 			return;
@@ -6869,7 +6879,7 @@ class WellDataState {
 		setGammaEndpoints(lp, fitted.clean, fitted.shale);
 		this.applyLiveVshGr();
 		appStatus.success(
-			`Calibrated ${gammaLabel(lp)} (${activeTransform}) → VSH_DN: clean = ${fitted.clean.toFixed(1)} gAPI, shale = ${fitted.shale.toFixed(1)} gAPI (RMSE = ${this.vshComparison.active.rmse ?? '—'})`,
+			`Calibrated ${gammaLabel(lp)} (${activeTransform}${heldCleanNote}) → VSH_DN: clean = ${fitted.clean.toFixed(1)} ${unitLabel}, shale = ${fitted.shale.toFixed(1)} ${unitLabel} (RMSE = ${this.vshComparison.active.rmse ?? '—'})`,
 			workbench.wellId ?? undefined
 		);
 	}

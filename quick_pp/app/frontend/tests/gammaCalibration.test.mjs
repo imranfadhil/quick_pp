@@ -1,6 +1,14 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { calibrateGamma, gammaEndpoints, selectedGamma, selectGamma, setGammaEndpoints } from '../src/lib/utils/lithology.ts';
+import {
+	applyVshGrTransform,
+	calibrateGamma,
+	gammaEndpoints,
+	inverseVshGrTransform,
+	selectedGamma,
+	selectGamma,
+	setGammaEndpoints
+} from '../src/lib/utils/lithology.ts';
 
 function params() {
 	return {
@@ -64,4 +72,110 @@ test('auto-calibration fits selected gamma even for a narrow response range', ()
 	const held = calibrateGamma([{ points, weight: 1 }], { clean: 4, shale: 100 }, true);
 	assert.equal(held.clean, 4);
 	assert.ok(Math.abs(held.shale - 12) <= 0.3);
+});
+
+test('inverseVshGrTransform round-trips all Vshale transforms and propagates NaN', () => {
+	const transforms = ['linear', 'larionov_tertiary', 'larionov_older', 'clavier', 'steiber', 'density_ratio'];
+	for (const tr of transforms) {
+		assert.ok(Number.isNaN(inverseVshGrTransform(Number.NaN, tr)));
+		for (const igr of [0, 0.2, 0.5, 0.8, 0.95]) {
+			const vsh = applyVshGrTransform(igr, tr, 2.55, 2.65);
+			const inv = inverseVshGrTransform(vsh, tr, 2.55, 2.65);
+			assert.ok(
+				Math.abs(inv - igr) <= 1e-4,
+				`${tr} round-trip failed for IGR=${igr}: vsh=${vsh}, inv=${inv}`
+			);
+		}
+	}
+});
+
+test('shale-only Steiber calibration does not collapse GR_shale toward GR_clean', () => {
+	// Reproduces Heather-like well with Clean Water Sand n=0, Clean Shale n>0 (mean VSH_DN ~0.89),
+	// noisy silty-shale to pure-shale GR, plus a couple of hot-shale spikes.
+	const shalePoints = [
+		{ GR: 48, VSH_DN: 0.65 },
+		{ GR: 62, VSH_DN: 0.75 },
+		{ GR: 76, VSH_DN: 0.82 },
+		{ GR: 84, VSH_DN: 0.88 },
+		{ GR: 90, VSH_DN: 0.90 },
+		{ GR: 94, VSH_DN: 0.95 },
+		{ GR: 98, VSH_DN: 0.98 },
+		{ GR: 102, VSH_DN: 1.0 },
+		{ GR: 108, VSH_DN: 1.0 },
+		{ GR: 112, VSH_DN: 1.0 },
+		{ GR: 175, VSH_DN: 1.0 } // uranium hot-shale outlier
+	];
+	const allGoodGamma = [16, 20, 25, 35, 48, 62, 76, 84, 90, 94, 98, 102, 108, 112, 175];
+	const fit = calibrateGamma(
+		[{ points: shalePoints, weight: 1 }],
+		{ clean: 15, shale: 115 },
+		true,
+		'steiber',
+		2.65,
+		{ allGoodGamma }
+	);
+	assert.equal(fit.clean, 15);
+	assert.ok(
+		fit.shale >= 85 && fit.shale <= 115,
+		`Expected physically realistic shale GR in [85, 115], got ${fit.shale}`
+	);
+});
+
+test('bimodal shale + water sand calibration recovers physical endpoints without step-function collapse', () => {
+	const trueClean = 20;
+	const trueShale = 120;
+	const makePoint = (gr) => {
+		const igr = Math.max(0, Math.min(1, (gr - trueClean) / (trueShale - trueClean)));
+		return { GR: gr, VSH_DN: applyVshGrTransform(igr, 'steiber') };
+	};
+	const sandPoints = [22, 25, 28, 32, 36].map(makePoint);
+	const shalePoints = [92, 98, 105, 112, 118].map(makePoint);
+	const fit = calibrateGamma(
+		[
+			{ points: shalePoints, weight: 0.5 },
+			{ points: sandPoints, weight: 0.5 }
+		],
+		{ clean: 10, shale: 150 },
+		false,
+		'steiber'
+	);
+	assert.ok(Math.abs(fit.clean - trueClean) <= 1.0, `Expected clean ~${trueClean}, got ${fit.clean}`);
+	assert.ok(Math.abs(fit.shale - trueShale) <= 1.0, `Expected shale ~${trueShale}, got ${fit.shale}`);
+});
+
+test('SP calibration supports negative endpoints when allowNegative is enabled', () => {
+	const spPoints = [
+		{ GR: -80, VSH_DN: 0 },
+		{ GR: -62.5, VSH_DN: 0.25 },
+		{ GR: -45, VSH_DN: 0.5 },
+		{ GR: -27.5, VSH_DN: 0.75 },
+		{ GR: -10, VSH_DN: 1.0 }
+	];
+	const fit = calibrateGamma(
+		[{ points: spPoints, weight: 1 }],
+		{ clean: -90, shale: 0 },
+		false,
+		'linear',
+		2.65,
+		{ allowNegative: true }
+	);
+	assert.ok(Math.abs(fit.clean - -80) <= 0.3, `Expected clean ~-80, got ${fit.clean}`);
+	assert.ok(Math.abs(fit.shale - -10) <= 0.3, `Expected shale ~-10, got ${fit.shale}`);
+});
+
+test('constant VSH_DN cluster falls back cleanly without NaN or span collapse', () => {
+	const saturatedShale = [
+		{ GR: 88, VSH_DN: 1.0 },
+		{ GR: 94, VSH_DN: 1.0 },
+		{ GR: 100, VSH_DN: 1.0 },
+		{ GR: 106, VSH_DN: 1.0 }
+	];
+	const fit = calibrateGamma(
+		[{ points: saturatedShale, weight: 1 }],
+		{ clean: 18, shale: 120 },
+		false,
+		'steiber'
+	);
+	assert.equal(fit.clean, 18);
+	assert.ok(Math.abs(fit.shale - 97) <= 3.0, `Expected shale ~97, got ${fit.shale}`);
 });

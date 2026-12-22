@@ -1,4 +1,4 @@
-# quick_pp: Integrated Petrophysical Evaluation & Subsurface Modeling
+# quick_pp: An Open-Source Python Package and Platform for Integrated Petrophysical Evaluation
 
 [![PyPI version](https://img.shields.io/pypi/v/quick_pp.svg)](https://pypi.org/project/quick-pp/)
 [![Documentation Status](https://readthedocs.org/projects/quick-pp/badge/?version=latest)](https://quick-pp.readthedocs.io/en/latest/?version=latest)

@@ -50,7 +50,7 @@ logger.add(
 logging.getLogger("matplotlib").setLevel(logging.WARNING)
 logging.getLogger("mlflow").setLevel(logging.WARNING)
 
-__author__ = """Imran Fadhil"""
+__author__ = """Imran M. Fadhil"""
 __email__ = "imranfadhil@gmail.com"
 __version__ = "0.3.11"
 
