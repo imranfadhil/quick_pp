@@ -122,7 +122,7 @@ def _to_dataframe(data, columns=None):
     ),
     operation_id="estimate_sand_silt_clay_lithology",
 )
-async def estimate_ssc(inputs: LithologySSCInput):
+def estimate_ssc(inputs: LithologySSCInput):
     """
     Estimate sand, silt, and clay (SSC) volume fractions from well log data using a multi-endpoint lithology model.
 
@@ -188,7 +188,7 @@ async def estimate_ssc(inputs: LithologySSCInput):
     ),
     operation_id="estimate_sand_shale_lithology",
 )
-async def estimate_sand_shale(inputs: LithologySandShaleInput):
+def estimate_sand_shale(inputs: LithologySandShaleInput):
     """Estimate binary sand-shale lithology volumetrics from NPHI and RHOB."""
     input_dict = inputs.model_dump()
     _validate_points(input_dict, required_points=["dry_sand_point", "fluid_point"])
@@ -219,7 +219,7 @@ async def estimate_sand_shale(inputs: LithologySandShaleInput):
     ),
     operation_id="estimate_carbonate_lithology",
 )
-async def estimate_carbonate(inputs: LithologyCarbonateInput):
+def estimate_carbonate(inputs: LithologyCarbonateInput):
     """Estimate carbonate lithology volumetrics from NPHI, RHOB, optional PEF and VSH_GR."""
     input_dict = inputs.model_dump()
     _validate_points(
@@ -292,7 +292,7 @@ async def estimate_carbonate(inputs: LithologyCarbonateInput):
     ),
     operation_id="estimate_vshale_gamma_ray",
 )
-async def estimate_vsh_gr(inputs: LithologyVshGRInput):
+def estimate_vsh_gr(inputs: LithologyVshGRInput):
     """
     Estimate the volume of shale (Vsh) from gamma ray (GR) log data.
 
@@ -427,7 +427,7 @@ async def estimate_vsh_gr(inputs: LithologyVshGRInput):
     ),
     operation_id="estimate_hydro_carbon_correction",
 )
-async def estimate_hc_correction(inputs: LithologyHCCorrectionInput):
+def estimate_hc_correction(inputs: LithologyHCCorrectionInput):
     """
     Estimate hydrocarbon correction and lithology fractions from input data.
 
@@ -545,7 +545,7 @@ async def estimate_hc_correction(inputs: LithologyHCCorrectionInput):
     ),
     operation_id="estimate_multi_mineral_lithology",
 )
-async def estimate_multi_mineral(inputs: LithologyMultiMineralInput):
+def estimate_multi_mineral(inputs: LithologyMultiMineralInput):
     """
     Estimate mineral volumes and fluid fractions using an optimization-based multi-mineral model.
 

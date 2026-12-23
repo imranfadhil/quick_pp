@@ -105,15 +105,51 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# -- Pre-build frontend locally so small droplets never OOM during Vite bundling --
+FRONTEND_DIR="${REPO_ROOT}/quick_pp/app/frontend"
+PREBUILT_FE=0
+if command -v npm >/dev/null 2>&1 && [[ -f "${FRONTEND_DIR}/package.json" ]]; then
+  FE_NEEDS_BUILD=0
+  if [[ "$BUILD" -eq 1 ]] || [[ ! -f "${FRONTEND_DIR}/build/index.js" ]] || [[ ! -f "${FRONTEND_DIR}/build/client/_app/version.json" ]] || [[ -z "$(ls -A "${FRONTEND_DIR}/build/client/_app/immutable/nodes" 2>/dev/null)" ]] || [[ -n "$(find "${FRONTEND_DIR}/src" -newer "${FRONTEND_DIR}/build/client/_app/version.json" 2>/dev/null | head -n 1)" ]]; then
+    FE_NEEDS_BUILD=1
+  fi
+  if [[ "$FE_NEEDS_BUILD" -eq 1 ]]; then
+    echo "[0/5] Pre-building frontend locally (avoids OOM on 4 GB droplet)..."
+    (
+      cd "$FRONTEND_DIR"
+      if [[ ! -d node_modules/@sveltejs/kit ]]; then
+        npm install
+      fi
+      # On FUSE/NTFS mounts, open files in build/ become .fuse_hidden* and cause adapter-node rmdir ENOTEMPTY.
+      # Moving a busy build/ directory aside succeeds immediately and lets Vite write a fresh build/.
+      if [[ -d build ]]; then
+        rm -rf build 2>/dev/null || mv build "build.stale.$$"
+      fi
+      NODE_OPTIONS="--max-old-space-size=4096" npm run build
+      rm -rf build.stale.* 2>/dev/null || true
+    )
+  else
+    echo "[0/5] Local frontend build is up to date (skipping rebuild)."
+  fi
+  if [[ -f "${FRONTEND_DIR}/build/index.js" && -f "${FRONTEND_DIR}/build/client/_app/version.json" ]]; then
+    PREBUILT_FE=1
+  fi
+fi
+
 # -- Package code (exclude heavy local folders, venvs, notebooks, data) --
 echo "[1/5] Packaging project..."
+TAR_EXTRA_EXCLUDES=()
+if [[ "$PREBUILT_FE" -eq 0 ]]; then
+  TAR_EXTRA_EXCLUDES+=(--exclude="./quick_pp/app/frontend/build")
+fi
 tar -cf "$TAR_TMP" \
   --warning=no-file-changed \
   -C "$REPO_ROOT" \
   --exclude="./node_modules" \
   --exclude="node_modules" \
   --exclude=".svelte-kit" \
-  --exclude="./quick_pp/app/frontend/build" \
+  --exclude="./quick_pp/app/frontend/build.stale.*" \
+  "${TAR_EXTRA_EXCLUDES[@]}" \
   --exclude="./.git" \
   --exclude="./.venv*" \
   --exclude="./venv*" \
@@ -160,7 +196,7 @@ echo "[OK] Uploaded."
 
 # -- Extract + configure .env ---------------------------------------
 echo "[4/5] Extracting and configuring environment..."
-if ! ssh_run "cd '${REMOTE_DIR}' && rm -rf quick_pp/app/frontend/build && tar -xf app.tar && rm -f app.tar"; then
+if ! ssh_run "cd '${REMOTE_DIR}' && rm -rf quick_pp/app/frontend/build && tar -xf app.tar && rm -f app.tar && if [ -f quick_pp/app/frontend/build/client/_app/version.json ]; then touch quick_pp/app/frontend/build/client/_app/version.json; fi"; then
   echo "[ERROR] Extraction failed." >&2
   exit 1
 fi
@@ -206,9 +242,9 @@ fi
 if [[ "$MODE" == "--from-deploy" ]]; then
   REMOTE_CMD="${COMPOSE_CMD} up -d --build"
 elif [[ "$BUILD" -eq 1 ]]; then
-  REMOTE_CMD="${COMPOSE_CMD} up -d --no-recreate --no-deps postgres && ${COMPOSE_CMD} up -d --build --no-deps qpp-backend qpp-frontend && ${COMPOSE_CMD} up -d --no-recreate --no-deps web && ${COMPOSE_CMD} up -d ${TUNNEL_UP_FLAGS} quicktunnel"
+  REMOTE_CMD="${COMPOSE_CMD} up -d --no-recreate --no-deps postgres redis && ${COMPOSE_CMD} up -d --build --no-deps qpp-backend && ${COMPOSE_CMD} up -d --no-deps qpp-worker qpp-frontend && ${COMPOSE_CMD} up -d --force-recreate --no-deps web && ${COMPOSE_CMD} up -d ${TUNNEL_UP_FLAGS} quicktunnel"
 else
-  REMOTE_CMD="${COMPOSE_CMD} up -d --no-recreate --no-deps postgres web qpp-backend qpp-frontend && ${COMPOSE_CMD} up -d ${TUNNEL_UP_FLAGS} quicktunnel && ${COMPOSE_CMD} restart qpp-backend"
+  REMOTE_CMD="${COMPOSE_CMD} up -d --no-recreate --no-deps postgres redis qpp-backend qpp-worker qpp-frontend && ${COMPOSE_CMD} up -d --force-recreate --no-deps web && ${COMPOSE_CMD} up -d ${TUNNEL_UP_FLAGS} quicktunnel && ${COMPOSE_CMD} restart qpp-backend qpp-worker"
 fi
 
 if ! ssh_run "$REMOTE_CMD"; then

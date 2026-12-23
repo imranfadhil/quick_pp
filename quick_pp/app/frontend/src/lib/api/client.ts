@@ -229,16 +229,28 @@ export function describeApiEndpoint(method: string, rawUrl: string): EndpointSta
 			done: 'Well log files imported'
 		};
 	}
-	if (path.endsWith('/export/preflight')) {
+	if (path.endsWith('/export/preflight') || path.endsWith('/jobs/export-preflight')) {
 		return {
 			active: 'Running Subsurface Pre-Flight Gate Checks...',
 			done: 'Pre-Flight Gate Checks completed'
 		};
 	}
-	if (path.endsWith('/export/deliverables')) {
+	if (path.endsWith('/export/deliverables') || path.endsWith('/jobs/export-deliverables')) {
 		return {
 			active: 'Building Static / Dynamic Deliverables (.zip)...',
-			done: 'Deliverables Package (.zip) downloaded'
+			done: 'Deliverables Package (.zip) ready'
+		};
+	}
+	if (path.endsWith('/jobs/import-handover')) {
+		return {
+			active: 'Importing Handover Package (.zip)...',
+			done: 'Handover Package import queued'
+		};
+	}
+	if (path.endsWith('/jobs/multi-well-compute')) {
+		return {
+			active: 'Running multi-well computation job...',
+			done: 'Multi-well computation queued'
 		};
 	}
 	if (path.endsWith('/export')) {
@@ -731,13 +743,18 @@ async function trackedFetch(
 		}
 		return res;
 	} catch (e: any) {
-		// If task is still active (e.g., network failure before response), close it with error
+		const isAbort = e?.name === 'AbortError' || init.signal?.aborted;
+		// Close active status task quietly on intentional abort; surface real errors.
 		if (taskId && appStatus.activeTasks.some((t) => t.id === taskId)) {
-			appStatus.endTask(taskId, {
-				level: 'error',
-				message: e?.message || fallbackErrorMsg,
-				detail: desc.detail ?? null
-			});
+			if (isAbort) {
+				appStatus.endTask(taskId, { silent: true });
+			} else {
+				appStatus.endTask(taskId, {
+					level: 'error',
+					message: e?.message || fallbackErrorMsg,
+					detail: desc.detail ?? null
+				});
+			}
 		}
 		throw e;
 	}
@@ -1008,7 +1025,8 @@ export async function getJson<T = any>(path: string): Promise<T> {
 
 export async function postJson<T = any>(
 	path: string,
-	body: Record<string, any> = {}
+	body: Record<string, any> = {},
+	options?: { signal?: AbortSignal }
 ): Promise<T> {
 	const url = path.startsWith('http') ? path : `${API_BASE}${path}`;
 	const res = await trackedFetch(
@@ -1017,7 +1035,8 @@ export async function postJson<T = any>(
 			method: 'POST',
 			credentials: 'include',
 			headers: authHeaders({ 'Content-Type': 'application/json' }),
-			body: JSON.stringify(body)
+			body: JSON.stringify(body),
+			signal: options?.signal
 		},
 		'Request failed'
 	);
@@ -1235,8 +1254,9 @@ export interface DeliverablesPreflightResponse {
 		status: 'READY' | 'HCPT_ONLY';
 		message: string;
 		zones_evaluated: number;
-	};
+	} | null;
 	saved_deliverables_config: Record<string, any>;
+	lightweight_mode?: boolean;
 	validation: {
 		overall_status: 'PASS' | 'WARN' | 'FAIL';
 		pass_count: number;
@@ -1247,14 +1267,156 @@ export interface DeliverablesPreflightResponse {
 	};
 }
 
+export interface AsyncProjectJobStatus<T = Record<string, any>> {
+	job_id: string;
+	project_id: number;
+	job_type: string;
+	status: 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
+	progress: number;
+	stage: string;
+	queue_position?: number | null;
+	cancel_requested: boolean;
+	download_ready: boolean;
+	artifact_filename?: string | null;
+	artifact_size_bytes?: number | null;
+	result?: T | null;
+	error?: string | null;
+	error_code?: string | null;
+	created_at?: number | null;
+	updated_at?: number | null;
+	expires_at?: number | null;
+	submitted_by_user_id?: number | null;
+	submitted_by_username?: string | null;
+}
+
+export interface AsyncJobPollOptions {
+	onProgress?: (status: AsyncProjectJobStatus<any>) => void;
+	onJobStarted?: (jobId: string) => void;
+	pollIntervalMs?: number;
+	maxWaitMs?: number;
+}
+
 /**
- * Run Pre-Flight Subsurface Gate Checks prior to Static / Dynamic Deliverables export.
+ * Request cooperative cancellation of a queued or running asynchronous project job.
+ */
+export async function cancelProjectJob(
+	projectId: string | number,
+	jobId: string
+): Promise<AsyncProjectJobStatus> {
+	const pid = encodeURIComponent(String(projectId));
+	const jid = encodeURIComponent(jobId);
+	return postJson<AsyncProjectJobStatus>(`/api/v1/projects/${pid}/jobs/${jid}/cancel`, {});
+}
+
+function computeBackoffPollDelayMs(
+	attempt: number,
+	baseMs: number,
+	maxMs: number = 4000,
+	hiddenMs: number = 5000
+): number {
+	const scaled = Math.min(maxMs, Math.round(baseMs * Math.pow(1.35, Math.min(attempt, 8))));
+	if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+		return Math.max(scaled, hiddenMs);
+	}
+	return scaled;
+}
+
+/**
+ * Poll a disk-backed v1 project job until completion, failure, or cancellation.
+ */
+export async function pollProjectJob<T = Record<string, any>>(
+	projectId: string | number,
+	jobId: string,
+	options?: AsyncJobPollOptions
+): Promise<AsyncProjectJobStatus<T>> {
+	const pid = encodeURIComponent(String(projectId));
+	const jid = encodeURIComponent(jobId);
+	const pollUrl = `${API_BASE}/api/v1/projects/${pid}/jobs/${jid}`;
+	const intervalMs = options?.pollIntervalMs ?? 900;
+	const maxWaitMs = options?.maxWaitMs ?? 20 * 60 * 1000; // 20 min ceiling for huge multi-well fields
+	const startedAt = Date.now();
+	let transientFailures = 0;
+	let pollAttempt = 0;
+
+	while (Date.now() - startedAt < maxWaitMs) {
+		try {
+			const res = await fetch(pollUrl, {
+				method: 'GET',
+				credentials: 'include',
+				headers: authHeaders()
+			});
+			if (!res.ok) {
+				if ((res.status === 502 || res.status === 503 || res.status === 504 || res.status === 524) && transientFailures < 5) {
+					transientFailures += 1;
+					await new Promise((resolve) => setTimeout(resolve, Math.min(4000, intervalMs * 2)));
+					continue;
+				}
+				throw await parseErrorResponse(res, 'Failed to poll background job status');
+			}
+			transientFailures = 0;
+			const status = (await res.json()) as AsyncProjectJobStatus<T>;
+			options?.onProgress?.(status);
+			if (status.status === 'completed') {
+				return status;
+			}
+			if (status.status === 'cancelled') {
+				throw new Error('Job was cancelled.');
+			}
+			if (status.status === 'failed') {
+				throw new Error(status.error || 'Background job failed on backend.');
+			}
+		} catch (err) {
+			if (err instanceof TypeError && transientFailures < 5) {
+				transientFailures += 1;
+				await new Promise((resolve) => setTimeout(resolve, Math.min(4000, intervalMs * 2)));
+				continue;
+			}
+			throw err;
+		}
+		const waitMs = computeBackoffPollDelayMs(pollAttempt++, intervalMs);
+		await new Promise((resolve) => setTimeout(resolve, waitMs));
+	}
+	throw new Error('Background job timed out waiting for completion.');
+}
+
+/**
+ * Execute a heavy multi-well computation (SHF, FWL optimization, ML training) via
+ * the bounded async job queue so large projects never hit Cloudflare HTTP 524 timeouts.
+ */
+export async function runMultiWellComputeJob<T = Record<string, any>>(
+	projectId: string | number,
+	operation: 'shf_compute' | 'optimize_fwl' | 'ml_train',
+	payload: Record<string, any>,
+	options?: AsyncJobPollOptions
+): Promise<T> {
+	const pid = encodeURIComponent(String(projectId));
+	const startRes = await postJson<AsyncProjectJobStatus<T>>(
+		`/api/v1/projects/${pid}/jobs/multi-well-compute`,
+		{ operation, payload }
+	);
+	options?.onJobStarted?.(startRes.job_id);
+	options?.onProgress?.(startRes);
+	if (startRes.status === 'completed' && startRes.result) {
+		return startRes.result;
+	}
+	const finalStatus = await pollProjectJob<T>(projectId, startRes.job_id, options);
+	if (!finalStatus.result) {
+		throw new Error('Multi-well computation completed without returning a result payload.');
+	}
+	return finalStatus.result;
+}
+
+/**
+ * Run Pre-Flight Subsurface Gate Checks prior to Static / Dynamic Deliverables export
+ * via async job polling to prevent Cloudflare HTTP 524 timeouts on large projects.
  */
 export async function runDeliverablesPreflight(
 	projectId: string | number,
-	payload?: DeliverablesExportPayload
+	payload?: DeliverablesExportPayload & { full_validation?: boolean },
+	options?: AsyncJobPollOptions
 ): Promise<DeliverablesPreflightResponse> {
-	const url = `${API_BASE}/quick_pp/database/projects/${encodeURIComponent(String(projectId))}/export/preflight`;
+	const pid = encodeURIComponent(String(projectId));
+	const url = `${API_BASE}/api/v1/projects/${pid}/jobs/export-preflight`;
 	const res = await trackedFetch(
 		url,
 		{
@@ -1265,31 +1427,68 @@ export async function runDeliverablesPreflight(
 		},
 		'Failed to run pre-flight gate checks'
 	);
-	return res.json();
+	const startJob = (await res.json()) as AsyncProjectJobStatus<DeliverablesPreflightResponse>;
+	options?.onJobStarted?.(startJob.job_id);
+	options?.onProgress?.(startJob);
+	if (startJob.status === 'completed' && startJob.result) {
+		return startJob.result;
+	}
+	const done = await pollProjectJob<DeliverablesPreflightResponse>(
+		projectId,
+		startJob.job_id,
+		options
+	);
+	if (!done.result) {
+		throw new Error('Pre-flight check completed without returning validation results.');
+	}
+	return done.result;
 }
 
 /**
- * Build and download a profile-specific Static, Dynamic, or Full Deliverables Package (.zip).
+ * Build and download a profile-specific Static, Dynamic, or Full Deliverables Package (.zip)
+ * via streaming disk-backed async job + polling (prevents Cloudflare HTTP 524 timeouts).
  */
 export async function downloadDeliverablesPackage(
 	projectId: string | number,
-	payload: DeliverablesExportPayload
+	payload: DeliverablesExportPayload,
+	options?: AsyncJobPollOptions
 ): Promise<void> {
-	const url = `${API_BASE}/quick_pp/database/projects/${encodeURIComponent(String(projectId))}/export/deliverables`;
-	const res = await trackedFetch(
-		url,
+	const pid = encodeURIComponent(String(projectId));
+	const startUrl = `${API_BASE}/api/v1/projects/${pid}/jobs/export-deliverables`;
+	const startRes = await trackedFetch(
+		startUrl,
 		{
 			method: 'POST',
 			credentials: 'include',
 			headers: { ...authHeaders(), 'Content-Type': 'application/json' },
 			body: JSON.stringify(payload)
 		},
-		'Failed to export deliverables package'
+		'Failed to start deliverables export job'
 	);
-	const blob = await res.blob();
-	const cd = res.headers.get('Content-Disposition') || '';
+	const startJob = (await startRes.json()) as AsyncProjectJobStatus;
+	options?.onJobStarted?.(startJob.job_id);
+	options?.onProgress?.(startJob);
+
+	const done =
+		startJob.status === 'completed' && startJob.download_ready
+			? startJob
+			: await pollProjectJob(projectId, startJob.job_id, options);
+
+	const dlUrl = `${API_BASE}/api/v1/projects/${pid}/jobs/${encodeURIComponent(done.job_id)}/download`;
+	const dlRes = await trackedFetch(
+		dlUrl,
+		{
+			method: 'GET',
+			credentials: 'include',
+			headers: authHeaders()
+		},
+		'Failed to download completed deliverables package'
+	);
+	const blob = await dlRes.blob();
+	const cd = dlRes.headers.get('Content-Disposition') || '';
 	const match = cd.match(/filename="?([^"]+)"?/i);
-	const filename = match?.[1] || `project_${projectId}_Deliverables.zip`;
+	const filename =
+		match?.[1] || done.artifact_filename || `project_${projectId}_Deliverables.zip`;
 
 	const a = document.createElement('a');
 	const objUrl = URL.createObjectURL(blob);
@@ -1396,9 +1595,12 @@ export async function generateProjectReport<T>(
 		throw new Error('Failed to start report generation job.');
 	}
 
-	const maxAttempts = 240; // Up to ~3 minutes of lightweight polling
-	for (let attempt = 0; attempt < maxAttempts; attempt++) {
-		await new Promise((resolve) => setTimeout(resolve, 750));
+	const maxWaitMs = 5 * 60 * 1000; // Up to 5 minutes with exponential backoff + tab-visibility throttling
+	const startedAt = Date.now();
+	let attempt = 0;
+	while (Date.now() - startedAt < maxWaitMs) {
+		const delayMs = computeBackoffPollDelayMs(attempt++, 850, 4000, 5000);
+		await new Promise((resolve) => setTimeout(resolve, delayMs));
 		const jobStatus = await getJson<{
 			job_id: string;
 			status: 'running' | 'completed' | 'failed';
@@ -1511,6 +1713,7 @@ export async function commitHandoverPackage(
 		projectName?: string;
 		projectId?: number;
 		overwriteExisting?: boolean;
+		onProgress?: (status: AsyncProjectJobStatus) => void;
 	}
 ): Promise<HandoverCommitResult> {
 	const fd = new FormData();
@@ -1518,11 +1721,33 @@ export async function commitHandoverPackage(
 	if (options?.projectName) {
 		fd.append('project_name', options.projectName);
 	}
-	if (options?.projectId != null) {
-		fd.append('project_id', String(options.projectId));
-	}
 	if (options?.overwriteExisting !== undefined) {
 		fd.append('overwrite_existing', String(options.overwriteExisting));
+	}
+	if (options?.projectId != null) {
+		const pid = encodeURIComponent(String(options.projectId));
+		const startRes = await trackedFetch(
+			`${API_BASE}/api/v1/projects/${pid}/jobs/import-handover`,
+			{
+				method: 'POST',
+				credentials: 'include',
+				headers: authHeaders(),
+				body: fd
+			},
+			'Failed to start handover package import'
+		);
+		const startJob = (await startRes.json()) as AsyncProjectJobStatus<HandoverCommitResult>;
+		options.onProgress?.(startJob);
+		if (startJob.status === 'completed' && startJob.result) {
+			return startJob.result;
+		}
+		const done = await pollProjectJob<HandoverCommitResult>(options.projectId, startJob.job_id, {
+			onProgress: options.onProgress
+		});
+		if (!done.result) {
+			throw new Error('Handover import completed without returning a summary.');
+		}
+		return done.result;
 	}
 	const res = await trackedFetch(
 		`${API_BASE}/quick_pp/database/projects/import-handover/commit`,
@@ -1802,4 +2027,125 @@ export async function downloadCoreParityPublicationSvg(
 	a.click();
 	a.remove();
 	URL.revokeObjectURL(objUrl);
+}
+
+export interface AdminJobCounts {
+	queued: number;
+	running: number;
+	completed: number;
+	failed: number;
+	cancelled: number;
+	total: number;
+}
+
+export interface AdminJobsOverview {
+	backend_mode: 'redis' | 'local';
+	redis_connected: boolean;
+	redis_error?: string | null;
+	queue_key: string;
+	queue_depth: number;
+	local_max_workers: number;
+	heartbeat_timeout_seconds: number;
+	active_workers: string[];
+	counts: AdminJobCounts;
+	jobs_dir_bytes: number;
+	parquet_cache_bytes: number;
+	max_disk_bytes: number;
+}
+
+export interface AdminJobItem {
+	job_id: string;
+	project_id: number;
+	project_name?: string | null;
+	job_type: string;
+	status: 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
+	progress: number;
+	stage: string;
+	queue_position?: number | null;
+	worker_id?: string | null;
+	heartbeat_at?: number | null;
+	elapsed_seconds?: number | null;
+	cancel_requested: boolean;
+	download_ready: boolean;
+	artifact_filename?: string | null;
+	artifact_size_bytes?: number | null;
+	error?: string | null;
+	error_code?: string | null;
+	created_at?: number | null;
+	updated_at?: number | null;
+	expires_at?: number | null;
+	submitted_by_user_id?: number | null;
+	submitted_by_username?: string | null;
+}
+
+export interface AdminJobsMonitorResponse {
+	overview: AdminJobsOverview;
+	jobs: AdminJobItem[];
+	generated_at: number;
+}
+
+export interface AdminStorageCleanupResponse {
+	summary: Record<string, number>;
+	total_removed: number;
+	overview: AdminJobsOverview;
+}
+
+async function parseAdminFetchError(res: Response, fallback: string): Promise<string> {
+	try {
+		const data = await res.json();
+		if (typeof data?.detail === 'string' && data.detail.trim()) return data.detail;
+		if (typeof data?.title === 'string' && data.title.trim()) return data.title;
+	} catch {
+		// fall through to status text
+	}
+	return `${fallback} (HTTP ${res.status})`;
+}
+
+export async function fetchAdminJobsMonitor(opts?: {
+	limit?: number;
+	status?: string;
+}): Promise<AdminJobsMonitorResponse> {
+	const params = new URLSearchParams();
+	if (opts?.limit != null) params.set('limit', String(opts.limit));
+	if (opts?.status && opts.status !== 'all') params.set('status', opts.status);
+	const qs = params.toString() ? `?${params.toString()}` : '';
+	const res = await fetch(`${API_BASE}/api/v1/admin/jobs${qs}`, {
+		method: 'GET',
+		credentials: 'include',
+		headers: authHeaders()
+	});
+	if (!res.ok) {
+		throw new Error(await parseAdminFetchError(res, 'Failed to load job queue status'));
+	}
+	return res.json();
+}
+
+export async function adminCancelJob(
+	projectId: number,
+	jobId: string
+): Promise<Record<string, any>> {
+	const res = await fetch(
+		`${API_BASE}/api/v1/admin/jobs/${encodeURIComponent(String(projectId))}/${encodeURIComponent(jobId)}/cancel`,
+		{
+			method: 'POST',
+			credentials: 'include',
+			headers: authHeaders()
+		}
+	);
+	if (!res.ok) {
+		throw new Error(await parseAdminFetchError(res, 'Failed to cancel job'));
+	}
+	return res.json();
+}
+
+export async function adminRunStorageCleanup(): Promise<AdminStorageCleanupResponse> {
+	const res = await fetch(`${API_BASE}/api/v1/admin/jobs/cleanup`, {
+		method: 'POST',
+		credentials: 'include',
+		headers: authHeaders()
+	});
+	if (!res.ok) {
+		throw new Error(await parseAdminFetchError(res, 'Failed to run storage cleanup'));
+	}
+	return res.json();
 }

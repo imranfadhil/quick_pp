@@ -2,6 +2,7 @@ import asyncio
 import os
 import re
 import shutil
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
@@ -816,8 +817,30 @@ def _parse_single_log_file_worker(task_spec: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+_LOG_PARSE_EXECUTOR: Optional[ThreadPoolExecutor] = None
+_LOG_PARSE_EXECUTOR_LOCK = threading.Lock()
+
+
+def _get_log_parse_executor() -> ThreadPoolExecutor:
+    """Return a bounded process-wide thread pool for parallel LAS/DLIS/LIS parsing.
+
+    Reusing a single bounded pool prevents 50 concurrent student uploads from
+    spawning hundreds of simultaneous parsing threads inside `qpp-backend`.
+    """
+    global _LOG_PARSE_EXECUTOR
+    if _LOG_PARSE_EXECUTOR is None:
+        with _LOG_PARSE_EXECUTOR_LOCK:
+            if _LOG_PARSE_EXECUTOR is None:
+                max_workers = min(os.cpu_count() or 4, 8)
+                _LOG_PARSE_EXECUTOR = ThreadPoolExecutor(
+                    max_workers=max_workers,
+                    thread_name_prefix="qpp-log-parse",
+                )
+    return _LOG_PARSE_EXECUTOR
+
+
 async def _run_tasks_in_pool(worker_fn, task_args_list: List[Any]) -> List[Any]:
-    """Execute batch file tasks in parallel using ThreadPoolExecutor.
+    """Execute batch file tasks in parallel using a shared bounded ThreadPoolExecutor.
 
     Note: Using ThreadPoolExecutor instead of ProcessPoolExecutor avoids forking
     heavy Gunicorn/Uvicorn worker processes (which causes OOM SIGKILL and fork
@@ -826,11 +849,10 @@ async def _run_tasks_in_pool(worker_fn, task_args_list: List[Any]) -> List[Any]:
     """
     if not task_args_list:
         return []
-    max_workers = min(os.cpu_count() or 4, 8, len(task_args_list))
+    pool = _get_log_parse_executor()
     loop = asyncio.get_running_loop()
-    with ThreadPoolExecutor(max_workers=max_workers) as pool:
-        tasks = [loop.run_in_executor(pool, worker_fn, arg) for arg in task_args_list]
-        return list(await asyncio.gather(*tasks))
+    tasks = [loop.run_in_executor(pool, worker_fn, arg) for arg in task_args_list]
+    return list(await asyncio.gather(*tasks))
 
 
 @import_logs_router.post(
@@ -838,7 +860,7 @@ async def _run_tasks_in_pool(worker_fn, task_args_list: List[Any]) -> List[Any]:
     response_model=LogInspectResponse,
     summary="Pass 1: Inspect LAS 2.0/3.0, DLIS, and LIS79 files",
 )
-async def inspect_log_files(files: List[UploadFile] = File(...)) -> LogInspectResponse:
+def inspect_log_files(files: List[UploadFile] = File(...)) -> LogInspectResponse:
     """Inspect supported log headers, curves, and LIS log-set index samples.
 
     Returns extracted `WellHeaderMetadata`, detected curves, suggested standard mnemonics,
@@ -952,7 +974,7 @@ async def commit_log_files(request: Request) -> Dict[str, Any]:
                         )
                 fid = uuid4().hex[:12]
                 staged_path = STAGING_DIR / f"{fid}_{safe_item_name}"
-                save_upload_file(item, staged_path)
+                await asyncio.to_thread(save_upload_file, item, staged_path)
                 _STAGED_FILES[fid] = {
                     "file_id": fid,
                     "path": str(staged_path),
@@ -1039,12 +1061,16 @@ async def commit_log_files(request: Request) -> Dict[str, Any]:
 
     project_id = payload.project_id
     if project_id is not None:
-        try:
+
+        def _load_existing_uwis(pid: int) -> Dict[Any, str]:
             with get_db() as session:
-                proj = db_objects.Project.load(session, project_id=project_id)
-                existing_names_by_uwi = {
-                    well.uwi: well.name for well in proj._orm_project.wells
-                }
+                proj = db_objects.Project.load(session, project_id=pid)
+                return {well.uwi: well.name for well in proj._orm_project.wells}
+
+        try:
+            existing_names_by_uwi = await asyncio.to_thread(
+                _load_existing_uwis, project_id
+            )
         except ValueError as e:
             raise HTTPException(status_code=404, detail=str(e)) from e
 
@@ -1420,7 +1446,7 @@ async def commit_log_files(request: Request) -> Dict[str, Any]:
     summary="Process LAS Files",
     operation_id="process_las_file_to_parquet",
 )
-async def process_las_file(files: List[UploadFile] = File(...)):
+def process_las_file(files: List[UploadFile] = File(...)):
     """Asynchronously processes a list of uploaded LAS files by saving the raw files and converting them to Parquet."""
     if is_demo_mode():
         raise HTTPException(

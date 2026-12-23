@@ -1,7 +1,9 @@
-* linguist-vendored
-*.py linguist-vendored=false
-*.ipynb linguist-vendored=false
-*.ipynb -linguist-detectable
+# GitHub Linguist overrides
+# Exclude notebooks (JSON/output blobs skew stats) and auto-generated API types
+*.ipynb linguist-detectable=false
+quick_pp/app/frontend/src/lib/api/openapi.generated.d.ts linguist-generated=true
+
+# Line endings
 * text=auto
 *.bat text eol=crlf
 *.cmd text eol=crlf

@@ -1718,34 +1718,55 @@ class MultiMineral:
                                     2.0 * np.maximum(alpha, 1e-8)
                                 )
                             else:
-                                from scipy.optimize import brentq
-
-                                sw_sub = np.empty(len(idx_rt), dtype=float)
-                                for s_i in range(len(idx_rt)):
-                                    phi_i = float(phit_sub[s_i])
-                                    vclay_i = float(vclay_sub[s_i])
-                                    ct_i = float(ct_sub[s_i])
-
-                                    def _eq(
-                                        s: float,
-                                        p: float = phi_i,
-                                        vc: float = vclay_i,
-                                        c: float = ct_i,
-                                    ) -> float:
-                                        return float(
+                                # Vectorized bracketed bisection (36 iters -> ~1e-11 precision,
+                                # zero per-sample Python loop or brentq closure overhead).
+                                ws_kwargs = {
+                                    "rw": rw,
+                                    "B": B,
+                                    "Qv": Qv,
+                                    "rho_clay": rho_clay,
+                                    "cec_clay": cec_clay,
+                                    "a": a,
+                                    "m": m,
+                                    "n": n,
+                                }
+                                lo = np.full(len(idx_rt), 1e-4, dtype=float)
+                                hi = np.ones(len(idx_rt), dtype=float)
+                                f_lo = (
+                                    np.asarray(
+                                        sandsiltclay_waxman_smits_conductivity(
+                                            phit_sub, lo, vclay_sub, **ws_kwargs
+                                        ),
+                                        dtype=float,
+                                    )
+                                    - ct_sub
+                                )
+                                f_hi = (
+                                    np.asarray(
+                                        sandsiltclay_waxman_smits_conductivity(
+                                            phit_sub, hi, vclay_sub, **ws_kwargs
+                                        ),
+                                        dtype=float,
+                                    )
+                                    - ct_sub
+                                )
+                                bracketed = (f_lo * f_hi) <= 0.0
+                                for _ in range(36):
+                                    mid = 0.5 * (lo + hi)
+                                    f_mid = (
+                                        np.asarray(
                                             sandsiltclay_waxman_smits_conductivity(
-                                                p,
-                                                s,
-                                                vc,
-                                                **params,
-                                            )
-                                            - c
+                                                phit_sub, mid, vclay_sub, **ws_kwargs
+                                            ),
+                                            dtype=float,
                                         )
-
-                                    try:
-                                        sw_sub[s_i] = brentq(_eq, 1e-4, 1.0)
-                                    except Exception:
-                                        sw_sub[s_i] = 1.0
+                                        - ct_sub
+                                    )
+                                    go_right = (f_lo * f_mid) > 0.0
+                                    lo = np.where(go_right, mid, lo)
+                                    f_lo = np.where(go_right, f_mid, f_lo)
+                                    hi = np.where(go_right, hi, mid)
+                                sw_sub = np.where(bracketed, 0.5 * (lo + hi), 1.0)
 
                         elif active_cond_model == "dual_water":
                             rwb = max(float(params.get("rwb", 0.15)), 1e-5)
@@ -1760,34 +1781,51 @@ class MultiMineral:
                                     2.0 * np.maximum(alpha, 1e-8)
                                 )
                             else:
-                                from scipy.optimize import brentq
-
-                                sw_sub = np.empty(len(idx_rt), dtype=float)
-                                for s_i in range(len(idx_rt)):
-                                    phi_i = float(phit_sub[s_i])
-                                    vclay_i = float(vclay_sub[s_i])
-                                    ct_i = float(ct_sub[s_i])
-
-                                    def _eq_dw(
-                                        s: float,
-                                        p: float = phi_i,
-                                        vc: float = vclay_i,
-                                        c: float = ct_i,
-                                    ) -> float:
-                                        return float(
+                                dw_kwargs = {
+                                    "rw": rw,
+                                    "rwb": rwb,
+                                    "nphi_sh": nphi_sh,
+                                    "a": a,
+                                    "m": m,
+                                    "n": n,
+                                }
+                                lo = np.full(len(idx_rt), 1e-4, dtype=float)
+                                hi = np.ones(len(idx_rt), dtype=float)
+                                f_lo = (
+                                    np.asarray(
+                                        dual_water_conductivity(
+                                            phit_sub, lo, vclay_sub, **dw_kwargs
+                                        ),
+                                        dtype=float,
+                                    )
+                                    - ct_sub
+                                )
+                                f_hi = (
+                                    np.asarray(
+                                        dual_water_conductivity(
+                                            phit_sub, hi, vclay_sub, **dw_kwargs
+                                        ),
+                                        dtype=float,
+                                    )
+                                    - ct_sub
+                                )
+                                bracketed = (f_lo * f_hi) <= 0.0
+                                for _ in range(36):
+                                    mid = 0.5 * (lo + hi)
+                                    f_mid = (
+                                        np.asarray(
                                             dual_water_conductivity(
-                                                p,
-                                                s,
-                                                vc,
-                                                **params,
-                                            )
-                                            - c
+                                                phit_sub, mid, vclay_sub, **dw_kwargs
+                                            ),
+                                            dtype=float,
                                         )
-
-                                    try:
-                                        sw_sub[s_i] = brentq(_eq_dw, 1e-4, 1.0)
-                                    except Exception:
-                                        sw_sub[s_i] = 1.0
+                                        - ct_sub
+                                    )
+                                    go_right = (f_lo * f_mid) > 0.0
+                                    lo = np.where(go_right, mid, lo)
+                                    f_lo = np.where(go_right, f_mid, f_lo)
+                                    hi = np.where(go_right, hi, mid)
+                                sw_sub = np.where(bracketed, 0.5 * (lo + hi), 1.0)
                         else:
                             sw_sub = np.ones(len(idx_rt), dtype=float)
 

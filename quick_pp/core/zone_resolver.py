@@ -104,15 +104,21 @@ def _resolve_zones_per_depth(
         return zone_out, ps_out
 
     top_depths = np.array([float(t["depth"]) for t in sorted_tops], dtype=np.float64)
-    for i in range(n):
-        d = depths[i]
-        if not np.isfinite(d):
-            continue
-        idx = int(np.searchsorted(top_depths, d, side="right")) - 1
-        if idx >= 0:
+    finite_mask = np.isfinite(depths)
+    if np.any(finite_mask):
+        idxs = np.searchsorted(top_depths, depths[finite_mask], side="right") - 1
+        finite_positions = np.flatnonzero(finite_mask)
+        top_names = [t["name"] for t in sorted_tops]
+        top_ps = [t["pressure_system"] for t in sorted_tops]
+        hit_mask = idxs >= 0
+        for pos, top_idx in zip(
+            finite_positions[hit_mask], idxs[hit_mask], strict=True
+        ):
+            i = int(pos)
+            t_i = int(top_idx)
             if not zone_out[i]:
-                zone_out[i] = sorted_tops[idx]["name"]
-            ps_out[i] = sorted_tops[idx]["pressure_system"]
+                zone_out[i] = top_names[t_i]
+            ps_out[i] = top_ps[t_i]
     return zone_out, ps_out
 
 
@@ -210,92 +216,115 @@ def resolve_parameter_cascade(
         if t_v is not None and b_v is not None and val is not None:
             parsed_overrides.append((min(t_v, b_v), max(t_v, b_v), val))
 
-    for i in range(n):
-        d = d_arr[i]
-        z_key = _norm_key(zone_names[i])
-        ps_key = _norm_key(ps_names[i])
+    # Vectorized bottom-up precedence application (Levels 7 -> 1):
+    # higher-precedence levels cleanly overwrite lower levels in O(N) NumPy array ops.
+    _ORIGIN_NAMES = (
+        "unresolved",
+        "global_constant",
+        "project_default",
+        "well_config",
+        "stratigraphic_zone",
+        "fluid_system",
+        "electrical_zone",
+        "depth_override",
+    )
+    origin_codes = np.zeros(n, dtype=np.int8)
 
-        # Level 1: DepthOverride (last matching enabled interval wins)
-        ov_hit: Optional[float] = None
-        if np.isfinite(d) and parsed_overrides:
-            for t_v, b_v, val in reversed(parsed_overrides):
-                if t_v <= d <= b_v:
-                    ov_hit = val
-                    break
-        if ov_hit is not None:
-            values[i] = ov_hit
-            origins[i] = "depth_override"
-            continue
+    # Level 7: GlobalConstant
+    if glob_val is not None:
+        values[:] = glob_val
+        origin_codes[:] = 1
+    # Level 6: ProjectDefault
+    if proj_val is not None:
+        values[:] = proj_val
+        origin_codes[:] = 2
+    # Level 5: WellConfig
+    if well_val is not None:
+        values[:] = well_val
+        origin_codes[:] = 3
 
-        # Level 2: ElectricalZone (interval or zone-name match)
-        ez_hit: Optional[float] = None
-        if np.isfinite(d) and ez_intervals:
-            for t_v, b_v, val in reversed(ez_intervals):
-                if t_v <= d <= b_v:
-                    ez_hit = val
-                    break
-        if ez_hit is None and z_key and z_key in ez_by_zone:
-            ez_hit = ez_by_zone[z_key]
-        if ez_hit is not None:
-            values[i] = ez_hit
-            origins[i] = "electrical_zone"
-            continue
+    z_arr = np.asarray(zone_names, dtype=object)
+    z_norm_map = (
+        {raw_z: _norm_key(raw_z) for raw_z in set(zone_names)}
+        if (strat_by_zone or ez_by_zone)
+        else {}
+    )
 
-        # Level 3: FluidSystem
-        if ps_key and ps_key in fs_by_name:
-            values[i] = fs_by_name[ps_key]
-            origins[i] = "fluid_system"
-            continue
+    # Level 4: StratigraphicZone
+    if strat_by_zone:
+        for raw_z, z_k in z_norm_map.items():
+            if z_k and z_k in strat_by_zone:
+                mask = z_arr == raw_z
+                values[mask] = strat_by_zone[z_k]
+                origin_codes[mask] = 4
 
-        # Level 4: StratigraphicZone
-        if z_key and z_key in strat_by_zone:
-            values[i] = strat_by_zone[z_key]
-            origins[i] = "stratigraphic_zone"
-            continue
+    # Level 3: FluidSystem
+    if fs_by_name:
+        ps_arr = np.asarray(ps_names, dtype=object)
+        for raw_ps in set(ps_names):
+            ps_k = _norm_key(raw_ps)
+            if ps_k and ps_k in fs_by_name:
+                mask = ps_arr == raw_ps
+                values[mask] = fs_by_name[ps_k]
+                origin_codes[mask] = 5
 
-        # Level 5: WellConfig
-        if well_val is not None:
-            values[i] = well_val
-            origins[i] = "well_config"
-            continue
+    # Level 2: ElectricalZone (zone-name match first, then interval overrides in input order)
+    if ez_by_zone:
+        for raw_z, z_k in z_norm_map.items():
+            if z_k and z_k in ez_by_zone:
+                mask = z_arr == raw_z
+                values[mask] = ez_by_zone[z_k]
+                origin_codes[mask] = 6
+    if ez_intervals:
+        finite_d = np.isfinite(d_arr)
+        for t_v, b_v, val in ez_intervals:
+            mask = finite_d & (d_arr >= t_v) & (d_arr <= b_v)
+            values[mask] = val
+            origin_codes[mask] = 6
 
-        # Level 6: ProjectDefault
-        if proj_val is not None:
-            values[i] = proj_val
-            origins[i] = "project_default"
-            continue
+    # Level 1: DepthOverride (applied in input order so later enabled intervals win)
+    if parsed_overrides:
+        finite_d = np.isfinite(d_arr)
+        for t_v, b_v, val in parsed_overrides:
+            mask = finite_d & (d_arr >= t_v) & (d_arr <= b_v)
+            values[mask] = val
+            origin_codes[mask] = 7
 
-        # Level 7: GlobalConstant
-        if glob_val is not None:
-            values[i] = glob_val
-            origins[i] = "global_constant"
+    origins = [_ORIGIN_NAMES[c] for c in origin_codes.tolist()]
 
-    origin_counts: Dict[str, int] = {}
-    zone_prov_acc: Dict[str, Dict[str, Any]] = {}
-    for i in range(n):
-        orig = origins[i]
-        origin_counts[orig] = origin_counts.get(orig, 0) + 1
-        z_label = zone_names[i] or "UNZONED"
-        z_entry = zone_prov_acc.setdefault(
-            z_label,
-            {"origins": {}, "sample_count": 0, "values": []},
-        )
-        z_entry["sample_count"] += 1
-        z_entry["origins"][orig] = z_entry["origins"].get(orig, 0) + 1
-        if np.isfinite(values[i]):
-            z_entry["values"].append(float(values[i]))
+    uniq_codes, code_counts = np.unique(origin_codes, return_counts=True)
+    origin_counts: Dict[str, int] = {
+        _ORIGIN_NAMES[int(c)]: int(cnt)
+        for c, cnt in zip(uniq_codes, code_counts, strict=True)
+    }
+
+    z_labels_arr = np.where(z_arr == "", "UNZONED", z_arr)
+    unique_zones_ordered: List[str] = []
+    seen_z_labels: set[str] = set()
+    for z_val in z_labels_arr.tolist():
+        if z_val not in seen_z_labels:
+            seen_z_labels.add(z_val)
+            unique_zones_ordered.append(z_val)
 
     zone_provenance: Dict[str, Dict[str, Any]] = {}
-    for z_label, z_entry in zone_prov_acc.items():
-        vals = z_entry["values"]
-        dominant_origin = max(z_entry["origins"].items(), key=lambda kv: kv[1])[0]
+    for z_label in unique_zones_ordered:
+        z_mask = z_labels_arr == z_label
+        z_codes = origin_codes[z_mask]
+        z_u_codes, z_u_cnts = np.unique(z_codes, return_counts=True)
+        z_origins = {
+            _ORIGIN_NAMES[int(c)]: int(cnt)
+            for c, cnt in zip(z_u_codes, z_u_cnts, strict=True)
+        }
+        dominant_origin = max(z_origins.items(), key=lambda kv: kv[1])[0]
+        z_vals = values[z_mask]
+        z_finite = z_vals[np.isfinite(z_vals)]
         zone_provenance[z_label] = {
             "dominant_origin": dominant_origin,
-            "origins": z_entry["origins"],
-            "sample_count": z_entry["sample_count"],
-            "mean": float(np.mean(vals)) if vals else None,
-            "min": float(np.min(vals)) if vals else None,
-            "max": float(np.max(vals)) if vals else None,
+            "origins": z_origins,
+            "sample_count": int(z_mask.sum()),
+            "mean": float(np.mean(z_finite)) if z_finite.size else None,
+            "min": float(np.min(z_finite)) if z_finite.size else None,
+            "max": float(np.max(z_finite)) if z_finite.size else None,
         }
 
     return CascadeResolution(

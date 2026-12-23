@@ -20,7 +20,7 @@ router = APIRouter(prefix="/database/projects/{project_id}", tags=["Perm Transfo
 
 
 @router.get("/poroperm_fits", summary="Get poro-perm fits per rock flag or global")
-async def get_poroperm_fits(
+def get_poroperm_fits(
     project_id: int,
     fit_scope: str = "per_rt",
     equation_type: str = "power_law",
@@ -257,7 +257,7 @@ async def get_poroperm_fits(
 
 
 @router.post("/save_perm_trans", summary="Save perm transform for project wells")
-async def save_perm_trans(project_id: int, payload: dict):
+def save_perm_trans(project_id: int, payload: dict):
     """Save PERM_TRANS column to wells based on poro-perm fits per ROCK_FLAG.
 
     Expected payload: { "perm_trans_pairs": [{"well_name": "...", "depth": 123.4, "perm_trans": 1.23}, ...] }

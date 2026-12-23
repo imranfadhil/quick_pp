@@ -4,6 +4,542 @@
  */
 
 export interface paths {
+    "/api/v1/admin/audit-logs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Query paginated & filterable security/mutation audit logs (Global Admin)
+         * @description Return filtered, paginated audit log entries.
+         */
+        get: operations["query_admin_audit_logs_v1"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/audit-logs/export": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Export filtered security audit logs as CSV or JSON (Global Admin)
+         * @description Download filtered audit logs in CSV or JSON format.
+         */
+        get: operations["export_admin_audit_logs_v1"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/cohorts": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List cohorts (Global Admin sees all; Instructors/TAs see assigned cohorts)
+         * @description List cohorts visible to the authenticated administrator or instructor/TA.
+         */
+        get: operations["list_admin_cohorts_v1"];
+        put?: never;
+        /**
+         * Create a new course or team cohort (Global Admin)
+         * @description Create a new cohort with scoped MFA, AI, freeze, and expiry policies.
+         */
+        post: operations["create_admin_cohort_v1"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/cohorts/{cohort_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Delete a cohort definition (Global Admin; detaches projects without deleting them)
+         * @description Delete a cohort row (associated projects remain intact with ``cohort_id=NULL``).
+         */
+        delete: operations["delete_admin_cohort_v1"];
+        options?: never;
+        head?: never;
+        /**
+         * Update cohort metadata or lab policies (Global Admin or Cohort Instructor/TA)
+         * @description Update cohort name, description, MFA policy, AI/Exam policy, or schedule.
+         */
+        patch: operations["update_admin_cohort_v1"];
+        trace?: never;
+    };
+    "/api/v1/admin/cohorts/{cohort_id}/archive": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * End-of-semester archive: archive cohort, optionally freeze projects & disable students
+         * @description Archive a completed course cohort cleanly.
+         */
+        post: operations["archive_cohort_v1"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/cohorts/{cohort_id}/batch-export": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Enqueue an async grading bundle (.zip) export across all projects in a cohort
+         * @description Submit a background ``cohort_batch_export`` job and return a pollable job handle.
+         */
+        post: operations["batch_export_cohort_v1"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/cohorts/{cohort_id}/bulk-invite": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Bulk onboard students/staff via CSV or structured rows with dry-run & credentials CSV
+         * @description Validate (dry-run) or create/enroll 50+ students into ``cohort_id`` in one call.
+         */
+        post: operations["bulk_invite_cohort_v1"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/cohorts/{cohort_id}/freeze": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Freeze (read-only lock) all student projects in a cohort for submission deadline
+         * @description Lock all non-template projects in ``cohort_id`` simultaneously.
+         */
+        post: operations["freeze_cohort_projects_v1"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/cohorts/{cohort_id}/members": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List students and staff in a cohort
+         * @description Return enrolled students, TAs, and instructors in ``cohort_id``.
+         */
+        get: operations["list_cohort_members_v1"];
+        put?: never;
+        /**
+         * Enroll or update users in a cohort
+         * @description Batch enroll or update users inside a cohort.
+         */
+        post: operations["upsert_cohort_members_v1"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/cohorts/{cohort_id}/members/{user_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Remove a user from a cohort
+         * @description Unenroll ``user_id`` from ``cohort_id``.
+         */
+        delete: operations["remove_cohort_member_v1"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/cohorts/{cohort_id}/progress": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get lightweight student project grading/progress summary for a cohort
+         * @description Summarize each student project's wells, completed CalcRun modules, and lock status.
+         */
+        get: operations["get_cohort_progress_v1"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/cohorts/{cohort_id}/provision-projects": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Clone a Master Template project to every student or group in a cohort
+         * @description Provision isolated student/group workspaces from a template project (sync or async worker).
+         */
+        post: operations["provision_cohort_projects_v1"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/cohorts/{cohort_id}/students/{user_id}/triage": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Scoped TA/Instructor student triage (reset MFA, unlock lockout, or reinvite)
+         * @description Allow an Instructor/TA (or Global Admin) to triage a student strictly inside their cohort.
+         */
+        post: operations["cohort_student_triage_v1"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/cohorts/{cohort_id}/unfreeze": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Unfreeze (unlock) all student projects in a cohort
+         * @description Unlock all non-template projects in ``cohort_id``.
+         */
+        post: operations["unfreeze_cohort_projects_v1"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/health-summary": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Live university lab capacity, DB pool, Redis worker, and disk usage summary (Global Admin)
+         * @description Return real-time operational health metrics for the Admin Console header.
+         */
+        get: operations["get_admin_lab_health_v1"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/jobs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Inspect Redis/local heavy job queue, active workers, and storage usage (Global Admin only)
+         * @description Return server-wide async job telemetry and active/recent job rows for global admins.
+         */
+        get: operations["list_admin_jobs_v1"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/jobs/cancel-by-user/{user_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Cancel all queued or running jobs submitted by a user (Global Admin only)
+         * @description Cooperatively cancel all active background jobs belonging to ``user_id``.
+         */
+        post: operations["admin_cancel_user_jobs_v1"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/jobs/cleanup": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Trigger an immediate sweep of expired temp jobs, uploads, and caches (Global Admin only)
+         * @description Run the production storage hygiene sweeper on demand and return refreshed telemetry.
+         */
+        post: operations["admin_run_storage_cleanup_v1"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/jobs/{project_id}/{job_id}/cancel": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Cancel any queued or running project job (Global Admin only)
+         * @description Allow a global administrator to cancel any queued or running job.
+         */
+        post: operations["admin_cancel_job_v1"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/projects": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List projects with governance metadata, well counts, members, and Parquet footprint
+         * @description Return full project inventory for Global Admins, or administered projects for Instructors/TAs/Project Admins.
+         */
+        get: operations["list_admin_projects_v1"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/projects/{project_id}/governance": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /**
+         * Update project lock/freeze, template flag, owner, or cohort assignment
+         * @description Update governance state on a project (Global Admin, Cohort Staff, or Project Admin).
+         */
+        patch: operations["update_project_governance_v1"];
+        trace?: never;
+    };
+    "/api/v1/admin/projects/{project_id}/reset-from-template": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Reset a student project cleanly back to its Master Template
+         * @description Wipe wells/curves/ancillary data on ``project_id`` and re-clone from its template.
+         */
+        post: operations["reset_project_from_template_v1"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/settings": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Read workspace governance & university lab settings (Global Admin)
+         * @description Return merged workspace-wide policies (project creation, MFA, AI/Exam mode, quotas, banner).
+         */
+        get: operations["get_admin_settings_v1"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /**
+         * Update workspace governance & university lab settings (Global Admin)
+         * @description Persist partial updates to workspace governance settings.
+         */
+        patch: operations["update_admin_settings_v1"];
+        trace?: never;
+    };
+    "/api/v1/admin/users/{user_id}/revoke-invite": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Invalidate an unused invitation link for a user (Global Admin)
+         * @description Clear ``invite_token`` and ``invite_expires_at`` so the pending invite link stops working.
+         */
+        post: operations["admin_revoke_user_invite_v1"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/users/{user_id}/revoke-sessions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Force sign-out a user by incrementing their JWT token_version (Global Admin)
+         * @description Immediately invalidate all existing access JWTs for ``user_id``.
+         */
+        post: operations["admin_revoke_user_sessions_v1"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/users/{user_id}/unlock": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Clear failed-login lockout for a user (Global Admin)
+         * @description Reset ``failed_login_attempts`` and ``locked_until`` so a locked student can sign in immediately.
+         */
+        post: operations["admin_unlock_user_v1"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/meta/constants": {
         parameters: {
             query?: never;
@@ -207,6 +743,206 @@ export interface paths {
          */
         post: operations["create_batch_template_api_v1_projects__project_id__batch_evaluation_templates_post"];
         delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/projects/{project_id}/jobs/export-deliverables": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Build a Deliverables / Project Archive (.zip) asynchronously on disk
+         * @description Enqueue a streaming disk-backed handover/deliverables `.zip` build job.
+         */
+        post: operations["start_export_deliverables_job_v1"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/projects/{project_id}/jobs/export-preflight": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Run Deliverables Pre-Flight asynchronously (avoids reverse-proxy 524 timeouts)
+         * @description Start a background deliverables pre-flight check and return a pollable job handle.
+         */
+        post: operations["start_export_preflight_job_v1"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/projects/{project_id}/jobs/import-handover": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Import a Handover Package (.zip) into an existing project asynchronously
+         * @description Persist uploaded archive into the job directory and ingest asynchronously.
+         */
+        post: operations["start_import_handover_job_v1"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/projects/{project_id}/jobs/multi-well-compute": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Execute heavy multi-well computation (SHF, FWL optimization, ML training) asynchronously
+         * @description Run heavy project-wide compute asynchronously on the Redis or local bounded pool.
+         */
+        post: operations["start_multi_well_compute_job_v1"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/projects/{project_id}/jobs/{job_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Poll status, progress, and result for an asynchronous project job
+         * @description Return current status, progress percentage, and completed payload for ``job_id``.
+         */
+        get: operations["get_project_job_status_v1"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/projects/{project_id}/jobs/{job_id}/cancel": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Request cooperative cancellation of a queued or running project job
+         * @description Mark an active job as cancelled.
+         */
+        post: operations["cancel_project_job_v1"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/projects/{project_id}/jobs/{job_id}/download": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Download completed binary artifact (e.g. .zip) for an asynchronous project job
+         * @description Stream a completed job's disk artifact directly to the client.
+         */
+        get: operations["download_project_job_artifact_v1"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/projects/{project_id}/members": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List project members and assignable users (Project Admin or Global Admin)
+         * @description Return all members on ``project_id`` plus assignable active users for the member picker.
+         */
+        get: operations["list_project_members_v1"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/projects/{project_id}/members/bulk": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Bulk add, update, or remove project members (Project Admin or Global Admin)
+         * @description Apply multiple member role changes on ``project_id`` in a single transaction.
+         */
+        post: operations["bulk_upsert_project_members_v1"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/projects/{project_id}/members/{user_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Remove a user from a project (Project Admin or Global Admin)
+         * @description Revoke a user's access to ``project_id`` (clearing hidden creator ownership if needed).
+         */
+        delete: operations["remove_project_member_v1"];
         options?: never;
         head?: never;
         patch?: never;
@@ -539,6 +1275,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/workspace/banner": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get active workspace announcement banner and AI assistant policy
+         * @description Return active global announcement banner and default AI assistant policy for workbench UI.
+         */
+        get: operations["get_workspace_banner_v1"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/quick_pp/assistant/apply-preview": {
         parameters: {
             query?: never;
@@ -588,7 +1344,7 @@ export interface paths {
         };
         /**
          * List supported LLM & MCP providers for UI switcher
-         * @description Return available agent providers, models, and MCP tool definitions for the Svelte UI drawer.
+         * @description Return available agent providers, models, active AI lab policy, and MCP tool definitions.
          */
         get: operations["list_assistant_providers_quick_pp_assistant_providers_get"];
         put?: never;
@@ -670,7 +1426,7 @@ export interface paths {
         put?: never;
         /**
          * Complete NEW_PASSWORD_REQUIRED challenge and transition to MFA setup
-         * @description Set permanent password for an invited user and transition to MFA challenge.
+         * @description Set permanent password for an invited user and transition to MFA challenge (or sign in if MFA optional).
          */
         post: operations["auth_challenge_new_password_quick_pp_auth_challenge_new_password_post"];
         delete?: never;
@@ -748,7 +1504,7 @@ export interface paths {
         };
         /**
          * Get current authenticated user profile
-         * @description Return the authenticated user's profile, project memberships, and quick_pp version.
+         * @description Return the authenticated user's profile, project memberships, capabilities, and quick_pp version.
          */
         get: operations["auth_me_quick_pp_auth_me_get"];
         put?: never;
@@ -2627,7 +3383,7 @@ export interface paths {
         };
         /**
          * Generate well log plot directly
-         * @description Generate and return the Plotly well log JSON directly.
+         * @description Generate and return the Plotly well log JSON directly without double serialization.
          */
         get: operations["get_well_log_plot_quick_pp_plotter_projects__project_id__wells__well_name__log_get"];
         put?: never;
@@ -2764,7 +3520,7 @@ export interface paths {
         };
         /**
          * List generated reports for a project
-         * @description Return metadata for reports generated in this project.
+         * @description Return metadata for reports generated in this project across all workers.
          */
         get: operations["api_list_project_reports_quick_pp_projects__project_id__reports_get"];
         put?: never;
@@ -3946,7 +4702,7 @@ export interface paths {
         post?: never;
         /**
          * Remove a user from a project (Admin only)
-         * @description Revoke a user's access to a project.
+         * @description Revoke a user's access to a project (also clears hidden creator ownership if applicable).
          */
         delete: operations["uam_remove_project_member_quick_pp_uam_projects__project_id__members__user_id__delete"];
         options?: never;
@@ -5730,6 +6486,30 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        /**
+         * AdminAuditLogsResponse
+         * @description Paginated & filtered audit log response.
+         */
+        AdminAuditLogsResponse: {
+            /** Limit */
+            limit: number;
+            /** Logs */
+            logs?: components["schemas"]["AuditLogEntryItem"][];
+            /** Offset */
+            offset: number;
+            /** Total */
+            total: number;
+        };
+        /**
+         * AdminCancelUserJobsResponse
+         * @description Count of active jobs cancelled for a specific user.
+         */
+        AdminCancelUserJobsResponse: {
+            /** Cancelled Count */
+            cancelled_count: number;
+            /** User Id */
+            user_id: number;
+        };
         /** AdminInviteUserRequest */
         AdminInviteUserRequest: {
             /**
@@ -5742,10 +6522,20 @@ export interface components {
             /** Email */
             email: string;
             /**
+             * Expires At
+             * @description Optional ISO-8601 UTC account expiration timestamp
+             */
+            expires_at?: string | null;
+            /**
              * Full Name
              * @default
              */
             full_name: string | null;
+            /**
+             * Mfa Required
+             * @description Optional per-user MFA override (None = inherit policy)
+             */
+            mfa_required?: boolean | null;
             /** Project Assignments */
             project_assignments?: components["schemas"]["ProjectRoleAssignment"][];
             /**
@@ -5757,18 +6547,387 @@ export interface components {
             /** Username */
             username: string;
         };
+        /**
+         * AdminJobCounts
+         * @description Aggregate job counts by lifecycle state.
+         */
+        AdminJobCounts: {
+            /**
+             * Cancelled
+             * @default 0
+             */
+            cancelled: number;
+            /**
+             * Completed
+             * @default 0
+             */
+            completed: number;
+            /**
+             * Failed
+             * @default 0
+             */
+            failed: number;
+            /**
+             * Queued
+             * @default 0
+             */
+            queued: number;
+            /**
+             * Running
+             * @default 0
+             */
+            running: number;
+            /**
+             * Total
+             * @default 0
+             */
+            total: number;
+        };
+        /**
+         * AdminJobItem
+         * @description Admin-facing summary row for a background job across any project.
+         */
+        AdminJobItem: {
+            /** Artifact Filename */
+            artifact_filename?: string | null;
+            /** Artifact Size Bytes */
+            artifact_size_bytes?: number | null;
+            /**
+             * Cancel Requested
+             * @default false
+             */
+            cancel_requested: boolean;
+            /** Created At */
+            created_at?: number | null;
+            /**
+             * Download Ready
+             * @default false
+             */
+            download_ready: boolean;
+            /** Elapsed Seconds */
+            elapsed_seconds?: number | null;
+            /** Error */
+            error?: string | null;
+            /** Error Code */
+            error_code?: string | null;
+            /** Expires At */
+            expires_at?: number | null;
+            /** Heartbeat At */
+            heartbeat_at?: number | null;
+            /** Job Id */
+            job_id: string;
+            /** Job Type */
+            job_type: string;
+            /** Progress */
+            progress: number;
+            /** Project Id */
+            project_id: number;
+            /** Project Name */
+            project_name?: string | null;
+            /** Queue Position */
+            queue_position?: number | null;
+            /**
+             * Stage
+             * @default
+             */
+            stage: string;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "queued" | "running" | "completed" | "failed" | "cancelled";
+            /** Submitted By User Id */
+            submitted_by_user_id?: number | null;
+            /** Submitted By Username */
+            submitted_by_username?: string | null;
+            /** Updated At */
+            updated_at?: number | null;
+            /** Worker Id */
+            worker_id?: string | null;
+        };
+        /**
+         * AdminJobsMonitorResponse
+         * @description Combined server queue health and recent/active job list for global admins.
+         */
+        AdminJobsMonitorResponse: {
+            /** Generated At */
+            generated_at: number;
+            /** Jobs */
+            jobs?: components["schemas"]["AdminJobItem"][];
+            overview: components["schemas"]["AdminJobsOverview"];
+        };
+        /**
+         * AdminJobsOverview
+         * @description Queue backend health, active worker telemetry, and temp storage footprint.
+         */
+        AdminJobsOverview: {
+            /** Active Workers */
+            active_workers?: string[];
+            /**
+             * Backend Mode
+             * @enum {string}
+             */
+            backend_mode: "redis" | "local";
+            counts: components["schemas"]["AdminJobCounts"];
+            /**
+             * Heartbeat Timeout Seconds
+             * @default 180
+             */
+            heartbeat_timeout_seconds: number;
+            /**
+             * Jobs Dir Bytes
+             * @default 0
+             */
+            jobs_dir_bytes: number;
+            /**
+             * Local Max Workers
+             * @default 2
+             */
+            local_max_workers: number;
+            /**
+             * Max Disk Bytes
+             * @default 0
+             */
+            max_disk_bytes: number;
+            /**
+             * Parquet Cache Bytes
+             * @default 0
+             */
+            parquet_cache_bytes: number;
+            /**
+             * Queue Depth
+             * @default 0
+             */
+            queue_depth: number;
+            /** Queue Key */
+            queue_key: string;
+            /**
+             * Redis Connected
+             * @default false
+             */
+            redis_connected: boolean;
+            /** Redis Error */
+            redis_error?: string | null;
+        };
+        /**
+         * AdminLabHealthResponse
+         * @description Live server & lab capacity health metrics.
+         */
+        AdminLabHealthResponse: {
+            /**
+             * Active Cohorts
+             * @default 0
+             */
+            active_cohorts: number;
+            /**
+             * Active Users 15M
+             * @default 0
+             */
+            active_users_15m: number;
+            /** Active Workers */
+            active_workers?: string[];
+            /**
+             * Db Dialect
+             * @default sqlite
+             */
+            db_dialect: string;
+            /** Db Pool Checked Out */
+            db_pool_checked_out?: number | null;
+            /** Db Pool Overflow */
+            db_pool_overflow?: number | null;
+            /** Db Pool Size */
+            db_pool_size?: number | null;
+            /**
+             * Generated At
+             * @default
+             */
+            generated_at: string;
+            /**
+             * Jobs Dir Bytes
+             * @default 0
+             */
+            jobs_dir_bytes: number;
+            /**
+             * Jobs Queue Depth
+             * @default 0
+             */
+            jobs_queue_depth: number;
+            /**
+             * Jobs Running
+             * @default 0
+             */
+            jobs_running: number;
+            /**
+             * Locked Out Users
+             * @default 0
+             */
+            locked_out_users: number;
+            /**
+             * Locked Projects
+             * @default 0
+             */
+            locked_projects: number;
+            /**
+             * Parquet Cache Bytes
+             * @default 0
+             */
+            parquet_cache_bytes: number;
+            /**
+             * Template Projects
+             * @default 0
+             */
+            template_projects: number;
+            /**
+             * Total Projects
+             * @default 0
+             */
+            total_projects: number;
+            /**
+             * Total Users
+             * @default 0
+             */
+            total_users: number;
+            /**
+             * Uploads Dir Bytes
+             * @default 0
+             */
+            uploads_dir_bytes: number;
+        };
+        /**
+         * AdminProjectSummaryItem
+         * @description Rich project governance inventory row.
+         */
+        AdminProjectSummaryItem: {
+            /** Cohort Code */
+            cohort_code?: string | null;
+            /** Cohort Id */
+            cohort_id?: number | null;
+            /**
+             * Created At
+             * @default
+             */
+            created_at: string;
+            /**
+             * Description
+             * @default
+             */
+            description: string;
+            /**
+             * Is Locked
+             * @default false
+             */
+            is_locked: boolean;
+            /**
+             * Is Template
+             * @default false
+             */
+            is_template: boolean;
+            /** Locked At */
+            locked_at?: string | null;
+            /** Locked By */
+            locked_by?: number | null;
+            /**
+             * Member Count
+             * @default 0
+             */
+            member_count: number;
+            /** Members */
+            members?: components["schemas"]["ProjectMemberItem"][];
+            /** Name */
+            name: string;
+            /** Owner User Id */
+            owner_user_id?: number | null;
+            /** Owner Username */
+            owner_username?: string | null;
+            /**
+             * Parquet Bytes
+             * @default 0
+             */
+            parquet_bytes: number;
+            /**
+             * Poro Sat Basis
+             * @default total
+             */
+            poro_sat_basis: string;
+            /** Project Id */
+            project_id: number;
+            /** Template Source Id */
+            template_source_id?: number | null;
+            /**
+             * Updated At
+             * @default
+             */
+            updated_at: string;
+            /**
+             * Well Count
+             * @default 0
+             */
+            well_count: number;
+        };
+        /**
+         * AdminProjectsListResponse
+         * @description Inventory of projects accessible for governance.
+         */
+        AdminProjectsListResponse: {
+            /** Projects */
+            projects?: components["schemas"]["AdminProjectSummaryItem"][];
+        };
+        /**
+         * AdminStorageCleanupResponse
+         * @description Counts of stale artifacts removed by an on-demand storage hygiene sweep.
+         */
+        AdminStorageCleanupResponse: {
+            overview: components["schemas"]["AdminJobsOverview"];
+            /** Summary */
+            summary: {
+                [key: string]: number;
+            };
+            /** Total Removed */
+            total_removed: number;
+        };
         /** AdminUpdateUserRequest */
         AdminUpdateUserRequest: {
+            /**
+             * Clear Expires At
+             * @default false
+             */
+            clear_expires_at: boolean;
+            /**
+             * Clear Mfa Override
+             * @default false
+             */
+            clear_mfa_override: boolean;
             /** Email */
             email?: string | null;
+            /** Expires At */
+            expires_at?: string | null;
             /** Full Name */
             full_name?: string | null;
             /** Is Active */
             is_active?: boolean | null;
+            /** Mfa Required */
+            mfa_required?: boolean | null;
             /** Project Assignments */
             project_assignments?: components["schemas"]["ProjectRoleAssignment"][] | null;
             /** Role */
             role?: string | null;
+            /**
+             * Unlock Account
+             * @default false
+             */
+            unlock_account: boolean;
+        };
+        /**
+         * AdminUserActionResponse
+         * @description Result payload for admin user security actions.
+         */
+        AdminUserActionResponse: {
+            /** Message */
+            message: string;
+            /** User Id */
+            user_id: number;
+            /** Username */
+            username: string;
         };
         /** AgentChatRequest */
         AgentChatRequest: {
@@ -6022,6 +7181,20 @@ export interface components {
              */
             total_rows: number;
         };
+        /**
+         * AnnouncementBannerConfig
+         * @description Optional workspace-wide announcement banner displayed in the workbench.
+         */
+        AnnouncementBannerConfig: {
+            /**
+             * Level
+             * @default info
+             * @enum {string}
+             */
+            level: "info" | "warning" | "critical";
+            /** Message */
+            message: string;
+        };
         /** ApplyAgentPreviewRequest */
         ApplyAgentPreviewRequest: {
             /**
@@ -6048,6 +7221,94 @@ export interface components {
             user_id?: number | null;
         };
         /**
+         * AsyncJobStatusResponse
+         * @description Unified status/progress payload returned by async job submit and poll routes.
+         */
+        AsyncJobStatusResponse: {
+            /** Artifact Filename */
+            artifact_filename?: string | null;
+            /** Artifact Size Bytes */
+            artifact_size_bytes?: number | null;
+            /**
+             * Cancel Requested
+             * @default false
+             */
+            cancel_requested: boolean;
+            /** Created At */
+            created_at?: number | null;
+            /**
+             * Download Ready
+             * @default false
+             */
+            download_ready: boolean;
+            /** Error */
+            error?: string | null;
+            /** Error Code */
+            error_code?: string | null;
+            /** Expires At */
+            expires_at?: number | null;
+            /** Job Id */
+            job_id: string;
+            /** Job Type */
+            job_type: string;
+            /** Progress */
+            progress: number;
+            /** Project Id */
+            project_id: number;
+            /** Queue Position */
+            queue_position?: number | null;
+            /** Result */
+            result?: {
+                [key: string]: unknown;
+            } | null;
+            /**
+             * Stage
+             * @default
+             */
+            stage: string;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "queued" | "running" | "completed" | "failed" | "cancelled";
+            /** Submitted By User Id */
+            submitted_by_user_id?: number | null;
+            /** Submitted By Username */
+            submitted_by_username?: string | null;
+            /** Updated At */
+            updated_at?: number | null;
+        };
+        /**
+         * AuditLogEntryItem
+         * @description Structured security/mutation audit log row.
+         */
+        AuditLogEntryItem: {
+            /** Action */
+            action: string;
+            /** Changes */
+            changes?: {
+                [key: string]: unknown;
+            };
+            /** Log Id */
+            log_id: number;
+            /** Record Id */
+            record_id?: string | null;
+            /** Table Name */
+            table_name: string;
+            /**
+             * Timestamp
+             * @default
+             */
+            timestamp: string;
+            /** User Id */
+            user_id?: number | null;
+            /**
+             * Username
+             * @default system
+             */
+            username: string;
+        };
+        /**
          * AutoClassifyOptions
          * @description Configuration options for automatic mobility/supercharge quality flagging and phase clustering.
          */
@@ -6069,6 +7330,33 @@ export interface components {
              * @description Supercharge threshold (display pressure unit); 0 = automatic (2.5 x MAD)
              */
             ransac_residual_threshold?: number | null;
+        };
+        /**
+         * AvailableUserSummary
+         * @description Safe user summary for project member pickers.
+         */
+        AvailableUserSummary: {
+            /** Email */
+            email: string;
+            /**
+             * Full Name
+             * @default
+             */
+            full_name: string;
+            /**
+             * Global Role
+             * @default user
+             */
+            global_role: string;
+            /**
+             * Is Active
+             * @default true
+             */
+            is_active: boolean;
+            /** User Id */
+            user_id: number;
+            /** Username */
+            username: string;
         };
         /**
          * BatchEvaluationApplyRequest
@@ -6227,10 +7515,158 @@ export interface components {
             /** Files */
             files: string[];
         };
+        /** Body_start_import_handover_job_v1 */
+        Body_start_import_handover_job_v1: {
+            /** File */
+            file: string;
+            /**
+             * Overwrite Existing
+             * @default true
+             */
+            overwrite_existing: boolean;
+            /** Project Name */
+            project_name?: string | null;
+        };
         /** Body_well_surveys_preview_project_quick_pp_database_projects__project_id__well_surveys_preview_post */
         Body_well_surveys_preview_project_quick_pp_database_projects__project_id__well_surveys_preview_post: {
             /** File */
             file: string;
+        };
+        /**
+         * BulkInviteRequest
+         * @description Bulk onboard students from structured rows or raw CSV text.
+         */
+        BulkInviteRequest: {
+            /** Base Url */
+            base_url?: string | null;
+            /** Csv Text */
+            csv_text?: string | null;
+            /**
+             * Dry Run
+             * @default false
+             */
+            dry_run: boolean;
+            /** Rows */
+            rows?: components["schemas"]["BulkInviteRowInput"][];
+        };
+        /**
+         * BulkInviteResponse
+         * @description Aggregate bulk invite result plus downloadable CSV for offline distribution.
+         */
+        BulkInviteResponse: {
+            /** Cohort Code */
+            cohort_code: string;
+            /** Cohort Id */
+            cohort_id: number;
+            /** Created Count */
+            created_count: number;
+            /**
+             * Credentials Csv
+             * @default
+             */
+            credentials_csv: string;
+            /** Dry Run */
+            dry_run: boolean;
+            /** Enrolled Existing Count */
+            enrolled_existing_count: number;
+            /** Error Count */
+            error_count: number;
+            /** Results */
+            results?: components["schemas"]["BulkInviteResultRow"][];
+        };
+        /**
+         * BulkInviteResultRow
+         * @description Per-row outcome of bulk cohort onboarding.
+         */
+        BulkInviteResultRow: {
+            /**
+             * Cohort Role
+             * @default student
+             */
+            cohort_role: string;
+            /**
+             * Detail
+             * @default
+             */
+            detail: string;
+            /** Email */
+            email: string;
+            /**
+             * Full Name
+             * @default
+             */
+            full_name: string;
+            /** Group Label */
+            group_label?: string | null;
+            /** Invite Url */
+            invite_url?: string | null;
+            /**
+             * Outcome
+             * @enum {string}
+             */
+            outcome: "created" | "enrolled_existing" | "error";
+            /** Temp Password */
+            temp_password?: string | null;
+            /** Username */
+            username: string;
+        };
+        /**
+         * BulkInviteRowInput
+         * @description One student/staff row for bulk cohort onboarding.
+         */
+        BulkInviteRowInput: {
+            /**
+             * Cohort Role
+             * @default student
+             * @enum {string}
+             */
+            cohort_role: "student" | "ta" | "instructor";
+            /** Email */
+            email: string;
+            /**
+             * Full Name
+             * @default
+             */
+            full_name: string;
+            /** Group Label */
+            group_label?: string | null;
+            /** Username */
+            username: string;
+        };
+        /**
+         * BulkMemberUpdateEntry
+         * @description One membership mutation; ``role=""`` removes the user from the project.
+         */
+        BulkMemberUpdateEntry: {
+            /**
+             * Role
+             * @enum {string}
+             */
+            role: "" | "viewer" | "editor" | "admin";
+            /** User Id */
+            user_id: number;
+        };
+        /**
+         * BulkProjectMembersRequest
+         * @description Bulk add/update/remove members on a single project.
+         */
+        BulkProjectMembersRequest: {
+            /** Assignments */
+            assignments?: components["schemas"]["BulkMemberUpdateEntry"][];
+        };
+        /**
+         * BulkProjectMembersResponse
+         * @description Result summary of bulk member assignment.
+         */
+        BulkProjectMembersResponse: {
+            /** Members */
+            members?: components["schemas"]["ProjectMemberItem"][];
+            /** Project Id */
+            project_id: number;
+            /** Removed Count */
+            removed_count: number;
+            /** Updated Count */
+            updated_count: number;
         };
         /** CarbonateDataPoint */
         CarbonateDataPoint: {
@@ -6395,6 +7831,400 @@ export interface components {
              * @description Optional list of zone names to evaluate
              */
             zones?: string[] | null;
+        };
+        /**
+         * CohortArchiveRequest
+         * @description Semester-end archival options for a cohort.
+         */
+        CohortArchiveRequest: {
+            /**
+             * Disable Students
+             * @default false
+             */
+            disable_students: boolean;
+            /**
+             * Freeze Projects
+             * @default true
+             */
+            freeze_projects: boolean;
+        };
+        /**
+         * CohortArchiveResponse
+         * @description Summary of cohort semester-end archival.
+         */
+        CohortArchiveResponse: {
+            /** Cohort Id */
+            cohort_id: number;
+            /** Disabled Students */
+            disabled_students: number;
+            /** Frozen Projects */
+            frozen_projects: number;
+            /** Is Archived */
+            is_archived: boolean;
+        };
+        /**
+         * CohortCreateRequest
+         * @description Create a new course/lab cohort.
+         */
+        CohortCreateRequest: {
+            /**
+             * Ai Policy
+             * @default inherit
+             * @enum {string}
+             */
+            ai_policy: "inherit" | "enabled" | "native_only" | "disabled";
+            /** Code */
+            code: string;
+            /** Default Lock At */
+            default_lock_at?: string | null;
+            /**
+             * Description
+             * @default
+             */
+            description: string;
+            /** Expires At */
+            expires_at?: string | null;
+            /**
+             * Mfa Policy
+             * @default inherit
+             * @enum {string}
+             */
+            mfa_policy: "inherit" | "required" | "optional";
+            /** Name */
+            name: string;
+        };
+        /**
+         * CohortFreezeResponse
+         * @description Result of freezing or unfreezing all projects in a cohort.
+         */
+        CohortFreezeResponse: {
+            /** Affected Projects */
+            affected_projects: number;
+            /** Cohort Id */
+            cohort_id: number;
+            /** Is Locked */
+            is_locked: boolean;
+        };
+        /**
+         * CohortListResponse
+         * @description List of cohorts visible to the caller.
+         */
+        CohortListResponse: {
+            /** Cohorts */
+            cohorts?: components["schemas"]["CohortSummaryItem"][];
+        };
+        /**
+         * CohortMemberItem
+         * @description Member enrolled in a cohort.
+         */
+        CohortMemberItem: {
+            /**
+             * Cohort Role
+             * @enum {string}
+             */
+            cohort_role: "student" | "ta" | "instructor";
+            /** Email */
+            email: string;
+            /**
+             * Full Name
+             * @default
+             */
+            full_name: string;
+            /**
+             * Global Role
+             * @default user
+             */
+            global_role: string;
+            /** Group Label */
+            group_label?: string | null;
+            /**
+             * Is Active
+             * @default true
+             */
+            is_active: boolean;
+            /**
+             * Is Locked Out
+             * @default false
+             */
+            is_locked_out: boolean;
+            /**
+             * Mfa Enabled
+             * @default false
+             */
+            mfa_enabled: boolean;
+            /**
+             * Status
+             * @default CONFIRMED
+             */
+            status: string;
+            /** User Id */
+            user_id: number;
+            /** Username */
+            username: string;
+        };
+        /**
+         * CohortMemberUpsertEntry
+         * @description Enroll or update a user inside a cohort.
+         */
+        CohortMemberUpsertEntry: {
+            /** Group Label */
+            group_label?: string | null;
+            /**
+             * Role
+             * @default student
+             * @enum {string}
+             */
+            role: "student" | "ta" | "instructor";
+            /** User Id */
+            user_id: number;
+        };
+        /**
+         * CohortMembersResponse
+         * @description Members enrolled in a cohort.
+         */
+        CohortMembersResponse: {
+            cohort: components["schemas"]["CohortSummaryItem"];
+            /** Members */
+            members?: components["schemas"]["CohortMemberItem"][];
+        };
+        /**
+         * CohortMembersUpsertRequest
+         * @description Batch upsert cohort memberships.
+         */
+        CohortMembersUpsertRequest: {
+            /** Members */
+            members?: components["schemas"]["CohortMemberUpsertEntry"][];
+        };
+        /**
+         * CohortProgressItem
+         * @description Grading/progress row for one project in a cohort.
+         */
+        CohortProgressItem: {
+            /**
+             * Calc Runs Count
+             * @default 0
+             */
+            calc_runs_count: number;
+            /** Completed Modules */
+            completed_modules?: string[];
+            /** Group Label */
+            group_label?: string | null;
+            /**
+             * Is Locked
+             * @default false
+             */
+            is_locked: boolean;
+            /** Last Calc At */
+            last_calc_at?: string | null;
+            /** Project Id */
+            project_id: number;
+            /** Project Name */
+            project_name: string;
+            /** Student Usernames */
+            student_usernames?: string[];
+            /** Template Source Id */
+            template_source_id?: number | null;
+            /**
+             * Updated At
+             * @default
+             */
+            updated_at: string;
+            /**
+             * Well Count
+             * @default 0
+             */
+            well_count: number;
+        };
+        /**
+         * CohortProgressResponse
+         * @description Cohort-wide grading/progress snapshot.
+         */
+        CohortProgressResponse: {
+            cohort: components["schemas"]["CohortSummaryItem"];
+            /** Items */
+            items?: components["schemas"]["CohortProgressItem"][];
+        };
+        /**
+         * CohortProvisionRequest
+         * @description Clone a Master Template project to students or lab groups in a cohort.
+         */
+        CohortProvisionRequest: {
+            /**
+             * Async Mode
+             * @default true
+             */
+            async_mode: boolean;
+            /**
+             * Mode
+             * @default per_student
+             * @enum {string}
+             */
+            mode: "per_student" | "per_group";
+            /** Name Prefix */
+            name_prefix?: string | null;
+            /**
+             * Skip Existing
+             * @default true
+             */
+            skip_existing: boolean;
+            /** Template Project Id */
+            template_project_id: number;
+        };
+        /**
+         * CohortProvisionResponse
+         * @description Immediate or async job handle for cohort workspace provisioning.
+         */
+        CohortProvisionResponse: {
+            /** Async Job */
+            async_job?: {
+                [key: string]: unknown;
+            } | null;
+            /** Cohort Id */
+            cohort_id: number;
+            /**
+             * Created Count
+             * @default 0
+             */
+            created_count: number;
+            /** Created Projects */
+            created_projects?: {
+                [key: string]: unknown;
+            }[];
+            /** Mode */
+            mode: string;
+            /**
+             * Skipped Count
+             * @default 0
+             */
+            skipped_count: number;
+            /** Skipped Names */
+            skipped_names?: string[];
+        };
+        /**
+         * CohortStudentTriageRequest
+         * @description Scoped TA/Instructor triage action on a student in their cohort.
+         */
+        CohortStudentTriageRequest: {
+            /**
+             * Action
+             * @enum {string}
+             */
+            action: "reset_mfa" | "unlock" | "reinvite";
+            /** Base Url */
+            base_url?: string | null;
+        };
+        /**
+         * CohortStudentTriageResponse
+         * @description Outcome of a scoped TA/Instructor student triage action.
+         */
+        CohortStudentTriageResponse: {
+            /** Action */
+            action: string;
+            /** Cohort Id */
+            cohort_id: number;
+            /** Invitation */
+            invitation?: {
+                [key: string]: unknown;
+            } | null;
+            /** Message */
+            message: string;
+            /** User Id */
+            user_id: number;
+            /** Username */
+            username: string;
+        };
+        /**
+         * CohortSummaryItem
+         * @description Cohort overview row for Admin/Instructor console.
+         */
+        CohortSummaryItem: {
+            /**
+             * Ai Policy
+             * @default inherit
+             * @enum {string}
+             */
+            ai_policy: "inherit" | "enabled" | "native_only" | "disabled";
+            /** Code */
+            code: string;
+            /** Cohort Id */
+            cohort_id: number;
+            /**
+             * Created At
+             * @default
+             */
+            created_at: string;
+            /** Default Lock At */
+            default_lock_at?: string | null;
+            /**
+             * Description
+             * @default
+             */
+            description: string;
+            /** Expires At */
+            expires_at?: string | null;
+            /**
+             * Is Archived
+             * @default false
+             */
+            is_archived: boolean;
+            /**
+             * Locked Project Count
+             * @default 0
+             */
+            locked_project_count: number;
+            /**
+             * Mfa Policy
+             * @default inherit
+             * @enum {string}
+             */
+            mfa_policy: "inherit" | "required" | "optional";
+            /** Name */
+            name: string;
+            /**
+             * Project Count
+             * @default 0
+             */
+            project_count: number;
+            /**
+             * Staff Count
+             * @default 0
+             */
+            staff_count: number;
+            /**
+             * Student Count
+             * @default 0
+             */
+            student_count: number;
+        };
+        /**
+         * CohortUpdateRequest
+         * @description Update cohort metadata or policies.
+         */
+        CohortUpdateRequest: {
+            /** Ai Policy */
+            ai_policy?: ("inherit" | "enabled" | "native_only" | "disabled") | null;
+            /**
+             * Clear Default Lock At
+             * @default false
+             */
+            clear_default_lock_at: boolean;
+            /**
+             * Clear Expires At
+             * @default false
+             */
+            clear_expires_at: boolean;
+            /** Default Lock At */
+            default_lock_at?: string | null;
+            /** Description */
+            description?: string | null;
+            /** Expires At */
+            expires_at?: string | null;
+            /** Is Archived */
+            is_archived?: boolean | null;
+            /** Mfa Policy */
+            mfa_policy?: ("inherit" | "required" | "optional") | null;
+            /** Name */
+            name?: string | null;
         };
         /**
          * CoreBasisSummary
@@ -8828,6 +10658,21 @@ export interface components {
             rhob: number;
         };
         /**
+         * MultiWellComputeJobRequest
+         * @description Request wrapper for launching heavy multi-well compute asynchronously.
+         */
+        MultiWellComputeJobRequest: {
+            /**
+             * Operation
+             * @enum {string}
+             */
+            operation: "shf_compute" | "optimize_fwl" | "ml_train";
+            /** Payload */
+            payload?: {
+                [key: string]: unknown;
+            };
+        };
+        /**
          * MultiWellKhParityRequest
          * @description Request payload for multi-well Static-Dynamic kh parity evaluation.
          */
@@ -9202,6 +11047,89 @@ export interface components {
             /** Test Quality */
             test_quality?: string | null;
         };
+        /**
+         * ProjectGovernanceResponse
+         * @description Updated project governance state.
+         */
+        ProjectGovernanceResponse: {
+            /** Cohort Id */
+            cohort_id?: number | null;
+            /** Is Locked */
+            is_locked: boolean;
+            /** Is Template */
+            is_template: boolean;
+            /** Locked At */
+            locked_at?: string | null;
+            /** Locked By */
+            locked_by?: number | null;
+            /** Name */
+            name: string;
+            /** Owner User Id */
+            owner_user_id?: number | null;
+            /** Project Id */
+            project_id: number;
+        };
+        /**
+         * ProjectGovernanceUpdateRequest
+         * @description Request payload for updating project governance metadata.
+         */
+        ProjectGovernanceUpdateRequest: {
+            /**
+             * Clear Cohort
+             * @default false
+             */
+            clear_cohort: boolean;
+            /**
+             * Clear Owner
+             * @default false
+             */
+            clear_owner: boolean;
+            /** Cohort Id */
+            cohort_id?: number | null;
+            /** Is Locked */
+            is_locked?: boolean | null;
+            /** Is Template */
+            is_template?: boolean | null;
+            /** Owner User Id */
+            owner_user_id?: number | null;
+        };
+        /**
+         * ProjectMemberItem
+         * @description Single user membership entry for a project.
+         */
+        ProjectMemberItem: {
+            /** Email */
+            email: string;
+            /**
+             * Full Name
+             * @default
+             */
+            full_name: string;
+            /**
+             * Global Role
+             * @default user
+             */
+            global_role: string;
+            /**
+             * Is Active
+             * @default true
+             */
+            is_active: boolean;
+            /**
+             * Is Owner
+             * @default false
+             */
+            is_owner: boolean;
+            /**
+             * Project Role
+             * @enum {string}
+             */
+            project_role: "viewer" | "editor" | "admin";
+            /** User Id */
+            user_id: number;
+            /** Username */
+            username: string;
+        };
         /** ProjectMemberUpsertRequest */
         ProjectMemberUpsertRequest: {
             /**
@@ -9212,6 +11140,27 @@ export interface components {
             role: string;
             /** User Id */
             user_id: number;
+        };
+        /**
+         * ProjectMembersResponse
+         * @description Members list and assignable user directory for a project.
+         */
+        ProjectMembersResponse: {
+            /** Available Users */
+            available_users?: components["schemas"]["AvailableUserSummary"][];
+            /**
+             * Is Locked
+             * @default false
+             */
+            is_locked: boolean;
+            /** Members */
+            members?: components["schemas"]["ProjectMemberItem"][];
+            /** Owner User Id */
+            owner_user_id?: number | null;
+            /** Project Id */
+            project_id: number;
+            /** Project Name */
+            project_name: string;
         };
         /** ProjectRoleAssignment */
         ProjectRoleAssignment: {
@@ -10042,6 +11991,30 @@ export interface components {
              * @description Optional updated section title
              */
             title?: string | null;
+        };
+        /**
+         * ResetFromTemplateRequest
+         * @description Optional template override when resetting a student project.
+         */
+        ResetFromTemplateRequest: {
+            /** Template Project Id */
+            template_project_id?: number | null;
+        };
+        /**
+         * ResetFromTemplateResponse
+         * @description Result of resetting a project back to its template.
+         */
+        ResetFromTemplateResponse: {
+            /** Name */
+            name: string;
+            /** Project Id */
+            project_id: number;
+            /** Template Name */
+            template_name: string;
+            /** Template Source Id */
+            template_source_id: number;
+            /** Well Count */
+            well_count: number;
         };
         /** RwFromSPInput */
         RwFromSPInput: {
@@ -12264,6 +14237,19 @@ export interface components {
              * @description List of zone names to filter
              */
             zones?: string[] | null;
+        };
+        /**
+         * WorkspaceBannerResponse
+         * @description Lightweight workspace banner and AI policy payload for active browsers.
+         */
+        WorkspaceBannerResponse: {
+            /**
+             * Ai Assistant Policy
+             * @default enabled
+             * @enum {string}
+             */
+            ai_assistant_policy: "enabled" | "native_only" | "disabled";
+            announcement_banner?: components["schemas"]["AnnouncementBannerConfig"] | null;
         };
         /** WorkspaceBatchCoreShiftRequest */
         WorkspaceBatchCoreShiftRequest: {
@@ -18769,6 +20755,81 @@ export interface components {
              */
             well_names?: string[];
         };
+        /**
+         * WorkspaceSettingsPatchRequest
+         * @description Partial update payload for workspace governance settings.
+         */
+        WorkspaceSettingsPatchRequest: {
+            /** Ai Assistant Policy */
+            ai_assistant_policy?: ("enabled" | "native_only" | "disabled") | null;
+            announcement_banner?: components["schemas"]["AnnouncementBannerConfig"] | null;
+            /**
+             * Clear Announcement Banner
+             * @default false
+             */
+            clear_announcement_banner: boolean;
+            /** Default Mfa Policy */
+            default_mfa_policy?: ("required" | "optional") | null;
+            /** Invite Ttl Hours */
+            invite_ttl_hours?: number | null;
+            /** Max Active Jobs Per User */
+            max_active_jobs_per_user?: number | null;
+            /** Max Projects Per User */
+            max_projects_per_user?: number | null;
+            /** Openrouter Allowed Models */
+            openrouter_allowed_models?: string[] | null;
+            /** Openrouter Daily User Limit */
+            openrouter_daily_user_limit?: number | null;
+            /** Project Creation Policy */
+            project_creation_policy?: ("all_users" | "admins_and_instructors" | "admins_only") | null;
+        };
+        /**
+         * WorkspaceSettingsPayload
+         * @description Workspace-wide governance & university lab policy settings.
+         */
+        WorkspaceSettingsPayload: {
+            /**
+             * Ai Assistant Policy
+             * @default enabled
+             * @enum {string}
+             */
+            ai_assistant_policy: "enabled" | "native_only" | "disabled";
+            announcement_banner?: components["schemas"]["AnnouncementBannerConfig"] | null;
+            /**
+             * Default Mfa Policy
+             * @default required
+             * @enum {string}
+             */
+            default_mfa_policy: "required" | "optional";
+            /**
+             * Invite Ttl Hours
+             * @default 72
+             */
+            invite_ttl_hours: number;
+            /**
+             * Max Active Jobs Per User
+             * @default 2
+             */
+            max_active_jobs_per_user: number;
+            /**
+             * Max Projects Per User
+             * @default 0
+             */
+            max_projects_per_user: number;
+            /** Openrouter Allowed Models */
+            openrouter_allowed_models?: string[];
+            /**
+             * Openrouter Daily User Limit
+             * @default 50
+             */
+            openrouter_daily_user_limit: number;
+            /**
+             * Project Creation Policy
+             * @default all_users
+             * @enum {string}
+             */
+            project_creation_policy: "all_users" | "admins_and_instructors" | "admins_only";
+        };
         /** WorkspaceShfRequest */
         WorkspaceShfRequest: {
             /**
@@ -20998,6 +23059,958 @@ export interface components {
 }
 export type $defs = Record<string, never>;
 export interface operations {
+    query_admin_audit_logs_v1: {
+        parameters: {
+            query?: {
+                actor?: string | null;
+                project_id?: number | null;
+                action?: string | null;
+                outcome?: string | null;
+                request_id?: string | null;
+                from_ts?: string | null;
+                to_ts?: string | null;
+                limit?: number;
+                offset?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminAuditLogsResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    export_admin_audit_logs_v1: {
+        parameters: {
+            query?: {
+                fmt?: "csv" | "json";
+                actor?: string | null;
+                project_id?: number | null;
+                action?: string | null;
+                outcome?: string | null;
+                request_id?: string | null;
+                from_ts?: string | null;
+                to_ts?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_admin_cohorts_v1: {
+        parameters: {
+            query?: {
+                include_archived?: boolean;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CohortListResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    create_admin_cohort_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CohortCreateRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CohortSummaryItem"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    delete_admin_cohort_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                cohort_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    update_admin_cohort_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                cohort_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CohortUpdateRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CohortSummaryItem"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    archive_cohort_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                cohort_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CohortArchiveRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CohortArchiveResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    batch_export_cohort_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                cohort_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    bulk_invite_cohort_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                cohort_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BulkInviteRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BulkInviteResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    freeze_cohort_projects_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                cohort_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CohortFreezeResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_cohort_members_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                cohort_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CohortMembersResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    upsert_cohort_members_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                cohort_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CohortMembersUpsertRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CohortMembersResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    remove_cohort_member_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                cohort_id: number;
+                user_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_cohort_progress_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                cohort_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CohortProgressResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    provision_cohort_projects_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                cohort_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CohortProvisionRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CohortProvisionResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    cohort_student_triage_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                cohort_id: number;
+                user_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CohortStudentTriageRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CohortStudentTriageResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    unfreeze_cohort_projects_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                cohort_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CohortFreezeResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_admin_lab_health_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminLabHealthResponse"];
+                };
+            };
+        };
+    };
+    list_admin_jobs_v1: {
+        parameters: {
+            query?: {
+                /** @description Maximum number of jobs to return */
+                limit?: number;
+                /** @description Optional filter: all, active, queued, running, completed, failed, cancelled */
+                status?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminJobsMonitorResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    admin_cancel_user_jobs_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                user_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminCancelUserJobsResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    admin_run_storage_cleanup_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminStorageCleanupResponse"];
+                };
+            };
+        };
+    };
+    admin_cancel_job_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                job_id: string;
+                /** @description Target project ID */
+                project_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AsyncJobStatusResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_admin_projects_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminProjectsListResponse"];
+                };
+            };
+        };
+    };
+    update_project_governance_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Target project ID */
+                project_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ProjectGovernanceUpdateRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProjectGovernanceResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    reset_project_from_template_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Target project ID */
+                project_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ResetFromTemplateRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ResetFromTemplateResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_admin_settings_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkspaceSettingsPayload"];
+                };
+            };
+        };
+    };
+    update_admin_settings_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["WorkspaceSettingsPatchRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkspaceSettingsPayload"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    admin_revoke_user_invite_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                user_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminUserActionResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    admin_revoke_user_sessions_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                user_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminUserActionResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    admin_unlock_user_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                user_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminUserActionResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     get_meta_constants_v1: {
         parameters: {
             query?: never;
@@ -21047,10 +24060,10 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
-                /** @description Target well name */
-                well_name: string;
                 /** @description Target project ID */
                 project_id: number;
+                /** @description Target well name */
+                well_name: string;
             };
             cookie?: never;
         };
@@ -21413,15 +24426,363 @@ export interface operations {
             };
         };
     };
+    start_export_deliverables_job_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Target project ID */
+                project_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    [key: string]: unknown;
+                } | null;
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AsyncJobStatusResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    start_export_preflight_job_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Target project ID */
+                project_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    [key: string]: unknown;
+                } | null;
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AsyncJobStatusResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    start_import_handover_job_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Target project ID */
+                project_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "multipart/form-data": components["schemas"]["Body_start_import_handover_job_v1"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AsyncJobStatusResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    start_multi_well_compute_job_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Target project ID */
+                project_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MultiWellComputeJobRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AsyncJobStatusResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_project_job_status_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                job_id: string;
+                /** @description Target project ID */
+                project_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AsyncJobStatusResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    cancel_project_job_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                job_id: string;
+                /** @description Target project ID */
+                project_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AsyncJobStatusResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    download_project_job_artifact_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                job_id: string;
+                /** @description Target project ID */
+                project_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_project_members_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Target project ID */
+                project_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProjectMembersResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    bulk_upsert_project_members_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Target project ID */
+                project_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BulkProjectMembersRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BulkProjectMembersResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    remove_project_member_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                user_id: number;
+                /** @description Target project ID */
+                project_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BulkProjectMembersResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     get_well_workflow_basis_v1: {
         parameters: {
             query?: never;
             header?: never;
             path: {
-                /** @description Target well name */
-                well_name: string;
                 /** @description Target project ID */
                 project_id: number;
+                /** @description Target well name */
+                well_name: string;
             };
             cookie?: never;
         };
@@ -21888,10 +25249,10 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
-                /** @description Target well name */
-                well_name: string;
                 /** @description Target project ID */
                 project_id: number;
+                /** @description Target well name */
+                well_name: string;
             };
             cookie?: never;
         };
@@ -21928,10 +25289,10 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
-                /** @description Target well name */
-                well_name: string;
                 /** @description Target project ID */
                 project_id: number;
+                /** @description Target well name */
+                well_name: string;
             };
             cookie?: never;
         };
@@ -21968,10 +25329,10 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
-                /** @description Target well name */
-                well_name: string;
                 /** @description Target project ID */
                 project_id: number;
+                /** @description Target well name */
+                well_name: string;
             };
             cookie?: never;
         };
@@ -22008,10 +25369,10 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
-                /** @description Target well name */
-                well_name: string;
                 /** @description Target project ID */
                 project_id: number;
+                /** @description Target well name */
+                well_name: string;
             };
             cookie?: never;
         };
@@ -22049,10 +25410,10 @@ export interface operations {
             };
             header?: never;
             path: {
-                /** @description Target well name */
-                well_name: string;
                 /** @description Target project ID */
                 project_id: number;
+                /** @description Target well name */
+                well_name: string;
             };
             cookie?: never;
         };
@@ -22085,10 +25446,10 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
-                /** @description Target well name */
-                well_name: string;
                 /** @description Target project ID */
                 project_id: number;
+                /** @description Target well name */
+                well_name: string;
             };
             cookie?: never;
         };
@@ -22112,6 +25473,26 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_workspace_banner_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkspaceBannerResponse"];
                 };
             };
         };
@@ -22184,7 +25565,9 @@ export interface operations {
     };
     list_assistant_providers_quick_pp_assistant_providers_get: {
         parameters: {
-            query?: never;
+            query?: {
+                project_id?: number | null;
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -22198,6 +25581,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };

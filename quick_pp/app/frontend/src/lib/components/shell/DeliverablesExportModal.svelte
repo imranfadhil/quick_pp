@@ -1,5 +1,6 @@
 <script lang="ts">
 	import {
+		cancelProjectJob,
 		downloadDeliverablesPackage,
 		runDeliverablesPreflight,
 		type DeliverablesExportPayload,
@@ -69,6 +70,9 @@
 	let preflight = $state<DeliverablesPreflightResponse | null>(null);
 	let isChecking = $state<boolean>(false);
 	let isExporting = $state<boolean>(false);
+	let activeJobId = $state<string | null>(null);
+	let jobProgress = $state<number>(0);
+	let jobStage = $state<string>('');
 	let errorMsg = $state<string | null>(null);
 	let initializedForProject = $state<string | null>(null);
 
@@ -124,11 +128,23 @@
 		return p === 'petrophysics_archive' ? 'project_archive' : p;
 	}
 
-	function selectProfile(p: ProfileId) {
+	function selectProfile(p: ProfileId, triggerPreflight = true) {
 		profile = p;
 		// Interpretation ships interpreted curves only by default; other packages ship all curves
 		if (p === 'interpretation' && curveSet === 'all') curveSet = 'interpretation';
 		if (p !== 'interpretation' && curveSet === 'interpretation') curveSet = 'all';
+		// Automatically run full deliverables pre-flight when switching from lightweight archive mode
+		const needsFull = p !== 'project_archive' && p !== 'interpretation';
+		if (
+			triggerPreflight &&
+			needsFull &&
+			workbench.projectId &&
+			!isChecking &&
+			!isExporting &&
+			(!preflight || preflight.lightweight_mode)
+		) {
+			void runPreflight(false, true);
+		}
 	}
 
 	// Scope: whole project vs selected wells (from the well selection in the inventory)
@@ -199,15 +215,32 @@
 		};
 	}
 
-	async function runPreflight(hydrateFromSaved = false) {
+	async function runPreflight(hydrateFromSaved = false, fullValidation = false) {
 		if (!workbench.projectId) return;
 		isChecking = true;
 		errorMsg = null;
+		jobProgress = 0;
+		jobStage = fullValidation
+			? 'Running full subsurface pre-flight checks...'
+			: 'Validating package inventory...';
 		try {
 			const payload = hydrateFromSaved
-				? { wells: selectedWellsSubset(), poro_sat_basis: projectData.poroSatBasis }
-				: buildPayload();
-			const res = await runDeliverablesPreflight(workbench.projectId, payload);
+				? {
+						profile,
+						wells: selectedWellsSubset(),
+						poro_sat_basis: projectData.poroSatBasis,
+						full_validation: fullValidation
+					}
+				: { ...buildPayload(), full_validation: fullValidation };
+			const res = await runDeliverablesPreflight(workbench.projectId, payload, {
+				onJobStarted: (jid) => {
+					activeJobId = jid;
+				},
+				onProgress: (st) => {
+					jobProgress = st.progress;
+					jobStage = st.stage || jobStage;
+				}
+			});
 			preflight = res;
 
 			if (hydrateFromSaved) {
@@ -277,6 +310,8 @@
 			errorMsg = e?.message || 'Failed to run pre-flight validation';
 		} finally {
 			isChecking = false;
+			activeJobId = null;
+			jobStage = '';
 		}
 	}
 
@@ -300,12 +335,34 @@
 		}
 		isExporting = true;
 		errorMsg = null;
+		jobProgress = 0;
+		jobStage = 'Queuing archive build...';
 		try {
-			await downloadDeliverablesPackage(workbench.projectId, buildPayload());
+			await downloadDeliverablesPackage(workbench.projectId, buildPayload(), {
+				onJobStarted: (jid) => {
+					activeJobId = jid;
+				},
+				onProgress: (st) => {
+					jobProgress = st.progress;
+					jobStage = st.stage || 'Building archive...';
+				}
+			});
 		} catch (e: any) {
 			errorMsg = e?.message || 'Failed to export deliverables package';
 		} finally {
 			isExporting = false;
+			activeJobId = null;
+			jobStage = '';
+		}
+	}
+
+	async function handleCancelActiveJob() {
+		if (!workbench.projectId || !activeJobId) return;
+		try {
+			await cancelProjectJob(workbench.projectId, activeJobId);
+			jobStage = 'Cancelling...';
+		} catch {
+			// Poll loop will report final status
 		}
 	}
 
@@ -348,11 +405,11 @@
 			if (initializedForProject !== projKey) {
 				initializedForProject = projKey;
 				const def = normalizeProfile(workbench.deliverablesExportDefaultProfile);
-				if (def) selectProfile(def);
+				if (def) selectProfile(def, false);
 				runPreflight(true);
 			} else {
 				const def = normalizeProfile(workbench.deliverablesExportDefaultProfile);
-				if (def) selectProfile(def);
+				if (def) selectProfile(def, false);
 				runPreflight(false);
 			}
 		}
@@ -965,6 +1022,44 @@
 					</div>
 				{/if}
 
+				{#if isChecking || isExporting}
+					<div
+						class="space-y-1.5 rounded-sm border border-blue-200 bg-blue-50/70 px-3 py-2 text-[11px] text-blue-950"
+						aria-live="polite"
+					>
+						<div class="flex items-center justify-between gap-2">
+							<span class="font-semibold">
+								{jobStage || (isExporting ? 'Building archive (.zip)...' : 'Running pre-flight checks...')}
+							</span>
+							<div class="flex items-center gap-2">
+								<span class="mono-num text-[10.5px] font-bold">{jobProgress}%</span>
+								{#if activeJobId}
+									<button
+										type="button"
+										onclick={handleCancelActiveJob}
+										class="rounded-xs border border-blue-300 bg-white px-2 py-0.5 text-[10px] font-semibold text-blue-900 hover:bg-blue-100"
+									>
+										Cancel
+									</button>
+								{/if}
+							</div>
+						</div>
+						<div
+							class="h-1.5 w-full overflow-hidden rounded-full bg-blue-200/80"
+							role="progressbar"
+							aria-label="Export job progress"
+							aria-valuemin={0}
+							aria-valuemax={100}
+							aria-valuenow={jobProgress}
+						>
+							<div
+								class="h-full bg-[var(--accent-primary)] transition-all duration-300"
+								style="width: {Math.max(4, Math.min(100, jobProgress))}%"
+							></div>
+						</div>
+					</div>
+				{/if}
+
 				{#if errorMsg}
 					<div
 						class="rounded-sm border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-800"
@@ -990,7 +1085,7 @@
 					<button
 						type="button"
 						disabled={isChecking || isExporting}
-						onclick={() => runPreflight(false)}
+						onclick={() => runPreflight(false, true)}
 						class="h-7 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3 text-xs font-semibold text-[var(--text-primary)] hover:bg-slate-100 disabled:opacity-50"
 					>
 						{isChecking ? 'Checking...' : '↻ Re-Run Pre-Flight'}

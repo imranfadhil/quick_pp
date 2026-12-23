@@ -1140,42 +1140,61 @@ def simulate_pfield_1d(
                     # Graceful fallback if covariance matrix is ill-conditioned
                     pass
             else:
-                # Local 32-nearest-neighbor Simple Kriging for very dense conditioning sets
+                # Local 32-nearest-neighbor Simple Kriging for very dense conditioning sets.
+                # Because d_sorted and cd_u are sorted, consecutive depth samples share
+                # identical (lo_k, hi_k) neighbor windows; factorize C_cc once per window
+                # run and batch-solve all rows in that window.
                 k_nn = 32
-                for i in range(n):
-                    z_i = d_sorted[i]
-                    pos = int(np.searchsorted(cd_u, z_i))
-                    lo_k = max(0, pos - k_nn // 2)
-                    hi_k = min(n_c, lo_k + k_nn)
-                    lo_k = max(0, hi_k - k_nn)
-                    sub_d = cd_u[lo_k:hi_k]
-                    if np.min(np.abs(sub_d - z_i)) > a_v * 3.0:
-                        continue
-                    h_cc = np.abs(sub_d[:, None] - sub_d[None, :])
-                    c_cc = _variogram_cov(
-                        h_cc,
-                        variogram_model,
-                        nugget=cond_nugget,
-                        v_range=a_v,
-                        include_nugget_at_zero=True,
-                    )
-                    c_cc[np.diag_indices(sub_d.size)] += 1e-5
-                    c_zc = _variogram_cov(
-                        np.abs(z_i - sub_d),
-                        variogram_model,
-                        nugget=cond_nugget,
-                        v_range=a_v,
-                        include_nugget_at_zero=True,
-                    )
-                    try:
-                        w_loc = cho_solve(
-                            cho_factor(c_cc, lower=True, check_finite=False),
-                            c_zc,
-                            check_finite=False,
+                if n > 0:
+                    pos_arr = np.searchsorted(cd_u, d_sorted)
+                    lo_arr = np.maximum(0, pos_arr - k_nn // 2)
+                    hi_arr = np.minimum(n_c, lo_arr + k_nn)
+                    lo_arr = np.maximum(0, hi_arr - k_nn)
+                    changes = (
+                        np.flatnonzero(
+                            (lo_arr[1:] != lo_arr[:-1]) | (hi_arr[1:] != hi_arr[:-1])
                         )
-                        y_sim[:, i] += diff_c[:, lo_k:hi_k] @ w_loc
-                    except Exception:
-                        continue
+                        + 1
+                    )
+                    run_starts = np.concatenate(([0], changes))
+                    run_ends = np.concatenate((changes, [n]))
+                    max_dist = a_v * 3.0
+                    for r_start, r_end in zip(run_starts, run_ends, strict=True):
+                        lo_k = int(lo_arr[r_start])
+                        hi_k = int(hi_arr[r_start])
+                        sub_d = cd_u[lo_k:hi_k]
+                        z_run = d_sorted[r_start:r_end]
+                        h_zc_full = np.abs(z_run[:, None] - sub_d[None, :])
+                        near_mask = np.min(h_zc_full, axis=1) <= max_dist
+                        if not np.any(near_mask):
+                            continue
+                        h_cc = np.abs(sub_d[:, None] - sub_d[None, :])
+                        c_cc = _variogram_cov(
+                            h_cc,
+                            variogram_model,
+                            nugget=cond_nugget,
+                            v_range=a_v,
+                            include_nugget_at_zero=True,
+                        )
+                        c_cc[np.diag_indices(sub_d.size)] += 1e-5
+                        c_zc = _variogram_cov(
+                            h_zc_full[near_mask],
+                            variogram_model,
+                            nugget=cond_nugget,
+                            v_range=a_v,
+                            include_nugget_at_zero=True,
+                        )
+                        try:
+                            c_fac = cho_factor(c_cc, lower=True, check_finite=False)
+                            w_mat = cho_solve(c_fac, c_zc.T, check_finite=False)
+                            delta_y = diff_c[:, lo_k:hi_k] @ w_mat
+                            if bool(np.all(near_mask)):
+                                y_sim[:, r_start:r_end] += delta_y
+                            else:
+                                near_idx = r_start + np.flatnonzero(near_mask)
+                                y_sim[:, near_idx] += delta_y
+                        except Exception:
+                            continue
 
     y_out = y_sim[:, inv_order]
     p_out = np.clip(norm.cdf(y_out), 1e-5, 1.0 - 1e-5)

@@ -131,3 +131,6 @@ quick_pp/app/backend/static/reports/*
 
 # Cloudflare CLI local cache
 .cloudflare/
+
+# Local columnar Parquet curve store cache
+.quick_pp_parquet_store/

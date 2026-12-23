@@ -6,6 +6,7 @@ from importlib import resources
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
@@ -45,7 +46,10 @@ def get_db_connector():
     global _db_connector_instance
     if _db_connector_instance is None:
         from quick_pp.app.backend.utils.db import _connector
+        from quick_pp.database.db_connector import DBConnector
 
+        if DBConnector._engine is None:
+            DBConnector(os.environ.get("QPP_DATABASE_URL"))
         _db_connector_instance = _connector
         _db_connector_instance.setup_db()
         logging.getLogger(__name__).info("DBConnector initialized (singleton)")
@@ -98,6 +102,16 @@ async def lifespan(app: "FastAPI"):
 
             run_periodic_demo_cleanup()
             cleanup_task = asyncio.create_task(demo_periodic_cleanup_loop())
+        elif os.environ.get("QPP_DISABLE_STORAGE_SWEEPER", "").strip().lower() not in (
+            "1",
+            "true",
+            "yes",
+        ):
+            from quick_pp.app.backend.services.storage_hygiene import (
+                production_storage_cleanup_loop,
+            )
+
+            cleanup_task = asyncio.create_task(production_storage_cleanup_loop())
         yield
     finally:
         if cleanup_task is not None:
@@ -111,6 +125,14 @@ async def lifespan(app: "FastAPI"):
         except Exception:
             logging.getLogger(__name__).exception(
                 "Failed to shut down report worker pool during shutdown"
+            )
+        try:
+            from quick_pp.app.backend.services.job_manager import get_job_manager
+
+            get_job_manager().shutdown(wait=False)
+        except Exception:
+            logging.getLogger(__name__).exception(
+                "Failed to shut down async job manager during shutdown"
             )
         global _db_connector_instance
         try:
@@ -130,6 +152,12 @@ _initial_demo_mode = os.environ.get("QPP_DEMO_MODE", "false").lower() in (
     "yes",
 )
 
+_debug_mode = os.environ.get("QPP_DEBUG", "false").strip().lower() in (
+    "1",
+    "true",
+    "yes",
+)
+
 app = FastAPI(
     title="quick_pp API",
     version=__version__,
@@ -141,7 +169,7 @@ app = FastAPI(
     },
     swagger_ui_parameters={"defaultModelsExpandDepth": -1},
     openapi_tags=tags_metadata,
-    debug=not _initial_demo_mode,
+    debug=_debug_mode,
     lifespan=lifespan,
 )
 
@@ -155,7 +183,8 @@ app.mount("/static", StaticFiles(directory=static_folder), name="static")
 # Initialize Jinja2 templates
 templates = Jinja2Templates(directory=str(template_folder))
 
-# Add CORS middleware BEFORE including routes
+# Add CORS and GZip middleware BEFORE including routes
+app.add_middleware(GZipMiddleware, minimum_size=1024, compresslevel=5)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -211,7 +240,9 @@ async def demo_session_and_compute_guard_middleware(request: Request, call_next)
                 or request.headers.get("x-real-ip")
                 or (request.client.host if request.client else "")
             )
-            snap = register_or_touch_session(sid, client_ip=client_ip)
+            snap = await asyncio.to_thread(
+                register_or_touch_session, sid, client_ip=client_ip
+            )
             if not snap.get("admitted", True):
                 return JSONResponse(
                     status_code=429,

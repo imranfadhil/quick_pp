@@ -83,7 +83,7 @@ class PermeabilityBoundsInput(BaseModel):
     summary="Upscale Fine-Scale Well Logs to Cellular Grid Resolution",
     operation_id="upscale_well_logs",
 )
-async def run_log_upscaling(inputs: UpscaleLogsInput):
+def run_log_upscaling(inputs: UpscaleLogsInput):
     """Upscale fine-scale CPI well logs onto cellular geomodel/simulator grid blocks."""
     try:
         df = pd.DataFrame(inputs.data)
@@ -119,7 +119,7 @@ async def run_log_upscaling(inputs: UpscaleLogsInput):
     summary="Calculate Cardwell-Parsons Directional Permeability Bounds",
     operation_id="calculate_permeability_bounds",
 )
-async def calculate_permeability_bounds_endpoint(inputs: PermeabilityBoundsInput):
+def calculate_permeability_bounds_endpoint(inputs: PermeabilityBoundsInput):
     """Compute harmonic (kv), geometric (keff), power-law, arithmetic (kh), and kv/kh anisotropy ratio."""
     try:
         bounds = cardwell_parsons_bounds(

@@ -509,16 +509,16 @@ def _render_upscaling_qc_plot(
 ) -> Optional[bytes]:
     """Generate a headless Matplotlib PNG showing raw CPI vs. blocked histograms and depth-matched crossplots."""
     try:
-        import matplotlib
-
-        matplotlib.use("Agg")
-        import matplotlib.pyplot as plt
+        from matplotlib.backends.backend_agg import FigureCanvasAgg
+        from matplotlib.figure import Figure
     except Exception as exc:
         logger.debug(f"Matplotlib unavailable for upscaling QC plot: {exc}")
         return None
 
     try:
-        fig, axes = plt.subplots(2, 3, figsize=(13.5, 7.2), dpi=140)
+        fig = Figure(figsize=(13.5, 7.2), dpi=140)
+        FigureCanvasAgg(fig)
+        axes = fig.subplots(2, 3)
         fig.patch.set_facecolor("white")
 
         worst_status = "PASS"
@@ -547,21 +547,54 @@ def _render_upscaling_qc_plot(
         d_col = "DEPTH" if "DEPTH" in fine_df.columns else fine_df.columns[0]
         fine_d = pd.to_numeric(fine_df[d_col], errors="coerce").to_numpy(dtype=float)
 
+        # Pre-sort block intervals once for O(N log M) searchsorted expansion
+        has_intervals = (
+            not blocked_df.empty
+            and "TOP" in blocked_df.columns
+            and "BOTTOM" in blocked_df.columns
+        )
+        if has_intervals:
+            b_tops_raw = pd.to_numeric(blocked_df["TOP"], errors="coerce").to_numpy(
+                dtype=float
+            )
+            b_bots_raw = pd.to_numeric(blocked_df["BOTTOM"], errors="coerce").to_numpy(
+                dtype=float
+            )
+            valid_blk = np.isfinite(b_tops_raw) & np.isfinite(b_bots_raw)
+            blk_order = np.argsort(b_tops_raw[valid_blk], kind="mergesort")
+            blk_valid_idx = np.flatnonzero(valid_blk)[blk_order]
+            b_tops_sorted = b_tops_raw[blk_valid_idx]
+            b_bots_sorted = b_bots_raw[blk_valid_idx]
+            fine_valid = np.isfinite(fine_d)
+            cand_idx = np.full(len(fine_d), -1, dtype=int)
+            if b_tops_sorted.size > 0 and np.any(fine_valid):
+                pos = (
+                    np.searchsorted(b_tops_sorted, fine_d[fine_valid], side="right") - 1
+                )
+                in_bounds = (pos >= 0) & (
+                    fine_d[fine_valid]
+                    <= b_bots_sorted[np.clip(pos, 0, b_bots_sorted.size - 1)]
+                )
+                resolved = np.where(in_bounds, pos, -1)
+                cand_idx[fine_valid] = resolved
+        else:
+            blk_valid_idx = np.empty(0, dtype=int)
+            cand_idx = np.full(len(fine_d), -1, dtype=int)
+
         def _expand_col(col_name: str) -> np.ndarray:
             arr = np.full(len(fine_df), np.nan, dtype=float)
             if (
-                col_name not in blocked_df.columns
-                or "TOP" not in blocked_df.columns
-                or "BOTTOM" not in blocked_df.columns
+                not has_intervals
+                or col_name not in blocked_df.columns
+                or blk_valid_idx.size == 0
             ):
                 return arr
-            for _, brow in blocked_df.iterrows():
-                top_v = float(brow["TOP"])
-                bot_v = float(brow["BOTTOM"])
-                val = brow[col_name]
-                if pd.notna(val):
-                    mask = (fine_d >= top_v) & (fine_d <= bot_v)
-                    arr[mask] = float(val)
+            vals_sorted = pd.to_numeric(blocked_df[col_name], errors="coerce").to_numpy(
+                dtype=float
+            )[blk_valid_idx]
+            hit_mask = cand_idx >= 0
+            if np.any(hit_mask):
+                arr[hit_mask] = vals_sorted[cand_idx[hit_mask]]
             return arr
 
         specs = [
@@ -651,13 +684,23 @@ def _render_upscaling_qc_plot(
             ax_h.grid(True, alpha=0.25)
             ax_h.legend(fontsize=7.5, loc="upper right")
 
-            # Row 1: Raw vs Blocked Crossplot
+            # Row 1: Raw vs Blocked Crossplot (subsample to <= 2,500 points for fast rendering)
             if x_sc.size > 0:
-                ax_s.scatter(
-                    x_sc, y_sc, s=10, alpha=0.35, color="#2563eb", edgecolors="none"
-                )
                 lo = float(min(np.nanmin(x_sc), np.nanmin(y_sc)))
                 hi = float(max(np.nanmax(x_sc), np.nanmax(y_sc)))
+                if x_sc.size > 2500:
+                    sub_idx = np.linspace(0, x_sc.size - 1, 2500, dtype=int)
+                    x_plot_sc, y_plot_sc = x_sc[sub_idx], y_sc[sub_idx]
+                else:
+                    x_plot_sc, y_plot_sc = x_sc, y_sc
+                ax_s.scatter(
+                    x_plot_sc,
+                    y_plot_sc,
+                    s=10,
+                    alpha=0.35,
+                    color="#2563eb",
+                    edgecolors="none",
+                )
                 ax_s.plot([lo, hi], [lo, hi], "k--", lw=1.0, label="1:1")
                 if cname == sw_col:
                     ax_s.plot(
@@ -681,10 +724,9 @@ def _render_upscaling_qc_plot(
             ax_s.grid(True, alpha=0.25)
             ax_s.legend(fontsize=7.5, loc="upper left")
 
-        plt.tight_layout(rect=[0, 0, 1, 0.94])
+        fig.tight_layout(rect=[0, 0, 1, 0.94])
         buf = io.BytesIO()
         fig.savefig(buf, format="png", dpi=140)
-        plt.close(fig)
         return buf.getvalue()
     except Exception as exc:
         logger.debug(f"Could not render upscaling QC plot for '{well_name}': {exc}")

@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
-	import { postJson } from '$lib/api/client';
+	import { postJson, runMultiWellComputeJob } from '$lib/api/client';
 	import NumericScrubber from '$lib/components/workbench/NumericScrubber.svelte';
 	import ParameterSection from '$lib/components/workbench/ParameterSection.svelte';
 	import CalculationProvenanceDrawer, {
@@ -566,8 +566,9 @@
 				so.solvePerZone && sp.gocByZone && Object.keys(sp.gocByZone).length > 0
 					? sp.gocByZone
 					: null;
-			const data = await postJson<any>(
-				`/quick_pp/workspace/projects/${encodeURIComponent(workbench.projectId)}/shf/compute`,
+			const data = await runMultiWellComputeJob<any>(
+				workbench.projectId,
+				'shf_compute',
 				{
 					well_names: validTvdWells,
 					zones: workbench.selectedZones.length > 0 ? workbench.selectedZones : null,
@@ -790,8 +791,9 @@
 					}
 				}
 			}
-			const res = await postJson<any>(
-				`/quick_pp/workspace/projects/${encodeURIComponent(workbench.projectId!)}/optimize_fwl`,
+			const res = await runMultiWellComputeJob<any>(
+				workbench.projectId!,
+				'optimize_fwl',
 				{
 					well_names: validTvdWells,
 					zones: activeZonesPayload,

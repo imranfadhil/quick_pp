@@ -6,6 +6,8 @@ This module provides core-to-log rock typing and hydraulic flow unit characteriz
 - Supervised ML Rock Type (DRT) classifier training, Contingency Matrix validation, model persistence, and uncored well propagation (`train_and_validate_rock_type_classifier`, `save_cached_rt_classifier`, `predict_with_saved_rt_classifier`, `compute_rock_flag_comparison`)
 """
 
+import os
+
 import matplotlib.pyplot as plt
 import matplotlib.ticker as ticker
 import numpy as np
@@ -14,6 +16,19 @@ import pandas as pd
 from quick_pp import logger
 from quick_pp.lithology import shale_volume_steiber
 from quick_pp.porosity import calc_secondary_porosity
+
+
+def _safe_sklearn_n_jobs() -> int:
+    """Return a bounded thread count for scikit-learn estimators (default 1).
+
+    Using ``n_jobs=-1`` inside a multi-user backend or worker container causes
+    severe thread oversubscription (e.g., 50 concurrent users × 8–16 cores).
+    """
+    raw = os.environ.get("QPP_SKLEARN_N_JOBS", "").strip()
+    if raw.isdigit() and int(raw) >= 1:
+        return min(4, int(raw))
+    return 1
+
 
 plt.style.use("seaborn-v0_8-paper")
 plt.rcParams.update(
@@ -1170,14 +1185,14 @@ def train_regression_model(
             X, y, test_size=0.2, random_state=random_seed, stratify=stratifier
         )
 
-    # Hyperparameter tuning
+    # Hyperparameter tuning (use squared_error only; absolute_error is O(N^2 log N) in sklearn)
     param_dist = {
         "n_estimators": [150, 200],
         "max_depth": [30, None],
         "max_features": [0.5, "sqrt"],
         "min_samples_split": [2, 0.5],
         "min_samples_leaf": [1, 0.2],
-        "criterion": ["squared_error", "absolute_error"],
+        "criterion": ["squared_error"],
     }
     model = RandomizedSearchCV(
         RandomForestRegressor(),
@@ -3017,13 +3032,14 @@ def train_and_validate_rock_type_classifier(
     m_type = str(model_type or "random_forest").strip().lower()
 
     def _build_clf():
+        est_jobs = _safe_sklearn_n_jobs()
         if m_type == "extra_trees":
             return ExtraTreesClassifier(
                 n_estimators=160,
                 max_depth=16,
                 class_weight="balanced",
                 random_state=random_state,
-                n_jobs=-1,
+                n_jobs=est_jobs,
             )
         if m_type == "gradient_boosting":
             return GradientBoostingClassifier(
@@ -3037,7 +3053,7 @@ def train_and_validate_rock_type_classifier(
             max_depth=16,
             class_weight="balanced",
             random_state=random_state,
-            n_jobs=-1,
+            n_jobs=est_jobs,
         )
 
     clf_val = _build_clf()

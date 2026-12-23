@@ -124,7 +124,7 @@ class StochasticReservoirSummaryInput(BaseModel):
     summary="Run Latin Hypercube Volumetric Uncertainty Simulation",
     operation_id="run_volumetric_uncertainty",
 )
-async def run_volumetric_uncertainty_endpoint(inputs: VolumetricUncertaintyInput):
+def run_volumetric_uncertainty_endpoint(inputs: VolumetricUncertaintyInput):
     """Run vectorized Latin Hypercube Monte Carlo simulation on reservoir volumetric parameters."""
     try:
         res = mc_volumetric_uncertainty(
@@ -160,7 +160,7 @@ async def run_volumetric_uncertainty_endpoint(inputs: VolumetricUncertaintyInput
     summary="Run Log-Level Latin Hypercube Petrophysical Uncertainty Propagation",
     operation_id="run_log_uncertainty_endpoint",
 )
-async def run_log_uncertainty_endpoint(inputs: LogUncertaintyInput):
+def run_log_uncertainty_endpoint(inputs: LogUncertaintyInput):
     """Propagate parameter uncertainty across well logs to produce P10/P50/P90 CPI curves."""
     try:
         df = pd.DataFrame(inputs.data)
@@ -189,7 +189,7 @@ async def run_log_uncertainty_endpoint(inputs: LogUncertaintyInput):
     summary="Calculate Stochastic P10/P50/P90 Reservoir Summary and Volumetrics",
     operation_id="calculate_stochastic_reservoir_summary_uncertainty",
 )
-async def calculate_stochastic_reservoir_summary_endpoint(
+def calculate_stochastic_reservoir_summary_endpoint(
     inputs: StochasticReservoirSummaryInput,
 ):
     """Run Latin Hypercube log uncertainty and compute P10/P50/P90 CPI curves, zone summaries, and STOIIP."""

@@ -86,18 +86,17 @@ def _render_matplotlib_png_worker(
     """Top-level picklable Matplotlib Agg renderer used by report offload workers & tests."""
     import io
 
-    import matplotlib
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+    from matplotlib.figure import Figure
 
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
-
-    fig, ax = plt.subplots(figsize=(5, 3), dpi=dpi)
+    fig = Figure(figsize=(5, 3), dpi=dpi)
+    FigureCanvasAgg(fig)
+    ax = fig.add_subplot(1, 1, 1)
     ax.plot(x_values, y_values, linewidth=1.5)
     ax.set_title(title)
     ax.grid(True, linestyle="--", alpha=0.4)
     buf = io.BytesIO()
     fig.savefig(buf, format="png", bbox_inches="tight")
-    plt.close(fig)
     return buf.getvalue()
 
 

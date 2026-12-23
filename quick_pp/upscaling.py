@@ -833,29 +833,51 @@ def upscale_logs(
     h_full = work["_h"].to_numpy(dtype=float)
     z_full = work[z_col].to_numpy() if z_col is not None else None
 
+    def _group_cell_indices(c_idx_arr: np.ndarray) -> List[Tuple[int, np.ndarray]]:
+        """Partition integer cell indices in O(N) / O(N log N) instead of O(N * M)."""
+        if c_idx_arr.size == 0:
+            return []
+        if c_idx_arr.size == 1 or bool(np.all(c_idx_arr[:-1] <= c_idx_arr[1:])):
+            splits = np.flatnonzero(np.diff(c_idx_arr)) + 1
+            starts = np.concatenate(([0], splits))
+            ends = np.concatenate((splits, [c_idx_arr.size]))
+            return [
+                (int(c_idx_arr[s]), np.arange(s, e, dtype=int))
+                for s, e in zip(starts, ends, strict=True)
+            ]
+        order = np.argsort(c_idx_arr, kind="mergesort")
+        sorted_c = c_idx_arr[order]
+        splits = np.flatnonzero(np.diff(sorted_c)) + 1
+        starts = np.concatenate(([0], splits))
+        ends = np.concatenate((splits, [sorted_c.size]))
+        return [
+            (int(sorted_c[s]), order[s:e]) for s, e in zip(starts, ends, strict=True)
+        ]
+
     if grid_edges is not None:
         edges = np.asarray(grid_edges, dtype=float)
         if edges.ndim != 1 or len(edges) < 2 or not np.all(np.diff(edges) > 0):
             raise ValueError(
                 "`grid_edges` must be a 1D strictly increasing sequence of at least 2 depth values."
             )
+        n_cells = len(edges) - 1
         cell_idx = np.searchsorted(edges, depth_vals, side="right") - 1
-        for cid in range(len(edges) - 1):
-            mask = (
-                (cell_idx == cid)
-                if cid < len(edges) - 2
-                else ((depth_vals >= edges[cid]) & (depth_vals <= edges[cid + 1]))
+        # Include samples sitting exactly on the final bottom edge inside the last cell
+        cell_idx = np.where(
+            (cell_idx == n_cells) & (depth_vals <= edges[-1]), n_cells - 1, cell_idx
+        )
+        valid_mask = (cell_idx >= 0) & (cell_idx < n_cells)
+        valid_positions = np.flatnonzero(valid_mask)
+        for cid, rel_idx in _group_cell_indices(cell_idx[valid_positions]):
+            idx_arr = valid_positions[rel_idx]
+            z_val = (
+                majority_upscale(z_full[idx_arr], h_full[idx_arr])
+                if z_full is not None
+                else None
             )
-            idx_arr = np.flatnonzero(mask)
-            if idx_arr.size > 0:
-                z_val = (
-                    majority_upscale(z_full[idx_arr], h_full[idx_arr])
-                    if z_full is not None
-                    else None
-                )
-                cell_intervals.append(
-                    (cid + 1, float(edges[cid]), float(edges[cid + 1]), z_val, idx_arr)
-                )
+            cell_intervals.append(
+                (cid + 1, float(edges[cid]), float(edges[cid + 1]), z_val, idx_arr)
+            )
     elif by_zone and z_col is not None:
         # Partition into contiguous zone segments first
         zone_series = work[z_col].fillna("UNKNOWN")
@@ -879,19 +901,17 @@ def upscale_logs(
                     0,
                     len(edges) - 2,
                 )
-                for k_idx in range(len(edges) - 1):
-                    rel_idx = np.flatnonzero(c_idx == k_idx)
-                    if rel_idx.size > 0:
-                        top_d = float(edges[k_idx])
-                        bot_d = (
-                            float(min(edges[k_idx + 1], z_max))
-                            if k_idx == len(edges) - 2
-                            else float(edges[k_idx + 1])
-                        )
-                        cell_intervals.append(
-                            (cid, top_d, bot_d, z_name, z_indices[rel_idx])
-                        )
-                        cid += 1
+                for k_idx, rel_idx in _group_cell_indices(c_idx):
+                    top_d = float(edges[k_idx])
+                    bot_d = (
+                        float(min(edges[k_idx + 1], z_max))
+                        if k_idx == len(edges) - 2
+                        else float(edges[k_idx + 1])
+                    )
+                    cell_intervals.append(
+                        (cid, top_d, bot_d, z_name, z_indices[rel_idx])
+                    )
+                    cid += 1
     else:
         if cell_size is None or cell_size <= 0:
             raise ValueError(
@@ -899,19 +919,17 @@ def upscale_logs(
             )
         d_min = float(np.nanmin(depth_vals))
         c_idx = np.floor((depth_vals - d_min) / float(cell_size)).astype(int)
-        for k_idx in np.unique(c_idx):
-            idx_arr = np.flatnonzero(c_idx == k_idx)
-            if idx_arr.size > 0:
-                top_d = d_min + k_idx * float(cell_size)
-                bot_d = top_d + float(cell_size)
-                z_val = (
-                    majority_upscale(z_full[idx_arr], h_full[idx_arr])
-                    if z_full is not None
-                    else None
-                )
-                cell_intervals.append(
-                    (int(k_idx) + 1, float(top_d), float(bot_d), z_val, idx_arr)
-                )
+        for k_idx, idx_arr in _group_cell_indices(c_idx):
+            top_d = d_min + k_idx * float(cell_size)
+            bot_d = top_d + float(cell_size)
+            z_val = (
+                majority_upscale(z_full[idx_arr], h_full[idx_arr])
+                if z_full is not None
+                else None
+            )
+            cell_intervals.append(
+                (int(k_idx) + 1, float(top_d), float(bot_d), z_val, idx_arr)
+            )
 
     # Pre-extract NumPy arrays once before the cell loop to avoid per-cell DataFrame slicing overhead
     flag_col_map = {
@@ -970,6 +988,35 @@ def upscale_logs(
 
     records: List[Dict[str, Any]] = []
     step_df = work.copy() if return_step_log else None
+    step_arrays: Optional[Dict[str, np.ndarray]] = None
+    if step_df is not None:
+        n_work = len(work)
+        step_arrays = {
+            "CELL_ID": np.full(n_work, np.nan, dtype=float),
+            "CELL_TOP": np.full(n_work, np.nan, dtype=float),
+            "CELL_BOTTOM": np.full(n_work, np.nan, dtype=float),
+            "NTG_BLK": np.full(n_work, np.nan, dtype=float),
+        }
+        if vsh_c is not None:
+            step_arrays[f"{vsh_c}_BLK"] = np.full(n_work, np.nan, dtype=float)
+        if phi_c is not None:
+            step_arrays[f"{phi_c}_BLK"] = np.full(n_work, np.nan, dtype=float)
+        if phie_c is not None:
+            step_arrays[f"{phie_c}_BLK"] = np.full(n_work, np.nan, dtype=float)
+        if sw_c is not None:
+            step_arrays[f"{sw_c}_BLK"] = np.full(n_work, np.nan, dtype=float)
+        if swe_c is not None:
+            step_arrays[f"{swe_c}_BLK"] = np.full(n_work, np.nan, dtype=float)
+        if perm_c is not None:
+            for col_k in (
+                f"{perm_c}_BLK",
+                f"{perm_c}_ARITH_BLK",
+                f"{perm_c}_GEOM_BLK",
+                f"{perm_c}_HARM_BLK",
+                f"{perm_c}_POWER_BLK",
+                "KV_KH_RATIO_BLK",
+            ):
+                step_arrays[col_k] = np.full(n_work, np.nan, dtype=float)
 
     for cid, top_d, bot_d, z_val, idx_arr in cell_intervals:
         h_all = h_full[idx_arr]
@@ -1136,33 +1183,37 @@ def upscale_logs(
 
         records.append(row)
 
-        if step_df is not None:
-            idx = work.index[idx_arr]
-            step_df.loc[idx, "CELL_ID"] = cid
-            step_df.loc[idx, "CELL_TOP"] = top_d
-            step_df.loc[idx, "CELL_BOTTOM"] = bot_d
-            step_df.loc[idx, "NTG_BLK"] = row["NTG"]
+        if step_arrays is not None:
+            step_arrays["CELL_ID"][idx_arr] = cid
+            step_arrays["CELL_TOP"][idx_arr] = top_d
+            step_arrays["CELL_BOTTOM"][idx_arr] = bot_d
+            step_arrays["NTG_BLK"][idx_arr] = row["NTG"]
             if vsh_c is not None:
-                step_df.loc[idx, f"{vsh_c}_BLK"] = row[vsh_c]
+                step_arrays[f"{vsh_c}_BLK"][idx_arr] = row[vsh_c]
             if phi_c is not None:
-                step_df.loc[idx, f"{phi_c}_BLK"] = row[phi_c]
+                step_arrays[f"{phi_c}_BLK"][idx_arr] = row[phi_c]
             if phie_c is not None:
-                step_df.loc[idx, f"{phie_c}_BLK"] = row[phie_c]
+                step_arrays[f"{phie_c}_BLK"][idx_arr] = row[phie_c]
             if sw_c is not None:
-                step_df.loc[idx, f"{sw_c}_BLK"] = row[sw_c]
+                step_arrays[f"{sw_c}_BLK"][idx_arr] = row[sw_c]
             if swe_c is not None:
-                step_df.loc[idx, f"{swe_c}_BLK"] = row[swe_c]
+                step_arrays[f"{swe_c}_BLK"][idx_arr] = row[swe_c]
             if perm_c is not None:
-                step_df.loc[idx, f"{perm_c}_BLK"] = row[perm_c]
-                step_df.loc[idx, f"{perm_c}_ARITH_BLK"] = row[f"{perm_c}_ARITH"]
-                step_df.loc[idx, f"{perm_c}_GEOM_BLK"] = row[f"{perm_c}_GEOM"]
-                step_df.loc[idx, f"{perm_c}_HARM_BLK"] = row[f"{perm_c}_HARM"]
-                step_df.loc[idx, f"{perm_c}_POWER_BLK"] = row[f"{perm_c}_POWER"]
-                step_df.loc[idx, "KV_KH_RATIO_BLK"] = row["KV_KH_RATIO"]
+                step_arrays[f"{perm_c}_BLK"][idx_arr] = row[perm_c]
+                step_arrays[f"{perm_c}_ARITH_BLK"][idx_arr] = row[f"{perm_c}_ARITH"]
+                step_arrays[f"{perm_c}_GEOM_BLK"][idx_arr] = row[f"{perm_c}_GEOM"]
+                step_arrays[f"{perm_c}_HARM_BLK"][idx_arr] = row[f"{perm_c}_HARM"]
+                step_arrays[f"{perm_c}_POWER_BLK"][idx_arr] = row[f"{perm_c}_POWER"]
+                step_arrays["KV_KH_RATIO_BLK"][idx_arr] = row["KV_KH_RATIO"]
             if "BVHC" in row:
-                step_df.loc[idx, "BVHC_BLK"] = row["BVHC"]
+                if "BVHC_BLK" not in step_arrays:
+                    step_arrays["BVHC_BLK"] = np.full(len(work), np.nan, dtype=float)
+                step_arrays["BVHC_BLK"][idx_arr] = row["BVHC"]
 
     if step_df is not None:
+        if step_arrays is not None:
+            for col_name, col_vals in step_arrays.items():
+                step_df[col_name] = col_vals
         drop_temp = [
             c
             for c in ("_h", "_rock_flag", "_res_flag", "_pay_flag")

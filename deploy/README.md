@@ -53,7 +53,8 @@ The Docker Compose stack ([`quick_pp/app/docker/docker-compose.yaml`](../quick_p
 
 | Tier | Slug | Specs | Cost | Suitability |
 | :--- | :--- | :--- | :--- | :--- |
-| **Recommended** | `s-2vcpu-4gb` | 2 vCPU, 4 GB RAM, 80 GB SSD | ~\$24/mo | **Smooth & responsive UI** for multi-well projects, concurrent LAS parsing, and hosting the Live Demo alongside the main stack. |
+| **University Lab (50+ concurrent students)** | Custom VM (or `g-8vcpu-32gb` on DO) | 8 vCPU, 24 GB RAM, NVMe SSD | ~\$96–160/mo | **Target host for 50+ simultaneous students** (4 Gunicorn backend workers, 3 isolated `qpp-worker` replicas, PostgreSQL 17 with `max_connections=200` / `5 GB` budget, Redis `384 MB`, ~3–4 GB OS/Parquet page-cache headroom). |
+| **Recommended (Small Team / Personal)** | `s-2vcpu-4gb` | 2 vCPU, 4 GB RAM, 80 GB SSD | ~\$24/mo | **Smooth & responsive UI** for multi-well projects, concurrent LAS parsing, and hosting the Live Demo alongside the main stack. |
 | **Minimum / Budget** | `s-1vcpu-2gb` | 1 vCPU, 2 GB RAM, 50 GB SSD | ~\$12/mo | Works for single-user / light well evaluation (relies on the 2 GB swap file created by `common/userdata.sh`). |
 
 ## Setup & Typical Workflow

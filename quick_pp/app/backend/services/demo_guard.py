@@ -834,4 +834,4 @@ async def api_demo_leave(request: Request):
                     sid = body.get("session_id")
         except Exception:
             pass
-    return leave_session(session_id=sid)
+    return await asyncio.to_thread(leave_session, session_id=sid)

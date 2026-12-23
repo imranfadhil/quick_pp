@@ -928,7 +928,7 @@
 		};
 	}
 
-	async function pollJob(projectId: string, id: string, generation: number) {
+	async function pollJob(projectId: string, id: string, generation: number, attempt: number = 0) {
 		if (destroyed || project !== projectId || previewId !== id || generation !== detailGeneration) {
 			return;
 		}
@@ -949,7 +949,12 @@
 			jobWarnings = job.warnings ?? [];
 			results = job.results;
 			if (job.status === 'running') {
-				pollTimer = setTimeout(() => void pollJob(projectId, id, generation), 600);
+				const baseDelay = Math.min(4000, Math.round(800 * Math.pow(1.35, Math.min(attempt, 8))));
+				const nextDelay =
+					typeof document !== 'undefined' && document.visibilityState === 'hidden'
+						? Math.max(baseDelay, 5000)
+						: baseDelay;
+				pollTimer = setTimeout(() => void pollJob(projectId, id, generation, attempt + 1), nextDelay);
 				return;
 			}
 			busy = false;

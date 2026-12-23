@@ -87,6 +87,17 @@
 		return `${depthFromMeters(value, depthDisplay.unit).toFixed(decimals)}${depthDisplay.unit}`;
 	}
 
+	let sortedSurveyStations = $derived.by(() => {
+		if (!wellData.survey || wellData.survey.length === 0) return [];
+		return wellData.survey
+			.filter(
+				(s) =>
+					Number.isFinite(s.md) &&
+					(Number.isFinite(s.tvdss) || Number.isFinite(s.tvd))
+			)
+			.sort((a, b) => a.md - b.md);
+	});
+
 	let cursorDepthReadout = $derived.by(() => {
 		if (workbench.cursorDepth === null || !Number.isFinite(workbench.cursorDepth)) {
 			return null;
@@ -94,31 +105,25 @@
 		const md = workbench.cursorDepth;
 		const r = wellData.getReadoutAtDepth(md);
 		let tvdss = r.TVDSS ?? r.TVD ?? null;
-		if (tvdss === null && wellData.survey && wellData.survey.length > 0) {
-			const sorted = wellData.survey
-				.filter(
-					(s) =>
-						Number.isFinite(s.md) &&
-						(Number.isFinite(s.tvdss) || Number.isFinite(s.tvd))
-				)
-				.sort((a, b) => a.md - b.md);
-			if (sorted.length > 0) {
-				if (md <= sorted[0].md) {
-					tvdss = sorted[0].tvdss ?? sorted[0].tvd;
-				} else if (md >= sorted[sorted.length - 1].md) {
-					tvdss = sorted[sorted.length - 1].tvdss ?? sorted[sorted.length - 1].tvd;
-				} else {
-					for (let i = 0; i < sorted.length - 1; i++) {
-						if (md >= sorted[i].md && md <= sorted[i + 1].md) {
-							const span = sorted[i + 1].md - sorted[i].md;
-							const frac = span !== 0 ? (md - sorted[i].md) / span : 0;
-							const z0 = sorted[i].tvdss ?? sorted[i].tvd;
-							const z1 = sorted[i + 1].tvdss ?? sorted[i + 1].tvd;
-							tvdss = z0 + frac * (z1 - z0);
-							break;
-						}
-					}
+		if (tvdss === null && sortedSurveyStations.length > 0) {
+			const sorted = sortedSurveyStations;
+			if (md <= sorted[0].md) {
+				tvdss = sorted[0].tvdss ?? sorted[0].tvd;
+			} else if (md >= sorted[sorted.length - 1].md) {
+				tvdss = sorted[sorted.length - 1].tvdss ?? sorted[sorted.length - 1].tvd;
+			} else {
+				let lo = 0;
+				let hi = sorted.length - 1;
+				while (lo + 1 < hi) {
+					const mid = (lo + hi) >> 1;
+					if (sorted[mid].md <= md) lo = mid;
+					else hi = mid;
 				}
+				const span = sorted[hi].md - sorted[lo].md;
+				const frac = span !== 0 ? (md - sorted[lo].md) / span : 0;
+				const z0 = sorted[lo].tvdss ?? sorted[lo].tvd;
+				const z1 = sorted[hi].tvdss ?? sorted[hi].tvd;
+				tvdss = z0 + frac * (z1 - z0);
 			}
 		}
 		return {

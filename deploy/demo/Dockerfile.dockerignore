@@ -28,12 +28,14 @@ build/
 dist/
 *.egg-info/
 
-# Node / frontend build output (sources are required, artifacts are not)
+# Node / frontend build output (keep pre-built build/ when shipped by sync.sh/sync.bat)
 node_modules/
 quick_pp/app/frontend/node_modules/
 quick_pp/app/frontend/.svelte-kit/
 quick_pp/app/frontend/.output/
-quick_pp/app/frontend/build/
+quick_pp/app/frontend/build.stale.*/
+!quick_pp/app/frontend/build/
+!quick_pp/app/frontend/build/**
 
 # Data, outputs, ML runs, local dev reports (very large / local-only)
 data/

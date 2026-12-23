@@ -1223,10 +1223,8 @@ def _render_tornado_png(
     if log_df.empty and shf_df.empty:
         return None
     try:
-        import matplotlib
-
-        matplotlib.use("Agg")
-        import matplotlib.pyplot as plt
+        from matplotlib.backends.backend_agg import FigureCanvasAgg
+        from matplotlib.figure import Figure
     except Exception as exc:
         logger.debug(f"Matplotlib unavailable for Tornado PNG: {exc}")
         return None
@@ -1261,7 +1259,9 @@ def _render_tornado_png(
         global_max_abs = max(max(all_vals) if all_vals else 5.0, 5.0)
         x_lim = math.ceil(global_max_abs * 1.28)
 
-        fig, axes = plt.subplots(1, n_panels, figsize=(fig_w, fig_h), dpi=140)
+        fig = Figure(figsize=(fig_w, fig_h), dpi=140)
+        FigureCanvasAgg(fig)
+        axes = fig.subplots(1, n_panels)
         if n_panels == 1:
             axes = [axes]
         fig.patch.set_facecolor("white")
@@ -1373,10 +1373,9 @@ def _render_tornado_png(
             color="#475569",
             style="italic",
         )
-        plt.tight_layout(rect=[0, 0.055, 1, 0.94])
+        fig.tight_layout(rect=[0, 0.055, 1, 0.94])
         buf = io.BytesIO()
         fig.savefig(buf, format="png", dpi=140)
-        plt.close(fig)
         return buf.getvalue()
     except Exception as exc:
         logger.debug(f"Could not render Tornado PNG: {exc}")

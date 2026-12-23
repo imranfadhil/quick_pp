@@ -2,6 +2,14 @@ services:
   postgres:
     image: pgvector/pgvector:pg17
     restart: unless-stopped
+    command:
+      - postgres
+      - -c
+      - max_connections=${POSTGRES_MAX_CONNECTIONS:-200}
+      - -c
+      - shared_buffers=${POSTGRES_SHARED_BUFFERS:-512MB}
+      - -c
+      - work_mem=${POSTGRES_WORK_MEM:-16MB}
     volumes:
       - postgres_data:/var/lib/postgresql/data
     env_file:
@@ -19,25 +27,62 @@ services:
     networks:
       - qpp-network
 
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command:
+      - redis-server
+      - --appendonly
+      - "yes"
+      - --maxmemory
+      - "${REDIS_MAXMEMORY:-128mb}"
+      - --maxmemory-policy
+      - noeviction
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    mem_limit: ${REDIS_MEM_LIMIT:-192m}
+    networks:
+      - qpp-network
+
   qpp-backend:
     image: imranfadhil86/quick_pp-backend:latest
     build:
       context: ../../..
       dockerfile: quick_pp/app/docker/Dockerfile
+    init: true
     restart: unless-stopped
     depends_on:
       postgres:
+        condition: service_healthy
+      redis:
         condition: service_healthy
     env_file:
       - path: ../../../.env
         required: false
     environment:
       - QPP_DATABASE_URL=${QPP_DATABASE_URL:-postgresql+psycopg2://${POSTGRES_USER:-qpp_user}:${POSTGRES_PASSWORD:-change_this_strong_password}@postgres:5432/${POSTGRES_DB:-quick_pp}}
+      - QPP_REDIS_URL=${QPP_REDIS_URL:-redis://redis:6379/0}
+      - QPP_ASYNC_JOBS_DIR=/code/tmp_jobs
+      - QUICK_PP_BATCH_PREVIEW_DIR=/code/tmp_jobs/batch_previews
+      - QPP_PARQUET_STORE_DIR=/code/.quick_pp_parquet_store
+      - QPP_GUNICORN_WORKERS=${QPP_GUNICORN_WORKERS:-}
+      - QPP_DB_POOL_SIZE=${QPP_DB_POOL_SIZE:-10}
+      - QPP_DB_MAX_OVERFLOW=${QPP_DB_MAX_OVERFLOW:-15}
+      - QPP_MERGED_CACHE_MAX_WELLS=${QPP_MERGED_CACHE_MAX_WELLS:-16}
+      - OMP_NUM_THREADS=${QPP_BACKEND_OMP_THREADS:-1}
+      - OPENBLAS_NUM_THREADS=${QPP_BACKEND_OMP_THREADS:-1}
+      - MKL_NUM_THREADS=${QPP_BACKEND_OMP_THREADS:-1}
       - POSTGRES_USER=${POSTGRES_USER:-qpp_user}
       - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-change_this_strong_password}
       - POSTGRES_DB=${POSTGRES_DB:-quick_pp}
       - PUBLIC_URL=${PUBLIC_URL:-}
       - QPP_AUTH_SECRET_KEY=${QPP_AUTH_SECRET_KEY:-}
+      - QPP_STRICT_API_AUTH=${QPP_STRICT_API_AUTH:-true}
       - QPP_ADMIN_USERNAME=${QPP_ADMIN_USERNAME:-admin}
       - QPP_ADMIN_EMAIL=${QPP_ADMIN_EMAIL:-admin@quickpp.local}
       - QPP_ADMIN_PASSWORD=${QPP_ADMIN_PASSWORD:-QuickPP@Admin2026!}
@@ -51,9 +96,63 @@ services:
     volumes:
       - ${QPP_HOST_UPLOADS_DIR:-../../../uploads}:/code/uploads
       - ${QPP_HOST_DATA_DIR:-../../../data}:/code/data
+      - qpp_jobs_data:/code/tmp_jobs
+      - qpp_parquet_cache:/code/.quick_pp_parquet_store
       - ../..:/venv/lib/python3.11/site-packages/quick_pp
       - ../..:/code/quick_pp
       - ../../../docs:/code/docs:ro
+    mem_limit: ${BACKEND_MEM_LIMIT:-1536m}
+    networks:
+      - qpp-network
+
+  # Dedicated background heavy-job worker (exports, pre-flight, handover import, SHF/FWL, ML train, reports)
+  qpp-worker:
+    image: imranfadhil86/quick_pp-backend:latest
+    build:
+      context: ../../..
+      dockerfile: quick_pp/app/docker/Dockerfile
+    command: ["quick_pp", "worker"]
+    init: true
+    restart: unless-stopped
+    deploy:
+      replicas: ${QPP_WORKER_REPLICAS:-1}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    env_file:
+      - path: ../../../.env
+        required: false
+    environment:
+      - QPP_DATABASE_URL=${QPP_DATABASE_URL:-postgresql+psycopg2://${POSTGRES_USER:-qpp_user}:${POSTGRES_PASSWORD:-change_this_strong_password}@postgres:5432/${POSTGRES_DB:-quick_pp}}
+      - QPP_REDIS_URL=${QPP_REDIS_URL:-redis://redis:6379/0}
+      - QPP_ASYNC_JOBS_DIR=/code/tmp_jobs
+      - QUICK_PP_BATCH_PREVIEW_DIR=/code/tmp_jobs/batch_previews
+      - QPP_PARQUET_STORE_DIR=/code/.quick_pp_parquet_store
+      - QPP_WORKER_CONCURRENCY=${QPP_WORKER_CONCURRENCY:-1}
+      - QPP_DB_POOL_SIZE=${QPP_WORKER_DB_POOL_SIZE:-5}
+      - QPP_DB_MAX_OVERFLOW=${QPP_WORKER_DB_MAX_OVERFLOW:-5}
+      - QPP_MERGED_CACHE_MAX_WELLS=${QPP_MERGED_CACHE_MAX_WELLS:-12}
+      - OMP_NUM_THREADS=${QPP_WORKER_OMP_THREADS:-2}
+      - OPENBLAS_NUM_THREADS=${QPP_WORKER_OMP_THREADS:-2}
+      - MKL_NUM_THREADS=${QPP_WORKER_OMP_THREADS:-2}
+      - POSTGRES_USER=${POSTGRES_USER:-qpp_user}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-change_this_strong_password}
+      - POSTGRES_DB=${POSTGRES_DB:-quick_pp}
+      - PUBLIC_URL=${PUBLIC_URL:-}
+      - QPP_AUTH_SECRET_KEY=${QPP_AUTH_SECRET_KEY:-}
+      - QPP_STRICT_API_AUTH=${QPP_STRICT_API_AUTH:-true}
+      - OPENROUTER_API_KEY=${OPENROUTER_API_KEY:-}
+    volumes:
+      - ${QPP_HOST_UPLOADS_DIR:-../../../uploads}:/code/uploads
+      - ${QPP_HOST_DATA_DIR:-../../../data}:/code/data
+      - qpp_jobs_data:/code/tmp_jobs
+      - qpp_parquet_cache:/code/.quick_pp_parquet_store
+      - ../..:/venv/lib/python3.11/site-packages/quick_pp
+      - ../..:/code/quick_pp
+      - ../../../docs:/code/docs:ro
+    mem_limit: ${WORKER_MEM_LIMIT:-1536m}
     networks:
       - qpp-network
 
@@ -74,9 +173,12 @@ services:
       - VITE_BACKEND_URL=${VITE_BACKEND_URL:-}
       - HOST=0.0.0.0
       - PORT=5469
-      - NODE_OPTIONS=--max-old-space-size=${FRONTEND_MAX_OLD_SPACE:-4096}
+      - FRONTEND_BUILD_MAX_OLD_SPACE=${FRONTEND_BUILD_MAX_OLD_SPACE:-4096}
+      - FRONTEND_MAX_OLD_SPACE=${FRONTEND_MAX_OLD_SPACE:-512}
     # Build only if the previous build is missing/incomplete OR if any file in src/ is newer than it, then run fast production Node server.
-    command: sh -c "if [ ! -d node_modules/@sveltejs/kit ]; then npm install; fi && if [ ! -f build/index.js ] || [ ! -f build/client/_app/version.json ] || [ -z \"$$(ls -A build/client/_app/immutable/nodes 2>/dev/null)\" ] || [ -n \"$$(find src -newer build/client/_app/version.json 2>/dev/null | head -n 1)\" ]; then npm run build; fi && exec node build/index.js"
+    # When sync.sh/sync.bat pre-builds locally and ships build/, this skips npm install + vite build completely (avoids 3+ GB RAM OOM on 4 GB droplets).
+    # Build uses FRONTEND_BUILD_MAX_OLD_SPACE (4096 MB for Vite/Plotly bundling); runtime server is capped to FRONTEND_MAX_OLD_SPACE (512 MB).
+    command: sh -c "if [ ! -f build/index.js ] || [ ! -f build/client/_app/version.json ] || [ -z \"$$(ls -A build/client/_app/immutable/nodes 2>/dev/null)\" ] || [ -n \"$$(find src -newer build/client/_app/version.json 2>/dev/null | head -n 1)\" ]; then if [ ! -d node_modules/@sveltejs/kit ]; then npm install; fi && NODE_OPTIONS=\"--max-old-space-size=$${FRONTEND_BUILD_MAX_OLD_SPACE:-4096}\" npm run build; fi && NODE_OPTIONS=\"--max-old-space-size=$${FRONTEND_MAX_OLD_SPACE:-512}\" exec node build/index.js"
     networks:
       - qpp-network
 
@@ -113,6 +215,9 @@ services:
 
 volumes:
   postgres_data:
+  redis_data:
+  qpp_jobs_data:
+  qpp_parquet_cache:
 
 networks:
   qpp-network:

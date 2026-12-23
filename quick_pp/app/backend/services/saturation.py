@@ -115,7 +115,7 @@ def _parse_and_respond(
     ),
     operation_id="estimate_temperature_gradient",
 )
-async def estimate_temperature_gradient_(
+def estimate_temperature_gradient_(
     inputs: TempGradInput,
 ) -> List[Dict[str, Optional[float]]]:
     """Return formation temperature [degC] for each input record (legacy fixed geothermal defaults)."""
@@ -168,7 +168,7 @@ async def estimate_temperature_gradient_(
     ),
     operation_id="estimate_formation_water_resistivity",
 )
-async def estimate_rw(inputs: RwInput) -> List[Dict[str, Optional[float]]]:
+def estimate_rw(inputs: RwInput) -> List[Dict[str, Optional[float]]]:
     """Return Rw [ohm.m] for each formation temperature [degC] record."""
     input_dict = inputs.model_dump()
     water_salinity = input_dict["water_salinity"]
@@ -196,7 +196,7 @@ async def estimate_rw(inputs: RwInput) -> List[Dict[str, Optional[float]]]:
     ),
     operation_id="estimate_rw_at_depth",
 )
-async def estimate_rw_at_depth_(
+def estimate_rw_at_depth_(
     inputs: RwDepthInput,
 ) -> List[Dict[str, Optional[float]]]:
     """Return formation temperature (degC) and Rw (ohm.m) for each TVD sample."""
@@ -249,7 +249,7 @@ class RwFromSPInput(BaseModel):
     ),
     operation_id="estimate_rw_from_sp",
 )
-async def estimate_rw_from_sp_endpoint(inputs: RwFromSPInput) -> Dict[str, Any]:
+def estimate_rw_from_sp_endpoint(inputs: RwFromSPInput) -> Dict[str, Any]:
     """Return Rw, intermediate resistivities, equivalent salinity, and QC warnings."""
     try:
         details = estimate_rw_from_sp(
@@ -305,7 +305,7 @@ class WaterChemistryInput(BaseModel):
     ),
     operation_id="convert_water_chemistry_to_nacl_equivalent",
 )
-async def convert_water_chemistry_endpoint(
+def convert_water_chemistry_endpoint(
     inputs: WaterChemistryInput,
 ) -> Dict[str, Any]:
     try:
@@ -343,7 +343,7 @@ async def convert_water_chemistry_endpoint(
     ),
     operation_id="estimate_b_parameter_waxman_smits",
 )
-async def estimate_b_waxman_smits_(inputs: BInput) -> List[Dict[str, Optional[float]]]:
+def estimate_b_waxman_smits_(inputs: BInput) -> List[Dict[str, Optional[float]]]:
     """
     Estimate the B parameter using the Waxman-Smits model for each input record.
 
@@ -387,7 +387,7 @@ async def estimate_b_waxman_smits_(inputs: BInput) -> List[Dict[str, Optional[fl
     ),
     operation_id="estimate_cation_exchange_capacity",
 )
-async def estimate_qv_(inputs: QvInput) -> List[Dict[str, Optional[float]]]:
+def estimate_qv_(inputs: QvInput) -> List[Dict[str, Optional[float]]]:
     """
     Estimate the cation exchange capacity per unit pore volume (Qv) for each input record.
 
@@ -450,7 +450,7 @@ async def estimate_qv_(inputs: QvInput) -> List[Dict[str, Optional[float]]]:
     ),
     operation_id="estimate_normalized_qv",
 )
-async def estimate_qvn_(inputs: QvnInput) -> List[Dict[str, Optional[float]]]:
+def estimate_qvn_(inputs: QvnInput) -> List[Dict[str, Optional[float]]]:
     """
     Estimate the normalized Qv (Qvn) for the Juhasz (1981) model for each input record.
 
@@ -511,7 +511,7 @@ async def estimate_qvn_(inputs: QvnInput) -> List[Dict[str, Optional[float]]]:
     ),
     operation_id="estimate_waxman_smits_water_saturation",
 )
-async def estimate_swt_waxman_smits(
+def estimate_swt_waxman_smits(
     inputs: WaxmanSmitsInput,
 ) -> List[Dict[str, Optional[float]]]:
     """
@@ -579,7 +579,7 @@ async def estimate_swt_waxman_smits(
     ),
     operation_id="estimate_archie_water_saturation",
 )
-async def estimate_swt_archie(inputs: ArchieInput) -> List[Dict[str, Optional[float]]]:
+def estimate_swt_archie(inputs: ArchieInput) -> List[Dict[str, Optional[float]]]:
     """Return Archie SWT per record, with the a, m and n used for each record."""
     input_dict = inputs.model_dump()
     try:
@@ -683,7 +683,7 @@ class OptimizeFWLInput(BaseModel):
     summary="Optimize Multi-Well Free Water Level (FWL) & Reconcile Transition Zone",
     operation_id="optimize_multiwell_fwl",
 )
-async def optimize_fwl_endpoint(inputs: OptimizeFWLInput):
+def optimize_fwl_endpoint(inputs: OptimizeFWLInput):
     """Solve for optimal Free Water Level (FWL) across wells by reconciling Sw_log, Sw_SHM, and MDT/RFT."""
     try:
         df = pd.DataFrame(inputs.data)

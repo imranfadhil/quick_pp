@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { deleteJson, getJson, postJson } from '$lib/api/client';
+	import { deleteJson, getJson, postJson, runMultiWellComputeJob } from '$lib/api/client';
 	import NumericScrubber from '$lib/components/workbench/NumericScrubber.svelte';
 	import ParameterSection from '$lib/components/workbench/ParameterSection.svelte';
 	import CalculationProvenanceDrawer, {
@@ -140,8 +140,9 @@
 		projectData.isComputingMultiWell = true;
 		projectData.error = null;
 		try {
-			const res = await postJson<any>(
-				`/quick_pp/workspace/projects/${encodeURIComponent(workbench.projectId)}/ml_models/train`,
+			const res = await runMultiWellComputeJob<any>(
+				workbench.projectId,
+				'ml_train',
 				{
 					well_names: mp.selectedWells.length > 0 ? mp.selectedWells : null,
 					zones: workbench.selectedZones.length > 0 ? workbench.selectedZones : null,

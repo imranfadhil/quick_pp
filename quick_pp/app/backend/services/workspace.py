@@ -35901,22 +35901,22 @@ def _load_project_module_params(project_id: int) -> Tuple[Dict[str, Any], bool]:
     "/core_exclusions",
     summary="Get project-level manual core-point exclusions",
 )
-async def workspace_get_core_exclusions(project_id: int) -> Dict[str, Any]:
+def workspace_get_core_exclusions(project_id: int) -> Dict[str, Any]:
     from .rock_typing import get_core_exclusions
 
-    return await get_core_exclusions(project_id)
+    return get_core_exclusions(project_id)
 
 
 @router.put(
     "/core_exclusions",
     summary="Replace project-level manual core-point exclusions",
 )
-async def workspace_put_core_exclusions(
+def workspace_put_core_exclusions(
     project_id: int, payload: Dict[str, Any]
 ) -> Dict[str, Any]:
     from .rock_typing import put_core_exclusions
 
-    return await put_core_exclusions(project_id, payload)
+    return put_core_exclusions(project_id, payload)
 
 
 @router.get(

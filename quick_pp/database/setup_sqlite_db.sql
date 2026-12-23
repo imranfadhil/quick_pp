@@ -23,9 +23,56 @@ CREATE TABLE IF NOT EXISTS "users" (
     "mfa_enabled" INTEGER NOT NULL DEFAULT 0,
     "mfa_secret" TEXT,
     "invite_token" TEXT,
+    "invite_expires_at" TEXT,
     "invited_by" INTEGER,
+    "token_version" INTEGER NOT NULL DEFAULT 1,
+    "expires_at" TEXT,
+    "mfa_required" INTEGER,
+    "failed_login_attempts" INTEGER NOT NULL DEFAULT 0,
+    "locked_until" TEXT,
     "last_login_at" TEXT,
     "created_at" DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+
+-- -----------------------------------------------------------------------------
+-- TABLE: cohorts
+-- Course sections or team cohorts for university lab governance.
+-- -----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS "cohorts" (
+    "cohort_id" INTEGER PRIMARY KEY AUTOINCREMENT,
+    "code" TEXT UNIQUE NOT NULL,
+    "name" TEXT NOT NULL,
+    "description" TEXT,
+    "mfa_policy" TEXT NOT NULL DEFAULT 'inherit' CHECK (mfa_policy IN ('inherit', 'required', 'optional')),
+    "ai_policy" TEXT NOT NULL DEFAULT 'inherit' CHECK (ai_policy IN ('inherit', 'enabled', 'native_only', 'disabled')),
+    "default_lock_at" TEXT,
+    "expires_at" TEXT,
+    "is_archived" INTEGER NOT NULL DEFAULT 0,
+    "created_by" INTEGER REFERENCES "users"("user_id") ON DELETE SET NULL,
+    "created_at" DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+
+-- -----------------------------------------------------------------------------
+-- TABLE: cohort_members
+-- Links users to cohorts with student / ta / instructor roles.
+-- -----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS "cohort_members" (
+    "cohort_id" INTEGER NOT NULL REFERENCES "cohorts"("cohort_id") ON DELETE CASCADE,
+    "user_id" INTEGER NOT NULL REFERENCES "users"("user_id") ON DELETE CASCADE,
+    "role" TEXT NOT NULL DEFAULT 'student' CHECK (role IN ('student', 'ta', 'instructor')),
+    "group_label" TEXT,
+    PRIMARY KEY ("cohort_id", "user_id")
+);
+
+-- -----------------------------------------------------------------------------
+-- TABLE: workspace_settings
+-- Multi-worker-safe workspace governance settings.
+-- -----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS "workspace_settings" (
+    "key" TEXT PRIMARY KEY,
+    "value" JSON,
+    "updated_by" INTEGER REFERENCES "users"("user_id") ON DELETE SET NULL,
+    "updated_at" TEXT
 );
 
 -- -----------------------------------------------------------------------------
@@ -38,6 +85,12 @@ CREATE TABLE IF NOT EXISTS "projects" (
     "name" TEXT NOT NULL,
     "description" TEXT,
     "created_by" INTEGER REFERENCES "users"("user_id") ON DELETE SET NULL,
+    "is_template" INTEGER NOT NULL DEFAULT 0,
+    "is_locked" INTEGER NOT NULL DEFAULT 0,
+    "locked_at" TEXT,
+    "locked_by" INTEGER REFERENCES "users"("user_id") ON DELETE SET NULL,
+    "template_source_id" INTEGER REFERENCES "projects"("project_id") ON DELETE SET NULL,
+    "cohort_id" INTEGER REFERENCES "cohorts"("cohort_id") ON DELETE SET NULL,
     "created_at" DATETIME DEFAULT CURRENT_TIMESTAMP,
     "updated_at" DATETIME DEFAULT CURRENT_TIMESTAMP
 );
@@ -355,6 +408,10 @@ CREATE TABLE IF NOT EXISTS "audit_log" (
 -- Speed up common queries.
 -- -----------------------------------------------------------------------------
 CREATE INDEX IF NOT EXISTS "idx_wells_project_id" ON "wells" ("project_id");
+CREATE INDEX IF NOT EXISTS "idx_wells_project_name" ON "wells" ("project_id", "name");
+CREATE INDEX IF NOT EXISTS "idx_projects_created_by" ON "projects" ("created_by");
+CREATE INDEX IF NOT EXISTS "idx_users_lower_username" ON "users" (LOWER("username"));
+CREATE INDEX IF NOT EXISTS "idx_users_lower_email" ON "users" (LOWER("email"));
 CREATE INDEX IF NOT EXISTS "idx_curves_well_id" ON "curves" ("well_id");
 CREATE INDEX IF NOT EXISTS "idx_project_members_user_id" ON "project_members" ("user_id");
 CREATE INDEX IF NOT EXISTS "idx_formation_tops_well_id" ON "formation_tops" ("well_id");
@@ -370,13 +427,13 @@ CREATE INDEX IF NOT EXISTS "idx_core_measurements_sample_id" ON "core_measuremen
 CREATE INDEX IF NOT EXISTS "idx_relative_permeability_sample_id" ON "relative_permeability" ("sample_id");
 CREATE INDEX IF NOT EXISTS "idx_capillary_pressure_sample_id" ON "capillary_pressure" ("sample_id");
 
--- Indexes for the 'curve_data' table
-CREATE INDEX IF NOT EXISTS "idx_curve_data_curve_id" ON "curve_data" ("curve_id");
-CREATE INDEX IF NOT EXISTS "idx_curve_data_curve_id_depth" ON "curve_data" ("curve_id", "depth");
+-- Note: 'curve_data' already has UNIQUE("curve_id", "depth") covering both
+-- ("curve_id") and ("curve_id", "depth") lookups without duplicate B-trees.
 
 -- Indexes for the 'audit_log' table
 CREATE INDEX IF NOT EXISTS "idx_audit_log_user_table" ON "audit_log" ("user_id", "table_name");
 CREATE INDEX IF NOT EXISTS "idx_audit_log_record_id" ON "audit_log" ("record_id");
+CREATE INDEX IF NOT EXISTS "idx_audit_log_timestamp" ON "audit_log" ("timestamp");
 
 -- =============================================================================
 -- AUTOMATION: TRIGGERS

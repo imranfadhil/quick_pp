@@ -14,6 +14,14 @@
 	} from '$lib/state/fpt.svelte';
 	import { depthFromMeters } from '$lib/utils/depthUnits';
 	import { fmtNum } from '$lib/utils/formatters';
+	import {
+		classifyQcPointsByRange,
+		computeFptPlotXRange,
+		computeTightGutterLayout,
+		fptPointX,
+		gutterXOffset,
+		partitionFptPlotPoints
+	} from '$lib/utils/fptPlotScale';
 
 	interface Props {
 		/** 'pressure' = Pressure vs TVDSS, 'excess' = Excess Pressure vs TVDSS. */
@@ -81,8 +89,17 @@
 		};
 	});
 
-	function xOf(p: FptPoint): number | null {
-		return mode === 'excess' ? p.excess_pressure : p.pressure_display;
+	function getScopedPoints(res: NonNullable<typeof fpt.result>): FptPoint[] {
+		return res.points.filter((p) => {
+			if (p.tvdss_display === null || !Number.isFinite(p.tvdss_display)) return false;
+			if (fpt.filterPlotToActiveZone && fpt.activeZone !== 'ALL') {
+				return (
+					(p.zone_group || p.zone || 'Unzoned').trim().toUpperCase() ===
+					fpt.activeZone.trim().toUpperCase()
+				);
+			}
+			return true;
+		});
 	}
 
 	function buildPlot() {
@@ -90,7 +107,7 @@
 		const traces: any[] = [];
 		const shapes: any[] = [];
 		const annotations: any[] = [];
-		if (!res) return { traces, layout: {} };
+		if (!res) return { traces, layout: {}, offScaleCount: 0, noPressureCount: 0 };
 		const pu = res.units.pressure;
 		const du = res.units.depth;
 		const sel = fpt.selectedSet;
@@ -114,22 +131,10 @@
 		].sort();
 		const systemIdx = new Map(allSystems.map((s, i) => [s, i]));
 
-		const pts = res.points.filter((p) => {
-			if (p.tvdss_display === null || xOf(p) === null) return false;
-			if (fpt.filterPlotToActiveZone && fpt.activeZone !== 'ALL') {
-				return (
-					(p.zone_group || p.zone || 'Unzoned').trim().toUpperCase() ===
-					fpt.activeZone.trim().toUpperCase()
-				);
-			}
-			return true;
-		});
-
-		const hover =
-			`<b>%{customdata[1]}</b> · MD %{customdata[2]:.1f} ${du}<br>` +
-			`TVDSS %{y:.2f} ${du}<br>` +
-			(mode === 'excess' ? `Excess %{x:.2f} ${pu}` : `P %{x:.2f} ${pu}`) +
-			'%{customdata[8]}<br>%{customdata[3]} · %{customdata[4]}<br>Mob %{customdata[5]} mD/cP · Zone %{customdata[6]}%{customdata[7]}%{customdata[9]}<extra></extra>';
+		const scopedPts = getScopedPoints(res);
+		const { valid, noPressure, qcMeasured } = partitionFptPlotPoints(scopedPts, mode);
+		const showTightGutter = fpt.showQcPoints && noPressure.length > 0;
+		const gutter = computeTightGutterLayout(showTightGutter);
 
 		const escHtml = (s: string) =>
 			s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
@@ -142,56 +147,81 @@
 			return lines.length ? `<br>${lines.join('<br>')}` : '';
 		};
 
-		const mkTrace = (name: string, group: FptPoint[], color: string | string[], valid: boolean) => {
+		const buildCustomData = (p: FptPoint, xLabelOverride?: string) => {
+			const rawZ = p.zone || '—';
+			const grpZ = p.zone_group && p.zone_group !== 'ALL' ? p.zone_group : '';
+			const tagParts: string[] = [];
+			if (p.fault_block) tagParts.push(`Block ${p.fault_block}`);
+			if (p.pressure_system) tagParts.push(`PS ${p.pressure_system}`);
+			if (grpZ && grpZ.toUpperCase() !== rawZ.toUpperCase()) tagParts.push(`Group ${grpZ}`);
+			const grpSuffix = tagParts.length > 0 ? ` · ${tagParts.join(' · ')}` : '';
+			const residSuffix =
+				p.fit_residual !== null &&
+				p.fit_residual !== undefined &&
+				Number.isFinite(p.fit_residual)
+					? ` · Resid ${p.fit_residual >= 0 ? '+' : ''}${p.fit_residual.toFixed(1)} ${pu}`
+					: '';
+			const rawX = fptPointX(p, mode);
+			const defaultXLabel =
+				rawX !== null
+					? mode === 'excess'
+						? `Excess ${fmtNum(rawX, 2)} ${pu}`
+						: `P ${fmtNum(rawX, 2)} ${pu}`
+					: `No pressure (${fmtNum(p.pressure_display, 1)} ${pu})`;
+			return [
+				p.id,
+				p.well_name,
+				typeof p.md === 'number' && Number.isFinite(p.md)
+					? depthFromMeters(p.md, du)
+					: p.md,
+				p.fluid_type,
+				p.test_quality,
+				typeof p.mobility === 'number' && Number.isFinite(p.mobility)
+					? fmtNum(p.mobility, p.mobility >= 10 ? 1 : 2)
+					: '—',
+				rawZ,
+				grpSuffix,
+				residSuffix,
+				qcHoverLines(p),
+				xLabelOverride ?? defaultXLabel
+			];
+		};
+
+		const hover =
+			`<b>%{customdata[1]}</b> · MD %{customdata[2]:.1f} ${du}<br>` +
+			`TVDSS %{y:.2f} ${du}<br>` +
+			`%{customdata[10]}%{customdata[8]}<br>%{customdata[3]} · %{customdata[4]}<br>` +
+			`Mob %{customdata[5]} mD/cP · Zone %{customdata[6]}%{customdata[7]}%{customdata[9]}<extra></extra>`;
+
+		const mkTrace = (
+			name: string,
+			group: FptPoint[],
+			color: string | string[],
+			validFlag: boolean,
+			symbolOverride?: (p: FptPoint) => string
+		) => {
 			if (!group.length) return;
 			traces.push({
 				type: 'scatter',
 				mode: 'markers',
 				name,
-				x: group.map(xOf),
+				xaxis: 'x',
+				yaxis: 'y',
+				x: group.map((p) => fptPointX(p, mode)),
 				y: group.map((p) => p.tvdss_display),
-				customdata: group.map((p) => {
-					const rawZ = p.zone || '—';
-					const grpZ = p.zone_group && p.zone_group !== 'ALL' ? p.zone_group : '';
-					const tagParts: string[] = [];
-					if (p.fault_block) tagParts.push(`Block ${p.fault_block}`);
-					if (p.pressure_system) tagParts.push(`PS ${p.pressure_system}`);
-					if (grpZ && grpZ.toUpperCase() !== rawZ.toUpperCase()) tagParts.push(`Group ${grpZ}`);
-					const grpSuffix = tagParts.length > 0 ? ` · ${tagParts.join(' · ')}` : '';
-					const residSuffix =
-						p.fit_residual !== null &&
-						p.fit_residual !== undefined &&
-						Number.isFinite(p.fit_residual)
-							? ` · Resid ${p.fit_residual >= 0 ? '+' : ''}${p.fit_residual.toFixed(1)} ${pu}`
-							: '';
-					return [
-						p.id,
-						p.well_name,
-						typeof p.md === 'number' && Number.isFinite(p.md)
-							? depthFromMeters(p.md, du)
-							: p.md,
-						p.fluid_type,
-						p.test_quality,
-						typeof p.mobility === 'number' && Number.isFinite(p.mobility)
-							? fmtNum(p.mobility, p.mobility >= 10 ? 1 : 2)
-							: '—',
-						rawZ,
-						grpSuffix,
-						residSuffix,
-						qcHoverLines(p)
-					];
-				}),
+				customdata: group.map((p) => buildCustomData(p)),
 				hovertemplate: hover,
 				marker: {
 					size: group.map((p) => (sel.has(p.id) ? 11 : 8)),
 					color,
 					symbol: group.map((p) => {
+						if (symbolOverride) return symbolOverride(p);
 						const s = SYMBOLS[(wellIdx.get(p.well_name) ?? 0) % SYMBOLS.length];
-						return valid ? s : `${s}-open`;
+						return validFlag ? s : `${s}-open`;
 					}),
 					line: {
 						width: group.map((p) =>
-							sel.has(p.id) ? 2.5 : edits[String(p.id)] ? 2 : p.qc_review ? 1.8 : valid ? 0.6 : 1.4
+							sel.has(p.id) ? 2.5 : edits[String(p.id)] ? 2 : p.qc_review ? 1.8 : validFlag ? 0.6 : 1.5
 						),
 						color: group.map((p) =>
 							sel.has(p.id)
@@ -200,9 +230,11 @@
 									? '#F59E0B'
 									: p.qc_review
 										? '#DC2626'
-										: valid
+										: validFlag
 											? '#FFFFFF'
-											: FPT_EXCLUDED_COLOR
+											: typeof color === 'string'
+												? color
+												: FPT_EXCLUDED_COLOR
 						)
 					}
 				},
@@ -211,8 +243,6 @@
 			});
 		};
 
-		const valid = pts.filter((p) => p.test_quality === 'VALID');
-		const invalid = pts.filter((p) => p.test_quality !== 'VALID');
 		if (fpt.colorBy === 'fluid') {
 			for (const fl of [...FPT_PHASES, 'UNASSIGNED'] as FptFluid[]) {
 				const g = valid.filter((p) => p.fluid_type === fl);
@@ -244,7 +274,6 @@
 				mkTrace(`${z} (${g.length})`, g, ZONE_PALETTE[(zoneIdx.get(z) ?? 0) % ZONE_PALETTE.length], true);
 			}
 		}
-		mkTrace(`Excluded / QC (${invalid.length})`, invalid, FPT_EXCLUDED_COLOR, false);
 
 		// Determine which zones to plot lines and contacts for
 		const zoneEntries: Array<[string, any]> = [];
@@ -272,6 +301,8 @@
 		const showUnifiedRegionalWater = Boolean(
 			res.shared_regional_water && rw && rwLine?.length && zoneEntries.length > 1
 		);
+		const lineXs: number[] = [];
+		const hydroXs: number[] = [];
 
 		if (showUnifiedRegionalWater && rw && rwLine) {
 			const rwRef = sharedRef ?? res.reference;
@@ -280,10 +311,13 @@
 				mode === 'excess' && rwRef
 					? ys.map((z: number) => rw.gradient * z + rw.intercept - (rwRef.datum_pressure + rwRef.gradient * (z - rwRef.datum_tvdss)))
 					: rwLine.map((pt: [number, number]) => pt[0]);
+			lineXs.push(...xs);
 			traces.push({
 				type: 'scatter',
 				mode: 'lines',
 				name: `Regional Water ${fmtNum(rw.gradient, 4)} · ρ ${fmtNum(rw.density_gcc, 3)}`,
+				xaxis: 'x',
+				yaxis: 'y',
 				x: xs,
 				y: ys,
 				hoverinfo: 'skip',
@@ -313,10 +347,13 @@
 					mode === 'excess'
 						? ys.map((z: number) => g.gradient * z + g.intercept - (zRef.datum_pressure + zRef.gradient * (z - zRef.datum_tvdss)))
 						: ln.map((pt: [number, number]) => pt[0]);
+				lineXs.push(...xs);
 				traces.push({
 					type: 'scatter',
 					mode: 'lines',
 					name: `${zPrefix}${ph[0] + ph.slice(1).toLowerCase()} ${fmtNum(g.gradient, 4)} · ρ ${fmtNum(g.density_gcc, 3)}`,
+					xaxis: 'x',
+					yaxis: 'y',
 					x: xs,
 					y: ys,
 					hoverinfo: 'skip',
@@ -344,8 +381,8 @@
 					shapes.push({
 						type: 'rect',
 						xref: 'paper',
-						x0: 0,
-						x1: 1,
+						x0: gutter.mainDomain[0],
+						x1: gutter.mainDomain[1],
 						yref: 'y',
 						y0: (c as any).tvdss_p10,
 						y1: (c as any).tvdss_p90,
@@ -380,7 +417,7 @@
 							: '';
 				annotations.push({
 					xref: 'paper',
-					x: 0.01,
+					x: gutter.contactLabelX,
 					xanchor: 'left',
 					yref: 'y',
 					y: (c as any).tvdss_p50,
@@ -406,8 +443,8 @@
 		}
 
 		// Regional normal hydrostatic baseline (extrapolated from surface P=0 @ TVDSS=0)
-		if (fpt.showHydrostaticLine && pts.length > 0) {
-			const tvdssList: number[] = pts
+		if (fpt.showHydrostaticLine && scopedPts.length > 0) {
+			const tvdssList: number[] = scopedPts
 				.map((p) => p.tvdss_display)
 				.filter((z): z is number => z !== null && Number.isFinite(z));
 			for (const [, zRes] of zoneEntries) {
@@ -438,11 +475,14 @@
 					mode === 'excess' && zRef
 						? [zLo, zHi].map((z) => gradHydro * z - (zRef.datum_pressure + zRef.gradient * (z - zRef.datum_tvdss)))
 						: [gradHydro * zLo, gradHydro * zHi];
+				hydroXs.push(...xs);
 
 				traces.push({
 					type: 'scatter',
 					mode: 'lines',
 					name: `Hydrostatic (${fmtNum(rhoHydro, 2)} g/cc) · ${fmtNum(gradHydro, 4)} ${pu}/${du}`,
+					xaxis: 'x',
+					yaxis: 'y',
 					x: xs,
 					y: [zLo, zHi],
 					hovertemplate:
@@ -455,6 +495,165 @@
 						width: 1.6,
 						dash: 'dash'
 					}
+				});
+			}
+		}
+
+		// Compute X-axis range anchored to VALID stations (or all positive-pressure stations in 'all' mode)
+		const xRange = computeFptPlotXRange({
+			valid,
+			qcMeasured,
+			mode,
+			scaleMode: fpt.axisScaleMode,
+			pressureUnit: pu,
+			lineXs,
+			hydroXs
+		});
+		const xSpan = Math.max(xRange[1] - xRange[0], 1e-6);
+
+		// Plot QC-flagged points without distorting the numeric axis:
+		//   1. Positive-pressure QC points in range -> distinct hollow markers by QC category
+		//   2. Positive-pressure QC points off-scale -> clamped edge chevrons with true values on hover
+		//   3. No-pressure tight/dry points (P <= 0) -> dedicated left-edge depth gutter (xaxis2)
+		const { inRange, offScaleLeft, offScaleRight } = classifyQcPointsByRange(
+			qcMeasured,
+			mode,
+			xRange,
+			fpt.axisScaleMode
+		);
+
+		if (fpt.showQcPoints) {
+			const inRangeSuper = inRange.filter((p) => p.test_quality === 'SUPERCHARGED');
+			const inRangeTightPos = inRange.filter((p) => p.test_quality === 'TIGHT');
+			const inRangeOtherQc = inRange.filter(
+				(p) => p.test_quality !== 'SUPERCHARGED' && p.test_quality !== 'TIGHT'
+			);
+
+			mkTrace(`Supercharged (${inRangeSuper.length})`, inRangeSuper, '#D97706', false, () => 'triangle-up-open');
+			mkTrace(`Tight / Partial P (${inRangeTightPos.length})`, inRangeTightPos, '#64748B', false, () => 'diamond-open');
+			mkTrace(`Excluded / Seal (${inRangeOtherQc.length})`, inRangeOtherQc, FPT_EXCLUDED_COLOR, false);
+
+			const offScaleCombined = [
+				...offScaleLeft.map((p) => ({ p, dir: 'left' as const })),
+				...offScaleRight.map((p) => ({ p, dir: 'right' as const }))
+			];
+			if (offScaleCombined.length > 0) {
+				traces.push({
+					type: 'scatter',
+					mode: 'markers',
+					name: `Off-scale QC (${offScaleCombined.length})`,
+					xaxis: 'x',
+					yaxis: 'y',
+					x: offScaleCombined.map(({ dir }) =>
+						dir === 'left' ? xRange[0] + xSpan * 0.015 : xRange[1] - xSpan * 0.015
+					),
+					y: offScaleCombined.map(({ p }) => p.tvdss_display),
+					customdata: offScaleCombined.map(({ p, dir }) => {
+						const rawX = fptPointX(p, mode);
+						const arrow = dir === 'left' ? '← off-scale' : 'off-scale →';
+						const valText =
+							rawX !== null
+								? mode === 'excess'
+									? `Excess ${fmtNum(rawX, 1)} ${pu} (<b>${arrow}</b>)`
+									: `P ${fmtNum(rawX, 1)} ${pu} (<b>${arrow}</b>)`
+								: `<b>${arrow}</b>`;
+						return buildCustomData(p, valText);
+					}),
+					hovertemplate: hover,
+					marker: {
+						size: offScaleCombined.map(({ p }) => (sel.has(p.id) ? 11 : 8.5)),
+						symbol: offScaleCombined.map(({ dir }) =>
+							dir === 'left' ? 'triangle-left' : 'triangle-right'
+						),
+						color: offScaleCombined.map(({ p }) =>
+							p.test_quality === 'SUPERCHARGED' ? '#F59E0B' : '#94A3B8'
+						),
+						line: {
+							width: offScaleCombined.map(({ p }) =>
+								sel.has(p.id) ? 2.2 : edits[String(p.id)] ? 2 : p.qc_review ? 1.8 : 1
+							),
+							color: offScaleCombined.map(({ p }) =>
+								sel.has(p.id)
+									? '#0F172A'
+									: edits[String(p.id)]
+										? '#D97706'
+										: p.qc_review
+											? '#DC2626'
+											: '#FFFFFF'
+							)
+						}
+					},
+					selected: { marker: { opacity: 1 } },
+					unselected: { marker: { opacity: 1 } }
+				});
+			}
+
+			if (showTightGutter && gutter.gutterDomain) {
+				shapes.push({
+					type: 'rect',
+					xref: 'paper',
+					x0: gutter.gutterDomain[0],
+					x1: gutter.gutterDomain[1],
+					yref: 'paper',
+					y0: 0,
+					y1: 1,
+					fillcolor: '#F8FAFC',
+					line: { width: 0 },
+					layer: 'below'
+				});
+				shapes.push({
+					type: 'line',
+					xref: 'paper',
+					x0: gutter.gutterDomain[1],
+					x1: gutter.gutterDomain[1],
+					yref: 'paper',
+					y0: 0,
+					y1: 1,
+					line: { color: '#CBD5E1', width: 1, dash: 'dot' }
+				});
+
+				traces.push({
+					type: 'scatter',
+					mode: 'markers',
+					name: `Tight / No P (${noPressure.length})`,
+					xaxis: 'x2',
+					yaxis: 'y',
+					x: noPressure.map((p) => gutterXOffset(wellIdx.get(p.well_name) ?? 0, wells.length)),
+					y: noPressure.map((p) => p.tvdss_display),
+					customdata: noPressure.map((p) =>
+						buildCustomData(
+							p,
+							`No pressure acquired (${fmtNum(p.pressure_display, 1)} ${pu}) · depth gutter`
+						)
+					),
+					hovertemplate: hover,
+					marker: {
+						size: noPressure.map((p) => (sel.has(p.id) ? 10.5 : 7.5)),
+						symbol: 'x',
+						color: noPressure.map((p) =>
+							sel.has(p.id)
+								? '#0F172A'
+								: edits[String(p.id)]
+									? '#F59E0B'
+									: p.qc_review
+										? '#DC2626'
+										: '#64748B'
+						),
+						line: {
+							width: noPressure.map((p) =>
+								sel.has(p.id) ? 1.5 : edits[String(p.id)] ? 1.2 : 0.4
+							),
+							color: noPressure.map((p) =>
+								sel.has(p.id)
+									? '#0F172A'
+									: edits[String(p.id)]
+										? '#D97706'
+										: '#FFFFFF'
+							)
+						}
+					},
+					selected: { marker: { opacity: 1 } },
+					unselected: { marker: { opacity: 1 } }
 				});
 			}
 		}
@@ -474,9 +673,9 @@
 
 		const layout: any = {
 			autosize: true,
-			uirevision: `fpt-${mode}-${pu}-${du}`,
+			uirevision: `fpt-${mode}-${pu}-${du}-${fpt.axisScaleMode}-${fpt.showQcPoints}-${showTightGutter}`,
 			dragmode: 'lasso',
-			margin: { l: 58, r: 14, t: 10, b: 42 },
+			margin: { l: 58, r: 14, t: 38, b: 64 },
 			paper_bgcolor: '#FFFFFF',
 			plot_bgcolor: '#FFFFFF',
 			font: { family: 'Inter', size: 11, color: '#334155' },
@@ -490,11 +689,13 @@
 				font: { size: 9.5 }
 			},
 			xaxis: {
+				domain: gutter.mainDomain,
+				range: xRange,
 				title: { text: mode === 'excess' ? `Excess Pressure (${pu})` : `Formation Pressure (${pu})`, font: { size: 11 } },
 				gridcolor: '#E2E8F0',
 				zeroline: false,
 				side: 'top',
-				fixedrange: true
+				fixedrange: false
 			},
 			yaxis: {
 				title: { text: `TVDSS (${du})`, font: { size: 11 } },
@@ -505,9 +706,24 @@
 			shapes,
 			annotations
 		};
-		layout.margin.t = 38;
-		layout.margin.b = 64;
-		return { traces, layout };
+		if (showTightGutter && gutter.gutterDomain) {
+			layout.xaxis2 = {
+				domain: gutter.gutterDomain,
+				range: [-1, 1],
+				fixedrange: true,
+				showgrid: false,
+				zeroline: false,
+				showticklabels: false,
+				side: 'top',
+				title: { text: 'Tight', font: { size: 9.5, color: '#64748B' }, standoff: 6 }
+			};
+		}
+		return {
+			traces,
+			layout,
+			offScaleCount: offScaleLeft.length + offScaleRight.length,
+			noPressureCount: noPressure.length
+		};
 	}
 
 	$effect(() => {
@@ -526,13 +742,18 @@
 		void mode;
 		void fpt.showHydrostaticLine;
 		void fpt.hydrostaticDensity;
+		void fpt.axisScaleMode;
+		void fpt.showQcPoints;
 		void fpt.allowedFluids;
 		void fpt.allowedFluidsByZone;
 		void fpt.fluidSystem;
 		let cancelled = false;
 		const rafId = requestAnimationFrame(() => {
 			if (cancelled || !PlotlyLib || !plotEl) return;
-			const { traces, layout } = untrack(() => buildPlot());
+			const built = untrack(() => buildPlot());
+			const { traces, layout } = built;
+			offScaleCount = built.offScaleCount;
+			noPressureCount = built.noPressureCount;
 			if (!fpt.result) {
 				PlotlyLib.purge(plotEl);
 				eventsBound = false;
@@ -543,8 +764,7 @@
 					responsive: true,
 					displaylogo: false,
 					scrollZoom: true,
-					modeBarButtonsToAdd: ['lasso2d', 'select2d'],
-					modeBarButtonsToRemove: ['autoScale2d']
+					modeBarButtonsToAdd: ['lasso2d', 'select2d']
 				})
 			).then(() => {
 				if (cancelled || !plotEl || eventsBound) return;
@@ -592,6 +812,15 @@
 	async function assignQuality(q: FptQuality) {
 		await fpt.assign([...fpt.selectedIds], { test_quality: q });
 	}
+
+	let offScaleCount = $state(0);
+	let noPressureCount = $state(0);
+
+	let qcPointCount = $derived.by(() => {
+		const res = fpt.result;
+		if (!res) return 0;
+		return getScopedPoints(res).filter((p) => p.test_quality !== 'VALID').length;
+	});
 
 	let selectedReviewCount = $derived(
 		fpt.reviewIds.filter((id) => fpt.selectedSet.has(id)).length
@@ -691,6 +920,45 @@
 						</button>
 					{/each}
 				</div>
+			{/if}
+			{#if qcPointCount > 0}
+				<div
+					class="flex h-5 items-center rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-0.5 text-[10px]"
+					title="X-axis scaling: Valid fits valid reservoir points (clamping off-scale QC outliers to the edge); All fits all positive-pressure stations"
+				>
+					{#each [['valid', 'Fit Valid'], ['all', 'Fit All']] as [k, lbl] (k)}
+						<button
+							type="button"
+							onclick={() => (fpt.axisScaleMode = k as 'valid' | 'all')}
+							class="h-4 rounded-xs px-1.5 font-medium {fpt.axisScaleMode === k
+								? 'bg-[var(--accent-primary)] text-white'
+								: 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'}"
+						>
+							{lbl}
+						</button>
+					{/each}
+				</div>
+				{#if fpt.showQcPoints && fpt.axisScaleMode === 'valid' && offScaleCount > 0}
+					<button
+						type="button"
+						onclick={() => (fpt.axisScaleMode = 'all')}
+						class="h-5 rounded-xs border border-amber-300 bg-amber-50 px-1.5 text-[9.5px] font-medium text-amber-800 hover:bg-amber-100"
+						title="{offScaleCount} positive-pressure QC station(s) lie outside the Valid axis range (shown as edge chevrons). Click to expand axis to Fit All."
+					>
+						↔ {offScaleCount} off-scale
+					</button>
+				{/if}
+				<label
+					class="flex h-5 cursor-pointer items-center gap-1 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 text-[10px] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+					title="Show excluded / QC-flagged points{noPressureCount > 0 ? ` and left-edge Tight/No-P gutter (${noPressureCount})` : ''}"
+				>
+					<input
+						type="checkbox"
+						bind:checked={fpt.showQcPoints}
+						class="h-3 w-3 rounded-xs border-[var(--border-hairline)] text-[var(--accent-primary)] focus:ring-0"
+					/>
+					<span>QC</span>
+				</label>
 			{/if}
 			<label
 				class="flex h-5 items-center gap-1 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 text-[10px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
@@ -808,8 +1076,7 @@
 		class="flex h-6 shrink-0 items-center justify-between gap-2 border-t border-[var(--border-hairline)] bg-[var(--bg-app)] px-2 text-[9.5px] text-[var(--text-muted)]"
 	>
 		<span class="truncate">
-			Lasso / box-select or click (Shift = multi) to assign phases or flag QC · hollow = excluded · amber
-			outline = unsaved edit
+			Lasso / box-select or click (Shift = multi) to assign phases or flag QC · hollow = excluded · × = tight (no P) · ▸ = off-scale · amber outline = unsaved
 		</span>
 		{#if fpt.pendingCount > 0}
 			<span class="mono-num shrink-0 font-semibold text-amber-700">{fpt.pendingCount} unsaved</span>

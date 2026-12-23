@@ -90,12 +90,12 @@ def _manual_exclusion_lookup(project_id: int) -> dict:
 
 
 @router.get("/core_exclusions", summary="Get project-level manual core exclusions")
-async def get_core_exclusions(project_id: int) -> dict:
+def get_core_exclusions(project_id: int) -> dict:
     return {"project_id": project_id, "exclusions": load_core_exclusions(project_id)}
 
 
 @router.put("/core_exclusions", summary="Replace project-level manual core exclusions")
-async def put_core_exclusions(project_id: int, payload: dict) -> dict:
+def put_core_exclusions(project_id: int, payload: dict) -> dict:
     from sqlalchemy.orm.attributes import flag_modified
 
     from quick_pp.app.backend.utils.auth import is_demo_mode
@@ -834,7 +834,7 @@ def _compute_fzi_data_sync(
 
 
 @router.get("/fzi_data", summary="Get FZI data for plotting")
-async def get_fzi_data(project_id: int, data_source: str = "auto") -> dict:
+def get_fzi_data(project_id: int, data_source: str = "auto") -> dict:
     """Return PHIT/CPORE and PERM/CPERM data for FZI plotting from all wells in the project."""
     try:
         return _compute_fzi_data_sync(project_id, data_source=data_source)
@@ -852,9 +852,7 @@ async def get_fzi_data(project_id: int, data_source: str = "auto") -> dict:
     "/fzi_data/generate",
     summary="Compute FZI data synchronously",
 )
-async def initiate_fzi_data_generation(
-    project_id: int, async_task: bool = False
-) -> dict:
+def initiate_fzi_data_generation(project_id: int, async_task: bool = False) -> dict:
     """Compute FZI arrays synchronously."""
     try:
         result = _compute_fzi_data_sync(project_id)
@@ -868,7 +866,7 @@ async def initiate_fzi_data_generation(
 
 
 @router.post("/save_rock_flags", summary="Save rock flags for project wells")
-async def save_rock_flags(project_id: int, payload: dict):
+def save_rock_flags(project_id: int, payload: dict):
     """Save ROCK_FLAG column to wells based on FZI rock typing.
 
     Expected payload: { "rock_flag_pairs": [{"well_name": "...", "depth": 123.4, "rock_flag": 1}, ...], "cutoffs": "0.1,1.0,3.0" }

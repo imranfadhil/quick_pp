@@ -36,8 +36,11 @@ This file is the authoritative instruction contract for AI coding agents, vibe c
   - `quick_pp/core/` must NEVER import `matplotlib`, `mlflow`, `fastapi`, `welly`, `lasio`, `dlisio`, or `scikit-learn`.
   - Keep `quick_pp/__init__.py` lazy (PEP 562 `__getattr__`); do not re-introduce eager heavy imports at package top level (enforced both statically and at runtime).
 - **Safe ML Model Loading:** Never call `pickle.load`, `pickle.loads`, `joblib.load`, or `cloudpickle.load` in `quick_pp/app/backend/fastapi_mlflow/`. All MLflow URIs and artifacts must pass `safe_loader.py` allowlist and extension checks.
-- **Heavy Report / Matplotlib Rendering:** Offload CPU-bound Matplotlib/PDF generation out of the FastAPI event loop via `quick_pp/app/backend/services/report_worker.py` (`async_run_in_report_pool`).
-- **Bulk Curve Storage:** Use `quick_pp/database/parquet_store.py` (`ParquetCurveStore`) for versioned columnar snapshots and selective column pushdown.
+- **Multi-User Concurrency & Event-Loop Hygiene:**
+  - Use plain `def` (not `async def`) for FastAPI route handlers that execute synchronous SQLAlchemy (`get_db()`), Pandas/NumPy, or disk/Parquet I/O so requests run in FastAPI's threadpool instead of stalling the event loop for concurrent users.
+  - Keep HTTP handlers multi-worker safe: never store cross-request user, preview, or job state in process-local Python globals (use PostgreSQL or Redis), and explicitly bound any per-worker in-memory cache.
+  - Offload heavy multi-second workloads (exports, ML training, multi-well batch compute, FDP/CPI reports) through the Redis-backed `AsyncJobManager` (`quick_pp/app/backend/services/job_manager.py` + `qpp-worker`) and CPU-bound Matplotlib/PDF rendering via `quick_pp/app/backend/services/report_worker.py` (`async_run_in_report_pool`).
+- **Bulk Curve Storage & Payload Budgets:** Use `quick_pp/database/parquet_store.py` (`ParquetCurveStore`) for versioned columnar snapshots with selective column pushdown (`columns=[...]`) instead of reading full wide well tables, and decimate/window log-plot payloads (`curveDecimation.ts`) rather than shipping raw unwindowed curve arrays on every request.
 - **Provenance, Lineage & Mutation Auditability:**
   - Keep `ParameterSet` append-only, stamp `CalcRun` IDs on derived curves, and mark downstream curves stale via `quick_pp/core/lineage_dag.py`. AI/MCP mutations must remain preview-first and require explicit confirmation.
   - All HTTP API mutations (`POST`/`PUT`/`PATCH`/`DELETE` under `/api/v1/` and `/quick_pp/`) are automatically correlated with `X-Request-Id` and recorded to `audit_log` by `quick_pp/app/backend/api/v1/audit.py` (`mutation_audit_middleware`). Never disable or bypass this middleware.

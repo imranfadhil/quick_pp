@@ -50,15 +50,31 @@ if not exist "%KEY_FILE%" (
 set "SSH_OPTS=-o StrictHostKeyChecking=accept-new -o ConnectTimeout=15 -o ServerAliveInterval=5 -o ServerAliveCountMax=3 -i "%KEY_FILE%""
 set SSH_RETRIES=5
 
+REM -- Pre-build frontend locally so small droplets never OOM during Vite bundling --
+set "PREBUILT_FE=0"
+where npm >nul 2>&1
+if %ERRORLEVEL% equ 0 if exist "%~dp0..\..\quick_pp\app\frontend\package.json" (
+    echo [0/5] Pre-building frontend locally ^(avoids OOM on 4 GB droplet^)...
+    pushd "%~dp0..\..\quick_pp\app\frontend"
+    if not exist "node_modules\@sveltejs\kit" call npm install
+    set "NODE_OPTIONS=--max-old-space-size=4096"
+    call npm run build
+    set "NODE_OPTIONS="
+    popd
+    if exist "%~dp0..\..\quick_pp\app\frontend\build\index.js" if exist "%~dp0..\..\quick_pp\app\frontend\build\client\_app\version.json" set "PREBUILT_FE=1"
+)
+
 REM -- Package code (exclude heavy local folders, venv, notebooks, data) --
 echo [1/5] Packaging project...
 set "TAR_TMP=%TEMP%\%PROJECT_NAME%.tar"
 if defined PROJECT_NAME if exist "%TAR_TMP%" del "%TAR_TMP%"
+set "FE_BUILD_EXCLUDE=--exclude=quick_pp/app/frontend/build"
+if %PREBUILT_FE% equ 1 set "FE_BUILD_EXCLUDE="
 pushd "%~dp0..\.."
 tar -cf "%TAR_TMP%" ^
     --exclude="node_modules" ^
     --exclude=".svelte-kit" ^
-    --exclude="quick_pp/app/frontend/build" ^
+    %FE_BUILD_EXCLUDE% ^
     --exclude=".git" ^
     --exclude=".venv" ^
     --exclude="venv" ^
@@ -66,7 +82,7 @@ tar -cf "%TAR_TMP%" ^
     --exclude=".pytest_cache" ^
     --exclude=".mypy_cache" ^
     --exclude="dist" ^
-    --exclude="build" ^
+    --exclude="./build" ^
     --exclude="*.egg-info" ^
     --exclude="notebooks" ^
     --exclude="docs/_build" ^
@@ -107,7 +123,7 @@ echo [OK] Uploaded.
 
 REM -- Extract + configure .env ---------------------------------------
 echo [4/5] Extracting and configuring environment...
-call :ssh_run "cd %REMOTE_DIR% && rm -rf quick_pp/app/frontend/build && tar -xf app.tar && rm -f app.tar"
+call :ssh_run "cd %REMOTE_DIR% && rm -rf quick_pp/app/frontend/build && tar -xf app.tar && rm -f app.tar && if [ -f quick_pp/app/frontend/build/client/_app/version.json ]; then touch quick_pp/app/frontend/build/client/_app/version.json; fi"
 if %ERRORLEVEL% neq 0 (
     echo [ERROR] Extraction failed.
     exit /b 1
@@ -155,9 +171,9 @@ if defined CF_TUNNEL_TOKEN set "TUNNEL_UP_FLAGS=--no-deps"
 if "%1"=="--from-deploy" (
     set "REMOTE_CMD=!COMPOSE_CMD! up -d --build"
 ) else if %BUILD% equ 1 (
-    set "REMOTE_CMD=!COMPOSE_CMD! up -d --no-recreate --no-deps postgres && !COMPOSE_CMD! up -d --build --no-deps qpp-backend qpp-frontend && !COMPOSE_CMD! up -d --no-recreate --no-deps web && !COMPOSE_CMD! up -d !TUNNEL_UP_FLAGS! quicktunnel"
+    set "REMOTE_CMD=!COMPOSE_CMD! up -d --no-recreate --no-deps postgres redis && !COMPOSE_CMD! up -d --build --no-deps qpp-backend && !COMPOSE_CMD! up -d --no-deps qpp-worker qpp-frontend && !COMPOSE_CMD! up -d --force-recreate --no-deps web && !COMPOSE_CMD! up -d !TUNNEL_UP_FLAGS! quicktunnel"
 ) else (
-    set "REMOTE_CMD=!COMPOSE_CMD! up -d --no-recreate --no-deps postgres web qpp-backend qpp-frontend && !COMPOSE_CMD! up -d !TUNNEL_UP_FLAGS! quicktunnel && !COMPOSE_CMD! restart qpp-backend"
+    set "REMOTE_CMD=!COMPOSE_CMD! up -d --no-recreate --no-deps postgres redis qpp-backend qpp-worker qpp-frontend && !COMPOSE_CMD! up -d --force-recreate --no-deps web && !COMPOSE_CMD! up -d !TUNNEL_UP_FLAGS! quicktunnel && !COMPOSE_CMD! restart qpp-backend qpp-worker"
 )
 
 call :ssh_run "!REMOTE_CMD!"

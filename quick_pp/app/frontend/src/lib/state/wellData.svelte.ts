@@ -2439,6 +2439,7 @@ class WellDataState {
 
 			// Overlay discrete core_samples onto existing CPORE/CPERM/QV_CORE curves without
 			// wiping LAS-imported plugs when core_samples only contains a subset (e.g. SCAL).
+			const overlaidCols = new Set<string>();
 			if (rawCoreList.length > 0 && baseDeptGrid.length > 0) {
 				const overlaid = overlayCoreSamplesOntoCurves(
 					baseDeptGrid,
@@ -2453,29 +2454,51 @@ class WellDataState {
 					numericCurves['CPORE'] = overlaid.cpore;
 					origCopy['CPORE'] = [...overlaid.cpore];
 					committedCopy['CPORE'] = [...overlaid.cpore];
+					overlaidCols.add('CPORE');
 				}
 				if (overlaid.hasCperm) {
 					numericCurves['CPERM'] = overlaid.cperm;
 					origCopy['CPERM'] = [...overlaid.cperm];
 					committedCopy['CPERM'] = [...overlaid.cperm];
+					overlaidCols.add('CPERM');
 				}
 				if (overlaid.hasQv) {
 					numericCurves['QV_CORE'] = overlaid.qv;
 					origCopy['QV_CORE'] = [...overlaid.qv];
 					committedCopy['QV_CORE'] = [...overlaid.qv];
+					overlaidCols.add('QV_CORE');
 				}
 			}
 
 			const enrichedStats: Record<string, CurveSummaryStats> = { ...(data.stats || {}) };
 			for (const [col, arr] of Object.entries(numericCurves)) {
 				if (col === 'WELL_NAME' || col === 'ZONES') continue;
+				const existingSt = data.stats?.[col];
+				const hasCompleteBackendStats =
+					existingSt !== undefined &&
+					!overlaidCols.has(col) &&
+					typeof existingSt.count === 'number' &&
+					(existingSt.count === 0 ||
+						(typeof existingSt.min === 'number' &&
+							typeof existingSt.max === 'number' &&
+							typeof existingSt.mean === 'number' &&
+							typeof existingSt.std === 'number' &&
+							typeof existingSt.p10 === 'number' &&
+							typeof existingSt.p50 === 'number' &&
+							typeof existingSt.p90 === 'number' &&
+							existingSt.top !== undefined &&
+							existingSt.bottom !== undefined));
+				if (hasCompleteBackendStats) {
+					enrichedStats[col] = existingSt;
+					continue;
+				}
 				const computedSt = computeSummaryStats(arr, baseDeptGrid);
 				enrichedStats[col] = {
 					...computedSt,
-					...(data.stats?.[col] || {}),
-					top: data.stats?.[col]?.top ?? computedSt.top,
-					bottom: data.stats?.[col]?.bottom ?? computedSt.bottom,
-					std: data.stats?.[col]?.std ?? computedSt.std
+					...(existingSt || {}),
+					top: existingSt?.top ?? computedSt.top,
+					bottom: existingSt?.bottom ?? computedSt.bottom,
+					std: existingSt?.std ?? computedSt.std
 				};
 			}
 
@@ -2652,7 +2675,6 @@ class WellDataState {
 				this.coreTiePoints.length > 0 ||
 				this.coreSamples.some((s: any) => Math.abs(Number(s.shift_m ?? 0)) > 1e-3)
 			);
-			this.scalPc = (data as any).scal_pc || [];
 			void this.loadScalKr(projectId, wellName);
 			this.pressureTests = (data.pressure_tests || []).map((r: Record<string, any>) => ({
 				...r,

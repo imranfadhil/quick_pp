@@ -112,6 +112,7 @@ app = [
     "pydantic",
     "pydantic_core",
     "python-multipart",
+    "redis>=5.0",
     "requests",
     "sqlalchemy",
     "uvicorn",

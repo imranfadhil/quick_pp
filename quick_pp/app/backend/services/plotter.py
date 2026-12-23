@@ -3,7 +3,7 @@ from typing import Optional
 
 import pandas as pd
 from fastapi import APIRouter, HTTPException
-from fastapi.responses import JSONResponse
+from fastapi.responses import Response
 
 from quick_pp.app.backend.utils.db import get_db
 from quick_pp.database import objects as db_objects
@@ -12,27 +12,14 @@ from quick_pp.plotter import well_log as wl
 router = APIRouter(prefix="/plotter", tags=["Plotter"])
 
 
-def _generate_well_plot_sync(
+def _generate_well_plot_json_sync(
     project_id: int,
     well_name: str,
     min_depth: Optional[float] = None,
     max_depth: Optional[float] = None,
     zones: Optional[str] = None,
-) -> dict:
-    """Generate well plot synchronously (helper function).
-
-    Args:
-        project_id: Project ID
-        well_name: Name of the well
-        min_depth: Optional minimum depth filter
-        max_depth: Optional maximum depth filter
-        zones: Optional comma-separated zone names
-
-    Returns:
-        Plotly figure JSON parsed as dict
-    """
-    import json
-
+) -> str:
+    """Generate well plot and return pre-serialized Plotly JSON (avoids double JSON encoding)."""
     with get_db() as session:
         proj = db_objects.Project.load(session, project_id=project_id)
         df = proj.get_well_data_optimized(well_name)
@@ -130,30 +117,43 @@ def _generate_well_plot_sync(
                     )
 
         fig = wl.plotly_log(df, well_name=well_name)
-        # plotly Figure to JSON string
-        fig_json = fig.to_json()
-        # Parse string to python object
-        parsed = json.loads(fig_json)
-        return parsed
+        return fig.to_json()
+
+
+def _generate_well_plot_sync(
+    project_id: int,
+    well_name: str,
+    min_depth: Optional[float] = None,
+    max_depth: Optional[float] = None,
+    zones: Optional[str] = None,
+) -> dict:
+    """Generate well plot synchronously and parse to dict (legacy helper)."""
+    import json
+
+    return json.loads(
+        _generate_well_plot_json_sync(
+            project_id, well_name, min_depth, max_depth, zones
+        )
+    )
 
 
 @router.get(
     "/projects/{project_id}/wells/{well_name}/log",
     summary="Generate well log plot directly",
 )
-async def get_well_log_plot(
+def get_well_log_plot(
     project_id: int,
     well_name: str,
     min_depth: Optional[float] = None,
     max_depth: Optional[float] = None,
     zones: Optional[str] = None,
 ):
-    """Generate and return the Plotly well log JSON directly."""
+    """Generate and return the Plotly well log JSON directly without double serialization."""
     try:
-        result = _generate_well_plot_sync(
+        fig_json = _generate_well_plot_json_sync(
             project_id, well_name, min_depth, max_depth, zones
         )
-        return JSONResponse(content=result)
+        return Response(content=fig_json, media_type="application/json")
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e)) from e
     except Exception as e:
@@ -167,7 +167,7 @@ async def get_well_log_plot(
     "/projects/{project_id}/wells/{well_name}/log/generate",
     summary="Generate well log plot synchronously",
 )
-async def initiate_well_log_generation(
+def initiate_well_log_generation(
     project_id: int,
     well_name: str,
     min_depth: Optional[float] = None,
@@ -177,12 +177,11 @@ async def initiate_well_log_generation(
 ):
     """Generate well log plot synchronously and return immediately."""
     try:
-        result = _generate_well_plot_sync(
+        fig_json = _generate_well_plot_json_sync(
             project_id, well_name, min_depth, max_depth, zones
         )
-        return JSONResponse(
-            content={"task_id": "sync", "status": "success", "result": result}
-        )
+        payload = f'{{"task_id":"sync","status":"success","result":{fig_json}}}'
+        return Response(content=payload, media_type="application/json")
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e)) from e
     except Exception as e:

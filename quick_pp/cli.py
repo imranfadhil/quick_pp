@@ -916,8 +916,23 @@ def create_admin(username, email, password, reset_mfa):
     )
 
 
+@click.command()
+@click.option(
+    "--concurrency",
+    type=int,
+    default=None,
+    help="Maximum concurrent heavy jobs (defaults to QPP_WORKER_CONCURRENCY or 1-2).",
+)
+def worker(concurrency):
+    """Start the dedicated Redis background heavy-job worker process."""
+    from quick_pp.app.backend.worker import run_worker_loop
+
+    run_worker_loop(concurrency=concurrency)
+
+
 # Add commands to the CLI group
 cli.add_command(backend)
+cli.add_command(worker)
 cli.add_command(mlflow_server)
 cli.add_command(model_deployment)
 cli.add_command(train)

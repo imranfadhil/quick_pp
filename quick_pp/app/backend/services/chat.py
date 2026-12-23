@@ -14,6 +14,7 @@ import json
 import os
 import re
 import socket
+import threading
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -22,11 +23,55 @@ import requests
 import urllib3.connection as urllib3_conn
 import urllib3.util.connection as urllib3_cn
 from dotenv import load_dotenv
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 
 from quick_pp import logger
 from quick_pp.app.backend.mcp_server import petro_mcp_server
+from quick_pp.app.backend.utils import db as db_utils
+from quick_pp.app.backend.utils.auth import (
+    get_current_user_optional,
+    get_workspace_setting,
+    resolve_ai_policy_for_project,
+)
+
+# Bounded local daily quota fallback when Redis is unavailable (e.g. desktop/SQLite/pytest)
+_LLM_QUOTA_LOCK = threading.Lock()
+_LLM_LOCAL_DAILY_COUNTS: Dict[tuple[str, int], int] = {}
+
+
+def _consume_llm_daily_quota(user_id: int, limit: int) -> tuple[bool, int]:
+    """Increment and check per-user daily external LLM request count (Redis-backed when available)."""
+    if limit <= 0:
+        return True, 0
+    from datetime import datetime, timezone
+
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    redis_url = os.environ.get("QPP_REDIS_URL", "").strip()
+    if redis_url:
+        try:
+            import redis
+
+            rcli = redis.Redis.from_url(
+                redis_url, decode_responses=True, socket_timeout=2
+            )
+            rkey = f"quick_pp:llm_quota:{today}:{int(user_id)}"
+            count = int(rcli.incr(rkey))
+            if count == 1:
+                rcli.expire(rkey, 90000)
+            return count <= limit, count
+        except Exception as exc:
+            logger.debug("Redis LLM quota fallback to local counter: %s", exc)
+
+    with _LLM_QUOTA_LOCK:
+        # Evict stale days so memory stays bounded
+        for k in [k for k in _LLM_LOCAL_DAILY_COUNTS if k[0] != today]:
+            _LLM_LOCAL_DAILY_COUNTS.pop(k, None)
+        key = (today, int(user_id))
+        next_val = _LLM_LOCAL_DAILY_COUNTS.get(key, 0) + 1
+        _LLM_LOCAL_DAILY_COUNTS[key] = next_val
+        return next_val <= limit, next_val
+
 
 router = APIRouter(tags=["Agentic Assistant & MCP"])
 
@@ -1026,28 +1071,53 @@ def _synthesize_petrophysical_explanation(
 # ---------------------------------------------------------------------------
 
 
+_IPV4_LOCK = threading.Lock()
+_IPV4_REFCOUNT = 0
+_IPV4_ORIG_GAI = None
+_IPV4_ORIG_GETADDRINFO = None
+_IPV4_ORIG_SOCK_OPTS = None
+
+
 @contextmanager
 def _force_ipv4_context():
-    """Force IPv4 (AF_INET) and clamp TCP MSS to avoid Docker IPv6/MTU blackhole read timeouts."""
-    orig_gai = urllib3_cn.allowed_gai_family
-    orig_getaddrinfo = socket.getaddrinfo
-    orig_sock_opts = list(urllib3_conn.HTTPConnection.default_socket_options)
+    """Thread-safe, reference-counted IPv4/MSS clamp avoiding Docker IPv6/MTU blackholes."""
+    global _IPV4_REFCOUNT, _IPV4_ORIG_GAI, _IPV4_ORIG_GETADDRINFO, _IPV4_ORIG_SOCK_OPTS
 
-    def _ipv4_getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
-        return orig_getaddrinfo(host, port, socket.AF_INET, type, proto, flags)
+    with _IPV4_LOCK:
+        if _IPV4_REFCOUNT == 0:
+            _IPV4_ORIG_GAI = urllib3_cn.allowed_gai_family
+            _IPV4_ORIG_GETADDRINFO = socket.getaddrinfo
+            _IPV4_ORIG_SOCK_OPTS = list(
+                urllib3_conn.HTTPConnection.default_socket_options
+            )
+            base_getaddrinfo = _IPV4_ORIG_GETADDRINFO
 
-    urllib3_cn.allowed_gai_family = lambda: socket.AF_INET
-    socket.getaddrinfo = _ipv4_getaddrinfo
-    if os.name != "nt" and hasattr(socket, "TCP_MAXSEG"):
-        urllib3_conn.HTTPConnection.default_socket_options = orig_sock_opts + [
-            (socket.IPPROTO_TCP, socket.TCP_MAXSEG, 1360)
-        ]
+            def _ipv4_getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
+                return base_getaddrinfo(host, port, socket.AF_INET, type, proto, flags)
+
+            urllib3_cn.allowed_gai_family = lambda: socket.AF_INET
+            socket.getaddrinfo = _ipv4_getaddrinfo
+            if os.name != "nt" and hasattr(socket, "TCP_MAXSEG"):
+                urllib3_conn.HTTPConnection.default_socket_options = (
+                    _IPV4_ORIG_SOCK_OPTS
+                    + [(socket.IPPROTO_TCP, socket.TCP_MAXSEG, 1360)]
+                )
+        _IPV4_REFCOUNT += 1
+
     try:
         yield
     finally:
-        urllib3_cn.allowed_gai_family = orig_gai
-        socket.getaddrinfo = orig_getaddrinfo
-        urllib3_conn.HTTPConnection.default_socket_options = orig_sock_opts
+        with _IPV4_LOCK:
+            _IPV4_REFCOUNT = max(0, _IPV4_REFCOUNT - 1)
+            if _IPV4_REFCOUNT == 0:
+                if _IPV4_ORIG_GAI is not None:
+                    urllib3_cn.allowed_gai_family = _IPV4_ORIG_GAI
+                if _IPV4_ORIG_GETADDRINFO is not None:
+                    socket.getaddrinfo = _IPV4_ORIG_GETADDRINFO
+                if _IPV4_ORIG_SOCK_OPTS is not None:
+                    urllib3_conn.HTTPConnection.default_socket_options = (
+                        _IPV4_ORIG_SOCK_OPTS
+                    )
 
 
 def _run_openai_compatible_agent(
@@ -1222,30 +1292,123 @@ def _run_openai_compatible_agent(
 @router.get(
     "/assistant/providers", summary="List supported LLM & MCP providers for UI switcher"
 )
-async def list_assistant_providers():
-    """Return available agent providers, models, and MCP tool definitions for the Svelte UI drawer."""
+def list_assistant_providers(
+    request: Request,
+    project_id: Optional[int] = Query(None),
+):
+    """Return available agent providers, models, active AI lab policy, and MCP tool definitions."""
     from quick_pp.app.backend.utils.auth import is_demo_mode
 
     demo = is_demo_mode()
+    current_user = get_current_user_optional(request)
+    ai_policy = "enabled"
+    allowed_models: List[str] = []
+    daily_limit = 0
+    if not demo:
+        with db_utils.get_db() as session:
+            ai_policy = resolve_ai_policy_for_project(session, project_id, current_user)
+            allowed_models = list(
+                get_workspace_setting(session, "openrouter_allowed_models", []) or []
+            )
+            daily_limit = int(
+                get_workspace_setting(session, "openrouter_daily_user_limit", 50) or 0
+            )
+
     providers_out = []
     for p in PROVIDERS_CATALOG:
         if demo and p.get("id") == "ollama":
             continue
+        if ai_policy == "disabled":
+            continue
+        if ai_policy == "native_only" and p.get("id") != "native_mcp":
+            continue
         env_k = p.get("env_key")
         has_env_key = bool(_get_env_key(env_k)) if env_k else True
-        providers_out.append({**p, "server_key_configured": has_env_key})
+        p_copy = dict(p)
+        if (
+            p_copy.get("id") == "openrouter"
+            and allowed_models
+            and not (current_user and current_user.get("role") == "admin")
+        ):
+            filtered_models = [
+                m for m in p_copy.get("models", []) if m in allowed_models
+            ]
+            p_copy["models"] = filtered_models or allowed_models
+            p_copy["default_model"] = p_copy["models"][0]
+        providers_out.append({**p_copy, "server_key_configured": has_env_key})
     return {
         "providers": providers_out,
         "mcp_tools": petro_mcp_server.list_tools(),
         "preset_quick_actions": PRESET_QUICK_ACTIONS,
+        "ai_policy": ai_policy,
+        "openrouter_daily_user_limit": daily_limit,
     }
 
 
 @router.post(
     "/assistant/chat", summary="Run Petrophysical Agentic Assistant with MCP tools"
 )
-async def assistant_chat(req: AgentChatRequest):
+def assistant_chat(req: AgentChatRequest, request: Request):
     """Execute petrophysical MCP tools and return explanation, conformal bounds, computed curves, and UI actions."""
+    from quick_pp.app.backend.utils.auth import is_demo_mode
+
+    provider = (req.provider or "native_mcp").lower()
+    if not is_demo_mode():
+        current_user = get_current_user_optional(request)
+        with db_utils.get_db() as session:
+            ai_policy = resolve_ai_policy_for_project(
+                session, req.project_id, current_user
+            )
+            allowed_models = list(
+                get_workspace_setting(session, "openrouter_allowed_models", []) or []
+            )
+            daily_limit = int(
+                get_workspace_setting(session, "openrouter_daily_user_limit", 50) or 0
+            )
+        if ai_policy == "disabled":
+            raise HTTPException(
+                status_code=403,
+                detail="AI Assistant is disabled by exam/lab policy for this project.",
+            )
+        is_external = provider in (
+            "openrouter",
+            "ollama",
+            "openai",
+            "gemini",
+            "anthropic",
+        )
+        if ai_policy == "native_only" and is_external:
+            raise HTTPException(
+                status_code=403,
+                detail="External LLM providers are disabled by lab policy; use the Built-in Petrophysical Agent.",
+            )
+        if (
+            is_external
+            and current_user is not None
+            and current_user.get("role") != "admin"
+        ):
+            if (
+                provider == "openrouter"
+                and allowed_models
+                and req.model
+                and req.model not in allowed_models
+            ):
+                raise HTTPException(
+                    status_code=403,
+                    detail=f"Model '{req.model}' is not in the lab's allowed model list.",
+                )
+            ok, used = _consume_llm_daily_quota(
+                int(current_user["user_id"]), daily_limit
+            )
+            if not ok:
+                raise HTTPException(
+                    status_code=429,
+                    detail=(
+                        f"Daily external LLM request quota reached ({daily_limit}/day). "
+                        "Use the Built-in Petrophysical Agent or try again tomorrow."
+                    ),
+                )
+
     basis_ctx_str = "total (PHIT/SWT)"
     if req.project_id is not None:
         try:
@@ -1266,7 +1429,6 @@ async def assistant_chat(req: AgentChatRequest):
         f"selected_zones={req.selected_zones}, conformal_alpha={req.alpha}"
     )
 
-    provider = (req.provider or "native_mcp").lower()
     executed_tools: List[Dict[str, Any]] = []
     reply_text = ""
     used_fallback = False
@@ -1417,7 +1579,7 @@ class ApplyAgentPreviewRequest(BaseModel):
     "/assistant/apply-preview",
     summary="Apply a human-confirmed AI Assistant R1 curve preview to the well database",
 )
-async def apply_agent_preview_endpoint(req: ApplyAgentPreviewRequest):
+def apply_agent_preview_endpoint(req: ApplyAgentPreviewRequest):
     """Persist an AI-previewed calculation after explicit analyst confirmation, stamping CalcRun provenance."""
     try:
         args = {**req.arguments, "save": True}
@@ -1441,13 +1603,13 @@ async def apply_agent_preview_endpoint(req: ApplyAgentPreviewRequest):
 
 
 @router.get("/mcp/tools", summary="List registered Petrophysical MCP tools")
-async def list_mcp_tools():
+def list_mcp_tools():
     """Return MCP tool definitions and JSON schemas."""
     return {"server": petro_mcp_server.name, "tools": petro_mcp_server.list_tools()}
 
 
 @router.post("/mcp/call", summary="Directly execute a Petrophysical MCP tool")
-async def call_mcp_tool_endpoint(req: DirectToolCallRequest):
+def call_mcp_tool_endpoint(req: DirectToolCallRequest):
     """Execute a specific MCP tool by name and return structured results + computed curves."""
     try:
         return petro_mcp_server.call_tool(
@@ -1464,7 +1626,7 @@ async def call_mcp_tool_endpoint(req: DirectToolCallRequest):
 
 
 @router.post("/mcp", summary="Standard MCP JSON-RPC 2.0 Streamable HTTP Endpoint")
-async def mcp_jsonrpc_endpoint(payload: Dict[str, Any]):
+def mcp_jsonrpc_endpoint(payload: Dict[str, Any]):
     """Standard Model Context Protocol JSON-RPC 2.0 endpoint (`initialize`, `tools/list`, `tools/call`)."""
     resp = petro_mcp_server.handle_jsonrpc(payload)
     return resp or {"jsonrpc": "2.0", "result": {}}

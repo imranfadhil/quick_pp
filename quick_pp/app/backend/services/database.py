@@ -8,6 +8,7 @@ import shutil
 import tempfile
 import threading
 import time
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 from uuid import uuid4
@@ -27,8 +28,10 @@ from fastapi import (
 from sqlalchemy import bindparam, select, text
 
 from quick_pp.app.backend.utils.auth import (
+    check_project_permission,
     get_current_user_optional,
     is_demo_mode,
+    user_can_create_project,
 )
 from quick_pp.app.backend.utils.db import get_db
 from quick_pp.app.backend.utils.utils import natural_sort_key, sanitize_filename
@@ -75,15 +78,114 @@ class ZipStreamingResponse(Response):
 router = APIRouter(prefix="/database", tags=["Database"])
 
 
-# Simple in-memory cache for merged data (stores up to 50 wells, ~30 minutes TTL)
+# Thread-safe LRU in-memory cache for merged data (~30 minutes TTL)
 # Maps key "{project_id}_{well_name}_{tolerance}" -> (timestamp, pd.DataFrame)
-_merged_data_cache: Dict[str, tuple[float, pd.DataFrame]] = {}
+_merged_data_cache: "OrderedDict[str, tuple[float, pd.DataFrame]]" = OrderedDict()
+_merged_cache_lock = threading.RLock()
 _cache_ttl = 1800  # 30 minutes
 _cache_max_entries = (
-    12 if os.environ.get("QPP_DEMO_MODE", "").lower() in ("1", "true", "yes") else 50
+    12
+    if os.environ.get("QPP_DEMO_MODE", "").lower() in ("1", "true", "yes")
+    else max(4, int(os.environ.get("QPP_MERGED_CACHE_MAX_WELLS", "16") or "16"))
 )
 _merge_locks: Dict[str, threading.Lock] = {}
 _merge_locks_guard = threading.Lock()
+_CACHE_REDIS_CLIENT: Any = None
+_CACHE_REDIS_INIT_DONE = False
+_CACHE_REDIS_LOCK = threading.Lock()
+_CACHE_LOG = logging.getLogger(__name__)
+
+
+def _get_cache_redis_client() -> Any:
+    """Return a shared Redis client for cross-container well cache invalidation (or None)."""
+    global _CACHE_REDIS_CLIENT, _CACHE_REDIS_INIT_DONE
+    if _CACHE_REDIS_INIT_DONE:
+        return _CACHE_REDIS_CLIENT
+    with _CACHE_REDIS_LOCK:
+        if _CACHE_REDIS_INIT_DONE:
+            return _CACHE_REDIS_CLIENT
+        redis_url = os.environ.get("QPP_REDIS_URL", "").strip()
+        if redis_url:
+            try:
+                import redis as _redis_mod
+
+                _CACHE_REDIS_CLIENT = _redis_mod.Redis.from_url(
+                    redis_url,
+                    decode_responses=True,
+                    socket_connect_timeout=1.0,
+                    socket_timeout=1.0,
+                )
+            except Exception as exc:
+                _CACHE_LOG.debug("Redis well-cache invalidation unavailable: %s", exc)
+                _CACHE_REDIS_CLIENT = None
+        _CACHE_REDIS_INIT_DONE = True
+        return _CACHE_REDIS_CLIENT
+
+
+def _redis_record_invalidation(
+    project_id: Optional[int], well_name: Optional[str], ts: float
+) -> None:
+    rcli = _get_cache_redis_client()
+    if rcli is None:
+        return
+    ts_str = f"{ts:.6f}"
+    try:
+        if project_id is not None and well_name is not None:
+            w_tok = _safe_cache_token(well_name)
+            rcli.set(f"quick_pp:well_inv:{project_id}:{w_tok}", ts_str, ex=86400)
+        elif project_id is not None:
+            rcli.set(f"quick_pp:well_inv:{project_id}:__all__", ts_str, ex=86400)
+        else:
+            rcli.set("quick_pp:well_inv:__global__", ts_str, ex=86400)
+    except Exception as exc:
+        _CACHE_LOG.debug("Redis invalidation publish failed: %s", exc)
+
+
+def _redis_get_invalidation_ts(project_id: int, w_tok: str) -> float:
+    rcli = _get_cache_redis_client()
+    if rcli is None:
+        return 0.0
+    try:
+        vals = rcli.mget(
+            f"quick_pp:well_inv:{project_id}:{w_tok}",
+            f"quick_pp:well_inv:{project_id}:__all__",
+            "quick_pp:well_inv:__global__",
+        )
+        max_ts = 0.0
+        for v in vals or ():
+            if v is not None:
+                try:
+                    max_ts = max(max_ts, float(v))
+                except (TypeError, ValueError):
+                    continue
+        return max_ts
+    except Exception as exc:
+        _CACHE_LOG.debug("Redis invalidation read failed: %s", exc)
+        return 0.0
+
+
+def _merged_cache_get(cache_key: str) -> Optional[tuple[float, pd.DataFrame]]:
+    with _merged_cache_lock:
+        entry = _merged_data_cache.get(cache_key)
+        if entry is not None:
+            _merged_data_cache.move_to_end(cache_key)
+        return entry
+
+
+def _merged_cache_put(cache_key: str, ts: float, df: pd.DataFrame) -> None:
+    with _merged_cache_lock:
+        _merged_data_cache[cache_key] = (ts, df)
+        _merged_data_cache.move_to_end(cache_key)
+        while len(_merged_data_cache) > _cache_max_entries:
+            _merged_data_cache.popitem(last=False)
+    # Periodically trim idle per-well lock entries to prevent unbounded dict growth.
+    if len(_merge_locks) > max(256, _cache_max_entries * 4):
+        with _merge_locks_guard:
+            for k in list(_merge_locks.keys()):
+                if k not in _merged_data_cache and not _merge_locks[k].locked():
+                    _merge_locks.pop(k, None)
+
+
 MAX_DEMO_UPLOAD_BYTES = 5 * 1024 * 1024  # 5 MB cap per file in demo mode
 _ephemeral_wells: Dict[int, Dict[str, pd.DataFrame]] = {}
 _ephemeral_well_headers: Dict[tuple[int, str], Dict[str, Any]] = {}
@@ -143,7 +245,10 @@ def write_shared_well_cache(project_id: int, well_name: str, df: pd.DataFrame) -
         _SHARED_CACHE_DIR.mkdir(parents=True, exist_ok=True)
         w_tok = _safe_cache_token(well_name)
         target = _SHARED_CACHE_DIR / f"mem_{project_id}_{w_tok}.pkl"
-        tmp = _SHARED_CACHE_DIR / f"mem_{project_id}_{w_tok}.{os.getpid()}.tmp"
+        tmp = (
+            _SHARED_CACHE_DIR
+            / f"mem_{project_id}_{w_tok}.{os.getpid()}.{threading.get_ident()}.{uuid4().hex[:6]}.tmp"
+        )
         with open(tmp, "wb") as fh:
             pickle.dump(df, fh, protocol=pickle.HIGHEST_PROTOCOL)
         os.replace(tmp, target)
@@ -155,9 +260,11 @@ def invalidate_well_cache(
     project_id: Optional[int] = None, well_name: Optional[str] = None
 ) -> int:
     """Invalidate cached merged well data for a specific well, project, or globally across all workers."""
+    now_ts = time.time()
+    _redis_record_invalidation(project_id, well_name, now_ts)
     try:
         _SHARED_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-        now_s = str(time.time()).encode("utf-8")
+        now_s = str(now_ts).encode("utf-8")
         if project_id is not None and well_name is not None:
             w_tok = _safe_cache_token(well_name)
             (_SHARED_CACHE_DIR / f"inv_{project_id}_{w_tok}.stamp").write_bytes(now_s)
@@ -172,27 +279,28 @@ def invalidate_well_cache(
             (_SHARED_CACHE_DIR / "inv_global.stamp").write_bytes(now_s)
             for p in _SHARED_CACHE_DIR.glob("mem_*.pkl"):
                 p.unlink(missing_ok=True)
-    except Exception:
-        pass
+    except Exception as exc:
+        _CACHE_LOG.debug("Shared cache stamp invalidation skipped: %s", exc)
 
-    if project_id is not None and well_name is not None:
-        prefix = f"{project_id}_{well_name}_"
-        keys_to_remove = [k for k in _merged_data_cache if k.startswith(prefix)]
-    elif project_id is not None:
-        prefix = f"{project_id}_"
-        keys_to_remove = [k for k in _merged_data_cache if k.startswith(prefix)]
-    else:
-        count = len(_merged_data_cache)
-        _merged_data_cache.clear()
-        return count
+    with _merged_cache_lock:
+        if project_id is not None and well_name is not None:
+            prefix = f"{project_id}_{well_name}_"
+            keys_to_remove = [k for k in _merged_data_cache if k.startswith(prefix)]
+        elif project_id is not None:
+            prefix = f"{project_id}_"
+            keys_to_remove = [k for k in _merged_data_cache if k.startswith(prefix)]
+        else:
+            count = len(_merged_data_cache)
+            _merged_data_cache.clear()
+            return count
 
-    for key in keys_to_remove:
-        _merged_data_cache.pop(key, None)
-    return len(keys_to_remove)
+        for key in keys_to_remove:
+            _merged_data_cache.pop(key, None)
+        return len(keys_to_remove)
 
 
 @router.get("/health", summary="Database health check")
-async def health_check():
+def health_check():
     """Simple health endpoint that checks DB connectivity by running `SELECT 1`."""
     try:
         with get_db() as session:
@@ -308,7 +416,7 @@ def set_project_poro_sat_basis(project_id: int, basis_value: str) -> Dict[str, A
 
 
 @router.post("/projects", summary="Create or get project")
-async def create_project(payload: dict, request: Request):
+def create_project(payload: dict, request: Request):
     """Create a new project (or return existing by name).
 
     Payload: {"name": "Project A", "description": "...", "poro_sat_basis": "total", "created_by_user_id": 1}
@@ -338,14 +446,31 @@ async def create_project(payload: dict, request: Request):
         raise HTTPException(status_code=400, detail=str(ve)) from ve
 
     current_user = get_current_user_optional(request)
-    created_by = (
-        payload.get("created_by_user_id") if isinstance(payload, dict) else None
-    ) or (int(current_user["user_id"]) if current_user else None)
+    if current_user is not None and current_user.get("role") != "admin":
+        # Non-admin callers cannot spoof created_by_user_id
+        created_by = int(current_user["user_id"])
+    else:
+        created_by = (
+            payload.get("created_by_user_id") if isinstance(payload, dict) else None
+        ) or (int(current_user["user_id"]) if current_user else None)
 
     try:
         from sqlalchemy.orm.attributes import flag_modified
 
         with get_db() as session:
+            if current_user is None and os.environ.get(
+                "QPP_STRICT_API_AUTH", ""
+            ).lower() in ("1", "true", "yes"):
+                raise HTTPException(
+                    status_code=401,
+                    detail="Authentication required to create a project.",
+                )
+            allowed_create, deny_reason = user_can_create_project(session, current_user)
+            if not allowed_create:
+                raise HTTPException(
+                    status_code=403,
+                    detail=deny_reason or "Project creation is not permitted.",
+                )
             proj = db_objects.Project(
                 db_session=session,
                 name=name,
@@ -396,7 +521,7 @@ async def create_project(payload: dict, request: Request):
 
 
 @router.get("/projects", summary="List projects")
-async def list_projects(request: Request, response: Response = None):
+def list_projects(request: Request, response: Response = None):
     if response is not None:
         response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
     try:
@@ -428,21 +553,40 @@ async def list_projects(request: Request, response: Response = None):
                     .scalars()
                     .all()
                 }
-                project_list = [
-                    {
-                        "project_id": r.project_id,
-                        "name": r.name,
-                        "description": r.description,
-                        "poro_sat_basis": get_project_poro_sat_basis(
-                            r.project_id, session=session
-                        ),
-                        "user_role": "admin"
-                        if r.created_by == uid
-                        else pms[r.project_id],
-                    }
-                    for r in rows
-                    if r.created_by == uid or r.project_id in pms
-                ]
+                staff_cohort_ids = set(
+                    session.execute(
+                        select(db_models.CohortMember.cohort_id).where(
+                            db_models.CohortMember.user_id == uid,
+                            db_models.CohortMember.role.in_(("instructor", "ta")),
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+                project_list = []
+                for r in rows:
+                    if r.project_id in pms:
+                        u_role = pms[r.project_id]
+                    elif r.created_by == uid or (
+                        r.cohort_id is not None and r.cohort_id in staff_cohort_ids
+                    ):
+                        u_role = "admin"
+                    else:
+                        continue
+                    project_list.append(
+                        {
+                            "project_id": r.project_id,
+                            "name": r.name,
+                            "description": r.description,
+                            "poro_sat_basis": get_project_poro_sat_basis(
+                                r.project_id, session=session
+                            ),
+                            "user_role": u_role,
+                            "is_locked": bool(getattr(r, "is_locked", 0)),
+                            "is_template": bool(getattr(r, "is_template", 0)),
+                            "cohort_id": getattr(r, "cohort_id", None),
+                        }
+                    )
                 project_list.sort(key=lambda p: natural_sort_key(p["name"]))
                 return project_list
             project_list = [
@@ -454,6 +598,9 @@ async def list_projects(request: Request, response: Response = None):
                         r.project_id, session=session
                     ),
                     "user_role": "admin",
+                    "is_locked": bool(getattr(r, "is_locked", 0)),
+                    "is_template": bool(getattr(r, "is_template", 0)),
+                    "cohort_id": getattr(r, "cohort_id", None),
                 }
                 for r in rows
             ]
@@ -485,7 +632,7 @@ def get_project_basis_endpoint(project_id: int):
     "/projects/{project_id}/basis",
     summary="Update the project-level porosity-saturation basis contract (SSOT)",
 )
-async def update_project_basis_endpoint(project_id: int, payload: dict):
+def update_project_basis_endpoint(project_id: int, payload: dict, request: Request):
     """Set the project-level SSOT basis contract ('total' for PHIT/SWT or 'effective' for PHIE/SWE)."""
     if not isinstance(payload, dict):
         raise HTTPException(status_code=400, detail="Invalid payload")
@@ -501,6 +648,12 @@ async def update_project_basis_endpoint(project_id: int, payload: dict):
         )
     if project_id in _demo_deleted_projects:
         raise HTTPException(status_code=404, detail="Project not found")
+    if not is_demo_mode():
+        current_user = get_current_user_optional(request)
+        with get_db() as session:
+            check_project_permission(
+                session, current_user, project_id, min_role="admin"
+            )
     try:
         return set_project_poro_sat_basis(project_id, str(raw_basis))
     except ValueError as ve:
@@ -508,7 +661,7 @@ async def update_project_basis_endpoint(project_id: int, payload: dict):
 
 
 @router.patch("/projects/{project_id}", summary="Rename or update a project")
-async def update_project(project_id: int, payload: dict, request: Request):
+def update_project(project_id: int, payload: dict, request: Request):
     """Rename a project, update its description, and/or update its SSOT poro_sat_basis.
 
     Payload example: {"name": "Volve Field Phase 2", "description": "Updated description", "poro_sat_basis": "total"}
@@ -542,9 +695,14 @@ async def update_project(project_id: int, payload: dict, request: Request):
     try:
         from sqlalchemy.orm.attributes import flag_modified
 
+        current_user = get_current_user_optional(request)
         with get_db() as session:
             if project_id in _demo_deleted_projects:
                 raise HTTPException(status_code=404, detail="Project not found")
+            if not is_demo_mode():
+                check_project_permission(
+                    session, current_user, project_id, min_role="admin"
+                )
             orm_proj = session.get(db_models.Project, project_id)
             if not orm_proj:
                 raise HTTPException(status_code=404, detail="Project not found")
@@ -630,7 +788,11 @@ def delete_project(project_id: int, request: Request):
             detail="Deleting pre-seeded showcase projects is disabled in the shared live demo.",
         )
     try:
+        current_user = get_current_user_optional(request)
         with get_db() as session:
+            check_project_permission(
+                session, current_user, project_id, min_role="admin"
+            )
             orm_proj = session.get(db_models.Project, project_id)
             if not orm_proj or project_id in _demo_deleted_projects:
                 raise HTTPException(status_code=404, detail="Project not found")
@@ -662,6 +824,17 @@ def delete_project(project_id: int, request: Request):
 
             _ephemeral_wells.pop(project_id, None)
             invalidate_well_cache(project_id=project_id)
+            if not is_demo_mode():
+                try:
+                    from quick_pp.database.parquet_store import (
+                        get_parquet_curve_store,
+                    )
+
+                    get_parquet_curve_store().delete_project_snapshots(project_id)
+                except Exception as exc:
+                    logger.debug(
+                        f"Could not clean Parquet cache for deleted project {project_id}: {exc}"
+                    )
 
             return {
                 "project_id": project_id,
@@ -681,7 +854,7 @@ def delete_project(project_id: int, request: Request):
     "/projects/{project_id}/wells/{well_name}",
     summary="Rename a well within a project",
 )
-async def rename_well(project_id: int, well_name: str, payload: dict, request: Request):
+def rename_well(project_id: int, well_name: str, payload: dict, request: Request):
     """Rename a well in the project and update cached data references.
 
     Payload example: {"name": "15_9-F-11B", "uwi": "15_9-F-11B"}
@@ -702,9 +875,14 @@ async def rename_well(project_id: int, well_name: str, payload: dict, request: R
         }
 
     try:
+        current_user = get_current_user_optional(request)
         with get_db() as session:
             if project_id in _demo_deleted_projects:
                 raise HTTPException(status_code=404, detail="Project not found")
+            if not is_demo_mode():
+                check_project_permission(
+                    session, current_user, project_id, min_role="editor"
+                )
             proj = db_objects.Project.load(session, project_id=project_id)
             deleted_set = _demo_deleted_wells.get(project_id, set())
             renames_map = _demo_well_renames.setdefault(project_id, {})
@@ -817,9 +995,14 @@ async def rename_well(project_id: int, well_name: str, payload: dict, request: R
 def delete_well(project_id: int, well_name: str, request: Request):
     """Delete a well and all its curve/ancillary data from a project."""
     try:
+        current_user = get_current_user_optional(request)
         with get_db() as session:
             if project_id in _demo_deleted_projects:
                 raise HTTPException(status_code=404, detail="Project not found")
+            if not is_demo_mode():
+                check_project_permission(
+                    session, current_user, project_id, min_role="editor"
+                )
             proj = db_objects.Project.load(session, project_id=project_id)
             deleted_set = _demo_deleted_wells.setdefault(project_id, set())
             renames_map = _demo_well_renames.get(project_id, {})
@@ -861,12 +1044,6 @@ def delete_well(project_id: int, well_name: str, request: Request):
             else:
                 if target_orm_well is not None:
                     wid = target_orm_well.well_id
-                    try:
-                        db_models.HoleSection.__table__.create(
-                            bind=session.connection(), checkfirst=True
-                        )
-                    except Exception:
-                        pass
                     session.expunge_all()
                     for statement in (
                         "DELETE FROM curve_data WHERE curve_id IN "
@@ -898,6 +1075,19 @@ def delete_well(project_id: int, well_name: str, request: Request):
             invalidate_well_cache(project_id=project_id, well_name=well_name)
             if orig_db_name and orig_db_name != well_name:
                 invalidate_well_cache(project_id=project_id, well_name=orig_db_name)
+            if not is_demo_mode() and target_orm_well is not None:
+                try:
+                    from quick_pp.database.parquet_store import (
+                        get_parquet_curve_store,
+                    )
+
+                    get_parquet_curve_store().delete_well_snapshots(
+                        project_id, int(target_orm_well.well_id)
+                    )
+                except Exception as exc:
+                    logger.debug(
+                        f"Could not clean Parquet cache for deleted well {well_name}: {exc}"
+                    )
 
             return {
                 "project_id": project_id,
@@ -916,7 +1106,7 @@ def delete_well(project_id: int, well_name: str, request: Request):
 
 
 @router.get("/projects/{project_id}/wells", summary="List wells in project")
-async def list_wells(project_id: int):
+def list_wells(project_id: int):
     try:
         with get_db() as session:
             proj = db_objects.Project.load(session, project_id=project_id)
@@ -1007,27 +1197,43 @@ def get_project_summary(project_id: int) -> Dict[str, Any]:
                 curve_ids_by_well_mnemonic.setdefault(wid, {})[m_up] = int(cid)
                 all_curves_set.add(m_up)
 
-            # 2. Depth statistics per well
+            # 2. Depth & per-curve min/max statistics in a single grouped scan (no COUNT(DISTINCT) sort!)
+            # UNIQUE(curve_id, depth) guarantees distinct depths per curve, so COUNT(cd.depth)
+            # avoids multi-million-row hash-distinct sorts and also populates curve_minmax_map.
             depth_stmt = text("""
                 SELECT
                     c.well_id,
+                    cd.curve_id,
                     MIN(cd.depth) AS min_depth,
                     MAX(cd.depth) AS max_depth,
-                    COUNT(DISTINCT cd.depth) AS row_count
+                    COUNT(cd.depth) AS row_count,
+                    MIN(CASE WHEN cd.value_numeric IS NOT NULL THEN cd.depth END) AS num_min_d,
+                    MAX(CASE WHEN cd.value_numeric IS NOT NULL THEN cd.depth END) AS num_max_d
                 FROM curve_data cd
                 JOIN curves c ON cd.curve_id = c.curve_id
                 WHERE c.well_id IN :well_ids
-                GROUP BY c.well_id
+                GROUP BY c.well_id, cd.curve_id
             """).bindparams(bindparam("well_ids", expanding=True))
             depth_rows = session.execute(depth_stmt, {"well_ids": well_ids}).fetchall()
-            depth_by_well = {
-                r[0]: {
-                    "min_depth": float(r[1]) if r[1] is not None else None,
-                    "max_depth": float(r[2]) if r[2] is not None else None,
-                    "row_count": int(r[3] or 0),
-                }
-                for r in depth_rows
-            }
+            depth_by_well: Dict[int, Dict[str, Any]] = {}
+            curve_minmax_map: Dict[int, Tuple[float, float]] = {}
+            for wid_val, cid_val, c_min, c_max, c_cnt, num_min, num_max in depth_rows:
+                entry = depth_by_well.setdefault(
+                    wid_val, {"min_depth": None, "max_depth": None, "row_count": 0}
+                )
+                if c_min is not None:
+                    f_min = float(c_min)
+                    if entry["min_depth"] is None or f_min < entry["min_depth"]:
+                        entry["min_depth"] = f_min
+                if c_max is not None:
+                    f_max = float(c_max)
+                    if entry["max_depth"] is None or f_max > entry["max_depth"]:
+                        entry["max_depth"] = f_max
+                cnt_i = int(c_cnt or 0)
+                if cnt_i > entry["row_count"]:
+                    entry["row_count"] = cnt_i
+                if num_min is not None and num_max is not None:
+                    curve_minmax_map[int(cid_val)] = (float(num_min), float(num_max))
 
             # 3. Formation tops (zones) per well
             tops_stmt = text(
@@ -1361,8 +1567,6 @@ def get_project_summary(project_id: int) -> Dict[str, Any]:
             perf_records_by_well: Dict[int, List[PerforationRecord]] = {
                 wid: [] for wid in well_ids
             }
-            if not inspector.has_table("perforations"):
-                db_models.Perforation.__table__.create(bind=conn, checkfirst=True)
             perf_cols = (
                 {c["name"] for c in inspector.get_columns("perforations")}
                 if inspector.has_table("perforations")
@@ -1455,32 +1659,6 @@ def get_project_summary(project_id: int) -> Dict[str, Any]:
             hole_secs_list_by_well: Dict[int, List[Dict[str, Any]]] = {
                 wid: [] for wid in well_ids
             }
-            try:
-                conn = session.connection()
-                db_models.HoleSection.__table__.create(bind=conn, checkfirst=True)
-                from sqlalchemy import inspect as sa_inspect
-
-                hs_existing_cols = {
-                    c["name"] for c in sa_inspect(conn).get_columns("hole_sections")
-                }
-                for cn, cd in (
-                    ("bht", "REAL"),
-                    ("bht_depth", "REAL"),
-                    ("rm", "REAL"),
-                    ("rm_temp", "REAL"),
-                    ("rmc", "REAL"),
-                    ("rmc_temp", "REAL"),
-                    ("filtrate_density", "REAL"),
-                    ("kcl_pct", "REAL"),
-                    ("barite", "BOOLEAN"),
-                ):
-                    if cn not in hs_existing_cols:
-                        session.execute(
-                            text(f'ALTER TABLE "hole_sections" ADD COLUMN "{cn}" {cd}')
-                        )
-                session.flush()
-            except Exception:
-                pass
             try:
                 hs_stmt = text(
                     "SELECT well_id, name, top, bottom, bit_size, mud_type, mud_weight, "
@@ -1588,29 +1766,7 @@ def get_project_summary(project_id: int) -> Dict[str, Any]:
                 LIMIT 1
             """)
 
-            all_alias_names = {
-                a for aliases in canonical_zone_curve_aliases.values() for a in aliases
-            }
-            candidate_probe_cids = [
-                cid
-                for wid_map in curve_ids_by_well_mnemonic.values()
-                for m_name, cid in wid_map.items()
-                if m_name in all_alias_names
-            ]
-            curve_minmax_map: Dict[int, Tuple[float, float]] = {}
-            if candidate_probe_cids:
-                minmax_stmt = text("""
-                    SELECT cd.curve_id, MIN(cd.depth) AS min_d, MAX(cd.depth) AS max_d
-                    FROM curve_data cd
-                    WHERE cd.curve_id IN :probe_cids
-                      AND cd.value_numeric IS NOT NULL
-                    GROUP BY cd.curve_id
-                """).bindparams(bindparam("probe_cids", expanding=True))
-                for cid_val, c_min, c_max in session.execute(
-                    minmax_stmt, {"probe_cids": candidate_probe_cids}
-                ).fetchall():
-                    if c_min is not None and c_max is not None:
-                        curve_minmax_map[int(cid_val)] = (float(c_min), float(c_max))
+            # curve_minmax_map was already populated in Step 2's single grouped scan above.
 
             for w in orm_wells:
                 wid = w.well_id
@@ -1961,7 +2117,7 @@ def get_project_summary(project_id: int) -> Dict[str, Any]:
 
 
 @router.post("/projects/{project_id}/wells", summary="Create a new well in a project")
-async def create_well(project_id: int, payload: dict):
+def create_well(project_id: int, payload: dict):
     """Create a new well record in the project.
 
     Payload example: {"name": "Well-1", "uwi": "UWI-123", "depth_uom": "m"}
@@ -2154,7 +2310,7 @@ def project_read_las(
     "/projects/{project_id}/wells/{well_name}/data",
     summary="Save/overwrite well data from frontend",
 )
-async def save_well_data(project_id: int, well_name: str, payload: dict):
+def save_well_data(project_id: int, well_name: str, payload: dict):
     """Save edited well data sent from the frontend.
 
     Expected payload:
@@ -2548,7 +2704,9 @@ def _get_merged_dataframe_sync(
     except Exception:
         pass
 
-    cached_entry = _merged_data_cache.get(cache_key)
+    inv_ts = max(inv_ts, _redis_get_invalidation_ts(project_id, w_tok))
+
+    cached_entry = _merged_cache_get(cache_key)
     if cached_entry is not None:
         cached_ts, cached_df = cached_entry
         if (
@@ -2557,7 +2715,7 @@ def _get_merged_dataframe_sync(
             and (is_demo_mode() or (now - cached_ts < _cache_ttl))
         ):
             return Config.canonicalize_dataframe(cached_df.copy())
-        else:
+        with _merged_cache_lock:
             _merged_data_cache.pop(cache_key, None)
 
     if mem_ts > inv_ts and (is_demo_mode() or (now - mem_ts < _cache_ttl)):
@@ -2566,10 +2724,10 @@ def _get_merged_dataframe_sync(
                 shared_df = pickle.load(fh)
             if isinstance(shared_df, pd.DataFrame) and not shared_df.empty:
                 canonical_shared = Config.canonicalize_dataframe(shared_df)
-                _merged_data_cache[cache_key] = (mem_ts, canonical_shared)
+                _merged_cache_put(cache_key, mem_ts, canonical_shared)
                 return canonical_shared.copy()
-        except Exception:
-            pass
+        except Exception as exc:
+            _CACHE_LOG.debug("Shared well cache pickle read failed: %s", exc)
 
     eph_df = _ephemeral_wells.get(project_id, {}).get(well_name)
     if eph_df is not None:
@@ -2578,7 +2736,7 @@ def _get_merged_dataframe_sync(
         canonical_eph = Config.canonicalize_dataframe(
             consolidate_offgrid_sparse_rows(eph_df)
         )
-        _merged_data_cache[cache_key] = (now, canonical_eph.copy())
+        _merged_cache_put(cache_key, now, canonical_eph.copy())
         return canonical_eph.copy()
 
     def _normalize_df_depth(dframe):
@@ -2610,7 +2768,7 @@ def _get_merged_dataframe_sync(
 
     with key_lock:
         # Double-check cache after acquiring per-well lock
-        cached_entry = _merged_data_cache.get(cache_key)
+        cached_entry = _merged_cache_get(cache_key)
         if cached_entry is not None:
             cached_ts, cached_df = cached_entry
             if (
@@ -3070,14 +3228,7 @@ def _get_merged_dataframe_sync(
             merged.columns = [c.upper() for c in merged.columns]
             merged = Config.canonicalize_dataframe(merged)
 
-            # Evict oldest entry if cache is full
-            if len(_merged_data_cache) >= _cache_max_entries:
-                oldest_key = min(
-                    _merged_data_cache.keys(), key=lambda k: _merged_data_cache[k][0]
-                )
-                _merged_data_cache.pop(oldest_key, None)
-
-            _merged_data_cache[cache_key] = (time.time(), merged.copy())
+            _merged_cache_put(cache_key, time.time(), merged.copy())
             return merged
         except ValueError as e:
             raise ValueError(str(e)) from e
@@ -3136,7 +3287,7 @@ def get_merged_well_data(
     "/projects/{project_id}/wells/{well_name}/merged/generate",
     summary="Compute merged data synchronously",
 )
-async def initiate_merged_data_generation(
+def initiate_merged_data_generation(
     project_id: int,
     well_name: str,
     tolerance: Optional[float] = 0.16,
@@ -3159,7 +3310,7 @@ async def initiate_merged_data_generation(
 
 
 @router.post("/cache/clear", summary="Clear merged data cache")
-async def clear_merged_cache(
+def clear_merged_cache(
     project_id: Optional[int] = None, well_name: Optional[str] = None
 ):
     """Clear the merged data cache.
@@ -3177,7 +3328,7 @@ async def clear_merged_cache(
 
 
 @router.get("/cache/stats", summary="Get cache statistics")
-async def get_cache_stats():
+def get_cache_stats():
     """Get statistics about the merged data cache."""
     return {
         "cache_size": len(_merged_data_cache),
@@ -3282,167 +3433,169 @@ def _collect_project_handover_bundles(
             seen_names.add(curr_name)
             target_wells.append((orm_well.well_id, orm_well.name, curr_name))
 
-        def _fetch_well_bundle(w_info: Tuple[int, str, str]) -> Dict[str, Any]:
-            w_id, orig_n, curr_n = w_info
-            live_df = None
-            eph_entry = _ephemeral_wells.get(project_id, {}).get(curr_n)
-            if isinstance(eph_entry, pd.DataFrame):
-                live_df = eph_entry
-            elif isinstance(eph_entry, dict) and isinstance(
-                eph_entry.get("data"), pd.DataFrame
-            ):
-                live_df = eph_entry["data"]
-            else:
-                try:
-                    live_df = _get_merged_dataframe_sync(project_id, curr_n)
-                except Exception:
-                    live_df = None
-
-            eph_w_cfg = _ephemeral_well_configs.get(
-                (project_id, curr_n)
-            ) or _ephemeral_well_configs.get((project_id, orig_n))
-            eph_w_hdr = _ephemeral_well_headers.get(
-                (project_id, curr_n)
-            ) or _ephemeral_well_headers.get((project_id, orig_n))
-            with get_db() as w_session:
-                well_obj = db_objects.Well(w_session, well_id=w_id)
-                b_dict = collect_well_handover_dict(
-                    well_obj,
-                    override_df=live_df,
-                    override_config=eph_w_cfg if isinstance(eph_w_cfg, dict) else None,
-                )
-                if isinstance(eph_w_hdr, dict) and eph_w_hdr:
-                    merged_h = dict(b_dict.get("header") or {})
-                    merged_h.update(eph_w_hdr)
-                    b_dict["header"] = merged_h
-                b_dict["name"] = curr_n
-                # Live parameter/header edits that are not persisted yet (used by GATE-09)
-                b_dict["has_unsaved_edits"] = bool(
-                    (isinstance(eph_w_cfg, dict) and eph_w_cfg)
-                    or (isinstance(eph_w_hdr, dict) and eph_w_hdr)
-                )
-                b_dict["updated_at"] = str(
-                    getattr(well_obj._orm_well, "updated_at", "") or ""
-                )
-                return b_dict
-
-        if len(target_wells) > 1:
-            max_w = min(8, os.cpu_count() or 4)
-            with concurrent.futures.ThreadPoolExecutor(max_workers=max_w) as pool:
-                wells_bundle = list(pool.map(_fetch_well_bundle, target_wells))
-        elif len(target_wells) == 1:
-            wells_bundle = [_fetch_well_bundle(target_wells[0])]
+    # Release the outer DB session BEFORE spawning worker threads that check out
+    # their own sessions to prevent pool self-deadlocks under concurrent exports.
+    def _fetch_well_bundle(w_info: Tuple[int, str, str]) -> Dict[str, Any]:
+        w_id, orig_n, curr_n = w_info
+        live_df = None
+        eph_entry = _ephemeral_wells.get(project_id, {}).get(curr_n)
+        if isinstance(eph_entry, pd.DataFrame):
+            live_df = eph_entry
+        elif isinstance(eph_entry, dict) and isinstance(
+            eph_entry.get("data"), pd.DataFrame
+        ):
+            live_df = eph_entry["data"]
         else:
-            wells_bundle = []
+            try:
+                live_df = _get_merged_dataframe_sync(project_id, curr_n)
+            except Exception:
+                live_df = None
 
-        # Include any purely ephemeral uploaded wells in demo mode
-        for eph_name, eph_val in _ephemeral_wells.get(project_id, {}).items():
-            if eph_name in seen_names or eph_name in deleted_w_set:
-                continue
-            if allowed and eph_name not in allowed:
-                continue
-            eph_df = (
-                eph_val
-                if isinstance(eph_val, pd.DataFrame)
-                else eph_val.get("data", pd.DataFrame())
-                if isinstance(eph_val, dict)
-                else pd.DataFrame()
+        eph_w_cfg = _ephemeral_well_configs.get(
+            (project_id, curr_n)
+        ) or _ephemeral_well_configs.get((project_id, orig_n))
+        eph_w_hdr = _ephemeral_well_headers.get(
+            (project_id, curr_n)
+        ) or _ephemeral_well_headers.get((project_id, orig_n))
+        with get_db() as w_session:
+            well_obj = db_objects.Well(w_session, well_id=w_id)
+            b_dict = collect_well_handover_dict(
+                well_obj,
+                override_df=live_df,
+                override_config=eph_w_cfg if isinstance(eph_w_cfg, dict) else None,
             )
-            eph_hdr = (
-                eph_val.get("header", {})
-                if isinstance(eph_val, dict) and isinstance(eph_val.get("header"), dict)
-                else {}
+            if isinstance(eph_w_hdr, dict) and eph_w_hdr:
+                merged_h = dict(b_dict.get("header") or {})
+                merged_h.update(eph_w_hdr)
+                b_dict["header"] = merged_h
+            b_dict["name"] = curr_n
+            # Live parameter/header edits that are not persisted yet (used by GATE-09)
+            b_dict["has_unsaved_edits"] = bool(
+                (isinstance(eph_w_cfg, dict) and eph_w_cfg)
+                or (isinstance(eph_w_hdr, dict) and eph_w_hdr)
             )
-            eph_cfg = _ephemeral_well_configs.get((project_id, eph_name)) or (
-                eph_val.get("config", {})
-                if isinstance(eph_val, dict) and isinstance(eph_val.get("config"), dict)
-                else {}
+            b_dict["updated_at"] = str(
+                getattr(well_obj._orm_well, "updated_at", "") or ""
             )
-            wells_bundle.append(
-                {
-                    "name": eph_name,
-                    "uwi": eph_name,
-                    "depth_uom": "m",
-                    "header": eph_hdr,
-                    "config": eph_cfg,
-                    "data": eph_df,
-                    "formation_tops": pd.DataFrame(
-                        columns=["name", "depth", "fault_block", "pressure_system"]
-                    ),
-                    "fluid_contacts": pd.DataFrame(columns=["name", "depth"]),
-                    "perforations": pd.DataFrame(
-                        columns=[
-                            "name",
-                            "top",
-                            "bottom",
-                            "description",
-                            *[c[0] for c in db_models.PERFORATION_TEST_COLUMNS],
-                        ]
-                    ),
-                    "hole_sections": pd.DataFrame(
-                        columns=[
-                            "name",
-                            "top",
-                            "bottom",
-                            "bit_size",
-                            "mud_type",
-                            "mud_weight",
-                            "mud_salinity",
-                            "rmf",
-                            "rmf_temp",
-                            "bht",
-                            "bht_depth",
-                            "rm",
-                            "rm_temp",
-                            "rmc",
-                            "rmc_temp",
-                            "filtrate_density",
-                            "kcl_pct",
-                            "barite",
-                        ]
-                    ),
-                    "mud_gas_peaks": pd.DataFrame(
-                        columns=[
-                            "name",
-                            "depth",
-                            "depth_bottom",
-                            "tgas",
-                            "c1",
-                            "c2",
-                            "c3",
-                            "ic4",
-                            "nc4",
-                            "c4",
-                            "ic5",
-                            "nc5",
-                            "c5",
-                            "remarks",
-                        ]
-                    ),
-                    "well_surveys": pd.DataFrame(columns=["md", "inc", "azim"]),
-                    "pressure_tests": pd.DataFrame(
-                        columns=[
-                            "depth",
-                            "pressure",
-                            "pressure_uom",
-                            "mobility",
-                            "permeability",
-                            "temperature",
-                            "temperature_uom",
-                            "remarks",
-                            "tvdss",
-                            "fluid_type",
-                            "test_quality",
-                            "zone",
-                            "qc_source",
-                            "qc_reason",
-                        ]
-                    ),
-                    "core_data": {},
-                    "scal_pc": [],
-                    "relperm_conditions": [],
-                }
-            )
+            return b_dict
+
+    if len(target_wells) > 1:
+        max_w = min(4, len(target_wells), os.cpu_count() or 2)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max_w) as pool:
+            wells_bundle = list(pool.map(_fetch_well_bundle, target_wells))
+    elif len(target_wells) == 1:
+        wells_bundle = [_fetch_well_bundle(target_wells[0])]
+    else:
+        wells_bundle = []
+
+    # Include any purely ephemeral uploaded wells in demo mode
+    for eph_name, eph_val in _ephemeral_wells.get(project_id, {}).items():
+        if eph_name in seen_names or eph_name in deleted_w_set:
+            continue
+        if allowed and eph_name not in allowed:
+            continue
+        eph_df = (
+            eph_val
+            if isinstance(eph_val, pd.DataFrame)
+            else eph_val.get("data", pd.DataFrame())
+            if isinstance(eph_val, dict)
+            else pd.DataFrame()
+        )
+        eph_hdr = (
+            eph_val.get("header", {})
+            if isinstance(eph_val, dict) and isinstance(eph_val.get("header"), dict)
+            else {}
+        )
+        eph_cfg = _ephemeral_well_configs.get((project_id, eph_name)) or (
+            eph_val.get("config", {})
+            if isinstance(eph_val, dict) and isinstance(eph_val.get("config"), dict)
+            else {}
+        )
+        wells_bundle.append(
+            {
+                "name": eph_name,
+                "uwi": eph_name,
+                "depth_uom": "m",
+                "header": eph_hdr,
+                "config": eph_cfg,
+                "data": eph_df,
+                "formation_tops": pd.DataFrame(
+                    columns=["name", "depth", "fault_block", "pressure_system"]
+                ),
+                "fluid_contacts": pd.DataFrame(columns=["name", "depth"]),
+                "perforations": pd.DataFrame(
+                    columns=[
+                        "name",
+                        "top",
+                        "bottom",
+                        "description",
+                        *[c[0] for c in db_models.PERFORATION_TEST_COLUMNS],
+                    ]
+                ),
+                "hole_sections": pd.DataFrame(
+                    columns=[
+                        "name",
+                        "top",
+                        "bottom",
+                        "bit_size",
+                        "mud_type",
+                        "mud_weight",
+                        "mud_salinity",
+                        "rmf",
+                        "rmf_temp",
+                        "bht",
+                        "bht_depth",
+                        "rm",
+                        "rm_temp",
+                        "rmc",
+                        "rmc_temp",
+                        "filtrate_density",
+                        "kcl_pct",
+                        "barite",
+                    ]
+                ),
+                "mud_gas_peaks": pd.DataFrame(
+                    columns=[
+                        "name",
+                        "depth",
+                        "depth_bottom",
+                        "tgas",
+                        "c1",
+                        "c2",
+                        "c3",
+                        "ic4",
+                        "nc4",
+                        "c4",
+                        "ic5",
+                        "nc5",
+                        "c5",
+                        "remarks",
+                    ]
+                ),
+                "well_surveys": pd.DataFrame(columns=["md", "inc", "azim"]),
+                "pressure_tests": pd.DataFrame(
+                    columns=[
+                        "depth",
+                        "pressure",
+                        "pressure_uom",
+                        "mobility",
+                        "permeability",
+                        "temperature",
+                        "temperature_uom",
+                        "remarks",
+                        "tvdss",
+                        "fluid_type",
+                        "test_quality",
+                        "zone",
+                        "qc_source",
+                        "qc_reason",
+                    ]
+                ),
+                "core_data": {},
+                "scal_pc": [],
+                "relperm_conditions": [],
+            }
+        )
 
     return proj_name, proj_desc, wells_bundle, proj_cfg
 
