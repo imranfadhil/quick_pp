@@ -2434,13 +2434,17 @@ class FormationPressureAnalyzer:
         return self.contacts
 
     def calculate_fit_residuals(self) -> pd.Series:
-        """Per-point pressure residual P_measured - P_fitted(TVDSS) for points whose phase has a fit."""
+        """Per-point pressure residual P_measured - P_fitted(TVDSS) for points whose phase has a fit.
+
+        Points with non-positive pressure (``P <= 0``, no formation pressure acquired)
+        return ``NaN`` rather than a spurious negative residual.
+        """
         out = pd.Series(np.nan, index=self.df.index, dtype=float)
         z = self.df[self.tvdss_col]
         p = self.df[self.pressure_col]
         fl_col = self.df[self.fluid_col]
         for fl, g in self.gradients.items():
-            m = (fl_col == fl) & z.notna() & p.notna()
+            m = (fl_col == fl) & z.notna() & p.notna() & (p > 0)
             if m.any():
                 out.loc[m] = p.loc[m] - g.pressure_at(z.loc[m])
         return out
@@ -2471,7 +2475,9 @@ class FormationPressureAnalyzer:
                 else float(np.mean(water.tvdss_range))
             )
             return m_ref, z0, float(water.pressure_at(z0))
-        fin = self.valid_mask()
+        fin = self.valid_mask() & (self.df[self.pressure_col] > 0)
+        if not fin.any():
+            fin = self._finite_mask() & (self.df[self.pressure_col] > 0)
         if not fin.any():
             fin = self._finite_mask()
         if not fin.any():
@@ -2489,12 +2495,19 @@ class FormationPressureAnalyzer:
         datum_tvdss: Optional[float] = None,
         datum_pressure: Optional[float] = None,
     ) -> pd.Series:
-        """Calculate excess pressure, $P_{excess}(z)=P_{measured}(z)-[P_{datum}+m_{ref}(z-z_{datum})]$."""
+        """Calculate excess pressure, $P_{excess}(z)=P_{measured}(z)-[P_{datum}+m_{ref}(z-z_{datum})]$.
+
+        Non-positive measured pressures (``P <= 0``, e.g. tight/dry pretests where no
+        formation pressure was acquired) return ``NaN`` so they do not masquerade as
+        large negative underpressures.
+        """
         m_ref, z0, p0 = self.reference_line(
             ref_water_gradient, datum_tvdss, datum_pressure
         )
         z = self.df[self.tvdss_col]
-        return self.df[self.pressure_col] - (p0 + m_ref * (z - z0))
+        p = self.df[self.pressure_col]
+        excess = p - (p0 + m_ref * (z - z0))
+        return excess.where(p > 0)
 
     def trend_lines(
         self, z_min: Optional[float] = None, z_max: Optional[float] = None

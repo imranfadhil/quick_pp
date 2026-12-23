@@ -18,6 +18,7 @@ import {
 	type FptResult
 } from '$lib/state/fpt.svelte';
 import { depthFromMeters, type DepthUnit } from '$lib/utils/depthUnits';
+import { isNoPressurePoint } from '$lib/utils/fptPlotScale';
 
 export type FptTrackMode = 'excess' | 'pressure';
 export type FptOverlayScope = 'well' | 'field';
@@ -231,6 +232,7 @@ export function computeFptTrackXRange(
 	const collect = (pts: FptPoint[], onlyVisible: boolean, onlyValid: boolean): number[] => {
 		const out: number[] = [];
 		for (const p of pts) {
+			if (isNoPressurePoint(p)) continue;
 			if (onlyValid && p.test_quality !== 'VALID') continue;
 			const x = xOf(p);
 			if (x === null || !Number.isFinite(x)) continue;
@@ -573,19 +575,26 @@ export function buildFptTrackPlotItems(opts: FptLogTrackBuildOptions): FptLogTra
 	const offsetValid: FptPoint[] = [];
 	const activeValid: Array<{ p: FptPoint; y: number; x: number; logFl: FptPhase | null; mismatch: boolean }> = [];
 	const activeExcluded: Array<{ p: FptPoint; y: number; x: number }> = [];
+	const activeNoPressure: Array<{ p: FptPoint; y: number }> = [];
 
 	for (const p of res.points) {
-		const x = xOf(p);
 		const y = pointPlotDepthM(p, depthIndex, mdToTvdss, tvdssToMd);
-		if (x === null || y === null || !Number.isFinite(x) || !Number.isFinite(y)) continue;
+		if (y === null || !Number.isFinite(y)) continue;
 
 		const isActiveWell = !activeWellName || p.well_name === activeWellName;
 		if (!isActiveWell) {
-			if (scope === 'field' && p.test_quality === 'VALID') {
+			const xOff = xOf(p);
+			if (scope === 'field' && p.test_quality === 'VALID' && !isNoPressurePoint(p) && xOff !== null && Number.isFinite(xOff)) {
 				offsetValid.push(p);
 			}
 			continue;
 		}
+		if (isNoPressurePoint(p)) {
+			activeNoPressure.push({ p, y });
+			continue;
+		}
+		const x = xOf(p);
+		if (x === null || !Number.isFinite(x)) continue;
 		if (p.test_quality !== 'VALID') {
 			activeExcluded.push({ p, y, x });
 			continue;
@@ -628,6 +637,36 @@ export function buildFptTrackPlotItems(opts: FptLogTrackBuildOptions): FptLogTra
 				opacity: 0.32,
 				color: offsetValid.map((p) => FPT_FLUID_COLORS[p.fluid_type as FptFluid] ?? '#64748B'),
 				line: { width: 0.5, color: '#FFFFFF' }
+			}
+		});
+	}
+
+	if (activeNoPressure.length > 0) {
+		const xEdge = xRange[0] + (xRange[1] - xRange[0]) * 0.04;
+		traces.push({
+			type: 'scatter',
+			mode: 'markers',
+			name: 'FPT Tight / No Pressure',
+			xaxis: 'x9',
+			yaxis: 'y',
+			x: activeNoPressure.map(() => xEdge),
+			y: activeNoPressure.map((e) => e.y),
+			customdata: activeNoPressure.map(({ p }) => [
+				p.test_quality,
+				`No pressure (${p.pressure_display.toFixed(1)} ${pu})`,
+				p.mobility !== null && p.mobility !== undefined ? `${p.mobility.toFixed(2)} mD/cP` : '—',
+				p.zone_group || p.zone || '—'
+			]),
+			hovertemplate:
+				'<b>FPT (%{customdata[0]})</b><br>' +
+				'%{customdata[1]}<br>' +
+				'Mob: %{customdata[2]} · %{customdata[3]}<extra></extra>',
+			showlegend: false,
+			marker: {
+				size: 6,
+				symbol: 'x',
+				color: '#64748B',
+				line: { width: 0.6, color: '#FFFFFF' }
 			}
 		});
 	}

@@ -433,3 +433,92 @@ test('FPT active-zone visibility hides track when stations are in inactive zone,
 	assert.equal(standaloneA.shapes.length, 0);
 	assert.equal(standaloneA.annotations.length, 0);
 });
+
+test('buildFptTrackPlotItems pins P <= 0 tight stations to left edge without distorting xRange', async () => {
+	const { buildFptTrackPlotItems } = await vite.ssrLoadModule('/src/lib/utils/fptLogTrack.ts');
+
+	const res = {
+		points: [
+			{
+				id: 1,
+				well_name: 'W-1',
+				md: 1000,
+				tvdss: 1000,
+				tvdss_source: 'computed',
+				pressure: 5350,
+				mobility: 20,
+				permeability: null,
+				temperature: null,
+				fluid_type: 'OIL',
+				test_quality: 'VALID',
+				fluid_type_stored: 'OIL',
+				test_quality_stored: 'VALID',
+				zone: 'Sand-A',
+				zone_group: 'Sand-A',
+				zone_source: 'stored',
+				remarks: '',
+				tvdss_display: 1000,
+				pressure_display: 5350,
+				excess_pressure: 10,
+				used_in_fit: true
+			},
+			{
+				id: 2,
+				well_name: 'W-1',
+				md: 1020,
+				tvdss: 1020,
+				tvdss_source: 'computed',
+				pressure: 0,
+				mobility: null,
+				permeability: null,
+				temperature: null,
+				fluid_type: 'UNASSIGNED',
+				test_quality: 'TIGHT',
+				fluid_type_stored: 'UNASSIGNED',
+				test_quality_stored: 'TIGHT',
+				zone: 'Sand-A',
+				zone_group: 'Sand-A',
+				zone_source: 'stored',
+				remarks: 'Dry test',
+				tvdss_display: 1020,
+				pressure_display: 0,
+				excess_pressure: null,
+				used_in_fit: false
+			}
+		],
+		gradients: {},
+		contacts: {},
+		plot_lines: {},
+		reference: { gradient: 1.45, density_gcc: 1.02, datum_tvdss: 1000, datum_pressure: 5340 },
+		units: { pressure: 'psi', depth: 'm', gradient: 'psi/m' },
+		warnings: [],
+		n_points: 2,
+		n_missing_tvdss: 0
+	};
+
+	const out = buildFptTrackPlotItems({
+		res,
+		mode: 'pressure',
+		depthIndex: 'TVDSS',
+		visibleDepthRangeM: [980, 1050],
+		fptDomain: [0.6, 0.75],
+		activeWellName: 'W-1',
+		scope: 'well',
+		showFullWidthContacts: false,
+		showHydrostatic: false,
+		hydrostaticDensity: 1.03,
+		mdToTvdss: (m) => m,
+		tvdssToMd: (z) => z,
+		formatDepth: (d) => `${d.toFixed(1)} m`,
+		logDepths: [],
+		logCurves: {}
+	});
+
+	assert.ok(out.xRange[0] >= 5000, `Tight 0 psi point must not stretch xRange, got ${out.xRange}`);
+	const tightTrace = out.traces.find((t) => t.name === 'FPT Tight / No Pressure');
+	assert.ok(tightTrace, 'Expected FPT Tight / No Pressure trace');
+	assert.equal(tightTrace.y.length, 1);
+	assert.equal(tightTrace.y[0], 1020);
+	assert.ok(tightTrace.x[0] >= out.xRange[0] && tightTrace.x[0] <= out.xRange[1]);
+});
+

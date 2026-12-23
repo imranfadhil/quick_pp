@@ -25,6 +25,7 @@ export type FptDepthUnit = DepthUnit;
 export type FptMethod = 'ols' | 'huber' | 'ransac';
 export type FptFluidSystem = 'OIL_WATER' | 'GAS_WATER' | 'GAS_OIL_WATER' | 'CUSTOM';
 export type FptExcessRefMode = 'shared' | 'per_group';
+export type FptAxisScaleMode = 'valid' | 'all';
 export type FptGroupMode =
 	| 'tops'
 	| 'block_system'
@@ -298,6 +299,10 @@ class FptState {
 	/** Normal hydrostatic baseline reference from surface (P = 0 @ TVDSS = 0). */
 	showHydrostaticLine = $state<boolean>(true);
 	hydrostaticDensity = $state<number>(1.03);
+	/** X-axis scaling scope for FPT depth plots: 'valid' fits VALID stations (clamping off-scale QC outliers); 'all' fits all positive-pressure stations. */
+	axisScaleMode = $state<FptAxisScaleMode>('valid');
+	/** Show QC-flagged / excluded stations (and left-edge tight-station gutter) on FPT depth plots. */
+	showQcPoints = $state<boolean>(true);
 	/** Active fluids present in the reservoir (constrains classification, fitting, contacts). */
 	allowedFluids = $state<FptPhase[]>(['OIL', 'WATER']);
 	/** Optional per-zone / per-group allowed fluid overrides (falls back to `allowedFluids`). */

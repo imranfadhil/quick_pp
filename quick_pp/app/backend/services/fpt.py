@@ -1176,8 +1176,17 @@ def _resolve_shared_reference(
             for p in pts
             if p.get("tvdss_display") is not None
             and p.get("pressure_display") is not None
+            and float(p["pressure_display"]) > 0
             and p.get("test_quality") == "VALID"
         ]
+        if not valid_pts:
+            valid_pts = [
+                p
+                for p in pts
+                if p.get("tvdss_display") is not None
+                and p.get("pressure_display") is not None
+                and float(p["pressure_display"]) > 0
+            ]
         if not valid_pts:
             valid_pts = [
                 p
@@ -2430,7 +2439,7 @@ def fpt_analyze(project_id: int, req: FPTAnalysisRequest) -> Dict[str, Any]:
                 for p in pts:
                     zd = p.get("tvdss_display")
                     pd_val = p.get("pressure_display")
-                    if zd is not None and pd_val is not None:
+                    if zd is not None and pd_val is not None and float(pd_val) > 0:
                         p["excess_pressure"] = float(pd_val) - (
                             p0_s + m_s * (float(zd) - z0_s)
                         )

@@ -1552,3 +1552,65 @@ def test_log_reconciliation_honors_res_flag_pay_flag_and_ignores_upper_wet_sands
     # Must ignore upper wet S7.3T (4731 ft) AND non-reservoir tight top (4995..4997, RES_FLAG=0)!
     assert recon["wut_tvdss"] == pytest.approx(4998.0, abs=1.5)
     assert recon["water_above_fwl"] == pytest.approx(5033.7 - 4998.0, abs=2.0)
+
+
+def test_tight_zero_pressure_points_retained_with_null_excess_and_residual(fpt_client):
+    """Tight/dry pretests recorded with pressure <= 0 remain in the dataset for stratigraphic
+    context, but must not receive spurious negative excess pressure or fit residuals."""
+    pid, session = fpt_client
+    baseline = _analyze(
+        pid,
+        pressure_unit="psi",
+        depth_unit="m",
+        excess_reference_mode="shared",
+        n_simulations=100,
+    )
+    proj = Project.load(session, project_id=pid)
+    w = proj.get_well("FPT-1")
+    w.add_pressure_tests(
+        [
+            {
+                "depth": 1003.0,
+                "pressure": 0.0,
+                "fluid_type": "OIL",
+                "test_quality": "TIGHT",
+                "remarks": "Dry test",
+            },
+            {
+                "depth": 1005.0,
+                "pressure": 0.0,
+                "fluid_type": "UNASSIGNED",
+                "test_quality": "TIGHT",
+                "remarks": "Tight formation",
+            },
+        ]
+    )
+    session.commit()
+
+    for ref_mode in ("shared", "per_group"):
+        res = _analyze(
+            pid,
+            pressure_unit="psi",
+            depth_unit="m",
+            excess_reference_mode=ref_mode,
+            n_simulations=100,
+        )
+        tight_pts = [p for p in res["points"] if p["pressure_display"] <= 0]
+        assert len(tight_pts) == 2
+        for tp in tight_pts:
+            assert tp["test_quality"] == "TIGHT"
+            assert tp["tvdss_display"] is not None
+            assert tp["excess_pressure"] is None
+            assert tp["fit_residual"] is None
+            assert tp["used_in_fit"] is False
+
+        valid_pts = [p for p in res["points"] if p["test_quality"] == "VALID"]
+        assert len(valid_pts) >= 4
+        assert all(p["excess_pressure"] is not None for p in valid_pts)
+        # Fitted gradients are completely unaffected by zero-pressure tight stations
+        assert res["gradients"]["OIL"]["density_gcc"] == pytest.approx(
+            baseline["gradients"]["OIL"]["density_gcc"], rel=1e-9
+        )
+        assert res["gradients"]["WATER"]["density_gcc"] == pytest.approx(
+            baseline["gradients"]["WATER"]["density_gcc"], rel=1e-9
+        )
