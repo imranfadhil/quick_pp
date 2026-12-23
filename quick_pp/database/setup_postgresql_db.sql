@@ -358,6 +358,10 @@ CREATE TABLE IF NOT EXISTS "audit_log" (
 -- Speed up common queries.
 -- -----------------------------------------------------------------------------
 CREATE INDEX IF NOT EXISTS "idx_wells_project_id" ON "wells" ("project_id");
+CREATE INDEX IF NOT EXISTS "idx_wells_project_name" ON "wells" ("project_id", "name");
+CREATE INDEX IF NOT EXISTS "idx_projects_created_by" ON "projects" ("created_by");
+CREATE INDEX IF NOT EXISTS "idx_users_lower_username" ON "users" (LOWER("username"));
+CREATE INDEX IF NOT EXISTS "idx_users_lower_email" ON "users" (LOWER("email"));
 CREATE INDEX IF NOT EXISTS "idx_curves_well_id" ON "curves" ("well_id");
 CREATE INDEX IF NOT EXISTS "idx_project_members_user_id" ON "project_members" ("user_id");
 CREATE INDEX IF NOT EXISTS "idx_formation_tops_well_id" ON "formation_tops" ("well_id");
@@ -373,13 +377,13 @@ CREATE INDEX IF NOT EXISTS "idx_core_measurements_sample_id" ON "core_measuremen
 CREATE INDEX IF NOT EXISTS "idx_relative_permeability_sample_id" ON "relative_permeability" ("sample_id");
 CREATE INDEX IF NOT EXISTS "idx_capillary_pressure_sample_id" ON "capillary_pressure" ("sample_id");
 
--- Indexes for the 'curve_data' table
-CREATE INDEX IF NOT EXISTS "idx_curve_data_curve_id" ON "curve_data" ("curve_id");
-CREATE INDEX IF NOT EXISTS "idx_curve_data_curve_id_depth" ON "curve_data" ("curve_id", "depth");
+-- Note: 'curve_data' already has UNIQUE("curve_id", "depth") which covers both
+-- ("curve_id") prefix scans and ("curve_id", "depth") range scans; avoid duplicate B-trees.
 
 -- Indexes for the 'audit_log' table
 CREATE INDEX IF NOT EXISTS "idx_audit_log_user_table" ON "audit_log" ("user_id", "table_name");
 CREATE INDEX IF NOT EXISTS "idx_audit_log_record_id" ON "audit_log" ("record_id");
+CREATE INDEX IF NOT EXISTS "idx_audit_log_timestamp" ON "audit_log" ("timestamp");
 
 -- =============================================================================
 -- AUTOMATION: TRIGGERS

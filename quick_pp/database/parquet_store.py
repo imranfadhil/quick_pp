@@ -122,35 +122,41 @@ class ParquetCurveStore:
         wdir = self._well_dir(project_id, well_id)
         wdir.mkdir(parents=True, exist_ok=True)
 
-        if curve_version is None:
-            latest = self.latest_version(project_id, well_id)
-            ver = (latest + 1) if latest is not None else 1
-        else:
-            ver = int(curve_version)
-            if ver < 1:
-                raise ValueError(f"curve_version must be >= 1, got {ver}.")
-
-        target_path = self.snapshot_path(project_id, well_id, ver)
-
         # Normalize column names to strings and preserve index-free columnar table
         clean_df = df.reset_index(drop=True).copy()
         clean_df.columns = [str(c) for c in clean_df.columns]
         table = pa.Table.from_pandas(clean_df, preserve_index=False)
 
-        # Atomic write to temp file in same directory, then os.replace
-        fd, tmp_name = tempfile.mkstemp(
-            prefix=f".v{ver}_", suffix=".parquet.tmp", dir=str(wdir)
-        )
-        os.close(fd)
-        tmp_path = Path(tmp_name)
-        try:
-            pq.write_table(table, str(tmp_path), compression=self.compression)
-            file_bytes = tmp_path.read_bytes()
-            sha = hashlib.sha256(file_bytes).hexdigest()
-            os.replace(str(tmp_path), str(target_path))
-        except Exception:
-            tmp_path.unlink(missing_ok=True)
-            raise
+        with self._well_lock(wdir):
+            if curve_version is None:
+                latest = self.latest_version(project_id, well_id)
+                ver = (latest + 1) if latest is not None else 1
+            else:
+                ver = int(curve_version)
+                if ver < 1:
+                    raise ValueError(f"curve_version must be >= 1, got {ver}.")
+
+            target_path = self.snapshot_path(project_id, well_id, ver)
+
+            # Atomic write to temp file in same directory, then os.replace
+            fd, tmp_name = tempfile.mkstemp(
+                prefix=f".v{ver}_", suffix=".parquet.tmp", dir=str(wdir)
+            )
+            os.close(fd)
+            tmp_path = Path(tmp_name)
+            try:
+                pq.write_table(table, str(tmp_path), compression=self.compression)
+                hasher = hashlib.sha256()
+                size_bytes = 0
+                with open(tmp_path, "rb") as fh:
+                    while chunk := fh.read(1024 * 1024):
+                        hasher.update(chunk)
+                        size_bytes += len(chunk)
+                sha = hasher.hexdigest()
+                os.replace(str(tmp_path), str(target_path))
+            except Exception:
+                tmp_path.unlink(missing_ok=True)
+                raise
 
         return ParquetSnapshotMeta(
             project_id=int(project_id),
@@ -159,9 +165,39 @@ class ParquetCurveStore:
             path=str(target_path),
             row_count=int(len(clean_df)),
             columns=list(clean_df.columns),
-            size_bytes=len(file_bytes),
+            size_bytes=size_bytes,
             sha256=sha,
         )
+
+    @staticmethod
+    def _well_lock(wdir: Path):
+        """Return a cross-process context manager lock scoped to a well directory."""
+        from contextlib import contextmanager
+
+        @contextmanager
+        def _lock_ctx():
+            lock_path = wdir / ".well.lock"
+            with open(lock_path, "a+b") as lock_fh:
+                if os.name == "nt":
+                    import msvcrt
+
+                    lock_fh.seek(0)
+                    msvcrt.locking(lock_fh.fileno(), msvcrt.LK_LOCK, 1)
+                    try:
+                        yield
+                    finally:
+                        lock_fh.seek(0)
+                        msvcrt.locking(lock_fh.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+                    try:
+                        yield
+                    finally:
+                        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+
+        return _lock_ctx()
 
     def write_read_cache(
         self,
@@ -173,8 +209,9 @@ class ParquetCurveStore:
     ) -> Path:
         """Atomically write a freshness-tagged Parquet read-through cache file.
 
-        Stored separately from immutable ``v{N}.parquet`` snapshots so read-through
-        caching never increments user snapshot versions or accumulates old files.
+        Embeds the freshness ``fingerprint`` inside the Parquet file's Arrow schema
+        metadata so readers verify freshness and decode curves from a single
+        atomically replaced file (eliminating dual-file torn-read races).
         """
         import pyarrow as pa
         import pyarrow.parquet as pq
@@ -186,6 +223,9 @@ class ParquetCurveStore:
         clean_df = df.reset_index(drop=True).copy()
         clean_df.columns = [str(c) for c in clean_df.columns]
         table = pa.Table.from_pandas(clean_df, preserve_index=False)
+        existing_meta = dict(table.schema.metadata or {})
+        existing_meta[b"qpp_cache_fingerprint"] = str(fingerprint).encode("utf-8")
+        table = table.replace_schema_metadata(existing_meta)
 
         fd, tmp_name = tempfile.mkstemp(
             prefix=".rc_", suffix=".parquet.tmp", dir=str(wdir)
@@ -199,6 +239,7 @@ class ParquetCurveStore:
             tmp_path.unlink(missing_ok=True)
             raise
 
+        # Keep legacy sidecar JSON updated for diagnostics/back-compat inspection
         meta_payload = {
             "fingerprint": str(fingerprint),
             "columns": list(clean_df.columns),
@@ -212,9 +253,8 @@ class ParquetCurveStore:
         try:
             m_tmp.write_text(json.dumps(meta_payload), encoding="utf-8")
             os.replace(str(m_tmp), str(self._read_cache_meta_path(project_id, well_id)))
-        except Exception:
+        except OSError:
             m_tmp.unlink(missing_ok=True)
-            raise
         return target
 
     def read_cache_if_fresh(
@@ -225,28 +265,37 @@ class ParquetCurveStore:
         fingerprint: str,
         columns: Optional[Sequence[str]] = None,
     ) -> Optional[pd.DataFrame]:
-        """Read the Parquet read-through cache only when its stored fingerprint matches.
+        """Read the Parquet read-through cache only when its embedded fingerprint matches.
 
         Supports case-insensitive column pushdown so endpoints that need only a
         handful of curves avoid decoding wide 200+ curve tables.
         """
         import pyarrow.parquet as pq
 
-        meta_path = self._read_cache_meta_path(project_id, well_id)
         target = self._read_cache_path(project_id, well_id)
-        if not meta_path.is_file() or not target.is_file():
-            return None
-        try:
-            meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return None
-        if str(meta.get("fingerprint") or "") != str(fingerprint):
+        if not target.is_file():
             return None
 
         try:
+            pf = pq.ParquetFile(str(target))
+            schema = pf.schema_arrow
+            embedded_fp_bytes = (schema.metadata or {}).get(b"qpp_cache_fingerprint")
+            if embedded_fp_bytes is not None:
+                stored_fp = embedded_fp_bytes.decode("utf-8", errors="ignore")
+            else:
+                # Backward-compatibility fallback for legacy cache files without footer tag
+                meta_path = self._read_cache_meta_path(project_id, well_id)
+                if not meta_path.is_file():
+                    return None
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                stored_fp = str(meta.get("fingerprint") or "")
+
+            if stored_fp != str(fingerprint):
+                return None
+
             read_cols: Optional[List[str]] = None
             if columns is not None:
-                schema_names = list(pq.read_schema(str(target)).names)
+                schema_names = list(schema.names)
                 upper_to_actual = {name.upper(): name for name in schema_names}
                 selected: List[str] = []
                 seen: set[str] = set()
@@ -262,7 +311,7 @@ class ParquetCurveStore:
                 if not selected:
                     return pd.DataFrame()
                 read_cols = selected
-            table = pq.read_table(str(target), columns=read_cols)
+            table = pf.read(columns=read_cols)
             return table.to_pandas()
         except Exception:
             return None

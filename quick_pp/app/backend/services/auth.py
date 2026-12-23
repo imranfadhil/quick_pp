@@ -623,8 +623,29 @@ def uam_list_users(admin: Dict[str, Any] = Depends(require_admin)):
             .scalars()
             .all()
         )
+        # Batch-load all project memberships in a single JOIN (eliminates 1+N queries for 50+ students)
+        membership_rows = session.execute(
+            select(db_models.ProjectMember, db_models.Project.name).join(
+                db_models.Project,
+                db_models.ProjectMember.project_id == db_models.Project.project_id,
+            )
+        ).all()
+        memberships_by_user: Dict[int, List[Dict[str, Any]]] = {}
+        for pm, proj_name in membership_rows:
+            memberships_by_user.setdefault(int(pm.user_id), []).append(
+                {
+                    "project_id": pm.project_id,
+                    "project_name": proj_name,
+                    "role": pm.role,
+                }
+            )
         return {
-            "users": [serialize_user(u, session=session) for u in users],
+            "users": [
+                serialize_user(
+                    u, memberships=memberships_by_user.get(int(u.user_id), [])
+                )
+                for u in users
+            ],
             "smtp_configured": bool(os.environ.get("SMTP_HOST", "").strip()),
             "smtp_host": os.environ.get("SMTP_HOST", "").strip() or None,
         }
@@ -705,13 +726,6 @@ def uam_invite_user(
         session.flush()
 
         invite_url = _build_invite_url(request, req.base_url, username, invite_token)
-        email_sent, email_msg = send_invitation_email(
-            to_email=email,
-            username=username,
-            temp_password=temp_password,
-            invite_url=invite_url,
-            invited_by_name=admin.get("username", "Administrator"),
-        )
 
         record_audit_event(
             session,
@@ -726,19 +740,30 @@ def uam_invite_user(
                 "projects": [pa.model_dump() for pa in req.project_assignments],
             },
         )
+        serialized_user = serialize_user(new_user, session=session)
 
-        return {
-            "user": serialize_user(new_user, session=session),
-            "invitation": {
-                "username": username,
-                "email": email,
-                "temp_password": temp_password,
-                "invite_token": invite_token,
-                "invite_url": invite_url,
-                "email_sent": email_sent,
-                "email_message": email_msg,
-            },
-        }
+    # Send SMTP email AFTER committing and releasing the DB session (avoids holding
+    # a write transaction open across a 10-second SMTP timeout).
+    email_sent, email_msg = send_invitation_email(
+        to_email=email,
+        username=username,
+        temp_password=temp_password,
+        invite_url=invite_url,
+        invited_by_name=admin.get("username", "Administrator"),
+    )
+
+    return {
+        "user": serialized_user,
+        "invitation": {
+            "username": username,
+            "email": email,
+            "temp_password": temp_password,
+            "invite_token": invite_token,
+            "invite_url": invite_url,
+            "email_sent": email_sent,
+            "email_message": email_msg,
+        },
+    }
 
 
 @router.post(
@@ -767,13 +792,8 @@ def uam_reinvite_user(
         session.flush()
 
         invite_url = _build_invite_url(request, base_url, user.username, invite_token)
-        email_sent, email_msg = send_invitation_email(
-            to_email=user.email,
-            username=user.username,
-            temp_password=temp_password,
-            invite_url=invite_url,
-            invited_by_name=admin.get("username", "Administrator"),
-        )
+        target_email = user.email
+        target_username = user.username
 
         record_audit_event(
             session,
@@ -781,21 +801,31 @@ def uam_reinvite_user(
             action="REINVITE",
             table_name="users",
             record_id=str(user.user_id),
-            changes={"username": user.username},
+            changes={"username": target_username},
         )
+        serialized_user = serialize_user(user, session=session)
 
-        return {
-            "user": serialize_user(user, session=session),
-            "invitation": {
-                "username": user.username,
-                "email": user.email,
-                "temp_password": temp_password,
-                "invite_token": invite_token,
-                "invite_url": invite_url,
-                "email_sent": email_sent,
-                "email_message": email_msg,
-            },
-        }
+    # Send SMTP email AFTER committing and releasing the DB session.
+    email_sent, email_msg = send_invitation_email(
+        to_email=target_email,
+        username=target_username,
+        temp_password=temp_password,
+        invite_url=invite_url,
+        invited_by_name=admin.get("username", "Administrator"),
+    )
+
+    return {
+        "user": serialized_user,
+        "invitation": {
+            "username": target_username,
+            "email": target_email,
+            "temp_password": temp_password,
+            "invite_token": invite_token,
+            "invite_url": invite_url,
+            "email_sent": email_sent,
+            "email_message": email_msg,
+        },
+    }
 
 
 @router.post(

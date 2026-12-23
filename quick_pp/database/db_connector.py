@@ -867,6 +867,41 @@ class DBConnector:
         except Exception:
             pass
 
+        # Ensure secondary indexes on high-traffic provenance, auth, and lookup tables,
+        # and drop duplicate curve_data indexes that are 100% covered by UNIQUE(curve_id, depth).
+        perf_indexes = (
+            'CREATE INDEX IF NOT EXISTS "idx_wells_project_name" ON "wells"("project_id", "name")',
+            'CREATE INDEX IF NOT EXISTS "idx_projects_created_by" ON "projects"("created_by")',
+            'CREATE INDEX IF NOT EXISTS "idx_audit_log_timestamp" ON "audit_log"("timestamp")',
+            'CREATE INDEX IF NOT EXISTS "idx_users_lower_username" ON "users"(LOWER("username"))',
+            'CREATE INDEX IF NOT EXISTS "idx_users_lower_email" ON "users"(LOWER("email"))',
+            'CREATE INDEX IF NOT EXISTS "idx_calc_runs_well_ts" ON "calc_runs"("well_id", "ts_utc")',
+            'CREATE INDEX IF NOT EXISTS "idx_calc_runs_proj_well_mod" ON "calc_runs"("project_id", "well_id", "module", "ts_utc")',
+            'CREATE INDEX IF NOT EXISTS "idx_parameter_sets_well_mod_ver" ON "parameter_sets"("well_id", "module", "version")',
+            'CREATE INDEX IF NOT EXISTS "idx_parameter_sets_proj_mod_ts" ON "parameter_sets"("project_id", "module", "ts_utc")',
+            'CREATE INDEX IF NOT EXISTS "idx_mud_gas_peaks_well_id" ON "mud_gas_peaks"("well_id")',
+        )
+        for ddl in perf_indexes:
+            try:
+                with DBConnector._engine.begin() as conn:
+                    conn.execute(text(ddl))
+            except Exception:
+                pass
+
+        for dup_idx in ("idx_curve_data_curve_id", "idx_curve_data_curve_id_depth"):
+            try:
+                with DBConnector._engine.begin() as conn:
+                    if "postgresql" in DBConnector._engine.url.drivername:
+                        exists = conn.execute(
+                            text("SELECT to_regclass(:name)"), {"name": dup_idx}
+                        ).scalar()
+                        if exists is not None:
+                            conn.execute(text(f'DROP INDEX IF EXISTS "{dup_idx}"'))
+                    else:
+                        conn.execute(text(f'DROP INDEX IF EXISTS "{dup_idx}"'))
+            except Exception:
+                pass
+
     def _migrate_sqlite_table_unique_constraints(self):
         """Ensure existing SQLite tables with legacy narrow UNIQUE constraints
         are migrated to composite unique constraints while preserving all rows."""

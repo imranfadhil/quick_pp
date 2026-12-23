@@ -1306,6 +1306,19 @@ export async function cancelProjectJob(
 	return postJson<AsyncProjectJobStatus>(`/api/v1/projects/${pid}/jobs/${jid}/cancel`, {});
 }
 
+function computeBackoffPollDelayMs(
+	attempt: number,
+	baseMs: number,
+	maxMs: number = 4000,
+	hiddenMs: number = 5000
+): number {
+	const scaled = Math.min(maxMs, Math.round(baseMs * Math.pow(1.35, Math.min(attempt, 8))));
+	if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+		return Math.max(scaled, hiddenMs);
+	}
+	return scaled;
+}
+
 /**
  * Poll a disk-backed v1 project job until completion, failure, or cancellation.
  */
@@ -1321,6 +1334,7 @@ export async function pollProjectJob<T = Record<string, any>>(
 	const maxWaitMs = options?.maxWaitMs ?? 20 * 60 * 1000; // 20 min ceiling for huge multi-well fields
 	const startedAt = Date.now();
 	let transientFailures = 0;
+	let pollAttempt = 0;
 
 	while (Date.now() - startedAt < maxWaitMs) {
 		try {
@@ -1332,7 +1346,7 @@ export async function pollProjectJob<T = Record<string, any>>(
 			if (!res.ok) {
 				if ((res.status === 502 || res.status === 503 || res.status === 504 || res.status === 524) && transientFailures < 5) {
 					transientFailures += 1;
-					await new Promise((resolve) => setTimeout(resolve, Math.min(3000, intervalMs * 2)));
+					await new Promise((resolve) => setTimeout(resolve, Math.min(4000, intervalMs * 2)));
 					continue;
 				}
 				throw await parseErrorResponse(res, 'Failed to poll background job status');
@@ -1352,12 +1366,13 @@ export async function pollProjectJob<T = Record<string, any>>(
 		} catch (err) {
 			if (err instanceof TypeError && transientFailures < 5) {
 				transientFailures += 1;
-				await new Promise((resolve) => setTimeout(resolve, Math.min(3000, intervalMs * 2)));
+				await new Promise((resolve) => setTimeout(resolve, Math.min(4000, intervalMs * 2)));
 				continue;
 			}
 			throw err;
 		}
-		await new Promise((resolve) => setTimeout(resolve, intervalMs));
+		const waitMs = computeBackoffPollDelayMs(pollAttempt++, intervalMs);
+		await new Promise((resolve) => setTimeout(resolve, waitMs));
 	}
 	throw new Error('Background job timed out waiting for completion.');
 }
@@ -1578,9 +1593,12 @@ export async function generateProjectReport<T>(
 		throw new Error('Failed to start report generation job.');
 	}
 
-	const maxAttempts = 240; // Up to ~3 minutes of lightweight polling
-	for (let attempt = 0; attempt < maxAttempts; attempt++) {
-		await new Promise((resolve) => setTimeout(resolve, 750));
+	const maxWaitMs = 5 * 60 * 1000; // Up to 5 minutes with exponential backoff + tab-visibility throttling
+	const startedAt = Date.now();
+	let attempt = 0;
+	while (Date.now() - startedAt < maxWaitMs) {
+		const delayMs = computeBackoffPollDelayMs(attempt++, 850, 4000, 5000);
+		await new Promise((resolve) => setTimeout(resolve, delayMs));
 		const jobStatus = await getJson<{
 			job_id: string;
 			status: 'running' | 'completed' | 'failed';

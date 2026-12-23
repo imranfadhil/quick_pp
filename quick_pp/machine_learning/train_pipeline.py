@@ -1,5 +1,6 @@
 import importlib.util
 import os
+from collections import OrderedDict
 from pathlib import Path
 from typing import Optional
 
@@ -823,11 +824,14 @@ def train_multi_well_conformal_model(
         "p10_p90_coverage_pct": overall_cov_pct,
     }
 
-    # Cache the trained suite in memory AND on disk staging file so "Save Model" works across Gunicorn workers / restarts
+    # Cache the trained suite in a bounded LRU memory cache AND atomically on disk
+    # staging file so "Save Model" works across Gunicorn workers / restarts.
     proj_key = str(source_project or "default")
-    _LAST_TRAINED_MODELS_CACHE[proj_key] = suite_models
-    _LAST_TRAINED_MODELS_CACHE["latest"] = suite_models
+    _cache_trained_model(proj_key, suite_models)
+    _cache_trained_model("latest", suite_models)
     try:
+        import secrets as _secrets
+
         staging_path = _resolve_staging_cache_path(model_path)
         staging_path.parent.mkdir(parents=True, exist_ok=True)
         staging_bundle: dict = {}
@@ -840,7 +844,11 @@ def train_multi_well_conformal_model(
                 staging_bundle = {}
         staging_bundle[proj_key] = suite_models
         staging_bundle["latest"] = suite_models
-        joblib.dump(staging_bundle, staging_path)
+        tmp_staging = staging_path.with_name(
+            f".{staging_path.name}.{os.getpid()}.{_secrets.token_hex(4)}.tmp"
+        )
+        joblib.dump(staging_bundle, tmp_staging)
+        os.replace(tmp_staging, staging_path)
     except Exception as e:
         logger.warning(f"Could not write staging model cache: {e}")
 
@@ -888,7 +896,15 @@ def train_multi_well_conformal_model(
     }
 
 
-_LAST_TRAINED_MODELS_CACHE: dict[str, dict] = {}
+_LAST_TRAINED_MODELS_CACHE: "OrderedDict[str, dict]" = OrderedDict()
+_LAST_TRAINED_MODELS_CACHE_MAX = 8
+
+
+def _cache_trained_model(key: str, bundle: dict) -> None:
+    _LAST_TRAINED_MODELS_CACHE[key] = bundle
+    _LAST_TRAINED_MODELS_CACHE.move_to_end(key)
+    while len(_LAST_TRAINED_MODELS_CACHE) > _LAST_TRAINED_MODELS_CACHE_MAX:
+        _LAST_TRAINED_MODELS_CACHE.popitem(last=False)
 
 
 def _resolve_staging_cache_path(model_path: str | Path | None = None) -> Path:

@@ -8,6 +8,7 @@ import shutil
 import tempfile
 import threading
 import time
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 from uuid import uuid4
@@ -75,9 +76,10 @@ class ZipStreamingResponse(Response):
 router = APIRouter(prefix="/database", tags=["Database"])
 
 
-# Simple in-memory cache for merged data (stores up to 50 wells, ~30 minutes TTL)
+# Thread-safe LRU in-memory cache for merged data (~30 minutes TTL)
 # Maps key "{project_id}_{well_name}_{tolerance}" -> (timestamp, pd.DataFrame)
-_merged_data_cache: Dict[str, tuple[float, pd.DataFrame]] = {}
+_merged_data_cache: "OrderedDict[str, tuple[float, pd.DataFrame]]" = OrderedDict()
+_merged_cache_lock = threading.RLock()
 _cache_ttl = 1800  # 30 minutes
 _cache_max_entries = (
     12
@@ -86,6 +88,102 @@ _cache_max_entries = (
 )
 _merge_locks: Dict[str, threading.Lock] = {}
 _merge_locks_guard = threading.Lock()
+_CACHE_REDIS_CLIENT: Any = None
+_CACHE_REDIS_INIT_DONE = False
+_CACHE_REDIS_LOCK = threading.Lock()
+_CACHE_LOG = logging.getLogger(__name__)
+
+
+def _get_cache_redis_client() -> Any:
+    """Return a shared Redis client for cross-container well cache invalidation (or None)."""
+    global _CACHE_REDIS_CLIENT, _CACHE_REDIS_INIT_DONE
+    if _CACHE_REDIS_INIT_DONE:
+        return _CACHE_REDIS_CLIENT
+    with _CACHE_REDIS_LOCK:
+        if _CACHE_REDIS_INIT_DONE:
+            return _CACHE_REDIS_CLIENT
+        redis_url = os.environ.get("QPP_REDIS_URL", "").strip()
+        if redis_url:
+            try:
+                import redis as _redis_mod
+
+                _CACHE_REDIS_CLIENT = _redis_mod.Redis.from_url(
+                    redis_url,
+                    decode_responses=True,
+                    socket_connect_timeout=1.0,
+                    socket_timeout=1.0,
+                )
+            except Exception as exc:
+                _CACHE_LOG.debug("Redis well-cache invalidation unavailable: %s", exc)
+                _CACHE_REDIS_CLIENT = None
+        _CACHE_REDIS_INIT_DONE = True
+        return _CACHE_REDIS_CLIENT
+
+
+def _redis_record_invalidation(
+    project_id: Optional[int], well_name: Optional[str], ts: float
+) -> None:
+    rcli = _get_cache_redis_client()
+    if rcli is None:
+        return
+    ts_str = f"{ts:.6f}"
+    try:
+        if project_id is not None and well_name is not None:
+            w_tok = _safe_cache_token(well_name)
+            rcli.set(f"quick_pp:well_inv:{project_id}:{w_tok}", ts_str, ex=86400)
+        elif project_id is not None:
+            rcli.set(f"quick_pp:well_inv:{project_id}:__all__", ts_str, ex=86400)
+        else:
+            rcli.set("quick_pp:well_inv:__global__", ts_str, ex=86400)
+    except Exception as exc:
+        _CACHE_LOG.debug("Redis invalidation publish failed: %s", exc)
+
+
+def _redis_get_invalidation_ts(project_id: int, w_tok: str) -> float:
+    rcli = _get_cache_redis_client()
+    if rcli is None:
+        return 0.0
+    try:
+        vals = rcli.mget(
+            f"quick_pp:well_inv:{project_id}:{w_tok}",
+            f"quick_pp:well_inv:{project_id}:__all__",
+            "quick_pp:well_inv:__global__",
+        )
+        max_ts = 0.0
+        for v in vals or ():
+            if v is not None:
+                try:
+                    max_ts = max(max_ts, float(v))
+                except (TypeError, ValueError):
+                    continue
+        return max_ts
+    except Exception as exc:
+        _CACHE_LOG.debug("Redis invalidation read failed: %s", exc)
+        return 0.0
+
+
+def _merged_cache_get(cache_key: str) -> Optional[tuple[float, pd.DataFrame]]:
+    with _merged_cache_lock:
+        entry = _merged_data_cache.get(cache_key)
+        if entry is not None:
+            _merged_data_cache.move_to_end(cache_key)
+        return entry
+
+
+def _merged_cache_put(cache_key: str, ts: float, df: pd.DataFrame) -> None:
+    with _merged_cache_lock:
+        _merged_data_cache[cache_key] = (ts, df)
+        _merged_data_cache.move_to_end(cache_key)
+        while len(_merged_data_cache) > _cache_max_entries:
+            _merged_data_cache.popitem(last=False)
+    # Periodically trim idle per-well lock entries to prevent unbounded dict growth.
+    if len(_merge_locks) > max(256, _cache_max_entries * 4):
+        with _merge_locks_guard:
+            for k in list(_merge_locks.keys()):
+                if k not in _merged_data_cache and not _merge_locks[k].locked():
+                    _merge_locks.pop(k, None)
+
+
 MAX_DEMO_UPLOAD_BYTES = 5 * 1024 * 1024  # 5 MB cap per file in demo mode
 _ephemeral_wells: Dict[int, Dict[str, pd.DataFrame]] = {}
 _ephemeral_well_headers: Dict[tuple[int, str], Dict[str, Any]] = {}
@@ -145,7 +243,10 @@ def write_shared_well_cache(project_id: int, well_name: str, df: pd.DataFrame) -
         _SHARED_CACHE_DIR.mkdir(parents=True, exist_ok=True)
         w_tok = _safe_cache_token(well_name)
         target = _SHARED_CACHE_DIR / f"mem_{project_id}_{w_tok}.pkl"
-        tmp = _SHARED_CACHE_DIR / f"mem_{project_id}_{w_tok}.{os.getpid()}.tmp"
+        tmp = (
+            _SHARED_CACHE_DIR
+            / f"mem_{project_id}_{w_tok}.{os.getpid()}.{threading.get_ident()}.{uuid4().hex[:6]}.tmp"
+        )
         with open(tmp, "wb") as fh:
             pickle.dump(df, fh, protocol=pickle.HIGHEST_PROTOCOL)
         os.replace(tmp, target)
@@ -157,9 +258,11 @@ def invalidate_well_cache(
     project_id: Optional[int] = None, well_name: Optional[str] = None
 ) -> int:
     """Invalidate cached merged well data for a specific well, project, or globally across all workers."""
+    now_ts = time.time()
+    _redis_record_invalidation(project_id, well_name, now_ts)
     try:
         _SHARED_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-        now_s = str(time.time()).encode("utf-8")
+        now_s = str(now_ts).encode("utf-8")
         if project_id is not None and well_name is not None:
             w_tok = _safe_cache_token(well_name)
             (_SHARED_CACHE_DIR / f"inv_{project_id}_{w_tok}.stamp").write_bytes(now_s)
@@ -174,23 +277,24 @@ def invalidate_well_cache(
             (_SHARED_CACHE_DIR / "inv_global.stamp").write_bytes(now_s)
             for p in _SHARED_CACHE_DIR.glob("mem_*.pkl"):
                 p.unlink(missing_ok=True)
-    except Exception:
-        pass
+    except Exception as exc:
+        _CACHE_LOG.debug("Shared cache stamp invalidation skipped: %s", exc)
 
-    if project_id is not None and well_name is not None:
-        prefix = f"{project_id}_{well_name}_"
-        keys_to_remove = [k for k in _merged_data_cache if k.startswith(prefix)]
-    elif project_id is not None:
-        prefix = f"{project_id}_"
-        keys_to_remove = [k for k in _merged_data_cache if k.startswith(prefix)]
-    else:
-        count = len(_merged_data_cache)
-        _merged_data_cache.clear()
-        return count
+    with _merged_cache_lock:
+        if project_id is not None and well_name is not None:
+            prefix = f"{project_id}_{well_name}_"
+            keys_to_remove = [k for k in _merged_data_cache if k.startswith(prefix)]
+        elif project_id is not None:
+            prefix = f"{project_id}_"
+            keys_to_remove = [k for k in _merged_data_cache if k.startswith(prefix)]
+        else:
+            count = len(_merged_data_cache)
+            _merged_data_cache.clear()
+            return count
 
-    for key in keys_to_remove:
-        _merged_data_cache.pop(key, None)
-    return len(keys_to_remove)
+        for key in keys_to_remove:
+            _merged_data_cache.pop(key, None)
+        return len(keys_to_remove)
 
 
 @router.get("/health", summary="Database health check")
@@ -1027,27 +1131,43 @@ def get_project_summary(project_id: int) -> Dict[str, Any]:
                 curve_ids_by_well_mnemonic.setdefault(wid, {})[m_up] = int(cid)
                 all_curves_set.add(m_up)
 
-            # 2. Depth statistics per well
+            # 2. Depth & per-curve min/max statistics in a single grouped scan (no COUNT(DISTINCT) sort!)
+            # UNIQUE(curve_id, depth) guarantees distinct depths per curve, so COUNT(cd.depth)
+            # avoids multi-million-row hash-distinct sorts and also populates curve_minmax_map.
             depth_stmt = text("""
                 SELECT
                     c.well_id,
+                    cd.curve_id,
                     MIN(cd.depth) AS min_depth,
                     MAX(cd.depth) AS max_depth,
-                    COUNT(DISTINCT cd.depth) AS row_count
+                    COUNT(cd.depth) AS row_count,
+                    MIN(CASE WHEN cd.value_numeric IS NOT NULL THEN cd.depth END) AS num_min_d,
+                    MAX(CASE WHEN cd.value_numeric IS NOT NULL THEN cd.depth END) AS num_max_d
                 FROM curve_data cd
                 JOIN curves c ON cd.curve_id = c.curve_id
                 WHERE c.well_id IN :well_ids
-                GROUP BY c.well_id
+                GROUP BY c.well_id, cd.curve_id
             """).bindparams(bindparam("well_ids", expanding=True))
             depth_rows = session.execute(depth_stmt, {"well_ids": well_ids}).fetchall()
-            depth_by_well = {
-                r[0]: {
-                    "min_depth": float(r[1]) if r[1] is not None else None,
-                    "max_depth": float(r[2]) if r[2] is not None else None,
-                    "row_count": int(r[3] or 0),
-                }
-                for r in depth_rows
-            }
+            depth_by_well: Dict[int, Dict[str, Any]] = {}
+            curve_minmax_map: Dict[int, Tuple[float, float]] = {}
+            for wid_val, cid_val, c_min, c_max, c_cnt, num_min, num_max in depth_rows:
+                entry = depth_by_well.setdefault(
+                    wid_val, {"min_depth": None, "max_depth": None, "row_count": 0}
+                )
+                if c_min is not None:
+                    f_min = float(c_min)
+                    if entry["min_depth"] is None or f_min < entry["min_depth"]:
+                        entry["min_depth"] = f_min
+                if c_max is not None:
+                    f_max = float(c_max)
+                    if entry["max_depth"] is None or f_max > entry["max_depth"]:
+                        entry["max_depth"] = f_max
+                cnt_i = int(c_cnt or 0)
+                if cnt_i > entry["row_count"]:
+                    entry["row_count"] = cnt_i
+                if num_min is not None and num_max is not None:
+                    curve_minmax_map[int(cid_val)] = (float(num_min), float(num_max))
 
             # 3. Formation tops (zones) per well
             tops_stmt = text(
@@ -1580,29 +1700,7 @@ def get_project_summary(project_id: int) -> Dict[str, Any]:
                 LIMIT 1
             """)
 
-            all_alias_names = {
-                a for aliases in canonical_zone_curve_aliases.values() for a in aliases
-            }
-            candidate_probe_cids = [
-                cid
-                for wid_map in curve_ids_by_well_mnemonic.values()
-                for m_name, cid in wid_map.items()
-                if m_name in all_alias_names
-            ]
-            curve_minmax_map: Dict[int, Tuple[float, float]] = {}
-            if candidate_probe_cids:
-                minmax_stmt = text("""
-                    SELECT cd.curve_id, MIN(cd.depth) AS min_d, MAX(cd.depth) AS max_d
-                    FROM curve_data cd
-                    WHERE cd.curve_id IN :probe_cids
-                      AND cd.value_numeric IS NOT NULL
-                    GROUP BY cd.curve_id
-                """).bindparams(bindparam("probe_cids", expanding=True))
-                for cid_val, c_min, c_max in session.execute(
-                    minmax_stmt, {"probe_cids": candidate_probe_cids}
-                ).fetchall():
-                    if c_min is not None and c_max is not None:
-                        curve_minmax_map[int(cid_val)] = (float(c_min), float(c_max))
+            # curve_minmax_map was already populated in Step 2's single grouped scan above.
 
             for w in orm_wells:
                 wid = w.well_id
@@ -2540,7 +2638,9 @@ def _get_merged_dataframe_sync(
     except Exception:
         pass
 
-    cached_entry = _merged_data_cache.get(cache_key)
+    inv_ts = max(inv_ts, _redis_get_invalidation_ts(project_id, w_tok))
+
+    cached_entry = _merged_cache_get(cache_key)
     if cached_entry is not None:
         cached_ts, cached_df = cached_entry
         if (
@@ -2549,7 +2649,7 @@ def _get_merged_dataframe_sync(
             and (is_demo_mode() or (now - cached_ts < _cache_ttl))
         ):
             return Config.canonicalize_dataframe(cached_df.copy())
-        else:
+        with _merged_cache_lock:
             _merged_data_cache.pop(cache_key, None)
 
     if mem_ts > inv_ts and (is_demo_mode() or (now - mem_ts < _cache_ttl)):
@@ -2558,10 +2658,10 @@ def _get_merged_dataframe_sync(
                 shared_df = pickle.load(fh)
             if isinstance(shared_df, pd.DataFrame) and not shared_df.empty:
                 canonical_shared = Config.canonicalize_dataframe(shared_df)
-                _merged_data_cache[cache_key] = (mem_ts, canonical_shared)
+                _merged_cache_put(cache_key, mem_ts, canonical_shared)
                 return canonical_shared.copy()
-        except Exception:
-            pass
+        except Exception as exc:
+            _CACHE_LOG.debug("Shared well cache pickle read failed: %s", exc)
 
     eph_df = _ephemeral_wells.get(project_id, {}).get(well_name)
     if eph_df is not None:
@@ -2570,7 +2670,7 @@ def _get_merged_dataframe_sync(
         canonical_eph = Config.canonicalize_dataframe(
             consolidate_offgrid_sparse_rows(eph_df)
         )
-        _merged_data_cache[cache_key] = (now, canonical_eph.copy())
+        _merged_cache_put(cache_key, now, canonical_eph.copy())
         return canonical_eph.copy()
 
     def _normalize_df_depth(dframe):
@@ -2602,7 +2702,7 @@ def _get_merged_dataframe_sync(
 
     with key_lock:
         # Double-check cache after acquiring per-well lock
-        cached_entry = _merged_data_cache.get(cache_key)
+        cached_entry = _merged_cache_get(cache_key)
         if cached_entry is not None:
             cached_ts, cached_df = cached_entry
             if (
@@ -3062,14 +3162,7 @@ def _get_merged_dataframe_sync(
             merged.columns = [c.upper() for c in merged.columns]
             merged = Config.canonicalize_dataframe(merged)
 
-            # Evict oldest entry if cache is full
-            if len(_merged_data_cache) >= _cache_max_entries:
-                oldest_key = min(
-                    _merged_data_cache.keys(), key=lambda k: _merged_data_cache[k][0]
-                )
-                _merged_data_cache.pop(oldest_key, None)
-
-            _merged_data_cache[cache_key] = (time.time(), merged.copy())
+            _merged_cache_put(cache_key, time.time(), merged.copy())
             return merged
         except ValueError as e:
             raise ValueError(str(e)) from e

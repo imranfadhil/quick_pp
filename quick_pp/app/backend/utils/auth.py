@@ -288,11 +288,16 @@ def decode_jwt_token(token: str, expected_type: Optional[str] = None) -> Dict[st
 
 
 def serialize_user(
-    user: db_models.User, session: Optional[Session] = None
+    user: db_models.User,
+    session: Optional[Session] = None,
+    *,
+    memberships: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """Serialize a `User` ORM instance into a safe dictionary (never exposing password/MFA secret)."""
-    memberships: List[Dict[str, Any]] = []
-    if session is not None:
+    resolved_memberships: List[Dict[str, Any]] = []
+    if memberships is not None:
+        resolved_memberships = list(memberships)
+    elif session is not None:
         rows = session.execute(
             select(db_models.ProjectMember, db_models.Project.name)
             .join(
@@ -301,7 +306,7 @@ def serialize_user(
             )
             .where(db_models.ProjectMember.user_id == user.user_id)
         ).all()
-        memberships = [
+        resolved_memberships = [
             {
                 "project_id": pm.project_id,
                 "project_name": proj_name,
@@ -328,7 +333,7 @@ def serialize_user(
         "invited_by": user.invited_by,
         "last_login_at": user.last_login_at,
         "created_at": created_str,
-        "project_memberships": memberships,
+        "project_memberships": resolved_memberships,
         "demo_mode": is_demo_mode(),
     }
 
@@ -415,7 +420,9 @@ def get_demo_visitor_user() -> Dict[str, Any]:
     }
 
 
-def get_current_user_optional(request: Request) -> Optional[Dict[str, Any]]:
+def get_current_user_optional(
+    request: Request, *, include_memberships: bool = True
+) -> Optional[Dict[str, Any]]:
     """Return the authenticated user dict if a valid access token is present, else None."""
     if is_demo_mode():
         return get_demo_visitor_user()
@@ -430,9 +437,18 @@ def get_current_user_optional(request: Request) -> Optional[Dict[str, Any]]:
             user = session.get(db_models.User, user_id)
             if not user or not user.is_active or user.status == "DISABLED":
                 return None
-            return serialize_user(user, session=session)
+            return serialize_user(
+                user, session=session if include_memberships else None
+            )
     except Exception:
         return None
+
+
+def get_current_user_lightweight_optional(
+    request: Request,
+) -> Optional[Dict[str, Any]]:
+    """Authenticate the current user without running a ProjectMember JOIN on every API call."""
+    return get_current_user_optional(request, include_memberships=False)
 
 
 def get_current_user(request: Request) -> Dict[str, Any]:
@@ -514,6 +530,9 @@ def check_project_permission(
 # ---------------------------------------------------------------------------
 
 
+_BOOTSTRAP_ADMIN_VERIFIED_KEY: Optional[tuple[int, str]] = None
+
+
 def bootstrap_default_admin() -> Optional[Dict[str, str]]:
     """Ensure at least one global administrator exists in the `users` table on startup.
 
@@ -522,6 +541,18 @@ def bootstrap_default_admin() -> Optional[Dict[str, str]]:
     - `QPP_ADMIN_EMAIL` (default: `admin@quickpp.local`)
     - `QPP_ADMIN_PASSWORD` (default: `QuickPP@Admin2026!`)
     """
+    global _BOOTSTRAP_ADMIN_VERIFIED_KEY
+    from quick_pp.database.db_connector import DBConnector
+
+    # Skip redundant DB round-trips on every login once an admin is confirmed for the live engine.
+    current_key = (os.getpid(), DBConnector._engine_url or "")
+    if (
+        DBConnector._engine is not None
+        and ":memory:" not in (DBConnector._engine_url or "")
+        and _BOOTSTRAP_ADMIN_VERIFIED_KEY == current_key
+    ):
+        return None
+
     admin_username = os.environ.get("QPP_ADMIN_USERNAME", "admin").strip() or "admin"
     admin_email = (
         os.environ.get("QPP_ADMIN_EMAIL", "admin@quickpp.local").strip()
@@ -538,6 +569,10 @@ def bootstrap_default_admin() -> Optional[Dict[str, str]]:
                 select(db_models.User).where(db_models.User.role == "admin")
             )
             if existing_admin is not None:
+                _BOOTSTRAP_ADMIN_VERIFIED_KEY = (
+                    os.getpid(),
+                    DBConnector._engine_url or "",
+                )
                 return None
 
             invite_token = secrets.token_urlsafe(24)

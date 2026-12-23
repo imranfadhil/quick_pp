@@ -252,3 +252,140 @@ def test_nginx_and_compose_multi_user_guardrails():
     assert "max_connections=" in compose_src
     assert "QUICK_PP_BATCH_PREVIEW_DIR=/code/tmp_jobs/batch_previews" in compose_src
     assert "QPP_WORKER_REPLICAS" in compose_src
+
+
+def test_parquet_read_cache_embeds_atomic_footer_fingerprint(tmp_path):
+    import pandas as pd
+
+    from quick_pp.database.parquet_store import ParquetCurveStore
+
+    store = ParquetCurveStore(root_dir=tmp_path / "pq_store")
+    df = pd.DataFrame(
+        {"DEPTH": [1000.0, 1001.0], "GR": [45.0, 52.0], "RHOB": [2.3, 2.4]}
+    )
+    store.write_read_cache(1, 10, df, fingerprint="fp_v1")
+
+    # Even if the sidecar JSON is removed or corrupted, atomic footer metadata validates freshness.
+    store._read_cache_meta_path(1, 10).unlink(missing_ok=True)
+    hit = store.read_cache_if_fresh(1, 10, fingerprint="fp_v1", columns=["DEPTH", "GR"])
+    assert hit is not None
+    assert list(hit.columns) == ["DEPTH", "GR"]
+    assert len(hit) == 2
+
+    # Stale fingerprint must miss cleanly.
+    miss = store.read_cache_if_fresh(1, 10, fingerprint="fp_v2")
+    assert miss is None
+
+
+def test_merged_cache_uses_true_lru_eviction(monkeypatch):
+    import pandas as pd
+
+    from quick_pp.app.backend.services import database as db_svc
+
+    monkeypatch.setattr(db_svc, "_cache_max_entries", 2)
+    with db_svc._merged_cache_lock:
+        db_svc._merged_data_cache.clear()
+
+    df = pd.DataFrame({"DEPTH": [100.0]})
+    db_svc._merged_cache_put("1_W1_0.16", 1.0, df)
+    db_svc._merged_cache_put("1_W2_0.16", 2.0, df)
+    # Touch W1 so W2 becomes least-recently-used.
+    assert db_svc._merged_cache_get("1_W1_0.16") is not None
+    db_svc._merged_cache_put("1_W3_0.16", 3.0, df)
+
+    with db_svc._merged_cache_lock:
+        keys = list(db_svc._merged_data_cache.keys())
+        db_svc._merged_data_cache.clear()
+    assert "1_W1_0.16" in keys
+    assert "1_W3_0.16" in keys
+    assert "1_W2_0.16" not in keys
+
+
+def test_report_listing_discovers_persisted_worker_reports(tmp_path, monkeypatch):
+    import json
+
+    from quick_pp.app.backend.services import report as report_svc
+
+    monkeypatch.setattr(report_svc, "REPORTS_STATIC_ROOT", tmp_path)
+    with report_svc._REPORTS_STORE_LOCK:
+        report_svc._REPORTS_STORE.clear()
+
+    # Simulate a report persisted to disk by qpp-worker (not in this process's _REPORTS_STORE).
+    rpt_dir = tmp_path / "rpt_worker_001"
+    rpt_dir.mkdir(parents=True, exist_ok=True)
+    (rpt_dir / "report.json").write_text(
+        json.dumps(
+            {
+                "report_id": "rpt_worker_001",
+                "project_id": "77",
+                "title": "Worker FDP Report",
+                "author": "Student 1",
+                "report_type": "MULTI_WELL_FDP",
+                "well_names": ["W-1"],
+                "created_at": "2026-12-23 14:00",
+                "updated_at": "2026-12-23 14:01",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    listed = report_svc.api_list_project_reports(77)
+    assert len(listed["reports"]) == 1
+    assert listed["reports"][0]["report_id"] == "rpt_worker_001"
+    latest = report_svc.get_latest_project_report(77)
+    assert latest is not None and latest["report_id"] == "rpt_worker_001"
+
+
+def test_vectorized_json_sanitize_preserves_tristate_semantics():
+    import pandas as pd
+
+    from quick_pp.app.backend.utils.json_sanitize import (
+        dataframe_to_json_records,
+        sanitize_json_value,
+    )
+
+    arr = np.array([1.5, np.nan, np.inf, -np.inf, 0.0], dtype=float)
+    assert sanitize_json_value(arr) == [1.5, None, None, None, 0.0]
+
+    int_arr = np.array([1, 2, 3], dtype=np.int64)
+    assert sanitize_json_value(int_arr) == [1, 2, 3]
+
+    df = pd.DataFrame(
+        {
+            "DEPTH": [1000.0, 1001.0],
+            "PHIT": [0.22, np.nan],
+            "SW": [np.inf, 0.35],
+            "ZONE": ["A", "B"],
+        }
+    )
+    recs = dataframe_to_json_records(df)
+    assert recs == [
+        {"DEPTH": 1000.0, "PHIT": 0.22, "SW": None, "ZONE": "A"},
+        {"DEPTH": 1001.0, "PHIT": None, "SW": 0.35, "ZONE": "B"},
+    ]
+
+
+def test_setup_db_creates_perf_indexes_and_omits_duplicate_curve_data_indexes(tmp_path):
+    from sqlalchemy import text
+
+    from quick_pp.database.db_connector import DBConnector
+
+    db_file = tmp_path / "idx_check.db"
+    conn = DBConnector(f"sqlite:///{db_file.as_posix()}")
+    try:
+        conn.setup_db(force=True)
+        with conn.get_session() as session:
+            indexes = {
+                r[0]
+                for r in session.execute(
+                    text("SELECT name FROM sqlite_master WHERE type='index'")
+                ).fetchall()
+            }
+        assert "idx_wells_project_name" in indexes
+        assert "idx_calc_runs_well_ts" in indexes
+        assert "idx_parameter_sets_well_mod_ver" in indexes
+        assert "idx_audit_log_timestamp" in indexes
+        assert "idx_curve_data_curve_id" not in indexes
+        assert "idx_curve_data_curve_id_depth" not in indexes
+    finally:
+        conn.dispose()
