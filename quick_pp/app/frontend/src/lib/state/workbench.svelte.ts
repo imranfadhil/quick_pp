@@ -567,6 +567,7 @@ export interface SaturationModelParams {
 	bqvAppliedSlope: number | null;
 	bqvAppliedRefDepth: number | null;
 	bqvAppliedRhoClay: number | null;
+	bqvBelowFwlOnly: boolean;
 	rsh: number;
 	swbMode: 'phie_phit' | 'vsh_phish' | 'constant';
 	swb: number;
@@ -2077,6 +2078,7 @@ class WorkbenchState {
 		bqvAppliedSlope: null,
 		bqvAppliedRefDepth: null,
 		bqvAppliedRhoClay: null,
+		bqvBelowFwlOnly: true,
 		rsh: 2.0,
 		swbMode: 'phie_phit',
 		swb: 0.2,
