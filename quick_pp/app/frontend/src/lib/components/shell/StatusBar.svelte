@@ -548,9 +548,13 @@
 	</div>
 
 	<!-- Floating Toast Notification for Operation Completion / Alerts -->
-	{#if appStatus.toast}
+	{#if appStatus.toast && !appStatus.logPopoverOpen}
 		<div
-			class="pointer-events-auto absolute bottom-8 left-3 z-50 flex max-w-sm items-center gap-2 rounded-xs border px-2.5 py-1 text-xs shadow-lg backdrop-blur-md transition-all duration-150 {appStatus
+			role={appStatus.toast.level === 'error' ? 'alert' : 'status'}
+			aria-live={appStatus.toast.level === 'error' ? 'assertive' : 'polite'}
+			onmouseenter={() => appStatus.pauseToast()}
+			onmouseleave={() => appStatus.resumeToast()}
+			class="pointer-events-auto absolute right-3 bottom-8 z-50 flex max-w-sm items-center gap-2 rounded-xs border px-2.5 py-1 text-xs shadow-lg backdrop-blur-md transition-all duration-150 {appStatus
 				.toast.level === 'error'
 				? 'border-red-300 bg-red-50/95 text-red-900'
 				: appStatus.toast.level === 'warning'
@@ -579,6 +583,7 @@
 				onclick={() => appStatus.dismissToast()}
 				class="ml-1 text-xs font-bold opacity-60 hover:opacity-100"
 				title="Dismiss"
+				aria-label="Dismiss notification"
 			>
 				×
 			</button>

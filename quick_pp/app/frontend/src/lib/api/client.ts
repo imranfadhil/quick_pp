@@ -101,6 +101,7 @@ interface EndpointStatusDescriptor {
 	done: string;
 	detail?: string;
 	silent?: boolean;
+	toast?: boolean;
 }
 
 export function describeApiEndpoint(method: string, rawUrl: string): EndpointStatusDescriptor {
@@ -310,6 +311,13 @@ export function describeApiEndpoint(method: string, rawUrl: string): EndpointSta
 					active: `Computing porosity logs (${wellName})...`,
 					done: `Lithology & Porosity updated (${wellName})`,
 					detail: wellName
+				};
+			case 'porosity_comparison':
+				return {
+					active: `Comparing porosity methods (${wellName})...`,
+					done: `Porosity comparison updated (${wellName})`,
+					detail: wellName,
+					toast: false
 				};
 			case 'permeability':
 				return {
@@ -606,9 +614,15 @@ export function describeApiEndpoint(method: string, rawUrl: string): EndpointSta
 		};
 	}
 
+	const shortAction = (
+		action ?? path.replace(/^\/(quick_pp|api\/v1)/, '').split('/').filter(Boolean).pop() ?? path
+	).replaceAll('_', ' ');
+	const suffix = wellName ? ` (${wellName})` : '';
 	return {
-		active: `${m} ${path.replace(/^\/quick_pp/, '')}...`,
-		done: `Completed ${path.replace(/^\/quick_pp/, '')}`
+		active: `${m === 'GET' ? 'Loading' : 'Running'} ${shortAction}${suffix}...`,
+		done: `${shortAction.charAt(0).toUpperCase()}${shortAction.slice(1)} ${m === 'GET' ? 'loaded' : 'completed'}${suffix}`,
+		detail: wellName,
+		toast: m !== 'GET'
 	};
 }
 
@@ -644,11 +658,13 @@ api.use({
 		if (tracked) {
 			inFlightRequests.delete(request);
 			if (response.ok) {
+				const isReadOnly = request.method.toUpperCase() === 'GET';
 				appStatus.endTask(tracked.taskId, {
 					level: 'success',
 					message: tracked.desc.done,
 					detail: tracked.desc.detail ?? null,
-					silent: tracked.desc.silent
+					silent: tracked.desc.silent,
+					toast: tracked.desc.toast ?? !isReadOnly
 				});
 			} else {
 				appStatus.endTask(tracked.taskId, {
@@ -734,11 +750,13 @@ async function trackedFetch(
 			throw err;
 		}
 		if (taskId) {
+			const isReadOnly = (init.method || 'GET').toUpperCase() === 'GET';
 			appStatus.endTask(taskId, {
 				level: 'success',
 				message: desc.done,
 				detail: desc.detail ?? null,
-				silent: desc.silent
+				silent: desc.silent,
+				toast: desc.toast ?? !isReadOnly
 			});
 		}
 		return res;
