@@ -28,8 +28,10 @@ from fastapi import (
 from sqlalchemy import bindparam, select, text
 
 from quick_pp.app.backend.utils.auth import (
+    check_project_permission,
     get_current_user_optional,
     is_demo_mode,
+    user_can_create_project,
 )
 from quick_pp.app.backend.utils.db import get_db
 from quick_pp.app.backend.utils.utils import natural_sort_key, sanitize_filename
@@ -444,14 +446,31 @@ def create_project(payload: dict, request: Request):
         raise HTTPException(status_code=400, detail=str(ve)) from ve
 
     current_user = get_current_user_optional(request)
-    created_by = (
-        payload.get("created_by_user_id") if isinstance(payload, dict) else None
-    ) or (int(current_user["user_id"]) if current_user else None)
+    if current_user is not None and current_user.get("role") != "admin":
+        # Non-admin callers cannot spoof created_by_user_id
+        created_by = int(current_user["user_id"])
+    else:
+        created_by = (
+            payload.get("created_by_user_id") if isinstance(payload, dict) else None
+        ) or (int(current_user["user_id"]) if current_user else None)
 
     try:
         from sqlalchemy.orm.attributes import flag_modified
 
         with get_db() as session:
+            if current_user is None and os.environ.get(
+                "QPP_STRICT_API_AUTH", ""
+            ).lower() in ("1", "true", "yes"):
+                raise HTTPException(
+                    status_code=401,
+                    detail="Authentication required to create a project.",
+                )
+            allowed_create, deny_reason = user_can_create_project(session, current_user)
+            if not allowed_create:
+                raise HTTPException(
+                    status_code=403,
+                    detail=deny_reason or "Project creation is not permitted.",
+                )
             proj = db_objects.Project(
                 db_session=session,
                 name=name,
@@ -534,21 +553,40 @@ def list_projects(request: Request, response: Response = None):
                     .scalars()
                     .all()
                 }
-                project_list = [
-                    {
-                        "project_id": r.project_id,
-                        "name": r.name,
-                        "description": r.description,
-                        "poro_sat_basis": get_project_poro_sat_basis(
-                            r.project_id, session=session
-                        ),
-                        "user_role": "admin"
-                        if r.created_by == uid
-                        else pms[r.project_id],
-                    }
-                    for r in rows
-                    if r.created_by == uid or r.project_id in pms
-                ]
+                staff_cohort_ids = set(
+                    session.execute(
+                        select(db_models.CohortMember.cohort_id).where(
+                            db_models.CohortMember.user_id == uid,
+                            db_models.CohortMember.role.in_(("instructor", "ta")),
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+                project_list = []
+                for r in rows:
+                    if r.project_id in pms:
+                        u_role = pms[r.project_id]
+                    elif r.created_by == uid or (
+                        r.cohort_id is not None and r.cohort_id in staff_cohort_ids
+                    ):
+                        u_role = "admin"
+                    else:
+                        continue
+                    project_list.append(
+                        {
+                            "project_id": r.project_id,
+                            "name": r.name,
+                            "description": r.description,
+                            "poro_sat_basis": get_project_poro_sat_basis(
+                                r.project_id, session=session
+                            ),
+                            "user_role": u_role,
+                            "is_locked": bool(getattr(r, "is_locked", 0)),
+                            "is_template": bool(getattr(r, "is_template", 0)),
+                            "cohort_id": getattr(r, "cohort_id", None),
+                        }
+                    )
                 project_list.sort(key=lambda p: natural_sort_key(p["name"]))
                 return project_list
             project_list = [
@@ -560,6 +598,9 @@ def list_projects(request: Request, response: Response = None):
                         r.project_id, session=session
                     ),
                     "user_role": "admin",
+                    "is_locked": bool(getattr(r, "is_locked", 0)),
+                    "is_template": bool(getattr(r, "is_template", 0)),
+                    "cohort_id": getattr(r, "cohort_id", None),
                 }
                 for r in rows
             ]
@@ -591,7 +632,7 @@ def get_project_basis_endpoint(project_id: int):
     "/projects/{project_id}/basis",
     summary="Update the project-level porosity-saturation basis contract (SSOT)",
 )
-def update_project_basis_endpoint(project_id: int, payload: dict):
+def update_project_basis_endpoint(project_id: int, payload: dict, request: Request):
     """Set the project-level SSOT basis contract ('total' for PHIT/SWT or 'effective' for PHIE/SWE)."""
     if not isinstance(payload, dict):
         raise HTTPException(status_code=400, detail="Invalid payload")
@@ -607,6 +648,12 @@ def update_project_basis_endpoint(project_id: int, payload: dict):
         )
     if project_id in _demo_deleted_projects:
         raise HTTPException(status_code=404, detail="Project not found")
+    if not is_demo_mode():
+        current_user = get_current_user_optional(request)
+        with get_db() as session:
+            check_project_permission(
+                session, current_user, project_id, min_role="admin"
+            )
     try:
         return set_project_poro_sat_basis(project_id, str(raw_basis))
     except ValueError as ve:
@@ -648,9 +695,14 @@ def update_project(project_id: int, payload: dict, request: Request):
     try:
         from sqlalchemy.orm.attributes import flag_modified
 
+        current_user = get_current_user_optional(request)
         with get_db() as session:
             if project_id in _demo_deleted_projects:
                 raise HTTPException(status_code=404, detail="Project not found")
+            if not is_demo_mode():
+                check_project_permission(
+                    session, current_user, project_id, min_role="admin"
+                )
             orm_proj = session.get(db_models.Project, project_id)
             if not orm_proj:
                 raise HTTPException(status_code=404, detail="Project not found")
@@ -736,7 +788,11 @@ def delete_project(project_id: int, request: Request):
             detail="Deleting pre-seeded showcase projects is disabled in the shared live demo.",
         )
     try:
+        current_user = get_current_user_optional(request)
         with get_db() as session:
+            check_project_permission(
+                session, current_user, project_id, min_role="admin"
+            )
             orm_proj = session.get(db_models.Project, project_id)
             if not orm_proj or project_id in _demo_deleted_projects:
                 raise HTTPException(status_code=404, detail="Project not found")
@@ -819,9 +875,14 @@ def rename_well(project_id: int, well_name: str, payload: dict, request: Request
         }
 
     try:
+        current_user = get_current_user_optional(request)
         with get_db() as session:
             if project_id in _demo_deleted_projects:
                 raise HTTPException(status_code=404, detail="Project not found")
+            if not is_demo_mode():
+                check_project_permission(
+                    session, current_user, project_id, min_role="editor"
+                )
             proj = db_objects.Project.load(session, project_id=project_id)
             deleted_set = _demo_deleted_wells.get(project_id, set())
             renames_map = _demo_well_renames.setdefault(project_id, {})
@@ -934,9 +995,14 @@ def rename_well(project_id: int, well_name: str, payload: dict, request: Request
 def delete_well(project_id: int, well_name: str, request: Request):
     """Delete a well and all its curve/ancillary data from a project."""
     try:
+        current_user = get_current_user_optional(request)
         with get_db() as session:
             if project_id in _demo_deleted_projects:
                 raise HTTPException(status_code=404, detail="Project not found")
+            if not is_demo_mode():
+                check_project_permission(
+                    session, current_user, project_id, min_role="editor"
+                )
             proj = db_objects.Project.load(session, project_id=project_id)
             deleted_set = _demo_deleted_wells.setdefault(project_id, set())
             renames_map = _demo_well_renames.get(project_id, {})

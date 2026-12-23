@@ -34,7 +34,7 @@ log = logging.getLogger(__name__)
 
 MUTATION_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 AUDITED_PREFIXES = ("/api/v1/", "/quick_pp/")
-EXCLUDED_PREFIXES = ("/quick_pp/auth/", "/quick_pp/demo/")
+EXCLUDED_PREFIXES = ("/quick_pp/auth/", "/quick_pp/demo/", "/quick_pp/uam/")
 
 _PROJECT_ID_RE = re.compile(r"/projects/(\d+)(?=/|$)")
 _WELL_NAME_RE = re.compile(r"/wells/([^/]+)(?=/|$)")

@@ -295,7 +295,7 @@ class DBConnector:
             pass
 
     def _migrate_uam_columns(self):
-        """Ensure existing `users` tables have all Cognito-style UAM columns."""
+        """Ensure existing `users` tables have all Cognito-style UAM and security columns."""
         if DBConnector._engine is None:
             return
         from sqlalchemy import inspect as sa_inspect
@@ -314,7 +314,13 @@ class DBConnector:
                 ("mfa_enabled", "INTEGER NOT NULL DEFAULT 0"),
                 ("mfa_secret", "TEXT"),
                 ("invite_token", "TEXT"),
+                ("invite_expires_at", "TEXT"),
                 ("invited_by", "INTEGER"),
+                ("token_version", "INTEGER NOT NULL DEFAULT 1"),
+                ("expires_at", "TEXT"),
+                ("mfa_required", "INTEGER"),
+                ("failed_login_attempts", "INTEGER NOT NULL DEFAULT 0"),
+                ("locked_until", "TEXT"),
                 ("last_login_at", "TEXT"),
             ]
             with DBConnector._engine.begin() as conn:
@@ -329,25 +335,59 @@ class DBConnector:
             pass
 
     def _migrate_project_columns(self):
-        """Ensure existing `projects` tables have the project-level `config_data` JSON column."""
+        """Ensure governance tables (`cohorts`, `cohort_members`, `workspace_settings`) and `projects` columns exist."""
         if DBConnector._engine is None:
             return
         from sqlalchemy import inspect as sa_inspect
         from sqlalchemy import text
 
+        from quick_pp.database.models import Cohort, CohortMember, WorkspaceSetting
+
         try:
+            Cohort.__table__.create(bind=DBConnector._engine, checkfirst=True)
+            CohortMember.__table__.create(bind=DBConnector._engine, checkfirst=True)
+            WorkspaceSetting.__table__.create(bind=DBConnector._engine, checkfirst=True)
             inspector = sa_inspect(DBConnector._engine)
             if not inspector.has_table("projects"):
                 return
             existing_cols = {c["name"] for c in inspector.get_columns("projects")}
-            if "config_data" in existing_cols:
-                return
             is_sqlite = "sqlite" in DBConnector._engine.url.drivername
             col_type = "JSON" if is_sqlite else "JSONB"
+            migrations = [
+                ("config_data", col_type),
+                ("is_template", "INTEGER NOT NULL DEFAULT 0"),
+                ("is_locked", "INTEGER NOT NULL DEFAULT 0"),
+                ("locked_at", "TEXT"),
+                ("locked_by", "INTEGER"),
+                ("template_source_id", "INTEGER"),
+                ("cohort_id", "INTEGER"),
+            ]
             with DBConnector._engine.begin() as conn:
-                conn.execute(
-                    text(f'ALTER TABLE "projects" ADD COLUMN "config_data" {col_type}')
-                )
+                for col_name, col_def in migrations:
+                    if col_name not in existing_cols:
+                        conn.execute(
+                            text(
+                                f'ALTER TABLE "projects" ADD COLUMN "{col_name}" {col_def}'
+                            )
+                        )
+                # Backfill explicit admin ProjectMember rows for existing project creators
+                if inspector.has_table("project_members") and inspector.has_table(
+                    "users"
+                ):
+                    conn.execute(
+                        text(
+                            'INSERT INTO "project_members" ("project_id", "user_id", "role") '
+                            'SELECT p."project_id", p."created_by", \'admin\' '
+                            'FROM "projects" p '
+                            'JOIN "users" u ON u."user_id" = p."created_by" '
+                            'WHERE p."created_by" IS NOT NULL '
+                            "AND NOT EXISTS ("
+                            '  SELECT 1 FROM "project_members" pm '
+                            '  WHERE pm."project_id" = p."project_id" '
+                            '    AND pm."user_id" = p."created_by"'
+                            ")"
+                        )
+                    )
         except Exception:
             pass
 

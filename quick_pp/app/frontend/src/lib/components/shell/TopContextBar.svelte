@@ -284,6 +284,20 @@
 		await downloadWellLas(workbench.projectId, workbench.wellId);
 	}
 
+	let activeProjectItem = $derived(
+		projectData.projects.find((p) => String(p.project_id) === String(workbench.projectId)) ?? null
+	);
+	let activeProjectRole = $derived(
+		activeProjectItem?.user_role ?? authState.getProjectRole(workbench.projectId)
+	);
+	let isActiveProjectAdmin = $derived(
+		authState.isAdmin || activeProjectRole === 'admin'
+	);
+	let isActiveProjectLocked = $derived(Boolean(activeProjectItem?.is_locked));
+	let canOpenProjectMenu = $derived(
+		!authState.isDemoMode && (authState.canCreateProject || (Boolean(workbench.projectId) && isActiveProjectAdmin))
+	);
+
 	let hasWellFilter = $derived(
 		projectData.wells.length > 0 &&
 			projectData.selectedWellNames.length < projectData.wells.length
@@ -626,7 +640,24 @@
 					</option>
 				{/each}
 			</select>
-			{#if !authState.isDemoMode}
+			{#if workbench.projectId && !authState.isDemoMode}
+				{#if isActiveProjectLocked}
+					<span
+						title="This project is frozen (read-only submission lock)"
+						class="hidden shrink-0 rounded-xs border border-amber-300 bg-amber-50 px-1.5 py-0.5 text-[10px] font-bold text-amber-900 uppercase sm:inline"
+					>
+						Frozen
+					</span>
+				{:else if activeProjectRole === 'viewer'}
+					<span
+						title="You have Viewer (read-only) access on this project"
+						class="hidden shrink-0 rounded-xs border border-slate-300 bg-slate-100 px-1.5 py-0.5 text-[10px] font-semibold text-slate-700 uppercase sm:inline"
+					>
+						Read-Only
+					</span>
+				{/if}
+			{/if}
+			{#if canOpenProjectMenu}
 				<!-- Project actions: one labelled menu instead of unlabelled + / ✎ glyph buttons -->
 				<div class="relative">
 					<button
@@ -662,31 +693,46 @@
 							role="menu"
 							class="absolute top-8 left-0 z-50 w-52 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] py-1 shadow-lg"
 						>
-							<button
-								type="button"
-								role="menuitem"
-								onclick={() => {
-									showProjectMenu = false;
-									showManageProjectPopover = false;
-									showNewProjectPopover = true;
-								}}
-								class="block w-full px-3 py-1.5 text-left text-xs text-[var(--text-primary)] hover:bg-[var(--bg-subtle)]"
-							>
-								New project…
-							</button>
-							<button
-								type="button"
-								role="menuitem"
-								disabled={!workbench.projectId}
-								onclick={() => {
-									showProjectMenu = false;
-									showManageProjectPopover = false;
-									openManageProjectPopover();
-								}}
-								class="block w-full px-3 py-1.5 text-left text-xs text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] disabled:opacity-40"
-							>
-								Rename / delete project…
-							</button>
+							{#if authState.canCreateProject}
+								<button
+									type="button"
+									role="menuitem"
+									onclick={() => {
+										showProjectMenu = false;
+										showManageProjectPopover = false;
+										showNewProjectPopover = true;
+									}}
+									class="block w-full px-3 py-1.5 text-left text-xs text-[var(--text-primary)] hover:bg-[var(--bg-subtle)]"
+								>
+									New project…
+								</button>
+							{/if}
+							{#if workbench.projectId && isActiveProjectAdmin}
+								<button
+									type="button"
+									role="menuitem"
+									onclick={() => {
+										showProjectMenu = false;
+										authState.projectMembersModalProjectId = Number(workbench.projectId);
+									}}
+									class="block w-full px-3 py-1.5 text-left text-xs text-[var(--text-primary)] hover:bg-[var(--bg-subtle)]"
+								>
+									Manage project members…
+								</button>
+								<button
+									type="button"
+									role="menuitem"
+									disabled={isActiveProjectLocked && !authState.isAdmin}
+									onclick={() => {
+										showProjectMenu = false;
+										showManageProjectPopover = false;
+										openManageProjectPopover();
+									}}
+									class="block w-full px-3 py-1.5 text-left text-xs text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] disabled:opacity-40"
+								>
+									Rename / delete project…
+								</button>
+							{/if}
 						</div>
 					{/if}
 				</div>
@@ -1676,7 +1722,7 @@
 							</div>
 						</div>
 
-						{#if authState.isAdmin}
+						{#if authState.canManageAdminConsole}
 							<button
 								type="button"
 								onclick={() => {
@@ -1685,8 +1731,12 @@
 								}}
 								class="block w-full px-3 py-1.5 text-left text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-subtle)]"
 							>
-								UAM Console
-								<span class="block text-[10px] font-normal text-[var(--text-muted)]">Users, roles and access</span>
+								{authState.isAdmin ? 'Admin & Lab Console' : 'Lab Cohort Console'}
+								<span class="block text-[10px] font-normal text-[var(--text-muted)]">
+									{authState.isAdmin
+										? 'Users, projects, cohorts & policies'
+										: 'Manage cohort students & workspaces'}
+								</span>
 							</button>
 						{/if}
 

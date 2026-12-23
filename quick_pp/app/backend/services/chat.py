@@ -23,11 +23,55 @@ import requests
 import urllib3.connection as urllib3_conn
 import urllib3.util.connection as urllib3_cn
 from dotenv import load_dotenv
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 
 from quick_pp import logger
 from quick_pp.app.backend.mcp_server import petro_mcp_server
+from quick_pp.app.backend.utils import db as db_utils
+from quick_pp.app.backend.utils.auth import (
+    get_current_user_optional,
+    get_workspace_setting,
+    resolve_ai_policy_for_project,
+)
+
+# Bounded local daily quota fallback when Redis is unavailable (e.g. desktop/SQLite/pytest)
+_LLM_QUOTA_LOCK = threading.Lock()
+_LLM_LOCAL_DAILY_COUNTS: Dict[tuple[str, int], int] = {}
+
+
+def _consume_llm_daily_quota(user_id: int, limit: int) -> tuple[bool, int]:
+    """Increment and check per-user daily external LLM request count (Redis-backed when available)."""
+    if limit <= 0:
+        return True, 0
+    from datetime import datetime, timezone
+
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    redis_url = os.environ.get("QPP_REDIS_URL", "").strip()
+    if redis_url:
+        try:
+            import redis
+
+            rcli = redis.Redis.from_url(
+                redis_url, decode_responses=True, socket_timeout=2
+            )
+            rkey = f"quick_pp:llm_quota:{today}:{int(user_id)}"
+            count = int(rcli.incr(rkey))
+            if count == 1:
+                rcli.expire(rkey, 90000)
+            return count <= limit, count
+        except Exception as exc:
+            logger.debug("Redis LLM quota fallback to local counter: %s", exc)
+
+    with _LLM_QUOTA_LOCK:
+        # Evict stale days so memory stays bounded
+        for k in [k for k in _LLM_LOCAL_DAILY_COUNTS if k[0] != today]:
+            _LLM_LOCAL_DAILY_COUNTS.pop(k, None)
+        key = (today, int(user_id))
+        next_val = _LLM_LOCAL_DAILY_COUNTS.get(key, 0) + 1
+        _LLM_LOCAL_DAILY_COUNTS[key] = next_val
+        return next_val <= limit, next_val
+
 
 router = APIRouter(tags=["Agentic Assistant & MCP"])
 
@@ -1248,30 +1292,123 @@ def _run_openai_compatible_agent(
 @router.get(
     "/assistant/providers", summary="List supported LLM & MCP providers for UI switcher"
 )
-def list_assistant_providers():
-    """Return available agent providers, models, and MCP tool definitions for the Svelte UI drawer."""
+def list_assistant_providers(
+    request: Request,
+    project_id: Optional[int] = Query(None),
+):
+    """Return available agent providers, models, active AI lab policy, and MCP tool definitions."""
     from quick_pp.app.backend.utils.auth import is_demo_mode
 
     demo = is_demo_mode()
+    current_user = get_current_user_optional(request)
+    ai_policy = "enabled"
+    allowed_models: List[str] = []
+    daily_limit = 0
+    if not demo:
+        with db_utils.get_db() as session:
+            ai_policy = resolve_ai_policy_for_project(session, project_id, current_user)
+            allowed_models = list(
+                get_workspace_setting(session, "openrouter_allowed_models", []) or []
+            )
+            daily_limit = int(
+                get_workspace_setting(session, "openrouter_daily_user_limit", 50) or 0
+            )
+
     providers_out = []
     for p in PROVIDERS_CATALOG:
         if demo and p.get("id") == "ollama":
             continue
+        if ai_policy == "disabled":
+            continue
+        if ai_policy == "native_only" and p.get("id") != "native_mcp":
+            continue
         env_k = p.get("env_key")
         has_env_key = bool(_get_env_key(env_k)) if env_k else True
-        providers_out.append({**p, "server_key_configured": has_env_key})
+        p_copy = dict(p)
+        if (
+            p_copy.get("id") == "openrouter"
+            and allowed_models
+            and not (current_user and current_user.get("role") == "admin")
+        ):
+            filtered_models = [
+                m for m in p_copy.get("models", []) if m in allowed_models
+            ]
+            p_copy["models"] = filtered_models or allowed_models
+            p_copy["default_model"] = p_copy["models"][0]
+        providers_out.append({**p_copy, "server_key_configured": has_env_key})
     return {
         "providers": providers_out,
         "mcp_tools": petro_mcp_server.list_tools(),
         "preset_quick_actions": PRESET_QUICK_ACTIONS,
+        "ai_policy": ai_policy,
+        "openrouter_daily_user_limit": daily_limit,
     }
 
 
 @router.post(
     "/assistant/chat", summary="Run Petrophysical Agentic Assistant with MCP tools"
 )
-def assistant_chat(req: AgentChatRequest):
+def assistant_chat(req: AgentChatRequest, request: Request):
     """Execute petrophysical MCP tools and return explanation, conformal bounds, computed curves, and UI actions."""
+    from quick_pp.app.backend.utils.auth import is_demo_mode
+
+    provider = (req.provider or "native_mcp").lower()
+    if not is_demo_mode():
+        current_user = get_current_user_optional(request)
+        with db_utils.get_db() as session:
+            ai_policy = resolve_ai_policy_for_project(
+                session, req.project_id, current_user
+            )
+            allowed_models = list(
+                get_workspace_setting(session, "openrouter_allowed_models", []) or []
+            )
+            daily_limit = int(
+                get_workspace_setting(session, "openrouter_daily_user_limit", 50) or 0
+            )
+        if ai_policy == "disabled":
+            raise HTTPException(
+                status_code=403,
+                detail="AI Assistant is disabled by exam/lab policy for this project.",
+            )
+        is_external = provider in (
+            "openrouter",
+            "ollama",
+            "openai",
+            "gemini",
+            "anthropic",
+        )
+        if ai_policy == "native_only" and is_external:
+            raise HTTPException(
+                status_code=403,
+                detail="External LLM providers are disabled by lab policy; use the Built-in Petrophysical Agent.",
+            )
+        if (
+            is_external
+            and current_user is not None
+            and current_user.get("role") != "admin"
+        ):
+            if (
+                provider == "openrouter"
+                and allowed_models
+                and req.model
+                and req.model not in allowed_models
+            ):
+                raise HTTPException(
+                    status_code=403,
+                    detail=f"Model '{req.model}' is not in the lab's allowed model list.",
+                )
+            ok, used = _consume_llm_daily_quota(
+                int(current_user["user_id"]), daily_limit
+            )
+            if not ok:
+                raise HTTPException(
+                    status_code=429,
+                    detail=(
+                        f"Daily external LLM request quota reached ({daily_limit}/day). "
+                        "Use the Built-in Petrophysical Agent or try again tomorrow."
+                    ),
+                )
+
     basis_ctx_str = "total (PHIT/SWT)"
     if req.project_id is not None:
         try:
@@ -1292,7 +1429,6 @@ def assistant_chat(req: AgentChatRequest):
         f"selected_zones={req.selected_zones}, conformal_alpha={req.alpha}"
     )
 
-    provider = (req.provider or "native_mcp").lower()
     executed_tools: List[Dict[str, Any]] = []
     reply_text = ""
     used_fallback = False

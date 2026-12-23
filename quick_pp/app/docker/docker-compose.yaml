@@ -82,6 +82,7 @@ services:
       - POSTGRES_DB=${POSTGRES_DB:-quick_pp}
       - PUBLIC_URL=${PUBLIC_URL:-}
       - QPP_AUTH_SECRET_KEY=${QPP_AUTH_SECRET_KEY:-}
+      - QPP_STRICT_API_AUTH=${QPP_STRICT_API_AUTH:-true}
       - QPP_ADMIN_USERNAME=${QPP_ADMIN_USERNAME:-admin}
       - QPP_ADMIN_EMAIL=${QPP_ADMIN_EMAIL:-admin@quickpp.local}
       - QPP_ADMIN_PASSWORD=${QPP_ADMIN_PASSWORD:-QuickPP@Admin2026!}
@@ -141,6 +142,7 @@ services:
       - POSTGRES_DB=${POSTGRES_DB:-quick_pp}
       - PUBLIC_URL=${PUBLIC_URL:-}
       - QPP_AUTH_SECRET_KEY=${QPP_AUTH_SECRET_KEY:-}
+      - QPP_STRICT_API_AUTH=${QPP_STRICT_API_AUTH:-true}
       - OPENROUTER_API_KEY=${OPENROUTER_API_KEY:-}
     volumes:
       - ${QPP_HOST_UPLOADS_DIR:-../../../uploads}:/code/uploads

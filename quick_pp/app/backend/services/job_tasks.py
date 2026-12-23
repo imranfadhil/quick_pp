@@ -472,6 +472,235 @@ def task_batch_evaluation_preview(
     return {"preview_id": preview_id, "project_id": job_ctx.project_id}
 
 
+def task_cohort_provision_projects(
+    job_ctx: JobContext, payload: Dict[str, Any]
+) -> Dict[str, Any]:
+    """Clone a Master Template project for each student or lab group in a cohort."""
+    from sqlalchemy import select
+
+    from quick_pp.database.project_clone import clone_project
+
+    cohort_id = int(payload["cohort_id"])
+    template_project_id = int(payload["template_project_id"])
+    mode = str(payload.get("mode") or "per_student").lower()
+    name_prefix = str(payload.get("name_prefix") or "").strip()
+    skip_existing = bool(payload.get("skip_existing", True))
+
+    created: List[Dict[str, Any]] = []
+    skipped: List[str] = []
+
+    with get_db() as session:
+        cohort = session.get(db_models.Cohort, cohort_id)
+        if cohort is None:
+            raise JobFailureError(
+                f"Cohort {cohort_id} not found.", error_code="COHORT_NOT_FOUND"
+            )
+        template = session.get(db_models.Project, template_project_id)
+        if template is None:
+            raise JobFailureError(
+                f"Template project {template_project_id} not found.",
+                error_code="TEMPLATE_NOT_FOUND",
+            )
+        prefix = name_prefix or f"{cohort.code} - {template.name}"
+
+        member_rows = session.execute(
+            select(db_models.CohortMember, db_models.User)
+            .join(
+                db_models.User,
+                db_models.CohortMember.user_id == db_models.User.user_id,
+            )
+            .where(db_models.CohortMember.cohort_id == cohort_id)
+            .order_by(db_models.User.username)
+        ).all()
+
+        staff_ids = [
+            int(u.user_id)
+            for cm, u in member_rows
+            if cm.role in ("instructor", "ta") and u.is_active
+        ]
+        students = [
+            (cm, u) for cm, u in member_rows if cm.role == "student" and u.is_active
+        ]
+
+        existing_names = {
+            str(n).strip().lower()
+            for (n,) in session.execute(select(db_models.Project.name)).all()
+        }
+
+        targets: List[tuple[str, List[tuple[int, str]], Optional[int]]] = []
+        if mode == "per_group":
+            groups: Dict[str, List[db_models.User]] = {}
+            for cm, u in students:
+                g_key = (cm.group_label or "").strip() or f"Student-{u.username}"
+                groups.setdefault(g_key, []).append(u)
+            for g_label, g_users in sorted(groups.items()):
+                target_name = f"{prefix} ({g_label})"
+                m_roles = [(int(u.user_id), "editor") for u in g_users] + [
+                    (sid, "admin") for sid in staff_ids
+                ]
+                owner_id = staff_ids[0] if staff_ids else int(g_users[0].user_id)
+                targets.append((target_name, m_roles, owner_id))
+        else:
+            for _, u in students:
+                target_name = f"{prefix} ({u.username})"
+                m_roles = [(int(u.user_id), "editor")] + [
+                    (sid, "admin") for sid in staff_ids
+                ]
+                owner_id = staff_ids[0] if staff_ids else int(u.user_id)
+                targets.append((target_name, m_roles, owner_id))
+
+        total = max(1, len(targets))
+        for idx, (target_name, m_roles, owner_id) in enumerate(targets, start=1):
+            job_ctx.check_cancelled()
+            if skip_existing and target_name.lower() in existing_names:
+                skipped.append(target_name)
+            else:
+                cloned = clone_project(
+                    session,
+                    source_project_id=template_project_id,
+                    target_name=target_name,
+                    owner_user_id=owner_id,
+                    cohort_id=cohort_id,
+                    member_roles=m_roles,
+                )
+                existing_names.add(target_name.lower())
+                created.append(cloned)
+            pct = min(99, int(round((idx / total) * 95)) + 2)
+            job_ctx.update_progress(
+                pct, f"Provisioned {idx}/{len(targets)} workspace(s)...", force=True
+            )
+
+    job_ctx.update_progress(100, "Cohort workspace provisioning complete.", force=True)
+    return {
+        "cohort_id": cohort_id,
+        "template_project_id": template_project_id,
+        "mode": mode,
+        "created_count": len(created),
+        "skipped_count": len(skipped),
+        "created_projects": created,
+        "skipped_names": skipped,
+    }
+
+
+def task_cohort_batch_export(
+    job_ctx: JobContext, payload: Dict[str, Any]
+) -> Dict[str, Any]:
+    """Compile a grading bundle (.zip) containing cohort project metadata and per-well summaries."""
+    import csv
+    import io
+    import json
+    import zipfile
+
+    from sqlalchemy import select
+
+    cohort_id = int(payload["cohort_id"])
+    with get_db() as session:
+        cohort = session.get(db_models.Cohort, cohort_id)
+        if cohort is None:
+            raise JobFailureError(
+                f"Cohort {cohort_id} not found.", error_code="COHORT_NOT_FOUND"
+            )
+        projects = (
+            session.execute(
+                select(db_models.Project)
+                .where(
+                    db_models.Project.cohort_id == cohort_id,
+                    db_models.Project.is_template == 0,
+                )
+                .order_by(db_models.Project.name)
+            )
+            .scalars()
+            .all()
+        )
+        summary_rows: List[Dict[str, Any]] = []
+        zip_path = job_ctx.artifact_path(f"{cohort.code}_grading_bundle.zip")
+        total = max(1, len(projects))
+
+        with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for idx, proj in enumerate(projects, start=1):
+                job_ctx.check_cancelled()
+                wells = (
+                    session.execute(
+                        select(db_models.Well).where(
+                            db_models.Well.project_id == proj.project_id
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+                runs = (
+                    session.execute(
+                        select(db_models.CalcRun).where(
+                            db_models.CalcRun.project_id == proj.project_id
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+                modules = sorted({str(r.module) for r in runs if r.module})
+                row = {
+                    "project_id": int(proj.project_id),
+                    "project_name": proj.name,
+                    "is_locked": bool(getattr(proj, "is_locked", 0)),
+                    "well_count": len(wells),
+                    "well_names": ", ".join(w.name for w in wells),
+                    "calc_runs_count": len(runs),
+                    "completed_modules": ", ".join(modules),
+                    "updated_at": str(proj.updated_at or ""),
+                }
+                summary_rows.append(row)
+                safe_proj = "".join(
+                    c if c.isalnum() or c in ("-", "_") else "_" for c in proj.name
+                )[:80]
+                zf.writestr(
+                    f"projects/{proj.project_id}_{safe_proj}/summary.json",
+                    json.dumps(
+                        sanitize_json_value(
+                            {
+                                **row,
+                                "poro_sat_basis": db_service.get_project_poro_sat_basis(
+                                    int(proj.project_id), session=session
+                                ),
+                                "config_data": proj.config_data or {},
+                            }
+                        ),
+                        indent=2,
+                    ),
+                )
+                pct = min(95, int(round((idx / total) * 90)) + 5)
+                job_ctx.update_progress(
+                    pct, f"Bundled {idx}/{len(projects)} student project(s)..."
+                )
+
+            csv_buf = io.StringIO()
+            fieldnames = [
+                "project_id",
+                "project_name",
+                "is_locked",
+                "well_count",
+                "well_names",
+                "calc_runs_count",
+                "completed_modules",
+                "updated_at",
+            ]
+            writer = csv.DictWriter(csv_buf, fieldnames=fieldnames)
+            writer.writeheader()
+            writer.writerows(summary_rows)
+            zf.writestr(f"{cohort.code}_cohort_summary.csv", csv_buf.getvalue())
+
+        job_ctx.register_artifact(
+            zip_path,
+            download_filename=f"{cohort.code}_grading_bundle.zip",
+            media_type="application/zip",
+        )
+
+    job_ctx.update_progress(100, "Cohort grading bundle ready.", force=True)
+    return {
+        "cohort_id": cohort_id,
+        "exported_projects": len(summary_rows),
+    }
+
+
 TaskHandler = Callable[[JobContext, Dict[str, Any]], Optional[Dict[str, Any]]]
 
 TASK_REGISTRY: Dict[str, TaskHandler] = {
@@ -481,6 +710,8 @@ TASK_REGISTRY: Dict[str, TaskHandler] = {
     "multi_well_compute": task_multi_well_compute,
     "report_generate": task_report_generate,
     "batch_evaluation_preview": task_batch_evaluation_preview,
+    "cohort_provision_projects": task_cohort_provision_projects,
+    "cohort_batch_export": task_cohort_batch_export,
 }
 
 
@@ -500,6 +731,8 @@ __all__ = [
     "TASK_REGISTRY",
     "dispatch_registered_task",
     "task_batch_evaluation_preview",
+    "task_cohort_batch_export",
+    "task_cohort_provision_projects",
     "task_export_deliverables",
     "task_export_preflight",
     "task_import_handover",

@@ -1285,6 +1285,8 @@ export interface AsyncProjectJobStatus<T = Record<string, any>> {
 	created_at?: number | null;
 	updated_at?: number | null;
 	expires_at?: number | null;
+	submitted_by_user_id?: number | null;
+	submitted_by_username?: string | null;
 }
 
 export interface AsyncJobPollOptions {
@@ -2072,6 +2074,8 @@ export interface AdminJobItem {
 	created_at?: number | null;
 	updated_at?: number | null;
 	expires_at?: number | null;
+	submitted_by_user_id?: number | null;
+	submitted_by_username?: string | null;
 }
 
 export interface AdminJobsMonitorResponse {

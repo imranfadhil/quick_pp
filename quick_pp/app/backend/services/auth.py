@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import os
 import secrets
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 from urllib.parse import quote
 
@@ -23,20 +23,31 @@ from sqlalchemy import desc, func, select
 from quick_pp import __version__
 from quick_pp.app.backend.utils.auth import (
     AUTH_COOKIE_NAME,
+    DEFAULT_INVITE_TTL_HOURS,
+    LOGIN_LOCKOUT_SECONDS,
+    MAX_FAILED_LOGIN_ATTEMPTS,
     bootstrap_default_admin,
     build_otpauth_uri,
+    bump_user_token_version,
+    compute_invite_expiry_iso,
     create_jwt_token,
     decode_jwt_token,
     generate_temp_password,
     generate_totp_secret,
     get_current_user,
     get_demo_visitor_user,
+    get_workspace_setting,
     hash_password,
+    is_account_locked,
     is_demo_mode,
+    is_mfa_required_for_user,
+    is_timestamp_expired,
     record_audit_event,
     require_admin,
     send_invitation_email,
     serialize_user,
+    user_can_create_project,
+    user_has_any_instructor_role,
     validate_password_policy,
     verify_password,
     verify_totp_code,
@@ -104,6 +115,12 @@ class AdminInviteUserRequest(BaseModel):
     role: str = Field("user", description="Global role: 'user' or 'admin'")
     project_assignments: List[ProjectRoleAssignment] = Field(default_factory=list)
     custom_temp_password: Optional[str] = Field(None)
+    mfa_required: Optional[bool] = Field(
+        None, description="Optional per-user MFA override (None = inherit policy)"
+    )
+    expires_at: Optional[str] = Field(
+        None, description="Optional ISO-8601 UTC account expiration timestamp"
+    )
     base_url: Optional[str] = Field(
         None, description="Frontend origin URL for building invite link"
     )
@@ -114,6 +131,11 @@ class AdminUpdateUserRequest(BaseModel):
     email: Optional[str] = None
     role: Optional[str] = None
     is_active: Optional[bool] = None
+    mfa_required: Optional[bool] = None
+    clear_mfa_override: bool = False
+    expires_at: Optional[str] = None
+    clear_expires_at: bool = False
+    unlock_account: bool = False
     project_assignments: Optional[List[ProjectRoleAssignment]] = None
 
 
@@ -227,7 +249,7 @@ def auth_bootstrap_status():
 
 
 @router.post("/auth/login", summary="Initiate Cognito-style authentication")
-def auth_login(req: LoginRequest):
+def auth_login(req: LoginRequest, response: Response):
     """Step 1 of Cognito-style login: verify password (or invite token) and issue next challenge."""
     if is_demo_mode():
         return {
@@ -261,7 +283,22 @@ def auth_login(req: LoginRequest):
                 detail="This account has been disabled by an administrator.",
             )
 
-        # Authenticate via password OR valid invite_token (when in FORCE_CHANGE_PASSWORD state)
+        if is_timestamp_expired(getattr(user, "expires_at", None)):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="This account has expired. Contact your administrator or instructor.",
+            )
+
+        if is_account_locked(user):
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail=(
+                    "Account temporarily locked after repeated failed sign-in attempts. "
+                    "Wait a few minutes or ask an administrator/TA to unlock it."
+                ),
+            )
+
+        # Authenticate via password OR valid unexpired invite_token (when in FORCE_CHANGE_PASSWORD state)
         authenticated_via_invite = False
         if (
             req.invite_token
@@ -269,22 +306,57 @@ def auth_login(req: LoginRequest):
             and user.status == "FORCE_CHANGE_PASSWORD"
             and secrets.compare_digest(req.invite_token.strip(), user.invite_token)
         ):
+            if is_timestamp_expired(getattr(user, "invite_expires_at", None)):
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="This invitation link has expired. Ask an administrator to re-invite you.",
+                )
             authenticated_via_invite = True
         elif req.password and verify_password(req.password, user.hashed_password):
             authenticated_via_invite = False
         else:
+            attempts = int(getattr(user, "failed_login_attempts", 0) or 0) + 1
+            user.failed_login_attempts = attempts
+            locked_now = False
+            if attempts >= MAX_FAILED_LOGIN_ATTEMPTS:
+                user.locked_until = (
+                    datetime.now(timezone.utc)
+                    + timedelta(seconds=LOGIN_LOCKOUT_SECONDS)
+                ).isoformat()
+                locked_now = True
+            session.add(user)
+            session.flush()
             record_audit_event(
                 session,
                 user_id=user.user_id,
-                action="LOGIN_FAIL",
+                action="LOGIN_LOCK" if locked_now else "LOGIN_FAIL",
                 table_name="users",
                 record_id=str(user.user_id),
-                changes={"reason": "invalid_credentials"},
+                changes={
+                    "reason": "invalid_credentials",
+                    "failed_attempts": attempts,
+                    "locked_until": user.locked_until,
+                },
             )
+            if locked_now:
+                raise HTTPException(
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    detail=(
+                        "Too many failed sign-in attempts. Account temporarily locked; "
+                        "try again later or ask an administrator/TA to unlock it."
+                    ),
+                )
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Invalid username or password.",
             )
+
+        # Clear any prior failed attempts on valid primary credentials
+        if user.failed_login_attempts or user.locked_until:
+            user.failed_login_attempts = 0
+            user.locked_until = None
+            session.add(user)
+            session.flush()
 
         # Challenge 1: Temporary password / first-time invite -> NEW_PASSWORD_REQUIRED
         if user.status == "FORCE_CHANGE_PASSWORD" or authenticated_via_invite:
@@ -302,26 +374,55 @@ def auth_login(req: LoginRequest):
                 "user": serialize_user(user, session=session),
             }
 
-        # Challenge 2: MFA not yet configured -> MFA_SETUP
-        if (
-            user.status == "MFA_SETUP_REQUIRED"
-            or not user.mfa_enabled
-            or not user.mfa_secret
-        ):
+        mfa_required = is_mfa_required_for_user(session, user)
+
+        # If MFA is already enrolled, always verify TOTP
+        if user.mfa_enabled and user.mfa_secret:
+            challenge_token = create_jwt_token(
+                subject=user.user_id,
+                token_type="challenge_mfa_verify",
+                expires_in_seconds=600,
+                extra_claims={"username": user.username},
+            )
+            return {
+                "status": "CHALLENGE",
+                "challenge_name": "SOFTWARE_TOKEN_MFA",
+                "challenge_token": challenge_token,
+                "message": "Enter the 6-digit verification code from your Authenticator app.",
+                "user": serialize_user(user, session=session),
+            }
+
+        # Challenge 2: MFA required by policy and not yet enrolled -> MFA_SETUP
+        if mfa_required:
             return _build_mfa_setup_payload(session, user)
 
-        # Challenge 3: Standard MFA verification -> SOFTWARE_TOKEN_MFA
-        challenge_token = create_jwt_token(
-            subject=user.user_id,
-            token_type="challenge_mfa_verify",
-            expires_in_seconds=600,
-            extra_claims={"username": user.username},
+        # MFA optional for this student/cohort -> direct authenticated session
+        user.status = "CONFIRMED"
+        user.last_login_at = datetime.now(timezone.utc).isoformat()
+        session.add(user)
+        session.flush()
+        record_audit_event(
+            session,
+            user_id=user.user_id,
+            action="LOGIN",
+            table_name="users",
+            record_id=str(user.user_id),
+            changes={"method": "password_mfa_optional"},
         )
+        access_token = create_jwt_token(
+            subject=user.user_id,
+            token_type="access",
+            expires_in_seconds=43200,
+            extra_claims={
+                "username": user.username,
+                "role": user.role,
+                "tv": int(getattr(user, "token_version", 1) or 1),
+            },
+        )
+        _set_auth_cookie(response, access_token)
         return {
-            "status": "CHALLENGE",
-            "challenge_name": "SOFTWARE_TOKEN_MFA",
-            "challenge_token": challenge_token,
-            "message": "Enter the 6-digit verification code from your Authenticator app.",
+            "status": "AUTHENTICATED",
+            "access_token": access_token,
             "user": serialize_user(user, session=session),
         }
 
@@ -330,8 +431,8 @@ def auth_login(req: LoginRequest):
     "/auth/challenge/new-password",
     summary="Complete NEW_PASSWORD_REQUIRED challenge and transition to MFA setup",
 )
-def auth_challenge_new_password(req: NewPasswordChallengeRequest):
-    """Set permanent password for an invited user and transition to MFA challenge."""
+def auth_challenge_new_password(req: NewPasswordChallengeRequest, response: Response):
+    """Set permanent password for an invited user and transition to MFA challenge (or sign in if MFA optional)."""
     try:
         payload = decode_jwt_token(
             req.challenge_token, expected_type="challenge_new_password"
@@ -362,6 +463,10 @@ def auth_challenge_new_password(req: NewPasswordChallengeRequest):
 
         user.hashed_password = hash_password(req.new_password)
         user.invite_token = None
+        user.invite_expires_at = None
+        user.failed_login_attempts = 0
+        user.locked_until = None
+        bump_user_token_version(user)
         if req.full_name is not None and req.full_name.strip():
             user.full_name = req.full_name.strip()
 
@@ -390,6 +495,29 @@ def auth_challenge_new_password(req: NewPasswordChallengeRequest):
                 "challenge_name": "SOFTWARE_TOKEN_MFA",
                 "challenge_token": challenge_token,
                 "message": "Password updated. Enter the 6-digit code from your Authenticator app.",
+                "user": serialize_user(user, session=session),
+            }
+
+        # If MFA is optional for this student/cohort, complete sign-in immediately
+        if not is_mfa_required_for_user(session, user):
+            user.status = "CONFIRMED"
+            user.last_login_at = datetime.now(timezone.utc).isoformat()
+            session.add(user)
+            session.flush()
+            access_token = create_jwt_token(
+                subject=user.user_id,
+                token_type="access",
+                expires_in_seconds=43200,
+                extra_claims={
+                    "username": user.username,
+                    "role": user.role,
+                    "tv": int(getattr(user, "token_version", 1) or 1),
+                },
+            )
+            _set_auth_cookie(response, access_token)
+            return {
+                "status": "AUTHENTICATED",
+                "access_token": access_token,
                 "user": serialize_user(user, session=session),
             }
 
@@ -445,7 +573,11 @@ def auth_challenge_mfa_verify_setup(req: MfaVerifyChallengeRequest, response: Re
             subject=user.user_id,
             token_type="access",
             expires_in_seconds=43200,
-            extra_claims={"username": user.username, "role": user.role},
+            extra_claims={
+                "username": user.username,
+                "role": user.role,
+                "tv": int(getattr(user, "token_version", 1) or 1),
+            },
         )
         _set_auth_cookie(response, access_token)
         return {
@@ -507,7 +639,11 @@ def auth_challenge_mfa_verify(req: MfaVerifyChallengeRequest, response: Response
             subject=user.user_id,
             token_type="access",
             expires_in_seconds=43200,
-            extra_claims={"username": user.username, "role": user.role},
+            extra_claims={
+                "username": user.username,
+                "role": user.role,
+                "tv": int(getattr(user, "token_version", 1) or 1),
+            },
         )
         _set_auth_cookie(response, access_token)
         return {
@@ -519,8 +655,21 @@ def auth_challenge_mfa_verify(req: MfaVerifyChallengeRequest, response: Response
 
 @router.get("/auth/me", summary="Get current authenticated user profile")
 def auth_me(current_user: Dict[str, Any] = Depends(get_current_user)):
-    """Return the authenticated user's profile, project memberships, and quick_pp version."""
-    return {"user": current_user, "version": __version__}
+    """Return the authenticated user's profile, project memberships, capabilities, and quick_pp version."""
+    user_payload = dict(current_user)
+    if not is_demo_mode() and user_payload.get("user_id") is not None:
+        with get_db() as session:
+            can_create, _ = user_can_create_project(session, user_payload)
+            user_payload["can_create_project"] = can_create
+            user_payload["is_cohort_staff"] = user_payload.get(
+                "role"
+            ) == "admin" or user_has_any_instructor_role(
+                session, int(user_payload["user_id"])
+            )
+    else:
+        user_payload["can_create_project"] = False
+        user_payload["is_cohort_staff"] = False
+    return {"user": user_payload, "version": __version__}
 
 
 @router.patch("/auth/me", summary="Update current authenticated user profile")
@@ -593,10 +742,13 @@ def auth_change_own_password(
                 status_code=400, detail="Current password is incorrect."
             )
 
-        if not user.mfa_secret or not verify_totp_code(user.mfa_secret, req.totp_code):
+        if user.mfa_enabled and (
+            not user.mfa_secret or not verify_totp_code(user.mfa_secret, req.totp_code)
+        ):
             raise HTTPException(status_code=400, detail="Invalid 6-digit MFA code.")
 
         user.hashed_password = hash_password(req.new_password)
+        bump_user_token_version(user)
         session.add(user)
         record_audit_event(
             session,
@@ -604,9 +756,11 @@ def auth_change_own_password(
             action="PWD_CHANGE",
             table_name="users",
             record_id=str(user.user_id),
-            changes={"by": "self"},
+            changes={"by": "self", "sessions_revoked": True},
         )
-        return {"message": "Password updated successfully."}
+        return {
+            "message": "Password updated successfully. Please sign in again on other devices."
+        }
 
 
 # ---------------------------------------------------------------------------
@@ -639,10 +793,33 @@ def uam_list_users(admin: Dict[str, Any] = Depends(require_admin)):
                     "role": pm.role,
                 }
             )
+        cohort_rows = session.execute(
+            select(
+                db_models.CohortMember,
+                db_models.Cohort.code,
+                db_models.Cohort.name,
+            ).join(
+                db_models.Cohort,
+                db_models.CohortMember.cohort_id == db_models.Cohort.cohort_id,
+            )
+        ).all()
+        cohorts_by_user: Dict[int, List[Dict[str, Any]]] = {}
+        for cm, c_code, c_name in cohort_rows:
+            cohorts_by_user.setdefault(int(cm.user_id), []).append(
+                {
+                    "cohort_id": cm.cohort_id,
+                    "cohort_code": c_code,
+                    "cohort_name": c_name,
+                    "role": cm.role,
+                    "group_label": cm.group_label,
+                }
+            )
         return {
             "users": [
                 serialize_user(
-                    u, memberships=memberships_by_user.get(int(u.user_id), [])
+                    u,
+                    memberships=memberships_by_user.get(int(u.user_id), []),
+                    cohort_memberships=cohorts_by_user.get(int(u.user_id), []),
                 )
                 for u in users
             ],
@@ -693,7 +870,12 @@ def uam_invite_user(
                 detail="A user with that username or email already exists.",
             )
 
+        invite_ttl = int(
+            get_workspace_setting(session, "invite_ttl_hours", DEFAULT_INVITE_TTL_HOURS)
+            or DEFAULT_INVITE_TTL_HOURS
+        )
         invite_token = secrets.token_urlsafe(24)
+        invite_expires_at = compute_invite_expiry_iso(invite_ttl)
         new_user = db_models.User(
             username=username,
             email=email,
@@ -704,7 +886,12 @@ def uam_invite_user(
             is_active=1,
             mfa_enabled=0,
             mfa_secret=None,
+            mfa_required=(
+                None if req.mfa_required is None else (1 if req.mfa_required else 0)
+            ),
             invite_token=invite_token,
+            invite_expires_at=invite_expires_at,
+            expires_at=(req.expires_at or "").strip() or None,
             invited_by=int(admin["user_id"]),
             created_at=datetime.now(timezone.utc).isoformat(),
         )
@@ -782,12 +969,20 @@ def uam_reinvite_user(
         if not user:
             raise HTTPException(status_code=404, detail="User not found")
 
+        invite_ttl = int(
+            get_workspace_setting(session, "invite_ttl_hours", DEFAULT_INVITE_TTL_HOURS)
+            or DEFAULT_INVITE_TTL_HOURS
+        )
         temp_password = generate_temp_password()
         invite_token = secrets.token_urlsafe(24)
         user.hashed_password = hash_password(temp_password)
         user.invite_token = invite_token
+        user.invite_expires_at = compute_invite_expiry_iso(invite_ttl)
         user.status = "FORCE_CHANGE_PASSWORD"
         user.is_active = 1
+        user.failed_login_attempts = 0
+        user.locked_until = None
+        bump_user_token_version(user)
         session.add(user)
         session.flush()
 
@@ -846,6 +1041,7 @@ def uam_reset_user_mfa(
         user.mfa_enabled = 0
         if user.status == "CONFIRMED":
             user.status = "MFA_SETUP_REQUIRED"
+        bump_user_token_version(user)
         session.add(user)
         session.flush()
 
@@ -883,8 +1079,40 @@ def uam_update_user(
             changes["full_name"] = user.full_name
 
         if req.email is not None and req.email.strip():
-            user.email = req.email.strip().lower()
-            changes["email"] = user.email
+            new_email = req.email.strip().lower()
+            if new_email != (user.email or "").lower():
+                dup = session.scalar(
+                    select(db_models.User).where(
+                        func.lower(db_models.User.email) == new_email,
+                        db_models.User.user_id != user.user_id,
+                    )
+                )
+                if dup is not None:
+                    raise HTTPException(
+                        status_code=409,
+                        detail=f"Email '{new_email}' is already registered to another user.",
+                    )
+                user.email = new_email
+                changes["email"] = user.email
+
+        if req.clear_mfa_override:
+            user.mfa_required = None
+            changes["mfa_required"] = None
+        elif req.mfa_required is not None:
+            user.mfa_required = 1 if req.mfa_required else 0
+            changes["mfa_required"] = bool(req.mfa_required)
+
+        if req.clear_expires_at:
+            user.expires_at = None
+            changes["expires_at"] = None
+        elif req.expires_at is not None:
+            user.expires_at = req.expires_at.strip() or None
+            changes["expires_at"] = user.expires_at
+
+        if req.unlock_account:
+            user.failed_login_attempts = 0
+            user.locked_until = None
+            changes["unlocked"] = True
 
         if req.role is not None:
             new_role = req.role.strip().lower()
@@ -909,13 +1137,16 @@ def uam_update_user(
             user.is_active = 1 if req.is_active else 0
             if not req.is_active:
                 user.status = "DISABLED"
+                bump_user_token_version(user)
             elif user.status == "DISABLED":
                 user.status = "CONFIRMED" if user.mfa_enabled else "MFA_SETUP_REQUIRED"
+                user.failed_login_attempts = 0
+                user.locked_until = None
             changes["is_active"] = req.is_active
             changes["status"] = user.status
 
         if req.project_assignments is not None:
-            # Replace user's project memberships
+            # Replace user's project memberships and clear hidden created_by ownership on revoked projects
             existing_pms = (
                 session.execute(
                     select(db_models.ProjectMember).where(
@@ -925,7 +1156,13 @@ def uam_update_user(
                 .scalars()
                 .all()
             )
+            new_pids = {int(pa.project_id) for pa in req.project_assignments}
             for pm in existing_pms:
+                if int(pm.project_id) not in new_pids:
+                    revoked_proj = session.get(db_models.Project, pm.project_id)
+                    if revoked_proj and revoked_proj.created_by == user.user_id:
+                        revoked_proj.created_by = None
+                        session.add(revoked_proj)
                 session.delete(pm)
             session.flush()
 
@@ -1082,12 +1319,28 @@ def uam_remove_project_member(
     user_id: int,
     admin: Dict[str, Any] = Depends(require_admin),
 ):
-    """Revoke a user's access to a project."""
+    """Revoke a user's access to a project (also clears hidden creator ownership if applicable)."""
     with get_db() as session:
         pm = session.get(db_models.ProjectMember, (project_id, user_id))
+        proj = session.get(db_models.Project, project_id)
+        target_user = session.get(db_models.User, user_id)
         if pm:
             session.delete(pm)
-            session.flush()
+        if proj and proj.created_by == user_id:
+            proj.created_by = None
+            session.add(proj)
+        session.flush()
+        record_audit_event(
+            session,
+            user_id=int(admin["user_id"]),
+            action="PROJ_RMV",
+            table_name="project_members",
+            record_id=f"{project_id}:{user_id}",
+            changes={
+                "username": target_user.username if target_user else str(user_id),
+                "project": proj.name if proj else str(project_id),
+            },
+        )
         return {"message": "Member removed from project"}
 
 

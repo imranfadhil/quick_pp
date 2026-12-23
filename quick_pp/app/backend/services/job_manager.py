@@ -378,6 +378,8 @@ class AsyncJobManager:
         task_name: Optional[str] = None,
         task_payload: Optional[Dict[str, Any]] = None,
         staged_upload: Optional[Tuple[str, BinaryIO]] = None,
+        submitted_by_user_id: Optional[int] = None,
+        submitted_by_username: Optional[str] = None,
     ) -> Tuple[str, Path, Dict[str, Any]]:
         job_id = f"job_{secrets.token_hex(12)}"
         now = time.time()
@@ -387,6 +389,10 @@ class AsyncJobManager:
             "job_type": str(job_type),
             "task_name": task_name,
             "task_payload": task_payload,
+            "submitted_by_user_id": (
+                int(submitted_by_user_id) if submitted_by_user_id is not None else None
+            ),
+            "submitted_by_username": submitted_by_username,
             "status": "queued",
             "progress": 0,
             "stage": str(initial_stage),
@@ -561,6 +567,57 @@ class AsyncJobManager:
         )
         return self.serialize_status(manifest)
 
+    def count_active_jobs_for_user(self, user_id: int) -> int:
+        """Count queued or running jobs currently submitted by ``user_id``."""
+        if not self.root_dir.exists():
+            return 0
+        uid = int(user_id)
+        active = 0
+        for child in list(self.root_dir.iterdir()):
+            if not child.is_dir():
+                continue
+            mfile = child / "manifest.json"
+            if not mfile.is_file():
+                continue
+            try:
+                raw = json.loads(mfile.read_text(encoding="utf-8"))
+                if raw.get("submitted_by_user_id") != uid:
+                    continue
+                pid = int(raw.get("project_id", -1))
+                jid = str(raw.get("job_id") or child.name)
+            except (OSError, ValueError, TypeError):
+                continue
+            manifest = self.read_manifest(pid, jid)
+            if manifest and manifest.get("status") in ("queued", "running"):
+                active += 1
+        return active
+
+    def cancel_jobs_for_user(self, user_id: int) -> int:
+        """Cooperatively cancel all queued or running jobs submitted by ``user_id``."""
+        if not self.root_dir.exists():
+            return 0
+        uid = int(user_id)
+        cancelled = 0
+        for child in list(self.root_dir.iterdir()):
+            if not child.is_dir():
+                continue
+            mfile = child / "manifest.json"
+            if not mfile.is_file():
+                continue
+            try:
+                raw = json.loads(mfile.read_text(encoding="utf-8"))
+                if raw.get("submitted_by_user_id") != uid:
+                    continue
+                if raw.get("status") not in ("queued", "running"):
+                    continue
+                pid = int(raw.get("project_id", -1))
+                jid = str(raw.get("job_id") or child.name)
+            except (OSError, ValueError, TypeError):
+                continue
+            if self.request_cancel(pid, jid) is not None:
+                cancelled += 1
+        return cancelled
+
     def submit_task(
         self,
         *,
@@ -570,6 +627,8 @@ class AsyncJobManager:
         task_payload: Dict[str, Any],
         initial_stage: str = "Queued...",
         staged_upload: Optional[Tuple[str, BinaryIO]] = None,
+        submitted_by_user_id: Optional[int] = None,
+        submitted_by_username: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Enqueue a JSON-serializable named task onto Redis (if configured) or the local pool."""
         job_id, jdir, manifest = self._create_manifest(
@@ -579,6 +638,8 @@ class AsyncJobManager:
             task_name=task_name,
             task_payload=sanitize_json_value(task_payload),
             staged_upload=staged_upload,
+            submitted_by_user_id=submitted_by_user_id,
+            submitted_by_username=submitted_by_username,
         )
 
         if self.uses_redis:
@@ -801,6 +862,8 @@ class AsyncJobManager:
                 ),
                 "artifact_filename": manifest.get("artifact_filename"),
                 "artifact_size_bytes": manifest.get("artifact_size_bytes"),
+                "submitted_by_user_id": manifest.get("submitted_by_user_id"),
+                "submitted_by_username": manifest.get("submitted_by_username"),
                 "result": manifest.get("result"),
                 "error": manifest.get("error"),
                 "error_code": manifest.get("error_code"),

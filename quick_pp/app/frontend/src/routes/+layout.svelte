@@ -13,11 +13,14 @@
 	import PetrophysicalAssistantDrawer from '$lib/components/shell/PetrophysicalAssistantDrawer.svelte';
 	import UamConsoleModal from '$lib/components/shell/UamConsoleModal.svelte';
 	import WorkflowGuideSheet from '$lib/components/shell/WorkflowGuideSheet.svelte';
+	import { fetchWorkspaceBanner, type AnnouncementBannerConfig } from '$lib/api/adminClient';
 	import { authState } from '$lib/state/auth.svelte';
 	import { demoSession } from '$lib/state/demoSession.svelte';
 	import { workbench } from '$lib/state/workbench.svelte';
 
 	let { children } = $props();
+	let banner = $state<AnnouncementBannerConfig | null>(null);
+	let bannerDismissed = $state(false);
 
 	let isLoginRoute = $derived(page.url.pathname.startsWith('/login'));
 
@@ -34,6 +37,13 @@
 			const ok = await authState.initialize();
 			if (!ok) {
 				goto('/login');
+			} else if (!authState.isDemoMode) {
+				try {
+					const bRes = await fetchWorkspaceBanner();
+					banner = bRes.announcement_banner;
+				} catch {
+					// Non-fatal banner fetch
+				}
 			}
 		} else {
 			authState.isInitializing = false;
@@ -58,6 +68,27 @@
 	<div
 		class="flex h-screen w-screen flex-col overflow-hidden bg-[var(--bg-app)] text-[var(--text-primary)]"
 	>
+		{#if banner && !bannerDismissed}
+			<div
+				role="status"
+				class="flex shrink-0 items-center justify-between gap-2 border-b px-3 py-1 text-xs font-medium {banner.level ===
+				'critical'
+					? 'border-red-300 bg-red-600 text-white'
+					: banner.level === 'warning'
+						? 'border-amber-300 bg-amber-100 text-amber-950'
+						: 'border-blue-200 bg-blue-50 text-blue-900'}"
+			>
+				<span>{banner.message}</span>
+				<button
+					type="button"
+					aria-label="Dismiss announcement banner"
+					onclick={() => (bannerDismissed = true)}
+					class="rounded-xs px-1.5 text-xs font-bold opacity-80 hover:opacity-100"
+				>
+					×
+				</button>
+			</div>
+		{/if}
 		<TopContextBar />
 		<WorkflowStepper />
 

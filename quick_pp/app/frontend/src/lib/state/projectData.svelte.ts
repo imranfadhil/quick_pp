@@ -563,6 +563,9 @@ export interface ProjectListItem {
 	description?: string;
 	poro_sat_basis?: SatBasis;
 	user_role?: 'admin' | 'editor' | 'viewer';
+	is_locked?: boolean;
+	is_template?: boolean;
+	cohort_id?: number | null;
 	created_at?: string;
 }
 

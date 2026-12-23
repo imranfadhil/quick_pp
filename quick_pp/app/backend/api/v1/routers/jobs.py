@@ -36,8 +36,13 @@ from quick_pp.app.backend.services import database as db_service
 from quick_pp.app.backend.services.demo_guard import is_demo_mode
 from quick_pp.app.backend.services.job_manager import JOB_ID_RE, get_job_manager
 from quick_pp.app.backend.services.storage_hygiene import run_storage_cleanup
-from quick_pp.app.backend.utils.auth import check_project_permission, require_admin
-from quick_pp.app.backend.utils.db import get_db
+from quick_pp.app.backend.utils import db as db_utils
+from quick_pp.app.backend.utils.auth import (
+    check_project_permission,
+    get_workspace_setting,
+    record_audit_event,
+    require_admin,
+)
 from quick_pp.core.errors import TenantAccessDeniedError
 from quick_pp.database import models as db_models
 
@@ -74,6 +79,8 @@ class AsyncJobStatusResponse(BaseModel):
     created_at: Optional[float] = None
     updated_at: Optional[float] = None
     expires_at: Optional[float] = None
+    submitted_by_user_id: Optional[int] = None
+    submitted_by_username: Optional[str] = None
 
 
 class MultiWellComputeJobRequest(BaseModel):
@@ -87,6 +94,32 @@ def _validate_job_id_or_400(job_id: str) -> str:
     if not JOB_ID_RE.match(job_id or ""):
         raise HTTPException(status_code=400, detail="Invalid job identifier.")
     return job_id
+
+
+def _enforce_user_job_cap_and_actor(
+    auth: AuthorizedProjectContext,
+) -> tuple[Optional[int], Optional[str]]:
+    """Enforce ``max_active_jobs_per_user`` for non-admin users and return ``(user_id, username)``."""
+    user = auth.user
+    if not user or user.get("user_id") is None:
+        return None, None
+    uid = int(user["user_id"])
+    uname = str(user.get("username") or "") or None
+    if user.get("role") == "admin":
+        return uid, uname
+    with db_utils.get_db() as session:
+        cap = int(get_workspace_setting(session, "max_active_jobs_per_user", 2) or 0)
+    if cap > 0:
+        active = get_job_manager().count_active_jobs_for_user(uid)
+        if active >= cap:
+            raise HTTPException(
+                status_code=429,
+                detail=(
+                    f"Active background job limit reached ({active}/{cap} active jobs). "
+                    "Wait for an existing job to finish or cancel it before starting another."
+                ),
+            )
+    return uid, uname
 
 
 @router.post(
@@ -109,6 +142,7 @@ def start_export_preflight_job_v1(
         profile in ("project_archive", "interpretation") and not full_validation
     )
 
+    sub_uid, sub_uname = _enforce_user_job_cap_and_actor(auth)
     return get_job_manager().submit_task(
         project_id=project_id,
         job_type="export_preflight",
@@ -119,6 +153,8 @@ def start_export_preflight_job_v1(
             if lightweight
             else "Queued subsurface pre-flight checks..."
         ),
+        submitted_by_user_id=sub_uid,
+        submitted_by_username=sub_uname,
     )
 
 
@@ -137,12 +173,15 @@ def start_export_deliverables_job_v1(
     project_id = auth.project_id
     can_persist = auth.effective_role in ("editor", "admin")
 
+    sub_uid, sub_uname = _enforce_user_job_cap_and_actor(auth)
     return get_job_manager().submit_task(
         project_id=project_id,
         job_type="export_deliverables",
         task_name="export_deliverables",
         task_payload={"body": body, "can_persist": can_persist},
         initial_stage="Queued archive export...",
+        submitted_by_user_id=sub_uid,
+        submitted_by_username=sub_uname,
     )
 
 
@@ -176,6 +215,7 @@ def start_import_handover_job_v1(
     )
     staged_name = "staged_handover_upload.zip"
 
+    sub_uid, sub_uname = _enforce_user_job_cap_and_actor(auth)
     return get_job_manager().submit_task(
         project_id=project_id,
         job_type="import_handover",
@@ -188,6 +228,8 @@ def start_import_handover_job_v1(
         },
         initial_stage="Queued handover archive import...",
         staged_upload=(staged_name, file.file),
+        submitted_by_user_id=sub_uid,
+        submitted_by_username=sub_uname,
     )
 
 
@@ -205,7 +247,7 @@ def start_multi_well_compute_job_v1(
     project_id = auth.project_id
     body = dict(req.payload or {})
     if bool(body.get("save", False)):
-        with get_db() as session:
+        with db_utils.get_db() as session:
             try:
                 check_project_permission(
                     session, auth.user, project_id, min_role="editor"
@@ -225,12 +267,15 @@ def start_multi_well_compute_job_v1(
         "ml_train": "Training multi-well Conformal PIML model...",
     }
 
+    sub_uid, sub_uname = _enforce_user_job_cap_and_actor(auth)
     return get_job_manager().submit_task(
         project_id=project_id,
         job_type=f"multi_well_{op}",
         task_name="multi_well_compute",
         task_payload={"operation": op, "body": body},
         initial_stage=f"Queued: {stage_labels[op]}",
+        submitted_by_user_id=sub_uid,
+        submitted_by_username=sub_uname,
     )
 
 
@@ -351,6 +396,8 @@ class AdminJobItem(BaseModel):
     created_at: Optional[float] = None
     updated_at: Optional[float] = None
     expires_at: Optional[float] = None
+    submitted_by_user_id: Optional[int] = None
+    submitted_by_username: Optional[str] = None
 
 
 class AdminJobsMonitorResponse(BaseModel):
@@ -372,7 +419,7 @@ class AdminStorageCleanupResponse(BaseModel):
 def _load_project_name_map() -> Dict[int, str]:
     """Fetch a lightweight project_id -> name map for admin job rows."""
     try:
-        with get_db() as session:
+        with db_utils.get_db() as session:
             rows = session.query(
                 db_models.Project.project_id, db_models.Project.name
             ).all()
@@ -446,6 +493,40 @@ def admin_cancel_job_v1(
             status_code=404, detail=f"Job '{job_id}' not found or expired."
         )
     return cancelled
+
+
+class AdminCancelUserJobsResponse(BaseModel):
+    """Count of active jobs cancelled for a specific user."""
+
+    user_id: int
+    cancelled_count: int
+
+
+@admin_router.post(
+    "/cancel-by-user/{user_id}",
+    response_model=AdminCancelUserJobsResponse,
+    summary="Cancel all queued or running jobs submitted by a user (Global Admin only)",
+    operation_id="admin_cancel_user_jobs_v1",
+)
+def admin_cancel_user_jobs_v1(
+    user_id: int,
+    admin: Dict[str, Any] = Depends(require_admin),
+) -> AdminCancelUserJobsResponse:
+    """Cooperatively cancel all active background jobs belonging to ``user_id``."""
+    cancelled = get_job_manager().cancel_jobs_for_user(int(user_id))
+    with db_utils.get_db() as session:
+        record_audit_event(
+            session,
+            user_id=int(admin["user_id"]),
+            action="JOB_CANCEL",
+            table_name="jobs",
+            record_id=f"user:{user_id}",
+            changes={"target_user_id": int(user_id), "cancelled_count": cancelled},
+        )
+    return AdminCancelUserJobsResponse(
+        user_id=int(user_id),
+        cancelled_count=cancelled,
+    )
 
 
 @admin_router.post(

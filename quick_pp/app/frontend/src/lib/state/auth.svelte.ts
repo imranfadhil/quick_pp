@@ -14,6 +14,14 @@ export interface UserProjectMembership {
 	role: 'viewer' | 'editor' | 'admin';
 }
 
+export interface UserCohortMembership {
+	cohort_id: number;
+	cohort_code: string;
+	cohort_name: string;
+	role: 'student' | 'ta' | 'instructor';
+	group_label?: string | null;
+}
+
 export interface AuthUser {
 	user_id: number;
 	username: string;
@@ -23,11 +31,20 @@ export interface AuthUser {
 	status: 'FORCE_CHANGE_PASSWORD' | 'MFA_SETUP_REQUIRED' | 'CONFIRMED' | 'DISABLED';
 	is_active: boolean;
 	mfa_enabled: boolean;
+	mfa_required?: boolean | null;
 	has_invite_token?: boolean;
+	invite_expires_at?: string | null;
+	expires_at?: string | null;
+	is_locked_out?: boolean;
+	locked_until?: string | null;
+	failed_login_attempts?: number;
 	invited_by?: number | null;
 	last_login_at?: string | null;
 	created_at?: string;
 	project_memberships: UserProjectMembership[];
+	cohort_memberships?: UserCohortMembership[];
+	can_create_project?: boolean;
+	is_cohort_staff?: boolean;
 	demo_mode?: boolean;
 }
 
@@ -67,12 +84,20 @@ class AuthState {
 	isInitializing = $state<boolean>(true);
 	uamModalOpen = $state<boolean>(false);
 	accountModalOpen = $state<boolean>(false);
+	projectMembersModalProjectId = $state<number | null>(null);
 	smtpConfigured = $state<boolean>(false);
 	smtpHost = $state<string | null>(null);
 
 	isAuthenticated = $derived<boolean>(Boolean(this.user && this.token));
 	isAdmin = $derived<boolean>(this.user?.role === 'admin');
 	isDemoMode = $derived<boolean>(Boolean(this.user?.demo_mode));
+	isCohortStaff = $derived<boolean>(this.isAdmin || Boolean(this.user?.is_cohort_staff));
+	canManageAdminConsole = $derived<boolean>(
+		!this.isDemoMode && (this.isAdmin || Boolean(this.user?.is_cohort_staff))
+	);
+	canCreateProject = $derived<boolean>(
+		!this.isDemoMode && (this.isAdmin || this.user?.can_create_project !== false)
+	);
 
 	userInitials = $derived.by(() => {
 		if (!this.user) return 'QP';
@@ -130,6 +155,7 @@ class AuthState {
 		this.user = null;
 		this.uamModalOpen = false;
 		this.accountModalOpen = false;
+		this.projectMembersModalProjectId = null;
 	}
 
 	async logout() {
@@ -170,6 +196,10 @@ class AuthState {
 		return role === 'admin' || role === 'editor';
 	}
 
+	isProjectAdmin(projectId: string | number | null): boolean {
+		return this.getProjectRole(projectId) === 'admin';
+	}
+
 	// --- Admin UAM API Helpers ---
 
 	async listUsers(): Promise<AuthUser[]> {
@@ -190,6 +220,8 @@ class AuthState {
 		role: 'user' | 'admin';
 		project_assignments?: Array<{ project_id: number; role: 'viewer' | 'editor' | 'admin' }>;
 		custom_temp_password?: string;
+		mfa_required?: boolean | null;
+		expires_at?: string | null;
 	}): Promise<{ user: AuthUser; invitation: InvitationDetails }> {
 		const baseUrl = typeof window !== 'undefined' ? window.location.origin : undefined;
 		return postJson('/quick_pp/uam/users/invite', {
@@ -216,6 +248,11 @@ class AuthState {
 			email?: string;
 			role?: 'user' | 'admin';
 			is_active?: boolean;
+			mfa_required?: boolean | null;
+			clear_mfa_override?: boolean;
+			expires_at?: string | null;
+			clear_expires_at?: boolean;
+			unlock_account?: boolean;
 			project_assignments?: Array<{ project_id: number; role: 'viewer' | 'editor' | 'admin' }>;
 		}
 	): Promise<AuthUser> {

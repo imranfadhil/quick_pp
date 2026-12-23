@@ -2,6 +2,12 @@
 
 from fastapi import APIRouter
 
+from quick_pp.app.backend.api.v1.routers.admin_cohorts import (
+    router as admin_cohorts_v1_router,
+)
+from quick_pp.app.backend.api.v1.routers.admin_projects import (
+    router as admin_projects_v1_router,
+)
 from quick_pp.app.backend.api.v1.routers.batch_evaluation import (
     router as batch_evaluation_v1_router,
 )
@@ -36,5 +42,7 @@ api_v1_router.include_router(workflow_basis_v1_router)
 api_v1_router.include_router(kh_parity_v1_router)
 api_v1_router.include_router(jobs_v1_router)
 api_v1_router.include_router(admin_jobs_v1_router)
+api_v1_router.include_router(admin_projects_v1_router)
+api_v1_router.include_router(admin_cohorts_v1_router)
 
 __all__ = ["api_v1_router"]

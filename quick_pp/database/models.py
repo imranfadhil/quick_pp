@@ -39,17 +39,33 @@ class User(Base):
     mfa_enabled: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     mfa_secret: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
     invite_token: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    invite_expires_at: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     invited_by: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    token_version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    expires_at: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    mfa_required: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    failed_login_attempts: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0
+    )
+    locked_until: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     last_login_at: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         Text, default=datetime.now, nullable=False
     )
 
     projects: Mapped[List["Project"]] = relationship(
-        "Project", back_populates="creator"
+        "Project",
+        back_populates="creator",
+        foreign_keys="[Project.created_by]",
     )
     project_memberships: Mapped[List["ProjectMember"]] = relationship(
         "ProjectMember",
+        back_populates="user",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+    )
+    cohort_memberships: Mapped[List["CohortMember"]] = relationship(
+        "CohortMember",
         back_populates="user",
         cascade="all, delete-orphan",
         passive_deletes=True,
@@ -78,6 +94,18 @@ class Project(Base):
     created_by: Mapped[Optional[int]] = mapped_column(
         ForeignKey("users.user_id", ondelete="SET NULL")
     )
+    is_template: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    is_locked: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    locked_at: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    locked_by: Mapped[Optional[int]] = mapped_column(
+        ForeignKey("users.user_id", ondelete="SET NULL"), nullable=True
+    )
+    template_source_id: Mapped[Optional[int]] = mapped_column(
+        ForeignKey("projects.project_id", ondelete="SET NULL"), nullable=True
+    )
+    cohort_id: Mapped[Optional[int]] = mapped_column(
+        ForeignKey("cohorts.cohort_id", ondelete="SET NULL"), nullable=True
+    )
     created_at: Mapped[datetime] = mapped_column(
         Text, default=datetime.now, nullable=False
     )
@@ -85,7 +113,16 @@ class Project(Base):
         Text, default=datetime.now, onupdate=datetime.now, nullable=False
     )
 
-    creator: Mapped[Optional["User"]] = relationship("User", back_populates="projects")
+    creator: Mapped[Optional["User"]] = relationship(
+        "User",
+        back_populates="projects",
+        foreign_keys=[created_by],
+    )
+    cohort: Mapped[Optional["Cohort"]] = relationship(
+        "Cohort",
+        back_populates="projects",
+        foreign_keys=[cohort_id],
+    )
     members: Mapped[List["ProjectMember"]] = relationship(
         "ProjectMember",
         back_populates="project",
@@ -136,6 +173,107 @@ class ProjectMember(Base):
 
     def __repr__(self):
         return f"<ProjectMember(project_id={self.project_id}, user_id={self.user_id}, role='{self.role}')>"
+
+
+class Cohort(Base):
+    """Course section or team cohort grouping students, TAs, instructors, and lab policies."""
+
+    __tablename__ = "cohorts"
+
+    cohort_id: Mapped[int] = mapped_column(
+        Integer, primary_key=True, autoincrement=True
+    )
+    code: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
+    name: Mapped[str] = mapped_column(String(255), nullable=False)
+    description: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    mfa_policy: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="inherit"
+    )  # inherit | required | optional
+    ai_policy: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="inherit"
+    )  # inherit | enabled | native_only | disabled
+    default_lock_at: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    expires_at: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    is_archived: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    created_by: Mapped[Optional[int]] = mapped_column(
+        ForeignKey("users.user_id", ondelete="SET NULL"), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        Text, default=datetime.now, nullable=False
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            mfa_policy.in_(["inherit", "required", "optional"]),
+            name="cohort_mfa_policy_check",
+        ),
+        CheckConstraint(
+            ai_policy.in_(["inherit", "enabled", "native_only", "disabled"]),
+            name="cohort_ai_policy_check",
+        ),
+    )
+
+    members: Mapped[List["CohortMember"]] = relationship(
+        "CohortMember",
+        back_populates="cohort",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+    )
+    projects: Mapped[List["Project"]] = relationship(
+        "Project",
+        back_populates="cohort",
+        foreign_keys="[Project.cohort_id]",
+    )
+
+    def __repr__(self):
+        return f"<Cohort(cohort_id={self.cohort_id}, code='{self.code}')>"
+
+
+class CohortMember(Base):
+    """Membership linking a user to a cohort with a scoped lab role and optional group label."""
+
+    __tablename__ = "cohort_members"
+
+    cohort_id: Mapped[int] = mapped_column(
+        ForeignKey("cohorts.cohort_id", ondelete="CASCADE"), primary_key=True
+    )
+    user_id: Mapped[int] = mapped_column(
+        ForeignKey("users.user_id", ondelete="CASCADE"), primary_key=True
+    )
+    role: Mapped[str] = mapped_column(String(32), nullable=False, default="student")
+    group_label: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+
+    __table_args__ = (
+        CheckConstraint(
+            role.in_(["student", "ta", "instructor"]),
+            name="cohort_member_role_check",
+        ),
+    )
+
+    cohort: Mapped["Cohort"] = relationship("Cohort", back_populates="members")
+    user: Mapped["User"] = relationship("User", back_populates="cohort_memberships")
+
+    def __repr__(self):
+        return (
+            f"<CohortMember(cohort_id={self.cohort_id}, "
+            f"user_id={self.user_id}, role='{self.role}')>"
+        )
+
+
+class WorkspaceSetting(Base):
+    """Persisted multi-worker-safe workspace governance & lab configuration key-value store."""
+
+    __tablename__ = "workspace_settings"
+
+    key: Mapped[str] = mapped_column(String(100), primary_key=True)
+    value: Mapped[Optional[Dict[str, Any]]] = mapped_column(JSON, nullable=True)
+    updated_by: Mapped[Optional[int]] = mapped_column(
+        ForeignKey("users.user_id", ondelete="SET NULL"), nullable=True
+    )
+    updated_at: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+
+    def __repr__(self):
+        return f"<WorkspaceSetting(key='{self.key}')>"
 
 
 class Well(Base):

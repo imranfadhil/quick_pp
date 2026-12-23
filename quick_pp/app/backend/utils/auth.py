@@ -21,13 +21,13 @@ import secrets
 import smtplib
 import struct
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import quote
 
 from fastapi import Depends, HTTPException, Request, status
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from quick_pp.app.backend.utils.db import get_db
@@ -44,6 +44,286 @@ PROJECT_ROLE_RANK = {
     "editor": 2,
     "admin": 3,
 }
+
+# Campus-NAT-safe per-account progressive lockout constants
+MAX_FAILED_LOGIN_ATTEMPTS = 5
+LOGIN_LOCKOUT_SECONDS = 600  # 10 minutes
+DEFAULT_INVITE_TTL_HOURS = 72
+
+# Default workspace-wide governance & university lab settings
+DEFAULT_WORKSPACE_SETTINGS: Dict[str, Any] = {
+    "project_creation_policy": "all_users",  # all_users | admins_and_instructors | admins_only
+    "default_mfa_policy": "required",  # required | optional (applies to non-admin students)
+    "ai_assistant_policy": "enabled",  # enabled | native_only | disabled
+    "openrouter_daily_user_limit": 50,  # 0 = unlimited
+    "openrouter_allowed_models": [],  # empty list = all catalog models allowed
+    "max_active_jobs_per_user": 2,  # 0 = unlimited (for non-admins)
+    "max_projects_per_user": 0,  # 0 = unlimited (for non-admins)
+    "invite_ttl_hours": DEFAULT_INVITE_TTL_HOURS,
+    "announcement_banner": None,  # {"message": "...", "level": "info"|"warning"|"critical"} or None
+}
+
+
+def parse_iso_utc(raw: Optional[str]) -> Optional[datetime]:
+    """Parse an ISO-8601 timestamp string into a timezone-aware UTC datetime."""
+    if not raw or not isinstance(raw, str):
+        return None
+    cleaned = raw.strip()
+    if not cleaned:
+        return None
+    if cleaned.endswith("Z"):
+        cleaned = cleaned[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(cleaned)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def is_timestamp_expired(raw: Optional[str], *, now: Optional[datetime] = None) -> bool:
+    """Return True when an ISO-8601 expiry timestamp exists and is in the past."""
+    dt = parse_iso_utc(raw)
+    if dt is None:
+        return False
+    ref = now or datetime.now(timezone.utc)
+    return dt <= ref
+
+
+def is_account_locked(user: db_models.User, *, now: Optional[datetime] = None) -> bool:
+    """Return True if the user currently has an active failed-login lockout."""
+    dt = parse_iso_utc(getattr(user, "locked_until", None))
+    if dt is None:
+        return False
+    ref = now or datetime.now(timezone.utc)
+    return dt > ref
+
+
+def bump_user_token_version(user: db_models.User) -> int:
+    """Increment ``user.token_version`` to immediately invalidate all prior access JWTs."""
+    next_ver = int(getattr(user, "token_version", None) or 1) + 1
+    user.token_version = next_ver
+    return next_ver
+
+
+def token_version_matches(payload: Dict[str, Any], user: db_models.User) -> bool:
+    """Check whether a decoded JWT's ``tv`` claim matches ``user.token_version``.
+
+    Legacy/test tokens without a ``tv`` claim remain valid only while
+    ``user.token_version == 1``; any revocation bump immediately rejects them.
+    """
+    current_ver = int(getattr(user, "token_version", None) or 1)
+    claimed = payload.get("tv")
+    if claimed is None:
+        return current_ver == 1
+    try:
+        return int(claimed) == current_ver
+    except (TypeError, ValueError):
+        return False
+
+
+def compute_invite_expiry_iso(ttl_hours: int = DEFAULT_INVITE_TTL_HOURS) -> str:
+    """Compute an ISO-8601 UTC invite expiration timestamp ``ttl_hours`` from now."""
+    hours = max(1, min(720, int(ttl_hours or DEFAULT_INVITE_TTL_HOURS)))
+    return (datetime.now(timezone.utc) + timedelta(hours=hours)).isoformat()
+
+
+def get_all_workspace_settings(session: Session) -> Dict[str, Any]:
+    """Return merged workspace governance settings (defaults overridden by DB rows)."""
+    merged = dict(DEFAULT_WORKSPACE_SETTINGS)
+    try:
+        rows = session.execute(select(db_models.WorkspaceSetting)).scalars().all()
+        for row in rows:
+            if row.key in merged and isinstance(row.value, dict) and "v" in row.value:
+                merged[row.key] = row.value["v"]
+    except Exception as exc:
+        log.debug("Workspace settings read fell back to defaults: %s", exc)
+    return merged
+
+
+def get_workspace_setting(session: Session, key: str, default: Any = None) -> Any:
+    """Fetch a single workspace governance setting by key with fallback default."""
+    fallback = DEFAULT_WORKSPACE_SETTINGS.get(key, default)
+    try:
+        row = session.get(db_models.WorkspaceSetting, key)
+        if row is not None and isinstance(row.value, dict) and "v" in row.value:
+            return row.value["v"]
+    except Exception as exc:
+        log.debug("Workspace setting '%s' fell back to default: %s", key, exc)
+    return fallback
+
+
+def set_workspace_setting(
+    session: Session,
+    key: str,
+    value: Any,
+    *,
+    updated_by: Optional[int] = None,
+) -> None:
+    """Upsert a single workspace governance setting."""
+    now_iso = datetime.now(timezone.utc).isoformat()
+    row = session.get(db_models.WorkspaceSetting, key)
+    if row is None:
+        row = db_models.WorkspaceSetting(
+            key=key,
+            value={"v": value},
+            updated_by=updated_by,
+            updated_at=now_iso,
+        )
+        session.add(row)
+    else:
+        row.value = {"v": value}
+        row.updated_by = updated_by
+        row.updated_at = now_iso
+        session.add(row)
+    session.flush()
+
+
+def user_is_cohort_staff(session: Session, user_id: int, cohort_id: int) -> bool:
+    """Return True if ``user_id`` is an ``instructor`` or ``ta`` in ``cohort_id``."""
+    cm = session.get(db_models.CohortMember, (int(cohort_id), int(user_id)))
+    return cm is not None and cm.role in ("instructor", "ta")
+
+
+def user_has_any_instructor_role(session: Session, user_id: int) -> bool:
+    """Return True if ``user_id`` holds an ``instructor`` or ``ta`` role in any active cohort."""
+    row = session.scalar(
+        select(db_models.CohortMember.cohort_id)
+        .join(
+            db_models.Cohort,
+            db_models.CohortMember.cohort_id == db_models.Cohort.cohort_id,
+        )
+        .where(
+            db_models.CohortMember.user_id == int(user_id),
+            db_models.CohortMember.role.in_(("instructor", "ta")),
+            db_models.Cohort.is_archived == 0,
+        )
+        .limit(1)
+    )
+    return row is not None
+
+
+def is_mfa_required_for_user(session: Session, user: db_models.User) -> bool:
+    """Resolve effective TOTP MFA requirement for ``user``.
+
+    Precedence:
+    1. Global ``admin`` accounts and cohort ``instructor``/``ta`` accounts always require MFA.
+    2. Explicit per-user override (``user.mfa_required`` is 0 or 1).
+    3. Active cohort policy: if any cohort sets ``required`` -> required; else if any sets ``optional`` -> optional.
+    4. Workspace setting ``default_mfa_policy`` (defaults to ``'required'``).
+    """
+    if (user.role or "user") == "admin":
+        return True
+    try:
+        cohort_rows = session.execute(
+            select(db_models.CohortMember.role, db_models.Cohort.mfa_policy)
+            .join(
+                db_models.Cohort,
+                db_models.CohortMember.cohort_id == db_models.Cohort.cohort_id,
+            )
+            .where(
+                db_models.CohortMember.user_id == int(user.user_id),
+                db_models.Cohort.is_archived == 0,
+            )
+        ).all()
+    except Exception:
+        cohort_rows = []
+
+    if any(r in ("instructor", "ta") for r, _ in cohort_rows):
+        return True
+
+    explicit = getattr(user, "mfa_required", None)
+    if explicit is not None:
+        return bool(int(explicit))
+
+    policies = {str(p or "inherit").lower() for _, p in cohort_rows}
+    if "required" in policies:
+        return True
+    if "optional" in policies:
+        return False
+
+    default_policy = str(
+        get_workspace_setting(session, "default_mfa_policy", "required") or "required"
+    ).lower()
+    return default_policy != "optional"
+
+
+def resolve_ai_policy_for_project(
+    session: Session,
+    project_id: Optional[int],
+    user: Optional[Dict[str, Any]] = None,
+) -> str:
+    """Resolve effective AI Assistant policy (``enabled`` | ``native_only`` | ``disabled``).
+
+    Global admins always retain ``enabled`` so instructors/admins can test and verify tools.
+    """
+    if user and user.get("role") == "admin":
+        return "enabled"
+    if project_id is not None:
+        try:
+            proj = session.get(db_models.Project, int(project_id))
+            if proj is not None and proj.cohort_id is not None:
+                cohort = session.get(db_models.Cohort, int(proj.cohort_id))
+                if cohort is not None and cohort.ai_policy in (
+                    "enabled",
+                    "native_only",
+                    "disabled",
+                ):
+                    return str(cohort.ai_policy)
+        except Exception as exc:
+            log.debug("Project cohort AI policy lookup skipped: %s", exc)
+    policy = str(
+        get_workspace_setting(session, "ai_assistant_policy", "enabled") or "enabled"
+    ).lower()
+    if policy in ("enabled", "native_only", "disabled"):
+        return policy
+    return "enabled"
+
+
+def user_can_create_project(
+    session: Session, user: Optional[Dict[str, Any]]
+) -> Tuple[bool, Optional[str]]:
+    """Evaluate workspace project creation policy and per-user project quota."""
+    if user is None:
+        return True, None
+    if user.get("role") == "admin":
+        return True, None
+
+    uid = int(user["user_id"])
+    policy = str(
+        get_workspace_setting(session, "project_creation_policy", "all_users")
+        or "all_users"
+    ).lower()
+    if policy == "admins_only":
+        return (
+            False,
+            "Project creation is restricted to global administrators by workspace policy.",
+        )
+    if policy == "admins_and_instructors" and not user_has_any_instructor_role(
+        session, uid
+    ):
+        return (
+            False,
+            "Project creation is restricted to administrators and course instructors/TAs.",
+        )
+
+    max_projs = int(get_workspace_setting(session, "max_projects_per_user", 0) or 0)
+    if max_projs > 0:
+        owned_count = (
+            session.scalar(
+                select(func.count(db_models.Project.project_id)).where(
+                    db_models.Project.created_by == uid
+                )
+            )
+            or 0
+        )
+        if int(owned_count) >= max_projs:
+            return (
+                False,
+                f"Project quota reached ({owned_count}/{max_projs} projects). Ask an administrator to increase your quota.",
+            )
+    return True, None
 
 
 def _get_secret_key() -> bytes:
@@ -292,6 +572,7 @@ def serialize_user(
     session: Optional[Session] = None,
     *,
     memberships: Optional[List[Dict[str, Any]]] = None,
+    cohort_memberships: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """Serialize a `User` ORM instance into a safe dictionary (never exposing password/MFA secret)."""
     resolved_memberships: List[Dict[str, Any]] = []
@@ -315,11 +596,43 @@ def serialize_user(
             for pm, proj_name in rows
         ]
 
+    resolved_cohorts: List[Dict[str, Any]] = []
+    if cohort_memberships is not None:
+        resolved_cohorts = list(cohort_memberships)
+    elif session is not None:
+        try:
+            c_rows = session.execute(
+                select(
+                    db_models.CohortMember,
+                    db_models.Cohort.code,
+                    db_models.Cohort.name,
+                )
+                .join(
+                    db_models.Cohort,
+                    db_models.CohortMember.cohort_id == db_models.Cohort.cohort_id,
+                )
+                .where(db_models.CohortMember.user_id == user.user_id)
+            ).all()
+            resolved_cohorts = [
+                {
+                    "cohort_id": cm.cohort_id,
+                    "cohort_code": c_code,
+                    "cohort_name": c_name,
+                    "role": cm.role,
+                    "group_label": cm.group_label,
+                }
+                for cm, c_code, c_name in c_rows
+            ]
+        except Exception:
+            resolved_cohorts = []
+
     created_str = (
         user.created_at.isoformat()
         if hasattr(user.created_at, "isoformat")
         else str(user.created_at or "")
     )
+    explicit_mfa = getattr(user, "mfa_required", None)
+    locked_until = getattr(user, "locked_until", None)
     return {
         "user_id": user.user_id,
         "username": user.username,
@@ -329,11 +642,18 @@ def serialize_user(
         "status": user.status or "FORCE_CHANGE_PASSWORD",
         "is_active": bool(user.is_active),
         "mfa_enabled": bool(user.mfa_enabled),
+        "mfa_required": None if explicit_mfa is None else bool(int(explicit_mfa)),
         "has_invite_token": bool(user.invite_token),
+        "invite_expires_at": getattr(user, "invite_expires_at", None),
+        "expires_at": getattr(user, "expires_at", None),
+        "is_locked_out": is_account_locked(user),
+        "locked_until": locked_until,
+        "failed_login_attempts": int(getattr(user, "failed_login_attempts", 0) or 0),
         "invited_by": user.invited_by,
         "last_login_at": user.last_login_at,
         "created_at": created_str,
         "project_memberships": resolved_memberships,
+        "cohort_memberships": resolved_cohorts,
         "demo_mode": is_demo_mode(),
     }
 
@@ -437,6 +757,10 @@ def get_current_user_optional(
             user = session.get(db_models.User, user_id)
             if not user or not user.is_active or user.status == "DISABLED":
                 return None
+            if not token_version_matches(payload, user):
+                return None
+            if is_timestamp_expired(getattr(user, "expires_at", None)):
+                return None
             return serialize_user(
                 user, session=session if include_memberships else None
             )
@@ -483,11 +807,14 @@ def check_project_permission(
     user: Optional[Dict[str, Any]],
     project_id: int,
     min_role: str = "viewer",
+    *,
+    allow_locked: bool = False,
 ) -> str:
     """Verify whether `user` has at least `min_role` ('viewer', 'editor', 'admin') on `project_id`.
 
     Note: If `user` is None (e.g., internal CLI/test call without session header), allows access
-    unless `QPP_STRICT_API_AUTH=true` is set. When `user` is authenticated, enforces full RBAC.
+    unless `QPP_STRICT_API_AUTH=true` is set. When `user` is authenticated, enforces full RBAC
+    and project read-only lock/freeze state for write roles.
     """
     if user is None:
         if os.environ.get("QPP_STRICT_API_AUTH", "").lower() in ("1", "true", "yes"):
@@ -497,32 +824,52 @@ def check_project_permission(
             )
         return "admin"
 
-    if user.get("role") == "admin":
-        return "admin"
-
-    uid = int(user["user_id"])
     proj = session.get(db_models.Project, project_id)
     if not proj:
         raise HTTPException(status_code=404, detail=f"Project {project_id} not found")
 
-    if proj.created_by == uid:
+    if user.get("role") == "admin":
         return "admin"
 
+    uid = int(user["user_id"])
+    effective_role: Optional[str] = None
+
     membership = session.get(db_models.ProjectMember, (project_id, uid))
-    if not membership:
+    if membership is not None:
+        effective_role = membership.role
+    elif proj.created_by == uid:
+        effective_role = "admin"
+    elif proj.cohort_id is not None and user_is_cohort_staff(
+        session, uid, int(proj.cohort_id)
+    ):
+        # Cohort instructors/TAs can administer projects belonging to their cohort
+        effective_role = "admin"
+
+    if effective_role is None:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="You do not have access to this project. Ask an administrator for an invitation.",
         )
 
-    user_rank = PROJECT_ROLE_RANK.get(membership.role, 0)
+    user_rank = PROJECT_ROLE_RANK.get(effective_role, 0)
     required_rank = PROJECT_ROLE_RANK.get(min_role, 1)
     if user_rank < required_rank:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail=f"Insufficient project permissions: '{min_role}' role required (your role is '{membership.role}').",
+            detail=f"Insufficient project permissions: '{min_role}' role required (your role is '{effective_role}').",
         )
-    return membership.role
+
+    # Enforce read-only submission freeze/lock on write operations for non-global-admins
+    is_locked = bool(getattr(proj, "is_locked", 0))
+    if is_locked and required_rank >= PROJECT_ROLE_RANK["editor"] and not allow_locked:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=(
+                "This project is currently locked (read-only freeze). "
+                "Contact your administrator or instructor to unlock it before making changes."
+            ),
+        )
+    return effective_role
 
 
 # ---------------------------------------------------------------------------
@@ -531,6 +878,7 @@ def check_project_permission(
 
 
 _BOOTSTRAP_ADMIN_VERIFIED_KEY: Optional[tuple[int, str]] = None
+_DEFAULT_GET_DB = get_db
 
 
 def bootstrap_default_admin() -> Optional[Dict[str, str]]:
@@ -544,10 +892,12 @@ def bootstrap_default_admin() -> Optional[Dict[str, str]]:
     global _BOOTSTRAP_ADMIN_VERIFIED_KEY
     from quick_pp.database.db_connector import DBConnector
 
-    # Skip redundant DB round-trips on every login once an admin is confirmed for the live engine.
+    # Skip redundant DB round-trips on every login once an admin is confirmed for the live engine
+    # (never skip when `get_db` is monkeypatched in tests).
     current_key = (os.getpid(), DBConnector._engine_url or "")
     if (
-        DBConnector._engine is not None
+        get_db is _DEFAULT_GET_DB
+        and DBConnector._engine is not None
         and ":memory:" not in (DBConnector._engine_url or "")
         and _BOOTSTRAP_ADMIN_VERIFIED_KEY == current_key
     ):
