@@ -5,15 +5,17 @@ FROM node:20-bookworm-slim AS frontend-builder
 
 WORKDIR /app/frontend
 
-COPY quick_pp/app/frontend/package*.json ./
-RUN npm install --no-audit --no-fund
-
 COPY quick_pp/app/frontend/ ./
 
 ENV VITE_BACKEND_URL=""
 ENV NODE_OPTIONS="--max-old-space-size=4096"
 
-RUN npm run build
+# Use pre-built SvelteKit bundle from sync.sh/sync.bat when present (avoids 3+ GB Vite OOM on 4 GB droplets);
+# fall back to npm install + npm run build when building directly from clean source.
+RUN if [ ! -f build/index.js ] || [ ! -f build/client/_app/version.json ]; then \
+        npm install --no-audit --no-fund && npm run build; \
+    fi && \
+    mkdir -p node_modules
 
 
 FROM python:3.11-slim-bookworm

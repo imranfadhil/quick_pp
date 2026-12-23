@@ -56,15 +56,32 @@ if not exist "%KEY_FILE%" (
 set "SSH_OPTS=-o StrictHostKeyChecking=accept-new -o ConnectTimeout=15 -o ServerAliveInterval=5 -o ServerAliveCountMax=3 -i "%KEY_FILE%""
 set SSH_RETRIES=5
 
+REM -- Pre-build frontend locally so small/shared droplets never OOM during Docker build --
+set "PREBUILT_FE=0"
+where npm >nul 2>&1
+if %ERRORLEVEL% equ 0 if exist "%~dp0..\..\..\quick_pp\app\frontend\package.json" (
+    echo [0/5] Pre-building frontend locally ^(avoids OOM on small/shared droplet^)...
+    pushd "%~dp0..\..\..\quick_pp\app\frontend"
+    if not exist "node_modules\@sveltejs\kit" call npm install
+    set "NODE_OPTIONS=--max-old-space-size=4096"
+    call npm run build
+    set "NODE_OPTIONS="
+    popd
+    if exist "%~dp0..\..\..\quick_pp\app\frontend\build\index.js" if exist "%~dp0..\..\..\quick_pp\app\frontend\build\client\_app\version.json" set "PREBUILT_FE=1"
+)
+
 REM -- Package code + minimal Volve/Costa seed files -------------------
 echo [1/5] Packaging demo project and Volve/Costa seed files...
 set "TAR_TMP=%TEMP%\%PROJECT_NAME%.tar"
 if defined PROJECT_NAME if exist "%TAR_TMP%" del "%TAR_TMP%"
+set "FE_BUILD_EXCLUDE=--exclude=quick_pp/app/frontend/build"
+if %PREBUILT_FE% equ 1 set "FE_BUILD_EXCLUDE="
 pushd "%~dp0..\..\.."
 tar -cf "%TAR_TMP%" ^
     --exclude="node_modules" ^
     --exclude=".svelte-kit" ^
-    --exclude="quick_pp/app/frontend/build" ^
+    --exclude="quick_pp/app/frontend/build.stale.*" ^
+    %FE_BUILD_EXCLUDE% ^
     --exclude="__pycache__" ^
     --exclude=".pytest_cache" ^
     --exclude=".mypy_cache" ^
@@ -73,6 +90,7 @@ tar -cf "%TAR_TMP%" ^
     --exclude="*.log" ^
     pyproject.toml README.md quick_pp ^
     deploy/demo/Dockerfile ^
+    deploy/demo/Dockerfile.dockerignore ^
     deploy/demo/docker-compose.yaml ^
     deploy/demo/nginx.conf ^
     deploy/demo/start_demo.sh ^
@@ -115,7 +133,7 @@ echo [OK] Uploaded.
 
 REM -- Extract and write demo .env -------------------------------------
 echo [4/5] Extracting and configuring %REMOTE_DIR%/.env...
-call :ssh_run "cd %REMOTE_DIR% && tar -xf demo_app.tar && rm -f demo_app.tar"
+call :ssh_run "cd %REMOTE_DIR% && rm -rf quick_pp/app/frontend/build && tar -xf demo_app.tar && rm -f demo_app.tar"
 if %ERRORLEVEL% neq 0 (
     echo [ERROR] Extraction failed.
     exit /b 1

@@ -109,14 +109,49 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# -- Pre-build frontend locally so small/shared droplets never OOM during Docker build --
+FRONTEND_DIR="${REPO_ROOT}/quick_pp/app/frontend"
+PREBUILT_FE=0
+if command -v npm >/dev/null 2>&1 && [[ -f "${FRONTEND_DIR}/package.json" ]]; then
+  FE_NEEDS_BUILD=0
+  if [[ "$BUILD" -eq 1 ]] || [[ ! -f "${FRONTEND_DIR}/build/index.js" ]] || [[ ! -f "${FRONTEND_DIR}/build/client/_app/version.json" ]] || [[ -z "$(ls -A "${FRONTEND_DIR}/build/client/_app/immutable/nodes" 2>/dev/null)" ]] || [[ -n "$(find "${FRONTEND_DIR}/src" -newer "${FRONTEND_DIR}/build/client/_app/version.json" 2>/dev/null | head -n 1)" ]]; then
+    FE_NEEDS_BUILD=1
+  fi
+  if [[ "$FE_NEEDS_BUILD" -eq 1 ]]; then
+    echo "[0/5] Pre-building frontend locally (avoids OOM on small/shared droplet)..."
+    (
+      cd "$FRONTEND_DIR"
+      if [[ ! -d node_modules/@sveltejs/kit ]]; then
+        npm install
+      fi
+      # On FUSE/NTFS mounts, open files in build/ become .fuse_hidden* and cause adapter-node rmdir ENOTEMPTY.
+      if [[ -d build ]]; then
+        rm -rf build 2>/dev/null || mv build "build.stale.$$"
+      fi
+      NODE_OPTIONS="--max-old-space-size=4096" npm run build
+      rm -rf build.stale.* 2>/dev/null || true
+    )
+  else
+    echo "[0/5] Local frontend build is up to date (skipping rebuild)."
+  fi
+  if [[ -f "${FRONTEND_DIR}/build/index.js" && -f "${FRONTEND_DIR}/build/client/_app/version.json" ]]; then
+    PREBUILT_FE=1
+  fi
+fi
+
 # -- Package code + minimal Volve/Costa seed files -------------------
 echo "[1/5] Packaging demo project and Volve/Costa seed files..."
+TAR_EXTRA_EXCLUDES=()
+if [[ "$PREBUILT_FE" -eq 0 ]]; then
+  TAR_EXTRA_EXCLUDES+=(--exclude="quick_pp/app/frontend/build")
+fi
 tar -cf "$TAR_TMP" \
   --warning=no-file-changed \
   -C "$REPO_ROOT" \
   --exclude="node_modules" \
   --exclude=".svelte-kit" \
-  --exclude="quick_pp/app/frontend/build" \
+  --exclude="quick_pp/app/frontend/build.stale.*" \
+  "${TAR_EXTRA_EXCLUDES[@]}" \
   --exclude="__pycache__" \
   --exclude=".pytest_cache" \
   --exclude=".mypy_cache" \
@@ -126,6 +161,7 @@ tar -cf "$TAR_TMP" \
   --exclude="*.log" \
   pyproject.toml README.md quick_pp \
   deploy/demo/Dockerfile \
+  deploy/demo/Dockerfile.dockerignore \
   deploy/demo/docker-compose.yaml \
   deploy/demo/nginx.conf \
   deploy/demo/start_demo.sh \
@@ -159,7 +195,7 @@ echo "[OK] Uploaded."
 
 # -- Extract and write demo .env -------------------------------------
 echo "[4/5] Extracting and configuring ${REMOTE_DIR}/.env..."
-if ! ssh_run "cd '${REMOTE_DIR}' && tar -xf demo_app.tar && rm -f demo_app.tar"; then
+if ! ssh_run "cd '${REMOTE_DIR}' && rm -rf quick_pp/app/frontend/build && tar -xf demo_app.tar && rm -f demo_app.tar"; then
   echo "[ERROR] Extraction failed." >&2
   exit 1
 fi
