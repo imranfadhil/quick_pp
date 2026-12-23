@@ -687,7 +687,6 @@ def test_roundtrip_inspect_and_import_handover_package(db_session, tmp_path):
 def test_handover_import_persists_in_list_projects_for_non_admin_and_preserves_well_config(
     db_session, tmp_path, monkeypatch
 ):
-    import asyncio
 
     from fastapi import Response
     from starlette.datastructures import Headers
@@ -790,7 +789,7 @@ def test_handover_import_persists_in_list_projects_for_non_admin_and_preserves_w
 
     # Before import, non-admin user cannot see Legacy_Guillemot in list_projects
     resp = Response()
-    initial_projects = asyncio.run(db_service.list_projects(DummyReq(), resp))
+    initial_projects = db_service.list_projects(DummyReq(), resp)
     assert resp.headers.get("Cache-Control") == "no-store, no-cache, must-revalidate"
     assert [p["name"] for p in initial_projects] == []
 
@@ -824,7 +823,7 @@ def test_handover_import_persists_in_list_projects_for_non_admin_and_preserves_w
     assert res_existing["project_id"] == unowned_proj.project_id
 
     # Both newly created AND merged projects must persist in list_projects for the non-admin user!
-    after_projects = asyncio.run(db_service.list_projects(DummyReq(), Response()))
+    after_projects = db_service.list_projects(DummyReq(), Response())
     listed_names = {p["name"] for p in after_projects}
     assert "Guillemot_New" in listed_names
     assert "Legacy_Guillemot" in listed_names

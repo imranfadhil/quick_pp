@@ -18,6 +18,7 @@ Key capabilities:
    zone-level reservoir summary metrics and in-place volumes.
 """
 
+import os
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 import matplotlib.pyplot as plt
@@ -54,6 +55,22 @@ from quick_pp.saturation import (
     swe_from_swt,
 )
 from quick_pp.utils import length_a_b, line_intersection, min_max_line, remove_outliers
+
+MAX_MC_VOLUMETRIC_TRIALS = 50_000
+MAX_MC_LOG_REALIZATIONS = 250
+
+
+def _clamp_mc_volumetric_trials(n_try: int) -> int:
+    raw_cap = os.environ.get("QPP_MAX_MC_VOLUMETRIC_TRIALS", "").strip()
+    cap = max(100, int(raw_cap)) if raw_cap.isdigit() else MAX_MC_VOLUMETRIC_TRIALS
+    return max(10, min(int(n_try), cap))
+
+
+def _clamp_mc_log_realizations(n_samples: int) -> int:
+    raw_cap = os.environ.get("QPP_MAX_MC_LOG_REALIZATIONS", "").strip()
+    cap = max(10, int(raw_cap)) if raw_cap.isdigit() else MAX_MC_LOG_REALIZATIONS
+    return max(5, min(int(n_samples), cap))
+
 
 DEFAULT_LOG_PARAM_BOUNDS: Dict[str, Tuple[float, ...]] = {
     "a": (0.8, 1.2, 1.0, 0.1),
@@ -343,6 +360,7 @@ def mc_volumetric_uncertainty(
         Inducing Rank Correlation Among Input Variables. Communications in
         Statistics - Simulation and Computation, 11(3), 311-334.
     """
+    n_try = _clamp_mc_volumetric_trials(n_try)
     percentile = percentile or [10, 50, 90]
     ftype = str(fluid_type or "oil").strip().lower()
     if ftype not in ("oil", "gas"):
@@ -531,7 +549,13 @@ def _vectorized_waxman_smits_saturation(
         Qv_arr = np.where(np.isfinite(Qv_arr) & (Qv_arr >= 0.0), Qv_arr, 0.3)
 
     rhs = a_arr * (safe_phit ** (-m_arr)) * safe_rw / safe_rt
-    if clip_upper is None:
+    bq_term = safe_rw * B_arr * Qv_arr
+    # Closed-form quadratic root for standard n = 2.0 (Waxman & Smits, 1968):
+    # Sw^2 + (Rw * B * Qv) * Sw - rhs = 0  =>  Sw = (-b + sqrt(b^2 + 4*rhs)) / 2
+    if np.all(np.abs(n_arr - 2.0) < 1e-6):
+        disc = np.maximum(bq_term * bq_term + 4.0 * np.maximum(rhs, 0.0), 0.0)
+        swt = 0.5 * (-bq_term + np.sqrt(disc))
+    elif clip_upper is None:
         # Guaranteed bracketed bisection supporting unclipped Sw > 1.0 for ratio anchoring
         lo = np.zeros_like(rhs, dtype=float)
         hi = np.clip(
@@ -544,7 +568,7 @@ def _vectorized_waxman_smits_saturation(
         )
         for _ in range(n_iter):
             mid = 0.5 * (lo + hi)
-            fx = (mid**n_arr) + safe_rw * B_arr * Qv_arr * (mid ** (n_arr - 1.0)) - rhs
+            fx = (mid**n_arr) + bq_term * (mid ** (n_arr - 1.0)) - rhs
             lo = np.where(fx < 0.0, mid, lo)
             hi = np.where(fx < 0.0, hi, mid)
         swt = 0.5 * (lo + hi)
@@ -552,7 +576,7 @@ def _vectorized_waxman_smits_saturation(
         swt = np.ones_like(rhs, dtype=float)
         swt_i = np.zeros_like(rhs, dtype=float)
         for _ in range(n_iter):
-            fx = (swt**n_arr) + safe_rw * B_arr * Qv_arr * (swt ** (n_arr - 1.0)) - rhs
+            fx = (swt**n_arr) + bq_term * (swt ** (n_arr - 1.0)) - rhs
             delta_sat = np.abs(swt - swt_i) * 0.5
             swt_i = swt
             swt = np.where(fx < 0.0, swt + delta_sat, swt - delta_sat)
@@ -739,6 +763,7 @@ def run_log_uncertainty(
         Experimental Bases for the Dual-Water Model for Interpretation of Shaly
         Sands. Society of Petroleum Engineers Journal, 24(2), 153-168.
     """
+    n_samples = _clamp_mc_log_realizations(n_samples)
     out_df = df.copy()
     n_rows = len(out_df)
     if n_rows == 0:

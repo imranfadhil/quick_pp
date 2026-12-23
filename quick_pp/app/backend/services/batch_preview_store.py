@@ -11,6 +11,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import shutil
 import tempfile
 import threading
@@ -24,10 +25,25 @@ logger = logging.getLogger(__name__)
 
 PREVIEW_ID_RE = re.compile(r"^[A-Za-z0-9_-]{16,128}$")
 DEFAULT_TTL_SECONDS = 1800
-DEFAULT_MAX_PREVIEWS = 32
-DEFAULT_MAX_BYTES = 512 * 1024 * 1024
+DEFAULT_MAX_PREVIEWS = 128
+DEFAULT_MAX_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB
+_ACTIVE_PREVIEW_STATUSES = frozenset({"running", "queued"})
 
 _store_lock = threading.RLock()
+
+
+def _default_max_previews() -> int:
+    raw = os.environ.get("QPP_BATCH_PREVIEW_MAX_COUNT", "").strip()
+    if raw.isdigit() and int(raw) >= 1:
+        return int(raw)
+    return DEFAULT_MAX_PREVIEWS
+
+
+def _default_max_bytes() -> int:
+    raw = os.environ.get("QPP_BATCH_PREVIEW_MAX_BYTES", "").strip()
+    if raw.isdigit() and int(raw) >= 1024 * 1024:
+        return int(raw)
+    return DEFAULT_MAX_BYTES
 
 
 def _safe_segment(value: str) -> str:
@@ -52,13 +68,17 @@ class DurableBatchPreviewStore:
         self,
         root_dir: Optional[Path] = None,
         ttl_seconds: int = DEFAULT_TTL_SECONDS,
-        max_previews: int = DEFAULT_MAX_PREVIEWS,
-        max_bytes: int = DEFAULT_MAX_BYTES,
+        max_previews: Optional[int] = None,
+        max_bytes: Optional[int] = None,
     ) -> None:
         self.root_dir = Path(root_dir) if root_dir is not None else _default_root_dir()
         self.ttl_seconds = ttl_seconds
-        self.max_previews = max_previews
-        self.max_bytes = max_bytes
+        self.max_previews = (
+            int(max_previews) if max_previews is not None else _default_max_previews()
+        )
+        self.max_bytes = (
+            int(max_bytes) if max_bytes is not None else _default_max_bytes()
+        )
 
     def _validate_preview_id(self, preview_id: str) -> str:
         if not PREVIEW_ID_RE.match(preview_id or ""):
@@ -126,7 +146,8 @@ class DurableBatchPreviewStore:
     def _enforce_capacity(self, incoming_bytes: int = 0) -> None:
         if not self.root_dir.exists():
             return
-        entries: List[Tuple[float, Path, int]] = []
+        evictable: List[Tuple[float, Path, int]] = []
+        active_count = 0
         total_bytes = 0
         for child in self.root_dir.iterdir():
             if not child.is_dir():
@@ -135,19 +156,26 @@ class DurableBatchPreviewStore:
             total_bytes += size
             manifest_file = child / "manifest.json"
             created_at = 0.0
+            status = ""
             if manifest_file.exists():
                 try:
                     data = json.loads(manifest_file.read_text(encoding="utf-8"))
                     created_at = float(data.get("created_at", 0.0))
+                    status = str(data.get("status") or "").strip().lower()
                 except (OSError, ValueError, TypeError):
                     created_at = 0.0
-            entries.append((created_at, child, size))
-        entries.sort(key=lambda item: item[0])
-        while entries and (
-            len(entries) >= self.max_previews
+                    status = ""
+            # Never delete an in-flight student preview directory under concurrent load.
+            if status in _ACTIVE_PREVIEW_STATUSES:
+                active_count += 1
+                continue
+            evictable.append((created_at, child, size))
+        evictable.sort(key=lambda item: item[0])
+        while evictable and (
+            (active_count + len(evictable)) >= self.max_previews
             or (total_bytes + incoming_bytes) > self.max_bytes
         ):
-            _, oldest_dir, oldest_size = entries.pop(0)
+            _, oldest_dir, oldest_size = evictable.pop(0)
             shutil.rmtree(oldest_dir, ignore_errors=True)
             total_bytes = max(0, total_bytes - oldest_size)
 
@@ -190,7 +218,8 @@ class DurableBatchPreviewStore:
         self, preview_id: str, manifest: Dict[str, Any]
     ) -> None:
         mpath = self._manifest_path(preview_id)
-        tmp_path = mpath.with_suffix(".json.tmp")
+        tmp_name = f".{mpath.name}.{os.getpid()}.{threading.get_ident()}.{secrets.token_hex(4)}.tmp"
+        tmp_path = mpath.with_name(tmp_name)
         tmp_path.write_text(json.dumps(manifest, allow_nan=False), encoding="utf-8")
         tmp_path.replace(mpath)
 

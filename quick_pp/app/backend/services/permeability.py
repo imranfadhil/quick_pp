@@ -32,7 +32,7 @@ def _perm_records(perm) -> List[Dict[str, Optional[float]]]:
     summary="Estimate Choo permeability",
     operation_id="estimate_choo_permeability",
 )
-async def estimate_perm_choo(
+def estimate_perm_choo(
     inputs: PermChInputData,
 ) -> List[Dict[str, Optional[float]]]:
     """Estimate permeability using the Choo empirical model."""
@@ -61,7 +61,7 @@ async def estimate_perm_choo(
     summary="Estimate Timur permeability",
     operation_id="estimate_timur_permeability",
 )
-async def estimate_perm_timur(
+def estimate_perm_timur(
     inputs: PermOthersInputData,
 ) -> List[Dict[str, Optional[float]]]:
     """Estimate permeability using the Timur (1968) empirical equation."""
@@ -82,7 +82,7 @@ async def estimate_perm_timur(
     summary="Estimate Tixier permeability",
     operation_id="estimate_tixier_permeability",
 )
-async def estimate_perm_tixier(
+def estimate_perm_tixier(
     inputs: PermOthersInputData,
 ) -> List[Dict[str, Optional[float]]]:
     """Estimate permeability using the Tixier (1949) empirical correlation."""
@@ -105,7 +105,7 @@ async def estimate_perm_tixier(
     summary="Estimate Coates permeability",
     operation_id="estimate_coates_permeability",
 )
-async def estimate_perm_coates(
+def estimate_perm_coates(
     inputs: PermOthersInputData,
 ) -> List[Dict[str, Optional[float]]]:
     """Estimate permeability using the Coates (1974) empirical correlation."""
@@ -133,7 +133,7 @@ async def estimate_perm_coates(
     summary="Estimate Morris-Biggs permeability",
     operation_id="estimate_morris_biggs_permeability",
 )
-async def estimate_perm_morris_biggs(
+def estimate_perm_morris_biggs(
     inputs: PermOthersInputData,
 ) -> List[Dict[str, Optional[float]]]:
     """Estimate permeability using the Morris-Biggs (1967) correlation."""
@@ -156,7 +156,7 @@ async def estimate_perm_morris_biggs(
     summary="Estimate Kozeny-Carman permeability",
     operation_id="estimate_kozeny_carman_permeability",
 )
-async def estimate_perm_kozeny_carman(
+def estimate_perm_kozeny_carman(
     inputs: PermOthersInputData,
 ) -> List[Dict[str, Optional[float]]]:
     """Estimate permeability using the Kozeny-Carman equation."""

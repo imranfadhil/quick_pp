@@ -71,7 +71,7 @@ def _clean_json_records(df: pd.DataFrame) -> List[Dict[str, Any]]:
     operation_id="calculate_reservoir_summary",
     response_model=List[Dict],
 )
-async def calculate_reservoir_summary_(inputs: InputData):
+def calculate_reservoir_summary_(inputs: InputData):
     """
     Calculates reservoir summary statistics based on input petrophysical data.
     Args:
@@ -117,7 +117,7 @@ async def calculate_reservoir_summary_(inputs: InputData):
     summary="Calculate Stochastic Reservoir Summary & LHS Log Uncertainty (P10/P50/P90)",
     operation_id="calculate_stochastic_reservoir_summary",
 )
-async def calculate_stochastic_reservoir_summary_(inputs: UncertaintyInputData):
+def calculate_stochastic_reservoir_summary_(inputs: UncertaintyInputData):
     """Run Latin Hypercube petrophysical & volumetric uncertainty (Carbonate or SandSiltClay + Waxman-Smits/Archie)
     and return P10/P50/P90 CPI curves (`SW_P10`, `SW_P50`, `SW_P90`, `PHIT_P10`, `PHIT_P50`, `PHIT_P90`, etc.),
     stochastic reservoir summary table, and zone-level P10/P50/P90 STOIIP volumes.
@@ -192,7 +192,7 @@ async def calculate_stochastic_reservoir_summary_(inputs: UncertaintyInputData):
     summary="Upscale (Block) Fine-Scale CPI Logs to Cellular Grid Resolution for Static Geomodeling Handover",
     operation_id="upscale_cpi_logs",
 )
-async def upscale_cpi_logs_(inputs: UpscaleInputData):
+def upscale_cpi_logs_(inputs: UpscaleInputData):
     """Upscale fine-scale CPI well logs onto cellular grid resolutions using petrophysically rigorous
     averaging schemes:
       - Thickness-weighted arithmetic average for porosity ($\\phi$) and shale volume ($V_{sh}$)

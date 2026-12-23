@@ -10,9 +10,11 @@ Provides RBAC-protected endpoints under ``/api/v1/projects/{project_id}/batch-ev
 from __future__ import annotations
 
 import logging
+import os
 import secrets
 import threading
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
@@ -359,6 +361,25 @@ def create_batch_template(
     return {"template": result}
 
 
+_LOCAL_BATCH_PREVIEW_POOL: Optional[ThreadPoolExecutor] = None
+_LOCAL_BATCH_PREVIEW_POOL_LOCK = threading.Lock()
+
+
+def _get_local_batch_preview_pool() -> ThreadPoolExecutor:
+    """Return a bounded thread pool for non-Redis/local batch preview execution."""
+    global _LOCAL_BATCH_PREVIEW_POOL
+    if _LOCAL_BATCH_PREVIEW_POOL is None:
+        with _LOCAL_BATCH_PREVIEW_POOL_LOCK:
+            if _LOCAL_BATCH_PREVIEW_POOL is None:
+                raw = os.environ.get("QPP_LOCAL_BATCH_PREVIEW_WORKERS", "").strip()
+                workers = max(1, min(4, int(raw))) if raw.isdigit() else 2
+                _LOCAL_BATCH_PREVIEW_POOL = ThreadPoolExecutor(
+                    max_workers=workers,
+                    thread_name_prefix="qpp-batch-preview",
+                )
+    return _LOCAL_BATCH_PREVIEW_POOL
+
+
 @router.post("/preview", summary="Start a durable batch evaluation preview job")
 def start_batch_evaluation_preview(
     req: BatchEvaluationRequest,
@@ -382,10 +403,11 @@ def start_batch_evaluation_preview(
 
     pairs_count = len(dict.fromkeys(req.well_names)) * len(dict.fromkeys(req.zones))
     preview_id = secrets.token_urlsafe(24)
+    req_dump = req.model_dump(mode="json")
     batch_preview_store.create(
         preview_id=preview_id,
         project_id=ctx.project_id,
-        request_payload=req.model_dump(mode="json"),
+        request_payload=req_dump,
         total=pairs_count,
         status="running",
     )
@@ -393,13 +415,24 @@ def start_batch_evaluation_preview(
     if sync:
         _run_batch_preview_job(ctx.project_id, preview_id, req)
     else:
-        worker = threading.Thread(
-            target=_run_batch_preview_job,
-            args=(ctx.project_id, preview_id, req.model_copy(deep=True)),
-            daemon=True,
-            name=f"qpp-batch-{preview_id[:8]}",
-        )
-        worker.start()
+        from quick_pp.app.backend.services.job_manager import get_job_manager
+
+        mgr = get_job_manager()
+        if mgr.uses_redis:
+            mgr.submit_task(
+                project_id=ctx.project_id,
+                job_type="batch_evaluation_preview",
+                task_name="batch_evaluation_preview",
+                task_payload={"preview_id": preview_id, "request": req_dump},
+                initial_stage="Queued multi-well batch evaluation preview...",
+            )
+        else:
+            _get_local_batch_preview_pool().submit(
+                _run_batch_preview_job,
+                ctx.project_id,
+                preview_id,
+                req.model_copy(deep=True),
+            )
 
     manifest = _load_manifest_or_404(ctx.project_id, preview_id)
     return _serialize_job_status(manifest)

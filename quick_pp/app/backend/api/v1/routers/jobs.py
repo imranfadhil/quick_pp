@@ -389,7 +389,9 @@ def _load_project_name_map() -> Dict[int, str]:
     operation_id="list_admin_jobs_v1",
 )
 def list_admin_jobs_v1(
-    limit: int = Query(100, ge=1, le=500, description="Maximum number of jobs to return"),
+    limit: int = Query(
+        100, ge=1, le=500, description="Maximum number of jobs to return"
+    ),
     status: Optional[str] = Query(
         None,
         description="Optional filter: all, active, queued, running, completed, failed, cancelled",

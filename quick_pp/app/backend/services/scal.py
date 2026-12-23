@@ -458,7 +458,7 @@ class PcLabToReservoirInput(BaseModel):
     summary="Evaluate Two-Phase Relative Permeability Curves (Water-Oil, Gas-Oil, Gas-Water)",
     operation_id="evaluate_scal_relperm",
 )
-async def evaluate_relperm_endpoint(inputs: RelPermEvalInput):
+def evaluate_relperm_endpoint(inputs: RelPermEvalInput):
     """Compute relative permeability, fractional flow, Welge tangent, and Craig wettability diagnostics."""
     try:
         fs = (inputs.fluid_system or "water_oil").strip().lower()
@@ -708,7 +708,7 @@ async def evaluate_relperm_endpoint(inputs: RelPermEvalInput):
     summary="Fit Corey, Brooks-Corey, or LET Relative Permeability Model to SCAL Data",
     operation_id="fit_scal_relperm",
 )
-async def fit_relperm_endpoint(inputs: RelPermFitInput):
+def fit_relperm_endpoint(inputs: RelPermFitInput):
     """Calibrate two-phase relative permeability parameters to experimental SCAL plug data."""
     try:
         res = fit_relperm(
@@ -799,7 +799,7 @@ class RelPermByRockTypeInput(BaseModel):
     summary="Fit one rel-perm parameter set per rock type from several measured tests",
     operation_id="fit_scal_relperm_by_rock_type",
 )
-async def fit_relperm_by_rt_endpoint(inputs: RelPermByRockTypeInput):
+def fit_relperm_by_rt_endpoint(inputs: RelPermByRockTypeInput):
     """Normalise each test by its own end points, pool per rock type, fit the shape, and average the end points."""
     try:
         for s in inputs.samples:
@@ -840,7 +840,7 @@ async def fit_relperm_by_rt_endpoint(inputs: RelPermByRockTypeInput):
     summary="Generate Eclipse / Intersect SWOF Saturation Table",
     operation_id="generate_scal_swof_table",
 )
-async def generate_swof_endpoint(inputs: SWOFTableInput):
+def generate_swof_endpoint(inputs: SWOFTableInput):
     """Generate a two-phase water-oil relative permeability & capillary pressure SWOF table."""
     try:
         res = generate_swof_table(
@@ -881,7 +881,7 @@ async def generate_swof_endpoint(inputs: SWOFTableInput):
     summary="Generate Eclipse / Intersect SGOF Saturation Table",
     operation_id="generate_scal_sgof_table",
 )
-async def generate_sgof_endpoint(inputs: SGOFTableInput):
+def generate_sgof_endpoint(inputs: SGOFTableInput):
     """Generate a two-phase gas-oil relative permeability & capillary pressure SGOF table."""
     try:
         res = generate_sgof_table(
@@ -921,7 +921,7 @@ async def generate_sgof_endpoint(inputs: SGOFTableInput):
     summary="Generate Two-Phase Gas-Water SWFN / SGFN Simulator Tables",
     operation_id="generate_scal_swgf_tables",
 )
-async def generate_swgf_endpoint(inputs: SWGFTableInput):
+def generate_swgf_endpoint(inputs: SWGFTableInput):
     """Generate coupled SWFN + SGFN tables for dry-gas / gas-water reservoirs."""
     try:
         res = generate_swgf_tables(
@@ -961,7 +961,7 @@ async def generate_swgf_endpoint(inputs: SWGFTableInput):
     summary="Evaluate 3-Phase Oil Relative Permeability Grid (Stone I, Stone II, Baker)",
     operation_id="evaluate_scal_three_phase",
 )
-async def evaluate_three_phase_endpoint(inputs: ThreePhaseEvalInput):
+def evaluate_three_phase_endpoint(inputs: ThreePhaseEvalInput):
     """Evaluate 3-phase kro(Sw, Sg) over the ternary simplex and verify KROW(Swc) == KROG(0)."""
     try:
         swof_df = generate_swof_table(
@@ -1019,7 +1019,7 @@ async def evaluate_three_phase_endpoint(inputs: ThreePhaseEvalInput):
     summary="Generate Low (P10) / Base (P50) / High (P90) SCAL Uncertainty Envelopes",
     operation_id="evaluate_scal_uncertainty",
 )
-async def evaluate_scal_uncertainty_endpoint(inputs: ScalUncertaintyInput):
+def evaluate_scal_uncertainty_endpoint(inputs: ScalUncertaintyInput):
     """Compute Low/Base/High SCAL parameter cases and curve envelopes."""
     try:
         cases = generate_scal_uncertainty_cases(
@@ -1156,7 +1156,7 @@ async def evaluate_scal_uncertainty_endpoint(inputs: ScalUncertaintyInput):
     summary="Calibrate Land Trapping & Evaluate Killough / Carlson Scanning Curves",
     operation_id="evaluate_scal_hysteresis",
 )
-async def evaluate_scal_hysteresis_endpoint(inputs: HysteresisEvalInput):
+def evaluate_scal_hysteresis_endpoint(inputs: HysteresisEvalInput):
     """Calibrate Land's C and evaluate drainage, imbibition, and scanning curves."""
     try:
         if inputs.s_init and inputs.s_trapped:
@@ -1238,7 +1238,7 @@ async def evaluate_scal_hysteresis_endpoint(inputs: HysteresisEvalInput):
     summary="Fit Rock-Quality Correlation for ENDSCALE Endpoints (Sor, Sorg, krw_max, krg_max)",
     operation_id="fit_scal_endpoint_correlation",
 )
-async def fit_endpoint_correlation_endpoint(inputs: EndpointCorrelationInput):
+def fit_endpoint_correlation_endpoint(inputs: EndpointCorrelationInput):
     """Fit an empirical porosity/permeability correlation for dynamic ENDSCALE endpoints."""
     try:
         return fit_endpoint_rock_quality_correlation(
@@ -1259,7 +1259,7 @@ async def fit_endpoint_correlation_endpoint(inputs: EndpointCorrelationInput):
     summary="Estimate a Log-Based Effective Confining Stress Profile",
     operation_id="estimate_scal_stress_profile",
 )
-async def estimate_stress_profile_endpoint(inputs: StressProfileInput):
+def estimate_stress_profile_endpoint(inputs: StressProfileInput):
     """Estimate vertical, pore, and equivalent effective confining stress from logs."""
     try:
         if not (len(inputs.md) == len(inputs.tvd) == len(inputs.rhob)):
@@ -1320,7 +1320,7 @@ async def estimate_stress_profile_endpoint(inputs: StressProfileInput):
     summary="Apply Overburden, Klinkenberg, and Clay-Bound Water Corrections to Core Data",
     operation_id="apply_scal_core_corrections",
 )
-async def apply_core_corrections_endpoint(inputs: CoreCorrectionsInput):
+def apply_core_corrections_endpoint(inputs: CoreCorrectionsInput):
     """Correct ambient laboratory core plug porosity, permeability, and saturation to reservoir conditions."""
     try:
         df = pd.DataFrame(inputs.data)
@@ -1435,7 +1435,7 @@ def _resolve_column_exact(df: pd.DataFrame, name: str) -> Optional[str]:
     summary="Calibrate an Anchored Grain / Matrix Density Correlation from Core (project-scoped)",
     operation_id="fit_scal_grain_density_correlation",
 )
-async def fit_grain_density_correlation_endpoint(inputs: GrainDensityCorrelationInput):
+def fit_grain_density_correlation_endpoint(inputs: GrainDensityCorrelationInput):
     """Fit a field/project-scoped grain density correlation ``rho_ma = rho_ma_clean + k*(driver - driver_clean)``.
 
     Regresses measured core grain density (CGD) against a log driver (CGR = Th + K preferred,
@@ -1567,7 +1567,7 @@ class GrainDensityMultivariateInput(BaseModel):
     summary="Calibrate a Multi-Log Ridge/Huber Grain Density Correlation from Core",
     operation_id="fit_scal_grain_density_correlation_multivariate",
 )
-async def fit_grain_density_correlation_multivariate_endpoint(
+def fit_grain_density_correlation_multivariate_endpoint(
     inputs: GrainDensityMultivariateInput,
 ):
     """Fit a ridge / Huber-robust multi-driver grain density correlation.
@@ -1664,7 +1664,7 @@ async def fit_grain_density_correlation_multivariate_endpoint(
     summary="Convert Laboratory Capillary Pressure to Reservoir Conditions",
     operation_id="convert_pc_lab_to_reservoir",
 )
-async def convert_pc_lab_to_reservoir_endpoint(inputs: PcLabToReservoirInput):
+def convert_pc_lab_to_reservoir_endpoint(inputs: PcLabToReservoirInput):
     """Scale laboratory capillary pressure (MICP / porous plate / centrifuge) to reservoir IFT and wettability."""
     try:
         pc_arr = np.asarray(inputs.pc_lab, dtype=float)

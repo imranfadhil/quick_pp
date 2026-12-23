@@ -449,6 +449,29 @@ def task_report_generate(
         ) from exc
 
 
+def task_batch_evaluation_preview(
+    job_ctx: JobContext, payload: Dict[str, Any]
+) -> Dict[str, Any]:
+    """Execute a multi-well batch evaluation preview job on the shared worker queue."""
+    from quick_pp.app.backend.api.v1.routers.batch_evaluation import (
+        _run_batch_preview_job,
+    )
+    from quick_pp.app.backend.services.workspace import BatchEvaluationRequest
+
+    preview_id = str(payload.get("preview_id") or "")
+    req_data = dict(payload.get("request") or {})
+    if not preview_id:
+        raise ValueError("Missing preview_id for batch_evaluation_preview task.")
+    req = BatchEvaluationRequest.model_validate(req_data)
+    job_ctx.check_cancelled()
+    job_ctx.update_progress(
+        10, f"Running batch evaluation preview {preview_id[:8]}...", force=True
+    )
+    _run_batch_preview_job(job_ctx.project_id, preview_id, req)
+    job_ctx.update_progress(100, "Batch evaluation preview completed.", force=True)
+    return {"preview_id": preview_id, "project_id": job_ctx.project_id}
+
+
 TaskHandler = Callable[[JobContext, Dict[str, Any]], Optional[Dict[str, Any]]]
 
 TASK_REGISTRY: Dict[str, TaskHandler] = {
@@ -457,6 +480,7 @@ TASK_REGISTRY: Dict[str, TaskHandler] = {
     "import_handover": task_import_handover,
     "multi_well_compute": task_multi_well_compute,
     "report_generate": task_report_generate,
+    "batch_evaluation_preview": task_batch_evaluation_preview,
 }
 
 
@@ -475,6 +499,7 @@ def dispatch_registered_task(
 __all__ = [
     "TASK_REGISTRY",
     "dispatch_registered_task",
+    "task_batch_evaluation_preview",
     "task_export_deliverables",
     "task_export_preflight",
     "task_import_handover",

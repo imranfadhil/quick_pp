@@ -141,7 +141,7 @@ def _generate_well_plot_sync(
     "/projects/{project_id}/wells/{well_name}/log",
     summary="Generate well log plot directly",
 )
-async def get_well_log_plot(
+def get_well_log_plot(
     project_id: int,
     well_name: str,
     min_depth: Optional[float] = None,
@@ -167,7 +167,7 @@ async def get_well_log_plot(
     "/projects/{project_id}/wells/{well_name}/log/generate",
     summary="Generate well log plot synchronously",
 )
-async def initiate_well_log_generation(
+def initiate_well_log_generation(
     project_id: int,
     well_name: str,
     min_depth: Optional[float] = None,

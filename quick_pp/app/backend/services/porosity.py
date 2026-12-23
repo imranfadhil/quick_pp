@@ -52,7 +52,7 @@ def _safe_float(val) -> Optional[float]:
     ),
     operation_id="estimate_density_porosity",
 )
-async def estimate_phit_den(inputs: InputData) -> List[Dict[str, Optional[float]]]:
+def estimate_phit_den(inputs: InputData) -> List[Dict[str, Optional[float]]]:
     """
     Estimates density porosity (PHID) for a set of input data using a sand-silt-clay (SSC) model.
     This asynchronous function receives input containing neutron porosity (nphi) and bulk density (rhob) measurements,
@@ -130,7 +130,7 @@ async def estimate_phit_den(inputs: InputData) -> List[Dict[str, Optional[float]
     ),
     operation_id="estimate_total_porosity",
 )
-async def estimate_phit_neu_den(inputs: InputData) -> List[Dict[str, Optional[float]]]:
+def estimate_phit_neu_den(inputs: InputData) -> List[Dict[str, Optional[float]]]:
     """
     This asynchronous endpoint receives input data containing neutron porosity (NPHI) and bulk density (RHOB)
     measurements, along with reference points for dry sand, silt, clay, and fluid, and applies a crossplot
@@ -236,7 +236,7 @@ async def estimate_phit_neu_den(inputs: InputData) -> List[Dict[str, Optional[fl
     ),
     operation_id="estimate_shale_porosity",
 )
-async def estimate_shale_porosity_(
+def estimate_shale_porosity_(
     inputs: ShalePorosityInput,
 ) -> List[Dict[str, Optional[float]]]:
     """

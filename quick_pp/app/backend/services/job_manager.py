@@ -38,11 +38,25 @@ logger = logging.getLogger(__name__)
 
 JOB_ID_RE = re.compile(r"^[A-Za-z0-9_-]{12,128}$")
 DEFAULT_JOB_TTL_SECONDS = 3600
-DEFAULT_MAX_JOBS = 64
-DEFAULT_MAX_DISK_BYTES = 1536 * 1024 * 1024  # 1.5 GiB
+DEFAULT_MAX_JOBS = 256
+DEFAULT_MAX_DISK_BYTES = 4 * 1024 * 1024 * 1024  # 4 GiB
 DEFAULT_REDIS_QUEUE_KEY = "quick_pp:heavy_jobs:queue"
 DEFAULT_HEARTBEAT_INTERVAL_SECONDS = 15.0
 DEFAULT_HEARTBEAT_TIMEOUT_SECONDS = 180.0
+
+
+def _default_max_jobs() -> int:
+    raw = os.environ.get("QPP_ASYNC_JOBS_MAX_COUNT", "").strip()
+    if raw.isdigit() and int(raw) >= 1:
+        return int(raw)
+    return DEFAULT_MAX_JOBS
+
+
+def _default_max_disk_bytes() -> int:
+    raw = os.environ.get("QPP_ASYNC_JOBS_MAX_BYTES", "").strip()
+    if raw.isdigit() and int(raw) >= 1024 * 1024:
+        return int(raw)
+    return DEFAULT_MAX_DISK_BYTES
 
 
 class JobCancelledError(RuntimeError):
@@ -177,8 +191,8 @@ class AsyncJobManager:
         *,
         max_workers: Optional[int] = None,
         ttl_seconds: int = DEFAULT_JOB_TTL_SECONDS,
-        max_jobs: int = DEFAULT_MAX_JOBS,
-        max_disk_bytes: int = DEFAULT_MAX_DISK_BYTES,
+        max_jobs: Optional[int] = None,
+        max_disk_bytes: Optional[int] = None,
         redis_url: Optional[str] = None,
         redis_client: Any = None,
         queue_key: Optional[str] = None,
@@ -191,8 +205,12 @@ class AsyncJobManager:
             1, int(max_workers if max_workers is not None else _default_max_workers())
         )
         self.ttl_seconds = int(ttl_seconds)
-        self.max_jobs = int(max_jobs)
-        self.max_disk_bytes = int(max_disk_bytes)
+        self.max_jobs = int(max_jobs) if max_jobs is not None else _default_max_jobs()
+        self.max_disk_bytes = (
+            int(max_disk_bytes)
+            if max_disk_bytes is not None
+            else _default_max_disk_bytes()
+        )
         self.redis_url = redis_url if redis_url is not None else _default_redis_url()
         self.queue_key = (
             queue_key

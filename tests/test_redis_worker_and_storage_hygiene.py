@@ -388,9 +388,7 @@ def test_admin_jobs_monitor_endpoints_enforce_global_admin_rbac(tmp_path, monkey
             assert body["jobs"][0]["job_id"] == queued["job_id"]
             assert body["jobs"][0]["status"] == "queued"
 
-            res_cancel = client.post(
-                f"/api/v1/admin/jobs/99/{queued['job_id']}/cancel"
-            )
+            res_cancel = client.post(f"/api/v1/admin/jobs/99/{queued['job_id']}/cancel")
             assert res_cancel.status_code == 200
             assert res_cancel.json()["status"] == "cancelled"
 

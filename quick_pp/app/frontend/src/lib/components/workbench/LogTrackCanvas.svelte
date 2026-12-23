@@ -535,6 +535,8 @@
 		bulkVolScaleMax = BULK_VOL_SCALE_PRESETS[(idx + 1) % BULK_VOL_SCALE_PRESETS.length];
 	}
 
+	let activeModelSat = $derived(satCurvesForMethod(workbench.saturationParams.method));
+
 	let bulkVolumeAnalysis = $derived.by(() => {
 		const curves = wellData.curves;
 		const vis = wellData.visibleIndices;
@@ -909,7 +911,6 @@
 	let hasToc = $derived(hasCurveData(['TOC']));
 	let hasDeltaLogR = $derived(hasCurveData(['DELTA_LOG_R']));
 	let hasTocCurves = $derived(hasToc || hasDeltaLogR);
-	let activeModelSat = $derived(satCurvesForMethod(workbench.saturationParams.method));
 	let hasActiveModelSw = $derived(hasCurveData([activeModelSat.sw]));
 	let hasSwirr = $derived(hasCurveData(['SWIRR', 'SWIRR_BUCKLES']));
 	let hasShf = $derived(hasCurveData(['SHF', 'SW_SHF']));

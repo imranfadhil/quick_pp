@@ -12,6 +12,7 @@ touching authentication flows.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 import uuid
@@ -162,4 +163,6 @@ async def mutation_audit_middleware(request: Request, call_next) -> Response:
         return response
     finally:
         if should_audit_request(request.method, request.url.path):
-            record_http_mutation_audit(request, status_code, request_id)
+            await asyncio.to_thread(
+                record_http_mutation_audit, request, status_code, request_id
+            )

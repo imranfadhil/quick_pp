@@ -6,6 +6,7 @@ from importlib import resources
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
@@ -151,6 +152,12 @@ _initial_demo_mode = os.environ.get("QPP_DEMO_MODE", "false").lower() in (
     "yes",
 )
 
+_debug_mode = os.environ.get("QPP_DEBUG", "false").strip().lower() in (
+    "1",
+    "true",
+    "yes",
+)
+
 app = FastAPI(
     title="quick_pp API",
     version=__version__,
@@ -162,7 +169,7 @@ app = FastAPI(
     },
     swagger_ui_parameters={"defaultModelsExpandDepth": -1},
     openapi_tags=tags_metadata,
-    debug=not _initial_demo_mode,
+    debug=_debug_mode,
     lifespan=lifespan,
 )
 
@@ -176,7 +183,8 @@ app.mount("/static", StaticFiles(directory=static_folder), name="static")
 # Initialize Jinja2 templates
 templates = Jinja2Templates(directory=str(template_folder))
 
-# Add CORS middleware BEFORE including routes
+# Add CORS and GZip middleware BEFORE including routes
+app.add_middleware(GZipMiddleware, minimum_size=1024, compresslevel=5)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -232,7 +240,9 @@ async def demo_session_and_compute_guard_middleware(request: Request, call_next)
                 or request.headers.get("x-real-ip")
                 or (request.client.host if request.client else "")
             )
-            snap = register_or_touch_session(sid, client_ip=client_ip)
+            snap = await asyncio.to_thread(
+                register_or_touch_session, sid, client_ip=client_ip
+            )
             if not snap.get("admitted", True):
                 return JSONResponse(
                     status_code=429,

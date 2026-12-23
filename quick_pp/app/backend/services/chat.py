@@ -14,6 +14,7 @@ import json
 import os
 import re
 import socket
+import threading
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -1026,28 +1027,53 @@ def _synthesize_petrophysical_explanation(
 # ---------------------------------------------------------------------------
 
 
+_IPV4_LOCK = threading.Lock()
+_IPV4_REFCOUNT = 0
+_IPV4_ORIG_GAI = None
+_IPV4_ORIG_GETADDRINFO = None
+_IPV4_ORIG_SOCK_OPTS = None
+
+
 @contextmanager
 def _force_ipv4_context():
-    """Force IPv4 (AF_INET) and clamp TCP MSS to avoid Docker IPv6/MTU blackhole read timeouts."""
-    orig_gai = urllib3_cn.allowed_gai_family
-    orig_getaddrinfo = socket.getaddrinfo
-    orig_sock_opts = list(urllib3_conn.HTTPConnection.default_socket_options)
+    """Thread-safe, reference-counted IPv4/MSS clamp avoiding Docker IPv6/MTU blackholes."""
+    global _IPV4_REFCOUNT, _IPV4_ORIG_GAI, _IPV4_ORIG_GETADDRINFO, _IPV4_ORIG_SOCK_OPTS
 
-    def _ipv4_getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
-        return orig_getaddrinfo(host, port, socket.AF_INET, type, proto, flags)
+    with _IPV4_LOCK:
+        if _IPV4_REFCOUNT == 0:
+            _IPV4_ORIG_GAI = urllib3_cn.allowed_gai_family
+            _IPV4_ORIG_GETADDRINFO = socket.getaddrinfo
+            _IPV4_ORIG_SOCK_OPTS = list(
+                urllib3_conn.HTTPConnection.default_socket_options
+            )
+            base_getaddrinfo = _IPV4_ORIG_GETADDRINFO
 
-    urllib3_cn.allowed_gai_family = lambda: socket.AF_INET
-    socket.getaddrinfo = _ipv4_getaddrinfo
-    if os.name != "nt" and hasattr(socket, "TCP_MAXSEG"):
-        urllib3_conn.HTTPConnection.default_socket_options = orig_sock_opts + [
-            (socket.IPPROTO_TCP, socket.TCP_MAXSEG, 1360)
-        ]
+            def _ipv4_getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
+                return base_getaddrinfo(host, port, socket.AF_INET, type, proto, flags)
+
+            urllib3_cn.allowed_gai_family = lambda: socket.AF_INET
+            socket.getaddrinfo = _ipv4_getaddrinfo
+            if os.name != "nt" and hasattr(socket, "TCP_MAXSEG"):
+                urllib3_conn.HTTPConnection.default_socket_options = (
+                    _IPV4_ORIG_SOCK_OPTS
+                    + [(socket.IPPROTO_TCP, socket.TCP_MAXSEG, 1360)]
+                )
+        _IPV4_REFCOUNT += 1
+
     try:
         yield
     finally:
-        urllib3_cn.allowed_gai_family = orig_gai
-        socket.getaddrinfo = orig_getaddrinfo
-        urllib3_conn.HTTPConnection.default_socket_options = orig_sock_opts
+        with _IPV4_LOCK:
+            _IPV4_REFCOUNT = max(0, _IPV4_REFCOUNT - 1)
+            if _IPV4_REFCOUNT == 0:
+                if _IPV4_ORIG_GAI is not None:
+                    urllib3_cn.allowed_gai_family = _IPV4_ORIG_GAI
+                if _IPV4_ORIG_GETADDRINFO is not None:
+                    socket.getaddrinfo = _IPV4_ORIG_GETADDRINFO
+                if _IPV4_ORIG_SOCK_OPTS is not None:
+                    urllib3_conn.HTTPConnection.default_socket_options = (
+                        _IPV4_ORIG_SOCK_OPTS
+                    )
 
 
 def _run_openai_compatible_agent(
@@ -1222,7 +1248,7 @@ def _run_openai_compatible_agent(
 @router.get(
     "/assistant/providers", summary="List supported LLM & MCP providers for UI switcher"
 )
-async def list_assistant_providers():
+def list_assistant_providers():
     """Return available agent providers, models, and MCP tool definitions for the Svelte UI drawer."""
     from quick_pp.app.backend.utils.auth import is_demo_mode
 
@@ -1244,7 +1270,7 @@ async def list_assistant_providers():
 @router.post(
     "/assistant/chat", summary="Run Petrophysical Agentic Assistant with MCP tools"
 )
-async def assistant_chat(req: AgentChatRequest):
+def assistant_chat(req: AgentChatRequest):
     """Execute petrophysical MCP tools and return explanation, conformal bounds, computed curves, and UI actions."""
     basis_ctx_str = "total (PHIT/SWT)"
     if req.project_id is not None:
@@ -1417,7 +1443,7 @@ class ApplyAgentPreviewRequest(BaseModel):
     "/assistant/apply-preview",
     summary="Apply a human-confirmed AI Assistant R1 curve preview to the well database",
 )
-async def apply_agent_preview_endpoint(req: ApplyAgentPreviewRequest):
+def apply_agent_preview_endpoint(req: ApplyAgentPreviewRequest):
     """Persist an AI-previewed calculation after explicit analyst confirmation, stamping CalcRun provenance."""
     try:
         args = {**req.arguments, "save": True}
@@ -1441,13 +1467,13 @@ async def apply_agent_preview_endpoint(req: ApplyAgentPreviewRequest):
 
 
 @router.get("/mcp/tools", summary="List registered Petrophysical MCP tools")
-async def list_mcp_tools():
+def list_mcp_tools():
     """Return MCP tool definitions and JSON schemas."""
     return {"server": petro_mcp_server.name, "tools": petro_mcp_server.list_tools()}
 
 
 @router.post("/mcp/call", summary="Directly execute a Petrophysical MCP tool")
-async def call_mcp_tool_endpoint(req: DirectToolCallRequest):
+def call_mcp_tool_endpoint(req: DirectToolCallRequest):
     """Execute a specific MCP tool by name and return structured results + computed curves."""
     try:
         return petro_mcp_server.call_tool(
@@ -1464,7 +1490,7 @@ async def call_mcp_tool_endpoint(req: DirectToolCallRequest):
 
 
 @router.post("/mcp", summary="Standard MCP JSON-RPC 2.0 Streamable HTTP Endpoint")
-async def mcp_jsonrpc_endpoint(payload: Dict[str, Any]):
+def mcp_jsonrpc_endpoint(payload: Dict[str, Any]):
     """Standard Model Context Protocol JSON-RPC 2.0 endpoint (`initialize`, `tools/list`, `tools/call`)."""
     resp = petro_mcp_server.handle_jsonrpc(payload)
     return resp or {"jsonrpc": "2.0", "result": {}}

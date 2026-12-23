@@ -1,4 +1,5 @@
 import os
+import threading
 from contextlib import contextmanager
 from typing import Generator
 
@@ -6,6 +7,16 @@ from sqlalchemy import create_engine, event
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
+
+
+def _env_int(name: str, default: int, *, minimum: int = 1, maximum: int = 500) -> int:
+    raw = os.environ.get(name, "").strip()
+    if raw:
+        try:
+            return max(minimum, min(maximum, int(raw)))
+        except ValueError:
+            pass
+    return default
 
 
 class DBConnector:
@@ -21,6 +32,25 @@ class DBConnector:
     _Session: sessionmaker[Session] | None = None
     _engine_pid: int | None = None
     _engine_url: str | None = None
+    _setup_completed_key: tuple[int, str] | None = None
+    _init_lock = threading.RLock()
+
+    @staticmethod
+    def normalize_db_url(db_url: str | None = None) -> str:
+        """Return the canonical SQLAlchemy database URL for comparisons and engine init."""
+        resolved = (
+            db_url
+            or os.environ.get("QPP_DATABASE_URL")
+            or "sqlite:///./data/quick_pp.db"
+        )
+        if resolved.startswith("postgres://"):
+            resolved = "postgresql://" + resolved[len("postgres://") :]
+        if resolved.startswith("postgresql://"):
+            try:
+                import psycopg  # noqa: F401
+            except ImportError:
+                resolved = "postgresql+psycopg2://" + resolved[len("postgresql://") :]
+        return resolved
 
     def __init__(self, db_url: str | None = None):
         """
@@ -33,12 +63,14 @@ class DBConnector:
                                  if the environment variable is not set.
         """
         current_pid = os.getpid()
-        if DBConnector._engine is not None:
-            if DBConnector._engine_pid == current_pid and (
-                not db_url or db_url == DBConnector._engine_url
-            ):
-                return
-            else:
+        normalized_url = self.normalize_db_url(db_url)
+
+        with DBConnector._init_lock:
+            if DBConnector._engine is not None:
+                if DBConnector._engine_pid == current_pid and (
+                    not db_url or normalized_url == DBConnector._engine_url
+                ):
+                    return
                 try:
                     DBConnector._engine.dispose()
                 except Exception:
@@ -47,60 +79,67 @@ class DBConnector:
                 DBConnector._Session = None
                 DBConnector._engine_pid = None
                 DBConnector._engine_url = None
+                DBConnector._setup_completed_key = None
 
-        if not db_url:
-            # Default to a local SQLite DB if no URL is provided or empty.
-            db_url = (
-                os.environ.get("QPP_DATABASE_URL") or "sqlite:///./data/quick_pp.db"
-            )
+            db_url = normalized_url
 
-        if db_url.startswith("sqlite:///") and ":memory:" not in db_url:
-            sqlite_path = db_url[len("sqlite:///") :].split("?")[0]
-            if sqlite_path:
-                parent_dir = os.path.dirname(os.path.abspath(sqlite_path))
-                if parent_dir:
-                    os.makedirs(parent_dir, exist_ok=True)
+            if db_url.startswith("sqlite:///") and ":memory:" not in db_url:
+                sqlite_path = db_url[len("sqlite:///") :].split("?")[0]
+                if sqlite_path:
+                    parent_dir = os.path.dirname(os.path.abspath(sqlite_path))
+                    if parent_dir:
+                        os.makedirs(parent_dir, exist_ok=True)
 
-        # SQLAlchemy 2.1+ defaults 'postgresql://' to the psycopg (v3) dialect.
-        # Fall back to psycopg2 (installed via psycopg2-binary) when psycopg is absent.
-        if db_url.startswith("postgres://"):
-            db_url = "postgresql://" + db_url[len("postgres://") :]
-        if db_url.startswith("postgresql://"):
-            try:
-                import psycopg  # noqa: F401
-            except ImportError:
-                db_url = "postgresql+psycopg2://" + db_url[len("postgresql://") :]
+            if db_url.startswith("sqlite"):
+                if ":memory:" in db_url:
+                    DBConnector._engine = create_engine(
+                        db_url,
+                        connect_args={"check_same_thread": False},
+                        poolclass=StaticPool,
+                    )
+                else:
+                    DBConnector._engine = create_engine(
+                        db_url,
+                        pool_pre_ping=True,
+                        connect_args={"timeout": 30},
+                    )
 
-        if db_url.startswith("sqlite"):
-            if ":memory:" in db_url:
+                @event.listens_for(DBConnector._engine, "connect")
+                def _set_sqlite_pragma(dbapi_connection, _connection_record):
+                    cursor = dbapi_connection.cursor()
+                    cursor.execute("PRAGMA foreign_keys=ON")
+                    if ":memory:" not in db_url:
+                        cursor.execute("PRAGMA journal_mode=WAL")
+                        cursor.execute("PRAGMA busy_timeout=30000")
+                        cursor.execute("PRAGMA synchronous=NORMAL")
+                    cursor.close()
+            else:
+                pool_size = _env_int("QPP_DB_POOL_SIZE", 10, minimum=1, maximum=100)
+                max_overflow = _env_int(
+                    "QPP_DB_MAX_OVERFLOW", 15, minimum=0, maximum=100
+                )
+                pool_timeout = _env_int(
+                    "QPP_DB_POOL_TIMEOUT", 60, minimum=5, maximum=300
+                )
+                pool_recycle = _env_int(
+                    "QPP_DB_POOL_RECYCLE", 1800, minimum=60, maximum=7200
+                )
                 DBConnector._engine = create_engine(
                     db_url,
-                    connect_args={"check_same_thread": False},
-                    poolclass=StaticPool,
+                    pool_pre_ping=True,
+                    pool_size=pool_size,
+                    max_overflow=max_overflow,
+                    pool_timeout=pool_timeout,
+                    pool_recycle=pool_recycle,
+                    connect_args={"connect_timeout": 10}
+                    if "postgres" in db_url
+                    else {},
                 )
-            else:
-                DBConnector._engine = create_engine(db_url, pool_pre_ping=True)
-
-            @event.listens_for(DBConnector._engine, "connect")
-            def _set_sqlite_pragma(dbapi_connection, _connection_record):
-                cursor = dbapi_connection.cursor()
-                cursor.execute("PRAGMA foreign_keys=ON")
-                cursor.close()
-        else:
-            DBConnector._engine = create_engine(
-                db_url,
-                pool_pre_ping=True,
-                pool_size=20,
-                max_overflow=30,
-                pool_timeout=60,
-                pool_recycle=1800,
-                connect_args={"connect_timeout": 10} if "postgres" in db_url else {},
+            DBConnector._Session = sessionmaker(
+                autocommit=False, autoflush=False, bind=DBConnector._engine
             )
-        DBConnector._Session = sessionmaker(
-            autocommit=False, autoflush=False, bind=DBConnector._engine
-        )
-        DBConnector._engine_pid = current_pid
-        DBConnector._engine_url = db_url
+            DBConnector._engine_pid = current_pid
+            DBConnector._engine_url = db_url
 
     @contextmanager
     def get_session(self) -> Generator[Session, None, None]:
@@ -150,10 +189,13 @@ class DBConnector:
             else:
                 connection.exec_driver_sql(sql_script)
 
-    def setup_db(self):
+    def setup_db(self, *, force: bool = False):
         """
         Setup quick_pp database tables and schema.
         """
+        setup_key = (os.getpid(), DBConnector._engine_url or "")
+        if not force and DBConnector._setup_completed_key == setup_key:
+            return
         script_dir = os.path.dirname(__file__)
         db_type = (
             "sqlite" if "sqlite" in DBConnector._engine.url.drivername else "postgresql"
@@ -207,6 +249,7 @@ class DBConnector:
                 self._migrate_electrical_zone_columns()
                 self._migrate_provenance_schema()
                 self._migrate_unique_indices()
+            DBConnector._setup_completed_key = setup_key
         except Exception as exc:
             if "readonly" in str(exc).lower() or os.environ.get(
                 "QPP_DEMO_MODE", ""
@@ -698,63 +741,82 @@ class DBConnector:
         if "sqlite" in DBConnector._engine.url.drivername:
             self._migrate_sqlite_table_unique_constraints()
         elif "postgresql" in DBConnector._engine.url.drivername:
+            # Query pg_constraint before running ALTER TABLE ... DROP CONSTRAINT so
+            # worker restarts do not acquire ACCESS EXCLUSIVE locks on live tables
+            # when legacy constraints have already been dropped.
+            legacy_pg_constraints = (
+                ("formation_tops", "formation_tops_well_id_name_key"),
+                ("fluid_contacts", "fluid_contacts_well_id_name_key"),
+                ("pressure_tests", "pressure_tests_well_id_depth_key"),
+                ("core_samples", "core_samples_well_id_sample_name_key"),
+                ("core_samples", "core_samples_well_id_depth_key"),
+                (
+                    "capillary_pressure",
+                    "capillary_pressure_sample_id_saturation_experiment_type_cycle_key",
+                ),
+                (
+                    "capillary_pressure",
+                    "capillary_pressure_sample_id_saturation_experiment_type_cyc_key",
+                ),
+                (
+                    "relative_permeability",
+                    "relative_permeability_sample_id_phase_saturation_key",
+                ),
+            )
             try:
-                with DBConnector._engine.begin() as conn:
-                    conn.execute(
-                        text(
-                            'ALTER TABLE "formation_tops" DROP CONSTRAINT IF EXISTS "formation_tops_well_id_name_key"'
-                        )
-                    )
-                    conn.execute(
-                        text(
-                            'ALTER TABLE "fluid_contacts" DROP CONSTRAINT IF EXISTS "fluid_contacts_well_id_name_key"'
-                        )
-                    )
-                    conn.execute(
-                        text(
-                            'ALTER TABLE "pressure_tests" DROP CONSTRAINT IF EXISTS "pressure_tests_well_id_depth_key"'
-                        )
-                    )
-                    conn.execute(
-                        text(
-                            'ALTER TABLE "core_samples" DROP CONSTRAINT IF EXISTS "core_samples_well_id_sample_name_key"'
-                        )
-                    )
-                    conn.execute(
-                        text(
-                            'ALTER TABLE "core_samples" DROP CONSTRAINT IF EXISTS "core_samples_well_id_depth_key"'
-                        )
-                    )
-                    conn.execute(
-                        text(
-                            'ALTER TABLE "capillary_pressure" DROP CONSTRAINT IF EXISTS "capillary_pressure_sample_id_saturation_experiment_type_cycle_key"'
-                        )
-                    )
-                    conn.execute(
-                        text(
-                            'ALTER TABLE "capillary_pressure" DROP CONSTRAINT IF EXISTS "capillary_pressure_sample_id_saturation_experiment_type_cyc_key"'
-                        )
-                    )
+                with DBConnector._engine.connect() as check_conn:
+                    existing_constraints = {
+                        (str(r[0]), str(r[1]))
+                        for r in check_conn.execute(
+                            text(
+                                "SELECT t.relname, c.conname "
+                                "FROM pg_constraint c "
+                                "JOIN pg_class t ON c.conrelid = t.oid "
+                                "WHERE c.conname IN :names"
+                            ).bindparams(
+                                __import__("sqlalchemy").bindparam(
+                                    "names", expanding=True
+                                )
+                            ),
+                            {"names": [c for _, c in legacy_pg_constraints]},
+                        ).fetchall()
+                    }
             except Exception:
-                pass
-            # Rel-perm unique key now includes `process` (drainage and imbibition at the same Sw)
-            try:
-                with DBConnector._engine.begin() as conn:
-                    conn.execute(
-                        text(
-                            'ALTER TABLE "relative_permeability" DROP CONSTRAINT IF EXISTS "relative_permeability_sample_id_phase_saturation_key"'
+                existing_constraints = set()
+
+            for tbl_name, cname in legacy_pg_constraints:
+                if (tbl_name, cname) not in existing_constraints:
+                    continue
+                try:
+                    with DBConnector._engine.begin() as conn:
+                        conn.execute(
+                            text(
+                                f'ALTER TABLE "{tbl_name}" DROP CONSTRAINT IF EXISTS "{cname}"'
+                            )
                         )
-                    )
-            except Exception:
-                pass
+                except Exception:
+                    pass
 
         try:
             with DBConnector._engine.begin() as conn:
-                conn.execute(
-                    text(
-                        'DROP INDEX IF EXISTS "uq_idx_relperm_sample_phase_sat_process"'
+                if "postgresql" in DBConnector._engine.url.drivername:
+                    old_idx = conn.execute(
+                        text(
+                            "SELECT to_regclass('uq_idx_relperm_sample_phase_sat_process')"
+                        )
+                    ).scalar()
+                    if old_idx is not None:
+                        conn.execute(
+                            text(
+                                'DROP INDEX IF EXISTS "uq_idx_relperm_sample_phase_sat_process"'
+                            )
+                        )
+                else:
+                    conn.execute(
+                        text(
+                            'DROP INDEX IF EXISTS "uq_idx_relperm_sample_phase_sat_process"'
+                        )
                     )
-                )
                 conn.execute(
                     text(
                         'CREATE UNIQUE INDEX IF NOT EXISTS "uq_idx_relperm_sample_fs_phase_sat_process" '
@@ -1192,11 +1254,14 @@ class DBConnector:
 
         This allows cleanup when an application process is shutting down.
         """
-        if DBConnector._engine is not None:
-            try:
-                DBConnector._engine.dispose()
-            except Exception:
-                pass
-        DBConnector._engine = None
-        DBConnector._Session = None
-        DBConnector._engine_pid = None
+        with DBConnector._init_lock:
+            if DBConnector._engine is not None:
+                try:
+                    DBConnector._engine.dispose()
+                except Exception:
+                    pass
+            DBConnector._engine = None
+            DBConnector._Session = None
+            DBConnector._engine_pid = None
+            DBConnector._engine_url = None
+            DBConnector._setup_completed_key = None

@@ -70,8 +70,15 @@
 		return (sc.MISALIGNED ?? 0) + (sc.REVIEW ?? 0);
 	});
 
+	let coreParityAbortCtrl: AbortController | null = null;
+	let khParityAbortCtrl: AbortController | null = null;
+	let distAbortCtrl: AbortController | null = null;
+
 	export async function loadCoreParity() {
 		if (!workbench.projectId || projectData.wells.length === 0) return;
+		coreParityAbortCtrl?.abort();
+		const ctrl = new AbortController();
+		coreParityAbortCtrl = ctrl;
 		projectData.isComputingCoreParity = true;
 		projectData.error = null;
 		try {
@@ -102,8 +109,10 @@
 					rmse_bad: cp.rmseBad,
 					ccc_warn: cp.cccWarn,
 					min_samples: cp.minSamples
-				}
+				},
+				{ signal: ctrl.signal }
 			);
+			if (ctrl.signal.aborted) return;
 			projectData.multiWellCoreParityResult = res;
 			// Initialize batch shift selection defaults for high/medium single-run candidates
 			const nextSel: Record<string, boolean> = {};
@@ -116,9 +125,12 @@
 			batchShiftSelected = nextSel;
 			batchShiftOverrides = nextOv;
 		} catch (e: any) {
+			if (e?.name === 'AbortError' || ctrl.signal.aborted) return;
 			projectData.error = e?.message || 'Failed to compute field core parity QC';
 		} finally {
-			projectData.isComputingCoreParity = false;
+			if (coreParityAbortCtrl === ctrl) {
+				projectData.isComputingCoreParity = false;
+			}
 		}
 	}
 
@@ -182,6 +194,9 @@
 
 	export async function loadKhParity() {
 		if (!workbench.projectId || projectData.wells.length === 0) return;
+		khParityAbortCtrl?.abort();
+		const ctrl = new AbortController();
+		khParityAbortCtrl = ctrl;
 		projectData.isComputingKhParity = true;
 		projectData.khParityError = null;
 		try {
@@ -197,8 +212,10 @@
 					sw_max: khUseNet && khUseSw ? khSwMax : null,
 					apply_kr: khApplyKr,
 					exclude_low_confidence_from_summary: khExcludeLowConf
-				}
+				},
+				{ signal: ctrl.signal }
 			);
+			if (ctrl.signal.aborted) return;
 			projectData.multiWellKhParityResult = res;
 			if (
 				res?.tests?.length &&
@@ -208,9 +225,12 @@
 				workbench.mwKhParitySelectedTestKey = res.tests[0].test_key;
 			}
 		} catch (e: any) {
+			if (e?.name === 'AbortError' || ctrl.signal.aborted) return;
 			projectData.khParityError = e?.message || 'Failed to evaluate multi-well kh parity';
 		} finally {
-			projectData.isComputingKhParity = false;
+			if (khParityAbortCtrl === ctrl) {
+				projectData.isComputingKhParity = false;
+			}
 		}
 	}
 
@@ -258,6 +278,9 @@
 
 	export async function loadDistributions() {
 		if (!workbench.projectId || projectData.wells.length === 0) return;
+		distAbortCtrl?.abort();
+		const ctrl = new AbortController();
+		distAbortCtrl = ctrl;
 		projectData.error = null;
 		try {
 			const res = await postJson<any>(
@@ -278,15 +301,18 @@
 					group_by: workbench.mwQaqcGroupBy,
 					exclude_badhole: workbench.mwQaqcExcludeBadhole,
 					max_points_per_well: 800
-				}
+				},
+				{ signal: ctrl.signal }
 			);
+			if (ctrl.signal.aborted) return;
 			projectData.multiWellQaqcResult = res;
 		} catch (e: any) {
+			if (e?.name === 'AbortError' || ctrl.signal.aborted) return;
 			projectData.error = e?.message || 'Failed to compute multi-well distributions';
 		}
 	}
 
-	// Auto-refresh distributions when key parameters change
+	// Auto-refresh distributions when key parameters change (debounced + abortable)
 	$effect(() => {
 		const pid = workbench.projectId;
 		const wellCount = projectData.wells.length;
@@ -300,11 +326,17 @@
 		void workbench.depthFilter;
 
 		if (pid && wellCount > 0 && workbench.mwQaqcMode === 'raw-logs') {
-			loadDistributions();
+			const timer = setTimeout(() => {
+				void loadDistributions();
+			}, 300);
+			return () => {
+				clearTimeout(timer);
+				distAbortCtrl?.abort();
+			};
 		}
 	});
 
-	// Auto-refresh Core-to-Log Parity QC when in Core Parity mode
+	// Auto-refresh Core-to-Log Parity QC when in Core Parity mode (debounced + abortable)
 	$effect(() => {
 		const pid = workbench.projectId;
 		const wellCount = projectData.wells.length;
@@ -329,11 +361,17 @@
 		void workbench.depthFilter;
 
 		if (pid && wellCount > 0 && mode === 'core-parity') {
-			loadCoreParity();
+			const timer = setTimeout(() => {
+				void loadCoreParity();
+			}, 350);
+			return () => {
+				clearTimeout(timer);
+				coreParityAbortCtrl?.abort();
+			};
 		}
 	});
 
-	// Auto-refresh Multi-Well kh Test Parity when in kh-parity mode
+	// Auto-refresh Multi-Well kh Test Parity when in kh-parity mode (debounced + abortable)
 	$effect(() => {
 		const pid = workbench.projectId;
 		const wellCount = projectData.wells.length;
@@ -350,7 +388,13 @@
 		void projectData.selectedWellNames;
 
 		if (pid && wellCount > 0 && mode === 'kh-parity') {
-			loadKhParity();
+			const timer = setTimeout(() => {
+				void loadKhParity();
+			}, 350);
+			return () => {
+				clearTimeout(timer);
+				khParityAbortCtrl?.abort();
+			};
 		}
 	});
 

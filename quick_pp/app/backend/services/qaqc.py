@@ -156,7 +156,7 @@ class EnvironmentalCorrectionInput(BaseModel):
 
 
 @router.post("/hc_correction", tags=["HC Correction"])
-async def apply_hc_correction(inputs: HCCorrectionInput):
+def apply_hc_correction(inputs: HCCorrectionInput):
     """
     Apply hydrocarbon correction to NPHI and RHOB data.
     """
@@ -310,7 +310,7 @@ async def apply_hc_correction(inputs: HCCorrectionInput):
 
 @router.post("/normalize_by_zone", tags=["Normalization"])
 @router.post("/stratigraphic_normalization", tags=["Normalization"])
-async def apply_stratigraphic_normalization(inputs: StratigraphicNormalizationInput):
+def apply_stratigraphic_normalization(inputs: StratigraphicNormalizationInput):
     """Apply stratigraphic (zone-by-zone) multi-well quantile or histogram normalization."""
     df = pd.DataFrame(inputs.data)
     norm_df, report_df = stratigraphic_normalization(
@@ -330,7 +330,7 @@ async def apply_stratigraphic_normalization(inputs: StratigraphicNormalizationIn
 
 
 @router.post("/environmental_corrections", tags=["Environmental Corrections"])
-async def run_environmental_corrections(inputs: EnvironmentalCorrectionInput):
+def run_environmental_corrections(inputs: EnvironmentalCorrectionInput):
     """Apply borehole environmental and invasion corrections to well log data."""
     df = pd.DataFrame(inputs.data)
     env = None

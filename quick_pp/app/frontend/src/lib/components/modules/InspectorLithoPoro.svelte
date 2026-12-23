@@ -1213,6 +1213,14 @@
 	}
 
 	let lithoPoroRunId = 0;
+	let lithoPoroAbortCtrl: AbortController | null = null;
+
+	$effect(() => {
+		return () => {
+			lithoPoroAbortCtrl?.abort();
+		};
+	});
+
 	async function executeLithoPoro(persist: boolean = false) {
 		if (!workbench.projectId || !workbench.wellId) return;
 		const selectionIndices = wellData.getBrushedCalculationIndices();
@@ -1222,6 +1230,27 @@
 		}
 		const selectionMode = selectionIndices !== null;
 		const runId = ++lithoPoroRunId;
+		lithoPoroAbortCtrl?.abort();
+		const abortCtrl = new AbortController();
+		lithoPoroAbortCtrl = abortCtrl;
+		const signal = abortCtrl.signal;
+
+		// Coalesce rapid non-persisted checkbox/select changes before firing backend POSTs.
+		if (!persist) {
+			await new Promise<void>((resolve) => {
+				const timer = setTimeout(resolve, 180);
+				signal.addEventListener(
+					'abort',
+					() => {
+						clearTimeout(timer);
+						resolve();
+					},
+					{ once: true }
+				);
+			});
+			if (runId !== lithoPoroRunId || signal.aborted) return;
+		}
+
 		const wellGeneration = wellData.wellLoadGeneration;
 		wellData.porosityComparison = null;
 		wellData.porosityComparisonError = null;
@@ -1393,9 +1422,10 @@
 						...gammaArgs,
 						...coalArgs,
 						...filterArgs
-					}
+					},
+					{ signal }
 				);
-				if (runId !== lithoPoroRunId) return;
+				if (runId !== lithoPoroRunId || signal.aborted) return;
 				if (hcData) {
 					if (hcData.data) Object.assign(batchedCurves, hcData.data);
 					if (hcData.stats) Object.assign(batchedStats, hcData.stats);
@@ -1424,6 +1454,7 @@
 			const { data: lithData, error: lithErr } = await api.POST(
 				'/quick_pp/workspace/projects/{project_id}/wells/{well_name}/lithology',
 				{
+					signal,
 					params: {
 						path: { project_id: workbench.projectId, well_name: workbench.wellId }
 					},
@@ -1507,6 +1538,7 @@
 			const { data: poroData, error: poroErr } = await api.POST(
 				'/quick_pp/workspace/projects/{project_id}/wells/{well_name}/porosity',
 				{
+					signal,
 					params: {
 						path: { project_id: workbench.projectId, well_name: workbench.wellId }
 					},
@@ -1600,9 +1632,10 @@
 						...clientOverrides,
 						use_enhanced_logs: workbench.enhanceParams.useEnhancedLogs,
 						...filterArgs
-					}
+					},
+					{ signal }
 				);
-				if (runId !== lithoPoroRunId) return;
+				if (runId !== lithoPoroRunId || signal.aborted) return;
 				if (tsRes?.data) Object.assign(batchedCurves, tsRes.data);
 				if (tsRes?.stats) Object.assign(batchedStats, tsRes.stats);
 				if (tsRes?.summary) tsSummary = tsRes.summary;
@@ -1639,7 +1672,7 @@
 				}
 			}
 		} catch (e: any) {
-			if (runId !== lithoPoroRunId) return;
+			if (runId !== lithoPoroRunId || signal.aborted || e?.name === 'AbortError') return;
 			if (Object.keys(batchedCurves).length > 0) {
 				const modifiedIdx = wellData.mergeComputedCurves(
 					batchedCurves,

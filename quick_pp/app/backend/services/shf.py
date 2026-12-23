@@ -23,7 +23,7 @@ router = APIRouter(
 
 
 @router.get("/j_data", summary="Get J data for plotting")
-async def get_j_data(project_id: int, cutoffs: str = Query("0.1,1.0,3.0")):
+def get_j_data(project_id: int, cutoffs: str = Query("0.1,1.0,3.0")):
     """Return PC, SW, PERM, PHIT data for J plotting from all wells in the project.
 
     Args:
@@ -220,7 +220,7 @@ async def get_j_data(project_id: int, cutoffs: str = Query("0.1,1.0,3.0")):
     summary="Compute J fits per rock flag",
     tags=["Saturation Height Function"],
 )
-async def compute_j_fits(payload: dict):
+def compute_j_fits(payload: dict):
     """Compute fitted a and b parameters for J curves per ROCK_FLAG.
 
     Expected payload: {
@@ -301,7 +301,7 @@ async def compute_j_fits(payload: dict):
 
 
 @router.post("/compute_shf", summary="Compute SHF for project data")
-async def compute_shf(payload: dict):
+def compute_shf(payload: dict):
     """Compute SHF values using Leverett J function.
 
     Expected payload: {
@@ -401,7 +401,7 @@ async def compute_shf(payload: dict):
     summary="Save SHF for project wells",
     tags=["Saturation Height Function"],
 )
-async def save_shf(project_id: int, payload: dict):
+def save_shf(project_id: int, payload: dict):
     """Save SHF column to wells.
 
     Expected payload: { "shf_data": [{"well": "...", "depth": 123.4, "shf": 0.8}, ...] }
@@ -467,7 +467,7 @@ async def save_shf(project_id: int, payload: dict):
     summary="Fit Swirr correlation coefficients from SCAL plug data",
     tags=["Saturation Height Function"],
 )
-async def shf_swirr_fit(project_id: int, payload: dict):
+def shf_swirr_fit(project_id: int, payload: dict):
     """Delegate Swirr correlation fitting to workspace_swirr_fit."""
     from quick_pp.app.backend.services.workspace import (
         WorkspaceSwirrFitRequest,
@@ -483,7 +483,7 @@ async def shf_swirr_fit(project_id: int, payload: dict):
     summary="Apply fitted Swirr correlation model to project wells",
     tags=["Saturation Height Function"],
 )
-async def shf_swirr_apply(project_id: int, payload: dict):
+def shf_swirr_apply(project_id: int, payload: dict):
     """Delegate Swirr curve application to workspace_swirr_apply."""
     from quick_pp.app.backend.services.workspace import (
         WorkspaceSwirrApplyRequest,

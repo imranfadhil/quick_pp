@@ -3742,22 +3742,36 @@ async def preview_ancillary_file(
     project_id: Optional[int] = None,
 ):
     try:
+        import asyncio
+
         raw_bytes = await file.read()
-        df, headers, unit_row_map, sheet_names, detected_hdr = (
-            parse_tabular_ancillary_file(
+
+        def _parse_and_resolve():
+            df_local, hdrs, unit_map, sheets, det_hdr = parse_tabular_ancillary_file(
                 raw_bytes,
                 filename=file.filename or "ancillary.csv",
                 data_type=data_type,
                 sheet_name=sheet_name,
                 header_row=header_row,
             )
-        )
-        mappings, detected = resolve_ancillary_columns(
-            headers, data_type, unit_row=unit_row_map
-        )
-        preview_rows = (
-            df.head(50).fillna("").to_dict(orient="records") if not df.empty else []
-        )
+            maps, det = resolve_ancillary_columns(hdrs, data_type, unit_row=unit_map)
+            rows = (
+                df_local.head(50).fillna("").to_dict(orient="records")
+                if not df_local.empty
+                else []
+            )
+            return hdrs, unit_map, sheets, det_hdr, maps, det, rows, len(df_local)
+
+        (
+            headers,
+            unit_row_map,
+            sheet_names,
+            detected_hdr,
+            mappings,
+            detected,
+            preview_rows,
+            total_rows,
+        ) = await asyncio.to_thread(_parse_and_resolve)
 
         return AncillaryPreviewResponse(
             filename=file.filename or "ancillary.csv",
@@ -3770,7 +3784,7 @@ async def preview_ancillary_file(
             column_mappings=mappings,
             detected=detected,
             preview=preview_rows,
-            total_rows=len(df),
+            total_rows=total_rows,
         )
     except Exception as e:
         raise HTTPException(

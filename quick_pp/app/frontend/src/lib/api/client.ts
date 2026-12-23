@@ -743,13 +743,18 @@ async function trackedFetch(
 		}
 		return res;
 	} catch (e: any) {
-		// If task is still active (e.g., network failure before response), close it with error
+		const isAbort = e?.name === 'AbortError' || init.signal?.aborted;
+		// Close active status task quietly on intentional abort; surface real errors.
 		if (taskId && appStatus.activeTasks.some((t) => t.id === taskId)) {
-			appStatus.endTask(taskId, {
-				level: 'error',
-				message: e?.message || fallbackErrorMsg,
-				detail: desc.detail ?? null
-			});
+			if (isAbort) {
+				appStatus.endTask(taskId, { silent: true });
+			} else {
+				appStatus.endTask(taskId, {
+					level: 'error',
+					message: e?.message || fallbackErrorMsg,
+					detail: desc.detail ?? null
+				});
+			}
 		}
 		throw e;
 	}
@@ -1020,7 +1025,8 @@ export async function getJson<T = any>(path: string): Promise<T> {
 
 export async function postJson<T = any>(
 	path: string,
-	body: Record<string, any> = {}
+	body: Record<string, any> = {},
+	options?: { signal?: AbortSignal }
 ): Promise<T> {
 	const url = path.startsWith('http') ? path : `${API_BASE}${path}`;
 	const res = await trackedFetch(
@@ -1029,7 +1035,8 @@ export async function postJson<T = any>(
 			method: 'POST',
 			credentials: 'include',
 			headers: authHeaders({ 'Content-Type': 'application/json' }),
-			body: JSON.stringify(body)
+			body: JSON.stringify(body),
+			signal: options?.signal
 		},
 		'Request failed'
 	);

@@ -2,6 +2,14 @@ services:
   postgres:
     image: pgvector/pgvector:pg17
     restart: unless-stopped
+    command:
+      - postgres
+      - -c
+      - max_connections=${POSTGRES_MAX_CONNECTIONS:-200}
+      - -c
+      - shared_buffers=${POSTGRES_SHARED_BUFFERS:-512MB}
+      - -c
+      - work_mem=${POSTGRES_WORK_MEM:-16MB}
     volumes:
       - postgres_data:/var/lib/postgresql/data
     env_file:
@@ -46,6 +54,7 @@ services:
     build:
       context: ../../..
       dockerfile: quick_pp/app/docker/Dockerfile
+    init: true
     restart: unless-stopped
     depends_on:
       postgres:
@@ -59,8 +68,15 @@ services:
       - QPP_DATABASE_URL=${QPP_DATABASE_URL:-postgresql+psycopg2://${POSTGRES_USER:-qpp_user}:${POSTGRES_PASSWORD:-change_this_strong_password}@postgres:5432/${POSTGRES_DB:-quick_pp}}
       - QPP_REDIS_URL=${QPP_REDIS_URL:-redis://redis:6379/0}
       - QPP_ASYNC_JOBS_DIR=/code/tmp_jobs
+      - QUICK_PP_BATCH_PREVIEW_DIR=/code/tmp_jobs/batch_previews
       - QPP_PARQUET_STORE_DIR=/code/.quick_pp_parquet_store
+      - QPP_GUNICORN_WORKERS=${QPP_GUNICORN_WORKERS:-}
+      - QPP_DB_POOL_SIZE=${QPP_DB_POOL_SIZE:-10}
+      - QPP_DB_MAX_OVERFLOW=${QPP_DB_MAX_OVERFLOW:-15}
       - QPP_MERGED_CACHE_MAX_WELLS=${QPP_MERGED_CACHE_MAX_WELLS:-16}
+      - OMP_NUM_THREADS=${QPP_BACKEND_OMP_THREADS:-1}
+      - OPENBLAS_NUM_THREADS=${QPP_BACKEND_OMP_THREADS:-1}
+      - MKL_NUM_THREADS=${QPP_BACKEND_OMP_THREADS:-1}
       - POSTGRES_USER=${POSTGRES_USER:-qpp_user}
       - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-change_this_strong_password}
       - POSTGRES_DB=${POSTGRES_DB:-quick_pp}
@@ -95,7 +111,10 @@ services:
       context: ../../..
       dockerfile: quick_pp/app/docker/Dockerfile
     command: ["quick_pp", "worker"]
+    init: true
     restart: unless-stopped
+    deploy:
+      replicas: ${QPP_WORKER_REPLICAS:-1}
     depends_on:
       postgres:
         condition: service_healthy
@@ -108,9 +127,15 @@ services:
       - QPP_DATABASE_URL=${QPP_DATABASE_URL:-postgresql+psycopg2://${POSTGRES_USER:-qpp_user}:${POSTGRES_PASSWORD:-change_this_strong_password}@postgres:5432/${POSTGRES_DB:-quick_pp}}
       - QPP_REDIS_URL=${QPP_REDIS_URL:-redis://redis:6379/0}
       - QPP_ASYNC_JOBS_DIR=/code/tmp_jobs
+      - QUICK_PP_BATCH_PREVIEW_DIR=/code/tmp_jobs/batch_previews
       - QPP_PARQUET_STORE_DIR=/code/.quick_pp_parquet_store
       - QPP_WORKER_CONCURRENCY=${QPP_WORKER_CONCURRENCY:-1}
+      - QPP_DB_POOL_SIZE=${QPP_WORKER_DB_POOL_SIZE:-5}
+      - QPP_DB_MAX_OVERFLOW=${QPP_WORKER_DB_MAX_OVERFLOW:-5}
       - QPP_MERGED_CACHE_MAX_WELLS=${QPP_MERGED_CACHE_MAX_WELLS:-12}
+      - OMP_NUM_THREADS=${QPP_WORKER_OMP_THREADS:-2}
+      - OPENBLAS_NUM_THREADS=${QPP_WORKER_OMP_THREADS:-2}
+      - MKL_NUM_THREADS=${QPP_WORKER_OMP_THREADS:-2}
       - POSTGRES_USER=${POSTGRES_USER:-qpp_user}
       - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-change_this_strong_password}
       - POSTGRES_DB=${POSTGRES_DB:-quick_pp}

@@ -265,7 +265,6 @@ def test_log_blocking_and_upscaling_static_geomodeling_handover():
     - Harmonic / Geometric / Power-Law (Cardwell-Parsons) / Arithmetic averaging for permeability $k$
     - Zone-bounded blocking (`by_zone=True`), `net_only` filtering, step-log expansion, and FastAPI endpoint.
     """
-    import asyncio
 
     import matplotlib.pyplot as plt
 
@@ -420,7 +419,7 @@ def test_log_blocking_and_upscaling_static_geomodeling_handover():
             ),
         ],
     )
-    api_res = asyncio.run(upscale_cpi_logs_(payload))
+    api_res = upscale_cpi_logs_(payload)
     assert api_res["n_cells"] == 1
     assert len(api_res["step_log"]) == 2
     np.testing.assert_allclose(api_res["cells"][0]["swt"], 0.35, atol=1e-3)

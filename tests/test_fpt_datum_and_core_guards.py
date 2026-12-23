@@ -4,7 +4,6 @@ inversion/strain guards, and API RP 40 core stress-state / permeability-basis va
 
 from __future__ import annotations
 
-import asyncio
 from contextlib import contextmanager
 
 import numpy as np
@@ -261,6 +260,6 @@ def test_core_basis_validation_and_mixed_basis_blocking(monkeypatch):
     session.commit()
 
     with pytest.raises(HTTPException) as exc_http:
-        asyncio.run(perm_service.get_poroperm_fits(proj.project_id))
+        perm_service.get_poroperm_fits(proj.project_id)
     assert exc_http.value.status_code == 422
     assert exc_http.value.detail["error_code"] == "MIXED_CORE_BASIS"

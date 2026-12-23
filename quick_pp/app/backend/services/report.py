@@ -16,6 +16,7 @@ import math
 import os
 import re
 import textwrap
+import threading
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
@@ -11285,8 +11286,25 @@ def _find_browser_executable() -> Optional[str]:
     return None
 
 
+_PDF_RENDER_SEMAPHORE_LOCK = threading.Lock()
+_PDF_RENDER_SEMAPHORE: Optional[threading.BoundedSemaphore] = None
+
+
+def _get_pdf_render_semaphore() -> threading.BoundedSemaphore:
+    """Limit concurrent headless Chromium PDF compilations per process to prevent OOM."""
+    global _PDF_RENDER_SEMAPHORE
+    if _PDF_RENDER_SEMAPHORE is None:
+        with _PDF_RENDER_SEMAPHORE_LOCK:
+            if _PDF_RENDER_SEMAPHORE is None:
+                raw = os.environ.get("QPP_PDF_MAX_CONCURRENT", "").strip()
+                cap = max(1, min(4, int(raw))) if raw.isdigit() else 2
+                _PDF_RENDER_SEMAPHORE = threading.BoundedSemaphore(cap)
+    return _PDF_RENDER_SEMAPHORE
+
+
 def _render_pdf_with_browser(html_str: str, out_dir: Path, pdf_path: Path) -> bool:
     """Print the report HTML to PDF with headless Chromium/Edge. Returns True on success."""
+    import secrets
     import shutil
     import subprocess
     import tempfile
@@ -11295,9 +11313,17 @@ def _render_pdf_with_browser(html_str: str, out_dir: Path, pdf_path: Path) -> bo
     if not browser:
         return False
 
-    src_html = out_dir / "_pdf_source.html"
+    tok = secrets.token_hex(6)
+    src_html = out_dir / f"_pdf_source_{tok}.html"
     profile_dir = Path(tempfile.mkdtemp(prefix="qpp_pdf_"))
-    tmp_pdf = out_dir / "_pdf_tmp.pdf"
+    tmp_pdf = out_dir / f"_pdf_tmp_{tok}.pdf"
+    sem = _get_pdf_render_semaphore()
+    acquired = sem.acquire(timeout=120)
+    if not acquired:
+        logger.warning(
+            "Timed out waiting for a headless Chromium PDF render slot (%s)", browser
+        )
+        return False
     try:
         src_html.write_text(_localize_static_urls(html_str), encoding="utf-8")
         tmp_pdf.unlink(missing_ok=True)
@@ -11305,6 +11331,7 @@ def _render_pdf_with_browser(html_str: str, out_dir: Path, pdf_path: Path) -> bo
             browser,
             "--headless=new",
             "--disable-gpu",
+            "--disable-dev-shm-usage",
             "--no-sandbox",
             "--allow-file-access-from-files",
             "--hide-scrollbars",
@@ -11323,6 +11350,7 @@ def _render_pdf_with_browser(html_str: str, out_dir: Path, pdf_path: Path) -> bo
     except Exception as exc:
         logger.warning(f"Headless browser PDF export failed ({browser}): {exc}")
     finally:
+        sem.release()
         shutil.rmtree(profile_dir, ignore_errors=True)
         src_html.unlink(missing_ok=True)
         tmp_pdf.unlink(missing_ok=True)
@@ -11335,6 +11363,21 @@ def compile_report_to_pdf(report_id: str) -> Path:
     out_dir = REPORTS_STATIC_ROOT / report_id
     out_dir.mkdir(parents=True, exist_ok=True)
     pdf_path = out_dir / f"{report_id}.pdf"
+    state_json_path = out_dir / "report_state.json"
+
+    # Reuse an already-compiled fresh PDF if the report state has not changed since compilation.
+    try:
+        if (
+            pdf_path.exists()
+            and pdf_path.stat().st_size > 1024
+            and (
+                not state_json_path.exists()
+                or pdf_path.stat().st_mtime >= state_json_path.stat().st_mtime
+            )
+        ):
+            return pdf_path
+    except OSError as exc:
+        logger.debug("Skipping PDF cache freshness check for %s: %s", report_id, exc)
 
     # Save print HTML alongside PDF
     html_str = render_report_print_html(report_id, auto_print=False)
