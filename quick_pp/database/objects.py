@@ -1,9 +1,11 @@
+import hashlib
 import io
 import math
 import os
 import re
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any, Dict, List, Optional, Tuple, Union
+from datetime import datetime, timezone
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import pandas as pd
@@ -798,11 +800,15 @@ class Project(object):
             return well_obj.get_data()
         raise ValueError(f"Well '{well_name}' not found in project '{self.name}'.")
 
-    def get_well_data_optimized(self, well_name: str) -> pd.DataFrame:
-        """Optimized version of get_well_data using raw SQL for better performance.
+    def get_well_data_optimized(
+        self, well_name: str, columns: Optional[Sequence[str]] = None
+    ) -> pd.DataFrame:
+        """Optimized version of get_well_data using Parquet read-through + raw SQL.
 
         Args:
             well_name (str): The name of the well to retrieve data for.
+            columns (Optional[Sequence[str]]): Optional curve mnemonic subset for
+                selective column pushdown (``DEPTH`` and ``WELL_NAME`` are always included).
 
         Returns:
             pd.DataFrame: A DataFrame containing the data for the specified well.
@@ -816,7 +822,7 @@ class Project(object):
         orm_well = self._find_orm_well(well_name)
         if orm_well:
             well_obj = Well(self.db_session, well_id=orm_well.well_id)
-            return well_obj.get_data_optimized()
+            return well_obj.get_data_optimized(columns=columns)
         raise ValueError(f"Well '{well_name}' not found in project '{self.name}'.")
 
     def get_well_ancillary_data(self, well_name: str) -> Dict[str, Any]:
@@ -1922,7 +1928,9 @@ class Well(object):
                 self.db_session.bulk_insert_mappings(ORMCurveData, batch_buffer)
                 batch_buffer.clear()
 
+        self._bump_curve_versions(curves_map.values())
         self.db_session.flush()
+        self._invalidate_parquet_snapshot()
         logger.info(
             f"Well '{self.name}' data updated from LAS parse. "
             f"Appended: {len(appended_curves)}, Skipped identical: {len(merge_summary.get('skipped_curves', []))}, "
@@ -2154,6 +2162,10 @@ class Well(object):
                     self.db_session.bulk_insert_mappings(ORMCurveData, data_points)
                     total_inserted += len(data_points)
 
+        self._bump_curve_versions(
+            curves_by_mnemonic[m] for m in data.columns if m in curves_by_mnemonic
+        )
+        self._invalidate_parquet_snapshot()
         logger.debug(
             f"Updated {len(data.columns)} curves for well '{self.name}' "
             f"with {total_inserted} total data points."
@@ -2295,7 +2307,9 @@ class Well(object):
                 ]
             if mappings:
                 self.db_session.bulk_insert_mappings(ORMCurveData, mappings)
+                self._bump_curve_versions([orm_curve])
                 self.db_session.flush()
+                self._invalidate_parquet_snapshot()
             logger.debug(f"Added {len(mappings)} data points for curve '{mnemonic}'")
             return
 
@@ -2312,6 +2326,8 @@ class Well(object):
                 if value is not None
             ]
         orm_curve.data.extend(curve_data_points)
+        self._bump_curve_versions([orm_curve])
+        self._invalidate_parquet_snapshot()
         logger.debug(
             f"Added {len(curve_data_points)} data points for curve '{mnemonic}'"
         )
@@ -2363,30 +2379,167 @@ class Well(object):
         logger.debug(f"Retrieved {len(df)} records for well '{self.name}'.")
         return df
 
-    def get_data_optimized(self) -> pd.DataFrame:
-        """Optimized data retrieval using raw SQL for better performance.
+    def _parquet_cache_enabled(self) -> bool:
+        """Return True when disk-backed Parquet read-through is safe for this session's DB."""
+        if os.environ.get("QPP_DISABLE_PARQUET_CACHE", "").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+        ):
+            return False
+        bind = self.db_session.get_bind()
+        if bind is None:
+            return False
+        url_str = str(getattr(bind, "url", "") or "")
+        # Never share on-disk snapshots across ephemeral in-memory SQLite test DBs
+        return ":memory:" not in url_str
 
-        This method bypasses the ORM and uses raw SQL to efficiently retrieve
-        all curve data for the well. It's significantly faster than the original
-        get_data() method for wells with large amounts of data.
+    def _compute_curve_fingerprint(self) -> str:
+        """Compute a fast (<1 ms) freshness digest from the well's ``curves`` metadata."""
+        bind = self.db_session.get_bind()
+        url_str = str(getattr(bind, "url", "") or "")
+        rows = self.db_session.execute(
+            text(
+                "SELECT curve_id, mnemonic, version, updated_at_utc "
+                "FROM curves WHERE well_id = :well_id ORDER BY curve_id"
+            ),
+            {"well_id": self.well_id},
+        ).fetchall()
+        h = hashlib.sha256()
+        h.update(url_str.encode("utf-8"))
+        h.update(f"|{self.well_id}|".encode("utf-8"))
+        for cid, mnem, ver, upd in rows:
+            h.update(f"{cid}:{mnem}:{ver}:{upd}|".encode("utf-8"))
+        return h.hexdigest()
+
+    def _bump_curve_versions(self, orm_curves: Iterable[ORMCurve]) -> None:
+        """Increment ``version`` and ``updated_at_utc`` on mutated curves for cache freshness."""
+        now_utc = datetime.now(timezone.utc)
+        for curve in orm_curves:
+            if curve is None:
+                continue
+            curve.version = int(getattr(curve, "version", 0) or 0) + 1
+            curve.updated_at_utc = now_utc
+
+    def _invalidate_parquet_snapshot(self) -> None:
+        """Remove any cached Parquet read-through file for this well after a write/delete."""
+        if not self._parquet_cache_enabled():
+            return
+        try:
+            proj_id = getattr(self._orm_well, "project_id", None)
+            if proj_id is None or self.well_id is None:
+                return
+            from quick_pp.database.parquet_store import get_parquet_curve_store
+
+            get_parquet_curve_store().invalidate_read_cache(
+                int(proj_id), int(self.well_id)
+            )
+        except Exception as exc:
+            logger.debug(
+                f"Could not invalidate Parquet read cache for well '{self.name}': {exc}"
+            )
+
+    def get_data_optimized(
+        self, columns: Optional[Sequence[str]] = None
+    ) -> pd.DataFrame:
+        """Optimized data retrieval using Parquet read-through + selective raw SQL.
+
+        When a fresh columnar Parquet snapshot exists for this well, reads directly
+        from Parquet with column pushdown (sub-10 ms for selective columns).
+        On cache miss:
+        - If ``columns`` is specified, queries ONLY those mnemonics via SQL ``IN``.
+        - If ``columns`` is None (full read), queries all curves, pivots, consolidates,
+          and writes a fresh Parquet snapshot so subsequent reads bypass the EAV table.
+
+        Args:
+            columns (Optional[Sequence[str]]): Optional subset of curve mnemonics to load.
+                ``DEPTH`` and ``WELL_NAME`` are always included when non-empty.
 
         Returns:
             pd.DataFrame: A DataFrame with 'DEPTH' and 'WELL_NAME' columns,
-                         plus columns for each curve mnemonic.
+                         plus columns for each requested (or all) curve mnemonic.
         """
-        sql = text("""
-        SELECT
-            cd.depth,
-            c.mnemonic,
-            cd.value_numeric,
-            cd.value_text,
-            c.data_type
-        FROM curve_data cd
-        JOIN curves c ON cd.curve_id = c.curve_id
-        WHERE c.well_id = :well_id
-        """)
+        req_cols: Optional[List[str]] = None
+        if columns is not None:
+            req_cols = []
+            seen_u: set[str] = set()
+            for col in ("DEPTH", "WELL_NAME", *columns):
+                c_str = str(col).strip()
+                c_up = c_str.upper()
+                if c_str and c_up not in seen_u:
+                    req_cols.append(c_str)
+                    seen_u.add(c_up)
 
-        result = self.db_session.execute(sql, {"well_id": self.well_id})
+        use_parquet = self._parquet_cache_enabled()
+        proj_id = getattr(self._orm_well, "project_id", None)
+        fingerprint: Optional[str] = None
+        if use_parquet and proj_id is not None and self.well_id is not None:
+            try:
+                from quick_pp.database.parquet_store import get_parquet_curve_store
+
+                fingerprint = self._compute_curve_fingerprint()
+                cached_df = get_parquet_curve_store().read_cache_if_fresh(
+                    int(proj_id),
+                    int(self.well_id),
+                    fingerprint=fingerprint,
+                    columns=req_cols,
+                )
+                if cached_df is not None:
+                    if not cached_df.empty and "WELL_NAME" not in cached_df.columns:
+                        cached_df["WELL_NAME"] = self.name
+                    logger.debug(
+                        f"Retrieved {len(cached_df)} records for well '{self.name}' "
+                        f"(Parquet hit, cols={len(cached_df.columns)})."
+                    )
+                    return cached_df
+            except Exception as exc:
+                logger.debug(
+                    f"Parquet read-through skipped for well '{self.name}': {exc}"
+                )
+
+        if req_cols is not None:
+            target_mnems = sorted(
+                {
+                    c.upper()
+                    for c in req_cols
+                    if c.upper() not in ("DEPTH", "WELL_NAME")
+                }
+            )
+            if not target_mnems:
+                return pd.DataFrame()
+            sql = text(
+                """
+                SELECT
+                    cd.depth,
+                    c.mnemonic,
+                    cd.value_numeric,
+                    cd.value_text,
+                    c.data_type
+                FROM curve_data cd
+                JOIN curves c ON cd.curve_id = c.curve_id
+                WHERE c.well_id = :well_id
+                  AND UPPER(c.mnemonic) IN :mnems
+                """
+            ).bindparams(bindparam("mnems", expanding=True))
+            result = self.db_session.execute(
+                sql, {"well_id": self.well_id, "mnems": target_mnems}
+            )
+        else:
+            sql = text(
+                """
+                SELECT
+                    cd.depth,
+                    c.mnemonic,
+                    cd.value_numeric,
+                    cd.value_text,
+                    c.data_type
+                FROM curve_data cd
+                JOIN curves c ON cd.curve_id = c.curve_id
+                WHERE c.well_id = :well_id
+                """
+            )
+            result = self.db_session.execute(sql, {"well_id": self.well_id})
+
         rows = result.fetchall()
 
         if not rows:
@@ -2428,7 +2581,34 @@ class Well(object):
         pivoted.rename(columns={"depth": "DEPTH"}, inplace=True)
         pivoted["WELL_NAME"] = self.name
         pivoted = pivoted.sort_values("DEPTH").reset_index(drop=True)
-        pivoted = las.consolidate_offgrid_sparse_rows(pivoted, depth_col="DEPTH")
+        if req_cols is None:
+            pivoted = las.consolidate_offgrid_sparse_rows(pivoted, depth_col="DEPTH")
+
+            # Persist clean full snapshot to ParquetCurveStore for fast subsequent reads
+            if (
+                use_parquet
+                and proj_id is not None
+                and self.well_id is not None
+                and fingerprint is not None
+                and not self.db_session.new
+                and not self.db_session.dirty
+                and not self.db_session.deleted
+            ):
+                try:
+                    from quick_pp.database.parquet_store import (
+                        get_parquet_curve_store,
+                    )
+
+                    get_parquet_curve_store().write_read_cache(
+                        int(proj_id),
+                        int(self.well_id),
+                        pivoted,
+                        fingerprint=fingerprint,
+                    )
+                except Exception as exc:
+                    logger.debug(
+                        f"Could not cache Parquet snapshot for well '{self.name}': {exc}"
+                    )
 
         logger.debug(
             f"Retrieved {len(pivoted)} records for well '{self.name}' (optimized)."
@@ -4509,6 +4689,8 @@ class Well(object):
                             ORMCurveData.curve_data_id.in_(delete_ids)
                         )
                     )
+                    self._bump_curve_versions([orm_curve])
+                    self._invalidate_parquet_snapshot()
 
         for item in parsed_samples:
             self.add_core_sample_with_measurements(

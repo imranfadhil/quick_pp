@@ -13,10 +13,12 @@ from quick_pp.app.backend.api.v1.deps import (
     AuthorizedWellContext,
     require_well_read_access,
 )
+from quick_pp.app.backend.services.database import _merged_data_cache
 from quick_pp.app.backend.services.workspace import (
     _curve_summary_stats,
     _extract_stored_curve_units,
     _get_filtered_well_df,
+    _isolated_evaluation,
     _load_well_depth_and_curve_units,
     _merge_request_fallback_curves,
     _normalize_depth_unit,
@@ -45,6 +47,142 @@ _SWIRR_PERM_METHODS = frozenset(
 )
 _TVDSS_COLS = ("TVDSS", "TVD_SS", "DEPT_TVDSS", "DEPTH_TVDSS")
 _WATER_CONTACT_TYPES = frozenset({"FWL", "OWC", "GWC"})
+_CHOO_SELECTIVE_COLS = (
+    "PERM",
+    "PHIT",
+    "PHIE",
+    "SWT",
+    "TVDSS",
+    "TVD_SS",
+    "DEPT_TVDSS",
+    "DEPTH_TVDSS",
+    "TVD",
+    "ZONES",
+    "COAL_FLAG",
+    "VCOAL",
+    "BADHOLE",
+    "BAD_HOLE",
+    "BAD_HOLE_FLAG",
+)
+
+
+def _apply_depth_and_zone_filters(
+    df: pd.DataFrame,
+    *,
+    min_depth: Optional[float],
+    max_depth: Optional[float],
+    zones: Optional[List[str]],
+    tops: List[Dict[str, Any]],
+) -> pd.DataFrame:
+    """Apply optional MD range and zone filters without pulling unneeded curves."""
+    out = df
+    if zones and any(str(z).strip() for z in zones):
+        allowed = {str(z).strip().upper() for z in zones if str(z).strip()}
+        row_z = _assign_row_zones(out, tops)
+        z_mask = np.array([str(z).strip().upper() in allowed for z in row_z], dtype=bool)
+        out = out.loc[z_mask].copy()
+    if min_depth is not None and "DEPTH" in out.columns:
+        out = out.loc[pd.to_numeric(out["DEPTH"], errors="coerce") >= float(min_depth)]
+    if max_depth is not None and "DEPTH" in out.columns:
+        out = out.loc[pd.to_numeric(out["DEPTH"], errors="coerce") <= float(max_depth)]
+    return out.reset_index(drop=True)
+
+
+def _load_choo_shf_dataframe(
+    ctx: AuthorizedWellContext,
+    req: ChooShfCrossCheckRequest,
+    well_obj: Any,
+    tops: List[Dict[str, Any]],
+) -> pd.DataFrame:
+    """Load only the curves required for Choo SHF instead of pivoting all 200+ well curves.
+
+    Priority:
+      1. Active isolated-evaluation context (if present).
+      2. Warm in-memory merged cache (instant slice of required columns).
+      3. Selective column pushdown via ``well_obj.get_data_optimized(columns=...)``
+         (Parquet pushdown or SQL ``IN`` over <=15 curves instead of 200+).
+      4. Merge any client-supplied live preview arrays on top.
+    """
+    fallback_arrays: Dict[str, Any] = {
+        "PERM": req.perm_values,
+        "PHIT": req.phit_values,
+        "PHIE": req.phie_values,
+        "SWT": req.swt_values,
+        "TVDSS": req.tvdss_values,
+    }
+    if _isolated_evaluation.get() is not None:
+        df = _get_filtered_well_df(
+            ctx.project_id, ctx.well_name, req.min_depth, req.max_depth, req.zones
+        )
+        return _merge_request_fallback_curves(
+            df, depths=req.depths, curve_arrays=fallback_arrays
+        )
+
+    cache_key = f"{ctx.project_id}_{ctx.well_name}_0.16"
+    cached_entry = _merged_data_cache.get(cache_key)
+    df: Optional[pd.DataFrame] = None
+    if cached_entry is not None:
+        _, cached_df = cached_entry
+        if isinstance(cached_df, pd.DataFrame) and not cached_df.empty:
+            keep = [
+                c
+                for c in cached_df.columns
+                if str(c).upper() in ("DEPTH", "WELL_NAME", *_CHOO_SELECTIVE_COLS)
+            ]
+            if keep:
+                df = cached_df[keep].copy()
+
+    if df is None:
+        # Only pull curves not already provided by client arrays + QC/zone flags
+        needed = [
+            "ZONES",
+            "COAL_FLAG",
+            "VCOAL",
+            "BADHOLE",
+            "BAD_HOLE",
+            "BAD_HOLE_FLAG",
+        ]
+        if not req.perm_values:
+            needed.append("PERM")
+        if not req.phit_values:
+            needed.append("PHIT")
+        if not req.phie_values:
+            needed.append("PHIE")
+        if not req.swt_values:
+            needed.append("SWT")
+        if not req.tvdss_values:
+            needed.extend(["TVDSS", "TVD_SS", "DEPT_TVDSS", "DEPTH_TVDSS", "TVD"])
+
+        try:
+            df = well_obj.get_data_optimized(columns=needed)
+        except TypeError:
+            df = well_obj.get_data_optimized()
+
+        if (df is None or df.empty) and req.depths:
+            df = pd.DataFrame({"DEPTH": pd.to_numeric(req.depths, errors="coerce")})
+            df = df.dropna(subset=["DEPTH"]).reset_index(drop=True)
+
+    if df is None or df.empty:
+        # Fall back to legacy helper to raise consistent error / demo ephemeral support
+        df = _get_filtered_well_df(
+            ctx.project_id, ctx.well_name, req.min_depth, req.max_depth, req.zones
+        )
+    else:
+        df = _merge_request_fallback_curves(
+            df, depths=req.depths, curve_arrays=fallback_arrays
+        )
+        df = _apply_depth_and_zone_filters(
+            df,
+            min_depth=req.min_depth,
+            max_depth=req.max_depth,
+            zones=req.zones,
+            tops=tops,
+        )
+        return df
+
+    return _merge_request_fallback_curves(
+        df, depths=req.depths, curve_arrays=fallback_arrays
+    )
 
 
 class ChooShfCrossCheckRequest(BaseModel):
@@ -377,35 +515,6 @@ def evaluate_choo_shf_crosscheck_v1(
             context={"gw": req.gw, "ghc": req.ghc},
         )
 
-    df = _get_filtered_well_df(
-        ctx.project_id, ctx.well_name, req.min_depth, req.max_depth, req.zones
-    )
-    fallback_arrays: Dict[str, Any] = {
-        "PERM": req.perm_values,
-        "PHIT": req.phit_values,
-        "PHIE": req.phie_values,
-        "SWT": req.swt_values,
-        "TVDSS": req.tvdss_values,
-    }
-    df = _merge_request_fallback_curves(
-        df, depths=req.depths, curve_arrays=fallback_arrays
-    )
-
-    if (
-        "PERM" not in df.columns
-        or not pd.to_numeric(df["PERM"], errors="coerce").notna().any()
-    ):
-        raise InsufficientDataError(
-            "PERM curve is required for Choo SHF cross-check. Compute permeability first."
-        )
-    if (
-        "PHIT" not in df.columns
-        or not pd.to_numeric(df["PHIT"], errors="coerce").notna().any()
-    ):
-        raise InsufficientDataError(
-            "PHIT curve is required for Choo SHF cross-check. Compute total porosity first."
-        )
-
     depth_unit, stored_units = _load_well_depth_and_curve_units(
         ctx.project_id, ctx.well_name
     )
@@ -436,6 +545,23 @@ def evaluate_choo_shf_crosscheck_v1(
                 contacts = contacts_df.to_dict(orient="records")
         if hasattr(well_obj, "get_well_surveys"):
             survey_df = well_obj.get_well_surveys()
+
+        df = _load_choo_shf_dataframe(ctx, req, well_obj, tops)
+
+    if (
+        "PERM" not in df.columns
+        or not pd.to_numeric(df["PERM"], errors="coerce").notna().any()
+    ):
+        raise InsufficientDataError(
+            "PERM curve is required for Choo SHF cross-check. Compute permeability first."
+        )
+    if (
+        "PHIT" not in df.columns
+        or not pd.to_numeric(df["PHIT"], errors="coerce").notna().any()
+    ):
+        raise InsufficientDataError(
+            "PHIT curve is required for Choo SHF cross-check. Compute total porosity first."
+        )
 
     merged_units = {**_extract_stored_curve_units(header_data), **stored_units}
     tvdss_m, tvdss_source = _resolve_strict_tvdss_m(

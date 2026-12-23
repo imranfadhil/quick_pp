@@ -18,7 +18,8 @@ import json
 import os
 import re
 import zipfile
-from typing import Any, Dict, List, Optional, Sequence
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Sequence, Union
 
 import numpy as np
 import pandas as pd
@@ -1932,7 +1933,9 @@ def _process_single_well_bundle(
     }
 
 
-def build_handover_archive_bytes(
+def _write_handover_archive(
+    zip_target: Union[io.BytesIO, str, Path],
+    *,
     project_name: str,
     project_description: str,
     wells_bundle: List[Dict[str, Any]],
@@ -1942,37 +1945,26 @@ def build_handover_archive_bytes(
     options: Optional[DeliverablesOptions] = None,
     fluid_systems: Optional[pd.DataFrame] = None,
     electrical_zones: Optional[pd.DataFrame] = None,
-) -> bytes:
-    """Build an in-memory `.zip` handover archive from a list of well bundles.
+    progress_cb: Optional[Callable[[int, str], None]] = None,
+    cancel_check: Optional[Callable[[], None]] = None,
+) -> None:
+    """Core streaming handover archive writer targeting either a disk path or BytesIO.
 
-    Args:
-        project_name (str): Name of the project used for archive root naming and manifest metadata.
-        project_description (str): Project description string.
-        wells_bundle (List[Dict[str, Any]]): List of per-well dictionaries, where each item contains:
-            - `name`: str (well name)
-            - `uwi`: str
-            - `depth_uom`: str (`'m'` or `'ft'`)
-            - `header`: dict (well header metadata & datum overrides)
-            - `config`: dict (WellConfig evaluation parameters)
-            - `data`: pd.DataFrame (continuous curve data with `'DEPTH'` column)
-            - `formation_tops`: pd.DataFrame (columns: `['name', 'depth']`)
-            - `fluid_contacts`: pd.DataFrame (columns: `['name', 'depth']`)
-            - `perforations`: pd.DataFrame (columns: `['name', 'top_depth', 'bottom_depth', 'description']`)
-            - `well_surveys`: pd.DataFrame (columns: `['md', 'inc', 'azim']`)
-            - `pressure_tests`: pd.DataFrame (columns: `['depth', 'pressure', 'pressure_uom', 'mobility', 'permeability', 'temperature', 'temperature_uom', 'remarks', 'tvdss', 'fluid_type', 'test_quality', 'zone']`)
-            - `core_data`: dict[sample_name -> `{'depth', 'description', 'remark', 'measurements', 'relperm', 'pc'}`]
-            - `scal_pc`: list[dict]
-        include_las (bool): Whether to generate continuous and discrete point-set LAS 2.0 files. Defaults to True.
-        include_excel (bool): Whether to generate the multi-tab Master Excel Workbook (`.xlsx`). Defaults to True.
-        project_config (Optional[Dict[str, Any]]): Optional project-level multi-well parameters dictionary.
-        fluid_systems (Optional[pd.DataFrame]): Optional project-level fluid properties per
-            pressure system (columns: `name`, `formation_water_salinity_ppm`, `oil_api`,
-            `gor_scf_stb`, `gas_sg`). Written to `02_tops_and_contacts/fluid_systems.csv`
-            and a `Fluid_Systems` workbook sheet when non-empty.
-
-    Returns:
-        bytes: Complete `.zip` archive bytes ready for writing to disk or streaming over HTTP.
+    Processes wells in a bounded sliding window (at most 2 wells in flight) and
+    streams each well's LAS files directly into the zip archive before releasing
+    their uncompressed strings, avoiding multi-hundred-MB RAM spikes on multi-well
+    exports.
     """
+    def _progress(pct: int, stage: str) -> None:
+        if progress_cb is not None:
+            progress_cb(pct, stage)
+
+    def _check_cancel() -> None:
+        if cancel_check is not None:
+            cancel_check()
+
+    _check_cancel()
+    _progress(12, "Resolving deliverables context...")
     opts = options or DeliverablesOptions(
         include_las=include_las,
         include_excel=include_excel,
@@ -2057,50 +2049,19 @@ def build_handover_archive_bytes(
     wells_overview_rows: List[Dict[str, Any]] = []
     params_manifest_wells: Dict[str, Any] = {}
 
-    zip_buffer = io.BytesIO()
     with zipfile.ZipFile(
-        zip_buffer, mode="w", compression=zipfile.ZIP_DEFLATED, compresslevel=1
+        zip_target, mode="w", compression=zipfile.ZIP_DEFLATED, compresslevel=1
     ) as zf:
-        # Concurrently process wells in parallel to avoid Cloudflare/gateway timeouts
-        if len(enriched_bundles) > 1:
-            max_w = min(8, os.cpu_count() or 4)
-            with concurrent.futures.ThreadPoolExecutor(max_workers=max_w) as pool:
-                processed_wells = list(
-                    pool.map(
-                        lambda b: _process_single_well_bundle(
-                            b,
-                            write_well_las,
-                            root_prefix,
-                            curve_set=effective_curve_set,
-                            poro_sat_basis=deliv_ctx.poro_sat_basis,
-                            tvdss_sign=deliv_ctx.units.tvdss_sign,
-                            unit_system=deliv_ctx.units.unit_system,
-                            include_point_sets=write_raw_tables,
-                        ),
-                        enriched_bundles,
-                    )
-                )
-        elif len(enriched_bundles) == 1:
-            processed_wells = [
-                _process_single_well_bundle(
-                    enriched_bundles[0],
-                    write_well_las,
-                    root_prefix,
-                    curve_set=effective_curve_set,
-                    poro_sat_basis=deliv_ctx.poro_sat_basis,
-                    tvdss_sign=deliv_ctx.units.tvdss_sign,
-                    unit_system=deliv_ctx.units.unit_system,
-                    include_point_sets=write_raw_tables,
-                )
-            ]
-        else:
-            processed_wells = []
-
         well_names_exported: List[str] = []
-        for pw in processed_wells:
-            well_names_exported.append(pw["well_name"])
+        total_wells = len(enriched_bundles)
+
+        def _consume_well_result(pw: Dict[str, Any], idx_done: int) -> None:
+            w_label = str(pw["well_name"])
+            well_names_exported.append(w_label)
             for fpath, fcontent in pw["files_to_write"]:
                 zf.writestr(fpath, fcontent)
+            # Release large uncompressed LAS strings immediately after writing to zip
+            pw["files_to_write"].clear()
             all_headers_rows.append(pw["header_row"])
             all_tops_rows.extend(pw["tops_rows"])
             all_contacts_rows.extend(pw["contacts_rows"])
@@ -2117,7 +2078,72 @@ def build_handover_archive_bytes(
             if not pw["ressum_df"].empty:
                 all_ressum_dfs.append(pw["ressum_df"])
             wells_overview_rows.append(pw["overview_row"])
-            params_manifest_wells[pw["well_name"]] = pw["manifest_well"]
+            params_manifest_wells[w_label] = pw["manifest_well"]
+            if total_wells > 0:
+                pct = 15 + int(50 * idx_done / total_wells)
+                _progress(pct, f"Packaged well {idx_done}/{total_wells} ({w_label})")
+
+        # Bounded sliding-window well streaming: caps peak LAS RAM to <=2 wells at a time
+        if total_wells > 1:
+            max_w = max(1, min(2, os.cpu_count() or 1))
+            with concurrent.futures.ThreadPoolExecutor(max_workers=max_w) as pool:
+                pending: List[concurrent.futures.Future[Dict[str, Any]]] = []
+                next_idx = 0
+                done_count = 0
+                while next_idx < total_wells and len(pending) < max_w:
+                    _check_cancel()
+                    pending.append(
+                        pool.submit(
+                            _process_single_well_bundle,
+                            enriched_bundles[next_idx],
+                            write_well_las,
+                            root_prefix,
+                            curve_set=effective_curve_set,
+                            poro_sat_basis=deliv_ctx.poro_sat_basis,
+                            tvdss_sign=deliv_ctx.units.tvdss_sign,
+                            unit_system=deliv_ctx.units.unit_system,
+                            include_point_sets=write_raw_tables,
+                        )
+                    )
+                    next_idx += 1
+                while pending:
+                    _check_cancel()
+                    fut = pending.pop(0)
+                    pw = fut.result()
+                    done_count += 1
+                    _consume_well_result(pw, done_count)
+                    if next_idx < total_wells:
+                        _check_cancel()
+                        pending.append(
+                            pool.submit(
+                                _process_single_well_bundle,
+                                enriched_bundles[next_idx],
+                                write_well_las,
+                                root_prefix,
+                                curve_set=effective_curve_set,
+                                poro_sat_basis=deliv_ctx.poro_sat_basis,
+                                tvdss_sign=deliv_ctx.units.tvdss_sign,
+                                unit_system=deliv_ctx.units.unit_system,
+                                include_point_sets=write_raw_tables,
+                            )
+                        )
+                        next_idx += 1
+        elif total_wells == 1:
+            _check_cancel()
+            pw0 = _process_single_well_bundle(
+                enriched_bundles[0],
+                write_well_las,
+                root_prefix,
+                curve_set=effective_curve_set,
+                poro_sat_basis=deliv_ctx.poro_sat_basis,
+                tvdss_sign=deliv_ctx.units.tvdss_sign,
+                unit_system=deliv_ctx.units.unit_system,
+                include_point_sets=write_raw_tables,
+            )
+            _consume_well_result(pw0, 1)
+
+        _check_cancel()
+        _progress(68, "Writing multi-well CSV tables...")
 
         # Convert collected lists to DataFrames with clean headers even when empty
         headers_out_df = (
@@ -2541,6 +2567,8 @@ def build_handover_archive_bytes(
                 )
 
         # Build Static, Dynamic, Uncertainty, PRMS Resource Assessment, Core Audit & Pre-Flight Validation Gates
+        _check_cancel()
+        _progress(74, "Building deliverables & audit tables...")
         static_bundle = None
         dynamic_bundle = None
         uncertainty_bundle = None
@@ -2998,6 +3026,8 @@ def build_handover_archive_bytes(
 
         # Build Styled Multi-Tab Excel Workbooks (.xlsx) if openpyxl is available
         if effective_include_excel:
+            _check_cancel()
+            _progress(86, "Generating Excel workbooks...")
             try:
                 params_rows = []
                 for wn, wmeta in params_manifest_wells.items():
@@ -3250,6 +3280,7 @@ def build_handover_archive_bytes(
                 )
 
         # Write Techlog & Geolog automation scripts + README
+        _progress(95, "Finalizing handover archive...")
         zf.writestr(
             f"{root_prefix}/import_scripts/import_to_techlog.py",
             _generate_techlog_loader_script(project_name, well_names_exported),
@@ -3263,6 +3294,67 @@ def build_handover_archive_bytes(
             _generate_handover_readme(project_name, well_names_exported, manifest_data),
         )
 
+
+def build_handover_archive_to_path(
+    output_path: Union[str, Path],
+    *,
+    project_name: str,
+    project_description: str,
+    wells_bundle: List[Dict[str, Any]],
+    include_las: bool = True,
+    include_excel: bool = True,
+    project_config: Optional[Dict[str, Any]] = None,
+    options: Optional[DeliverablesOptions] = None,
+    fluid_systems: Optional[pd.DataFrame] = None,
+    electrical_zones: Optional[pd.DataFrame] = None,
+    progress_cb: Optional[Callable[[int, str], None]] = None,
+    cancel_check: Optional[Callable[[], None]] = None,
+) -> Path:
+    """Stream a `.zip` handover archive directly to ``output_path`` on disk."""
+    target = Path(output_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    _write_handover_archive(
+        target,
+        project_name=project_name,
+        project_description=project_description,
+        wells_bundle=wells_bundle,
+        include_las=include_las,
+        include_excel=include_excel,
+        project_config=project_config,
+        options=options,
+        fluid_systems=fluid_systems,
+        electrical_zones=electrical_zones,
+        progress_cb=progress_cb,
+        cancel_check=cancel_check,
+    )
+    return target
+
+
+def build_handover_archive_bytes(
+    project_name: str,
+    project_description: str,
+    wells_bundle: List[Dict[str, Any]],
+    include_las: bool = True,
+    include_excel: bool = True,
+    project_config: Optional[Dict[str, Any]] = None,
+    options: Optional[DeliverablesOptions] = None,
+    fluid_systems: Optional[pd.DataFrame] = None,
+    electrical_zones: Optional[pd.DataFrame] = None,
+) -> bytes:
+    """Build an in-memory `.zip` handover archive from a list of well bundles."""
+    zip_buffer = io.BytesIO()
+    _write_handover_archive(
+        zip_buffer,
+        project_name=project_name,
+        project_description=project_description,
+        wells_bundle=wells_bundle,
+        include_las=include_las,
+        include_excel=include_excel,
+        project_config=project_config,
+        options=options,
+        fluid_systems=fluid_systems,
+        electrical_zones=electrical_zones,
+    )
     return zip_buffer.getvalue()
 
 

@@ -11,6 +11,7 @@ compressed Apache Parquet files supporting:
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 import tempfile
@@ -99,6 +100,12 @@ class ParquetCurveStore:
         versions = self.list_versions(project_id, well_id)
         return versions[-1] if versions else None
 
+    def _read_cache_path(self, project_id: int, well_id: int) -> Path:
+        return self._well_dir(project_id, well_id) / "read_cache.parquet"
+
+    def _read_cache_meta_path(self, project_id: int, well_id: int) -> Path:
+        return self._well_dir(project_id, well_id) / "read_cache.meta.json"
+
     def write_well_curves(
         self,
         project_id: int,
@@ -155,6 +162,115 @@ class ParquetCurveStore:
             sha256=sha,
         )
 
+    def write_read_cache(
+        self,
+        project_id: int,
+        well_id: int,
+        df: pd.DataFrame,
+        *,
+        fingerprint: str,
+    ) -> Path:
+        """Atomically write a freshness-tagged Parquet read-through cache file.
+
+        Stored separately from immutable ``v{N}.parquet`` snapshots so read-through
+        caching never increments user snapshot versions or accumulates old files.
+        """
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        wdir = self._well_dir(project_id, well_id)
+        wdir.mkdir(parents=True, exist_ok=True)
+        target = self._read_cache_path(project_id, well_id)
+
+        clean_df = df.reset_index(drop=True).copy()
+        clean_df.columns = [str(c) for c in clean_df.columns]
+        table = pa.Table.from_pandas(clean_df, preserve_index=False)
+
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=".rc_", suffix=".parquet.tmp", dir=str(wdir)
+        )
+        os.close(fd)
+        tmp_path = Path(tmp_name)
+        try:
+            pq.write_table(table, str(tmp_path), compression=self.compression)
+            os.replace(str(tmp_path), str(target))
+        except Exception:
+            tmp_path.unlink(missing_ok=True)
+            raise
+
+        meta_payload = {
+            "fingerprint": str(fingerprint),
+            "columns": list(clean_df.columns),
+            "row_count": int(len(clean_df)),
+        }
+        m_fd, m_tmp_name = tempfile.mkstemp(
+            prefix=".rc_meta_", suffix=".json.tmp", dir=str(wdir)
+        )
+        os.close(m_fd)
+        m_tmp = Path(m_tmp_name)
+        try:
+            m_tmp.write_text(json.dumps(meta_payload), encoding="utf-8")
+            os.replace(str(m_tmp), str(self._read_cache_meta_path(project_id, well_id)))
+        except Exception:
+            m_tmp.unlink(missing_ok=True)
+            raise
+        return target
+
+    def read_cache_if_fresh(
+        self,
+        project_id: int,
+        well_id: int,
+        *,
+        fingerprint: str,
+        columns: Optional[Sequence[str]] = None,
+    ) -> Optional[pd.DataFrame]:
+        """Read the Parquet read-through cache only when its stored fingerprint matches.
+
+        Supports case-insensitive column pushdown so endpoints that need only a
+        handful of curves avoid decoding wide 200+ curve tables.
+        """
+        import pyarrow.parquet as pq
+
+        meta_path = self._read_cache_meta_path(project_id, well_id)
+        target = self._read_cache_path(project_id, well_id)
+        if not meta_path.is_file() or not target.is_file():
+            return None
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if str(meta.get("fingerprint") or "") != str(fingerprint):
+            return None
+
+        try:
+            read_cols: Optional[List[str]] = None
+            if columns is not None:
+                schema_names = list(pq.read_schema(str(target)).names)
+                upper_to_actual = {name.upper(): name for name in schema_names}
+                selected: List[str] = []
+                seen: set[str] = set()
+                for col in columns:
+                    actual = (
+                        str(col)
+                        if str(col) in schema_names
+                        else upper_to_actual.get(str(col).upper())
+                    )
+                    if actual and actual not in seen:
+                        selected.append(actual)
+                        seen.add(actual)
+                if not selected:
+                    return pd.DataFrame()
+                read_cols = selected
+            table = pq.read_table(str(target), columns=read_cols)
+            return table.to_pandas()
+        except Exception:
+            return None
+
+    def invalidate_read_cache(self, project_id: int, well_id: int) -> None:
+        """Delete the read-through Parquet cache for ``(project_id, well_id)``."""
+        self._read_cache_path(project_id, well_id).unlink(missing_ok=True)
+        self._read_cache_meta_path(project_id, well_id).unlink(missing_ok=True)
+
     def read_well_curves(
         self,
         project_id: int,
@@ -192,7 +308,7 @@ class ParquetCurveStore:
         return table.to_pandas()
 
     def delete_well_snapshots(self, project_id: int, well_id: int) -> int:
-        """Remove all Parquet curve snapshots for ``(project_id, well_id)``."""
+        """Remove all Parquet curve snapshots and read cache for ``(project_id, well_id)``."""
         wdir = self._well_dir(project_id, well_id)
         if not wdir.is_dir():
             return 0
@@ -200,6 +316,7 @@ class ParquetCurveStore:
         for p in wdir.glob("*.parquet"):
             p.unlink(missing_ok=True)
             removed += 1
+        self._read_cache_meta_path(project_id, well_id).unlink(missing_ok=True)
         return removed
 
 
