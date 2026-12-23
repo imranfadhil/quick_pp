@@ -9,6 +9,9 @@ from quick_pp.app.backend.api.v1.routers.choo_shf import (
     router as choo_shf_v1_router,
 )
 from quick_pp.app.backend.api.v1.routers.fpt_shf_scal import router as scal_v1_router
+from quick_pp.app.backend.api.v1.routers.jobs import (
+    admin_router as admin_jobs_v1_router,
+)
 from quick_pp.app.backend.api.v1.routers.jobs import router as jobs_v1_router
 from quick_pp.app.backend.api.v1.routers.kh_parity import (
     router as kh_parity_v1_router,
@@ -32,5 +35,6 @@ api_v1_router.include_router(reports_v1_router)
 api_v1_router.include_router(workflow_basis_v1_router)
 api_v1_router.include_router(kh_parity_v1_router)
 api_v1_router.include_router(jobs_v1_router)
+api_v1_router.include_router(admin_jobs_v1_router)
 
 __all__ = ["api_v1_router"]

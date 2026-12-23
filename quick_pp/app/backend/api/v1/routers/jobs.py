@@ -21,9 +21,10 @@ cooperative cancellation, and streaming artifact downloads under
 from __future__ import annotations
 
 import logging
-from typing import Any, Dict, Literal, Optional
+import time
+from typing import Any, Dict, List, Literal, Optional
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
@@ -34,15 +35,22 @@ from quick_pp.app.backend.api.v1.deps import (
 from quick_pp.app.backend.services import database as db_service
 from quick_pp.app.backend.services.demo_guard import is_demo_mode
 from quick_pp.app.backend.services.job_manager import JOB_ID_RE, get_job_manager
-from quick_pp.app.backend.utils.auth import check_project_permission
+from quick_pp.app.backend.services.storage_hygiene import run_storage_cleanup
+from quick_pp.app.backend.utils.auth import check_project_permission, require_admin
 from quick_pp.app.backend.utils.db import get_db
 from quick_pp.core.errors import TenantAccessDeniedError
+from quick_pp.database import models as db_models
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(
     prefix="/projects/{project_id}/jobs",
     tags=["Async Heavy Jobs v1"],
+)
+
+admin_router = APIRouter(
+    prefix="/admin/jobs",
+    tags=["Admin Job Queue v1"],
 )
 
 
@@ -290,3 +298,168 @@ def cancel_project_job_v1(
             status_code=404, detail=f"Job '{job_id}' not found or expired."
         )
     return cancelled
+
+
+class AdminJobCounts(BaseModel):
+    """Aggregate job counts by lifecycle state."""
+
+    queued: int = 0
+    running: int = 0
+    completed: int = 0
+    failed: int = 0
+    cancelled: int = 0
+    total: int = 0
+
+
+class AdminJobsOverview(BaseModel):
+    """Queue backend health, active worker telemetry, and temp storage footprint."""
+
+    backend_mode: Literal["redis", "local"]
+    redis_connected: bool = False
+    redis_error: Optional[str] = None
+    queue_key: str
+    queue_depth: int = 0
+    local_max_workers: int = 2
+    heartbeat_timeout_seconds: float = 180.0
+    active_workers: List[str] = Field(default_factory=list)
+    counts: AdminJobCounts
+    jobs_dir_bytes: int = 0
+    parquet_cache_bytes: int = 0
+    max_disk_bytes: int = 0
+
+
+class AdminJobItem(BaseModel):
+    """Admin-facing summary row for a background job across any project."""
+
+    job_id: str
+    project_id: int
+    project_name: Optional[str] = None
+    job_type: str
+    status: Literal["queued", "running", "completed", "failed", "cancelled"]
+    progress: int = Field(ge=0, le=100)
+    stage: str = ""
+    queue_position: Optional[int] = None
+    worker_id: Optional[str] = None
+    heartbeat_at: Optional[float] = None
+    elapsed_seconds: Optional[float] = None
+    cancel_requested: bool = False
+    download_ready: bool = False
+    artifact_filename: Optional[str] = None
+    artifact_size_bytes: Optional[int] = None
+    error: Optional[str] = None
+    error_code: Optional[str] = None
+    created_at: Optional[float] = None
+    updated_at: Optional[float] = None
+    expires_at: Optional[float] = None
+
+
+class AdminJobsMonitorResponse(BaseModel):
+    """Combined server queue health and recent/active job list for global admins."""
+
+    overview: AdminJobsOverview
+    jobs: List[AdminJobItem] = Field(default_factory=list)
+    generated_at: float
+
+
+class AdminStorageCleanupResponse(BaseModel):
+    """Counts of stale artifacts removed by an on-demand storage hygiene sweep."""
+
+    summary: Dict[str, int]
+    total_removed: int
+    overview: AdminJobsOverview
+
+
+def _load_project_name_map() -> Dict[int, str]:
+    """Fetch a lightweight project_id -> name map for admin job rows."""
+    try:
+        with get_db() as session:
+            rows = session.query(
+                db_models.Project.project_id, db_models.Project.name
+            ).all()
+            return {int(pid): str(name) for pid, name in rows}
+    except Exception as exc:
+        logger.warning("Could not load project names for admin jobs monitor: %s", exc)
+        return {}
+
+
+@admin_router.get(
+    "",
+    response_model=AdminJobsMonitorResponse,
+    summary="Inspect Redis/local heavy job queue, active workers, and storage usage (Global Admin only)",
+    operation_id="list_admin_jobs_v1",
+)
+def list_admin_jobs_v1(
+    limit: int = Query(100, ge=1, le=500, description="Maximum number of jobs to return"),
+    status: Optional[str] = Query(
+        None,
+        description="Optional filter: all, active, queued, running, completed, failed, cancelled",
+    ),
+    _admin: Dict[str, Any] = Depends(require_admin),
+) -> Dict[str, Any]:
+    """Return server-wide async job telemetry and active/recent job rows for global admins."""
+    manager = get_job_manager()
+    all_jobs = manager.list_all_jobs(limit=500)
+    overview = manager.get_system_overview(jobs=all_jobs)
+
+    filtered = all_jobs
+    if status:
+        sf = status.strip().lower()
+        if sf == "active":
+            filtered = [j for j in all_jobs if j.get("status") in ("queued", "running")]
+        elif sf != "all":
+            filtered = [j for j in all_jobs if j.get("status") == sf]
+
+    capped = filtered[:limit]
+    project_names = _load_project_name_map() if capped else {}
+    enriched: List[Dict[str, Any]] = []
+    for row in capped:
+        item = dict(row)
+        pid = int(item.get("project_id", -1))
+        item["project_name"] = project_names.get(pid)
+        enriched.append(item)
+
+    return {
+        "overview": overview,
+        "jobs": enriched,
+        "generated_at": time.time(),
+    }
+
+
+@admin_router.post(
+    "/{project_id}/{job_id}/cancel",
+    response_model=AsyncJobStatusResponse,
+    summary="Cancel any queued or running project job (Global Admin only)",
+    operation_id="admin_cancel_job_v1",
+)
+def admin_cancel_job_v1(
+    job_id: str,
+    _admin: Dict[str, Any] = Depends(require_admin),
+    auth: AuthorizedProjectContext = Depends(require_project_role("admin")),
+) -> Dict[str, Any]:
+    """Allow a global administrator to cancel any queued or running job."""
+    _validate_job_id_or_400(job_id)
+    cancelled = get_job_manager().request_cancel(auth.project_id, job_id)
+    if cancelled is None:
+        raise HTTPException(
+            status_code=404, detail=f"Job '{job_id}' not found or expired."
+        )
+    return cancelled
+
+
+@admin_router.post(
+    "/cleanup",
+    response_model=AdminStorageCleanupResponse,
+    summary="Trigger an immediate sweep of expired temp jobs, uploads, and caches (Global Admin only)",
+    operation_id="admin_run_storage_cleanup_v1",
+)
+def admin_run_storage_cleanup_v1(
+    _admin: Dict[str, Any] = Depends(require_admin),
+) -> Dict[str, Any]:
+    """Run the production storage hygiene sweeper on demand and return refreshed telemetry."""
+    summary = run_storage_cleanup()
+    overview = get_job_manager().get_system_overview()
+    return {
+        "summary": summary,
+        "total_removed": int(sum(summary.values())),
+        "overview": overview,
+    }

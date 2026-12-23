@@ -753,10 +753,16 @@ class AsyncJobManager:
         manifest: Dict[str, Any],
         *,
         queue_position: Optional[int] = None,
+        resolve_queue_position: bool = True,
     ) -> Dict[str, Any]:
         """Return the public API representation of a job manifest."""
         q_pos = queue_position
-        if q_pos is None and manifest.get("status") == "queued" and self.uses_redis:
+        if (
+            resolve_queue_position
+            and q_pos is None
+            and manifest.get("status") == "queued"
+            and self.uses_redis
+        ):
             q_pos = self.get_queue_position(str(manifest["job_id"]))
         stage = str(manifest.get("stage") or "")
         if manifest.get("status") == "queued" and q_pos is not None and q_pos > 1:
@@ -783,6 +789,181 @@ class AsyncJobManager:
                 "created_at": manifest.get("created_at"),
                 "updated_at": manifest.get("updated_at"),
                 "expires_at": manifest.get("expires_at"),
+            }
+        )
+
+    def _redis_queue_positions(self, max_scan: int = 200) -> Dict[str, int]:
+        """Snapshot 1-based Redis queue positions in a single LRANGE call."""
+        positions: Dict[str, int] = {}
+        if not self.uses_redis:
+            return positions
+        try:
+            rcli = self.get_redis_client()
+            if rcli is None:
+                return positions
+            items = rcli.lrange(self.queue_key, 0, max(0, int(max_scan) - 1))
+            for idx, raw in enumerate(items, start=1):
+                txt = raw.decode("utf-8") if isinstance(raw, bytes) else str(raw)
+                try:
+                    env = json.loads(txt)
+                    jid = str(env.get("job_id") or "")
+                    if jid and jid not in positions:
+                        positions[jid] = idx
+                except ValueError:
+                    continue
+        except Exception as exc:
+            logger.debug("Could not snapshot Redis queue positions: %s", exc)
+        return positions
+
+    def list_all_jobs(
+        self,
+        *,
+        limit: int = 100,
+        status_filter: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """List non-expired async jobs across all projects for admin monitoring.
+
+        Omits bulky ``result`` payloads to keep periodic polling lightweight, while
+        enriching each row with ``worker_id``, ``heartbeat_at``, ``queue_position``,
+        and ``elapsed_seconds``.
+        """
+        if not self.root_dir.exists():
+            return []
+
+        pos_map = self._redis_queue_positions()
+        now = time.time()
+        rows: List[Dict[str, Any]] = []
+
+        for child in list(self.root_dir.iterdir()):
+            if not child.is_dir():
+                continue
+            mfile = child / "manifest.json"
+            if not mfile.is_file():
+                continue
+            try:
+                raw = json.loads(mfile.read_text(encoding="utf-8"))
+                project_id = int(raw.get("project_id", -1))
+                job_id = str(raw.get("job_id") or child.name)
+            except (OSError, ValueError, TypeError):
+                continue
+
+            manifest = self.read_manifest(project_id, job_id)
+            if manifest is None:
+                continue
+
+            status = str(manifest.get("status") or "")
+            if status_filter:
+                sf = status_filter.strip().lower()
+                if sf == "active":
+                    if status not in ("queued", "running"):
+                        continue
+                elif sf != "all" and status != sf:
+                    continue
+
+            q_pos = pos_map.get(job_id) if status == "queued" else None
+            item = self.serialize_status(
+                manifest,
+                queue_position=q_pos,
+                resolve_queue_position=False,
+            )
+            item.pop("result", None)
+            item["worker_id"] = manifest.get("worker_id")
+            item["heartbeat_at"] = manifest.get("heartbeat_at")
+
+            created_at = manifest.get("created_at")
+            updated_at = manifest.get("updated_at")
+            if isinstance(created_at, (int, float)):
+                end_ts = (
+                    now
+                    if status in ("queued", "running")
+                    else (
+                        float(updated_at)
+                        if isinstance(updated_at, (int, float))
+                        else now
+                    )
+                )
+                item["elapsed_seconds"] = round(max(0.0, end_ts - float(created_at)), 2)
+            else:
+                item["elapsed_seconds"] = None
+            rows.append(item)
+
+        def _sort_key(row: Dict[str, Any]) -> Tuple[int, float, float]:
+            st = str(row.get("status") or "")
+            created = float(row.get("created_at") or 0.0)
+            if st == "running":
+                return (0, -created, 0.0)
+            if st == "queued":
+                qp = row.get("queue_position")
+                return (1, float(qp) if qp is not None else 1e9, created)
+            return (2, -created, 0.0)
+
+        rows.sort(key=_sort_key)
+        capped = max(1, min(500, int(limit)))
+        return rows[:capped]
+
+    def get_system_overview(
+        self, *, jobs: Optional[List[Dict[str, Any]]] = None
+    ) -> Dict[str, Any]:
+        """Return queue backend health, worker activity, job counts, and disk usage."""
+        all_jobs = jobs if jobs is not None else self.list_all_jobs(limit=500)
+        counts: Dict[str, int] = {
+            "queued": 0,
+            "running": 0,
+            "completed": 0,
+            "failed": 0,
+            "cancelled": 0,
+            "total": len(all_jobs),
+        }
+        active_workers_set = set()
+        for job in all_jobs:
+            st = str(job.get("status") or "")
+            if st in counts:
+                counts[st] += 1
+            if st == "running" and job.get("worker_id"):
+                active_workers_set.add(str(job["worker_id"]))
+
+        redis_connected = False
+        redis_error: Optional[str] = None
+        queue_depth = counts["queued"]
+
+        if self.uses_redis:
+            try:
+                rcli = self.get_redis_client()
+                if rcli is not None:
+                    redis_connected = bool(rcli.ping())
+                    if hasattr(rcli, "llen"):
+                        queue_depth = int(rcli.llen(self.queue_key))
+                    else:
+                        queue_depth = len(rcli.lrange(self.queue_key, 0, -1))
+            except Exception as exc:
+                redis_connected = False
+                redis_error = str(exc)
+
+        jobs_dir_bytes = self._dir_size_bytes(self.root_dir)
+        parquet_cache_bytes = 0
+        try:
+            from quick_pp.database.parquet_store import get_parquet_curve_store
+
+            parquet_cache_bytes = self._dir_size_bytes(
+                get_parquet_curve_store().root_dir
+            )
+        except Exception as exc:
+            logger.debug("Could not measure Parquet cache size: %s", exc)
+
+        return sanitize_json_value(
+            {
+                "backend_mode": "redis" if self.uses_redis else "local",
+                "redis_connected": redis_connected,
+                "redis_error": redis_error,
+                "queue_key": self.queue_key,
+                "queue_depth": int(queue_depth),
+                "local_max_workers": int(self.max_workers),
+                "heartbeat_timeout_seconds": float(self.heartbeat_timeout_seconds),
+                "active_workers": sorted(active_workers_set),
+                "counts": counts,
+                "jobs_dir_bytes": int(jobs_dir_bytes),
+                "parquet_cache_bytes": int(parquet_cache_bytes),
+                "max_disk_bytes": int(self.max_disk_bytes),
             }
         )
 

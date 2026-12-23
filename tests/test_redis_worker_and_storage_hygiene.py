@@ -45,6 +45,9 @@ class _FakeRedis:
             return list(lst[start:])
         return list(lst[start : end + 1])
 
+    def llen(self, key: str) -> int:
+        return len(self._lists.get(key, []))
+
 
 def test_redis_queue_dispatch_position_worker_execution_and_heartbeat_timeout(
     tmp_path, monkeypatch
@@ -230,3 +233,173 @@ def test_storage_hygiene_sweeper_prunes_stale_files_and_keeps_fresh_and_saved_re
     assert pstore.delete_project_snapshots(55) == 2
     assert not (Path(tmp_path / "pstore") / "project_55").exists()
     reset_job_manager()
+
+
+def test_job_manager_admin_listing_and_system_overview(tmp_path, monkeypatch):
+    """Verify admin job listing sorts active tasks first, strips bulky results, and reports Redis overview."""
+    fake_redis = _FakeRedis()
+    mgr = AsyncJobManager(
+        root_dir=tmp_path / "admin_jobs",
+        redis_client=fake_redis,
+    )
+
+    from quick_pp.app.backend.services import job_tasks
+
+    monkeypatch.setitem(
+        job_tasks.TASK_REGISTRY,
+        "test_bulky",
+        lambda ctx, payload: {"big_blob": "x" * 1024},
+    )
+
+    j_done = mgr.submit_task(
+        project_id=10,
+        job_type="export_preflight",
+        task_name="test_bulky",
+        task_payload={},
+    )
+    assert run_worker_once(mgr, timeout_seconds=1) is True
+
+    j_run = mgr.submit_task(
+        project_id=11,
+        job_type="export_deliverables",
+        task_name="test_bulky",
+        task_payload={},
+    )
+    # Pop from Redis and simulate running worker state
+    popped = mgr.pop_next_job(timeout_seconds=1)
+    assert popped == (11, j_run["job_id"])
+    mgr.update_manifest(
+        11,
+        j_run["job_id"],
+        status="running",
+        progress=45,
+        stage="Streaming well 2/4...",
+        worker_id="qpp-worker-1:42",
+        heartbeat_at=time.time(),
+    )
+
+    j_q1 = mgr.submit_task(
+        project_id=12,
+        job_type="multi_well_ml_train",
+        task_name="test_bulky",
+        task_payload={},
+    )
+
+    listed = mgr.list_all_jobs(limit=50)
+    assert [row["job_id"] for row in listed] == [
+        j_run["job_id"],
+        j_q1["job_id"],
+        j_done["job_id"],
+    ]
+    assert "result" not in listed[2]
+    assert listed[0]["worker_id"] == "qpp-worker-1:42"
+    assert listed[1]["queue_position"] == 1
+    assert listed[0]["elapsed_seconds"] is not None
+
+    active_only = mgr.list_all_jobs(status_filter="active")
+    assert len(active_only) == 2
+
+    overview = mgr.get_system_overview(jobs=listed)
+    assert overview["backend_mode"] == "redis"
+    assert overview["redis_connected"] is True
+    assert overview["queue_depth"] == 1
+    assert overview["active_workers"] == ["qpp-worker-1:42"]
+    assert overview["counts"] == {
+        "queued": 1,
+        "running": 1,
+        "completed": 1,
+        "failed": 0,
+        "cancelled": 0,
+        "total": 3,
+    }
+    assert overview["jobs_dir_bytes"] > 0
+
+
+def test_admin_jobs_monitor_endpoints_enforce_global_admin_rbac(tmp_path, monkeypatch):
+    """Verify /api/v1/admin/jobs endpoints reject non-admins (403) and serve live queue telemetry to global admins."""
+    from fastapi.testclient import TestClient
+
+    from quick_pp.app.backend.main import app
+    from quick_pp.app.backend.utils.auth import (
+        get_current_user,
+        get_current_user_optional,
+    )
+
+    monkeypatch.setenv("QPP_ASYNC_JOBS_DIR", str(tmp_path / "api_admin_jobs"))
+    monkeypatch.delenv("QPP_REDIS_URL", raising=False)
+    reset_job_manager()
+
+    fake_redis = _FakeRedis()
+    from quick_pp.app.backend.services import job_manager as jm_mod
+
+    isolated_mgr = AsyncJobManager(
+        root_dir=tmp_path / "api_admin_jobs",
+        redis_client=fake_redis,
+    )
+    monkeypatch.setattr(jm_mod, "_DEFAULT_JOB_MANAGER", isolated_mgr)
+
+    queued = isolated_mgr.submit_task(
+        project_id=99,
+        job_type="export_deliverables",
+        task_name="export_deliverables",
+        task_payload={"body": {}},
+    )
+
+    viewer_user = {
+        "user_id": 2,
+        "username": "student1",
+        "role": "user",
+        "is_active": True,
+        "status": "CONFIRMED",
+    }
+    admin_user = {
+        "user_id": 1,
+        "username": "lab_admin",
+        "role": "admin",
+        "is_active": True,
+        "status": "CONFIRMED",
+    }
+
+    try:
+        with TestClient(app) as client:
+            # 1. Non-admin user must be blocked with 403 on all admin queue endpoints
+            app.dependency_overrides[get_current_user] = lambda: viewer_user
+            app.dependency_overrides[get_current_user_optional] = lambda: viewer_user
+            assert client.get("/api/v1/admin/jobs").status_code == 403
+            assert client.post("/api/v1/admin/jobs/cleanup").status_code == 403
+            assert (
+                client.post(
+                    f"/api/v1/admin/jobs/99/{queued['job_id']}/cancel"
+                ).status_code
+                == 403
+            )
+
+            # 2. Global admin receives full overview, live jobs, cancel, and cleanup
+            app.dependency_overrides[get_current_user] = lambda: admin_user
+            app.dependency_overrides[get_current_user_optional] = lambda: admin_user
+
+            res_list = client.get("/api/v1/admin/jobs")
+            assert res_list.status_code == 200
+            body = res_list.json()
+            assert body["overview"]["backend_mode"] == "redis"
+            assert body["overview"]["redis_connected"] is True
+            assert body["overview"]["queue_depth"] == 1
+            assert len(body["jobs"]) == 1
+            assert body["jobs"][0]["job_id"] == queued["job_id"]
+            assert body["jobs"][0]["status"] == "queued"
+
+            res_cancel = client.post(
+                f"/api/v1/admin/jobs/99/{queued['job_id']}/cancel"
+            )
+            assert res_cancel.status_code == 200
+            assert res_cancel.json()["status"] == "cancelled"
+
+            res_cleanup = client.post("/api/v1/admin/jobs/cleanup")
+            assert res_cleanup.status_code == 200
+            c_body = res_cleanup.json()
+            assert "summary" in c_body
+            assert isinstance(c_body["total_removed"], int)
+            assert c_body["overview"]["counts"]["cancelled"] == 1
+    finally:
+        app.dependency_overrides.clear()
+        reset_job_manager()

@@ -2001,3 +2001,122 @@ export async function downloadCoreParityPublicationSvg(
 	a.remove();
 	URL.revokeObjectURL(objUrl);
 }
+
+export interface AdminJobCounts {
+	queued: number;
+	running: number;
+	completed: number;
+	failed: number;
+	cancelled: number;
+	total: number;
+}
+
+export interface AdminJobsOverview {
+	backend_mode: 'redis' | 'local';
+	redis_connected: boolean;
+	redis_error?: string | null;
+	queue_key: string;
+	queue_depth: number;
+	local_max_workers: number;
+	heartbeat_timeout_seconds: number;
+	active_workers: string[];
+	counts: AdminJobCounts;
+	jobs_dir_bytes: number;
+	parquet_cache_bytes: number;
+	max_disk_bytes: number;
+}
+
+export interface AdminJobItem {
+	job_id: string;
+	project_id: number;
+	project_name?: string | null;
+	job_type: string;
+	status: 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
+	progress: number;
+	stage: string;
+	queue_position?: number | null;
+	worker_id?: string | null;
+	heartbeat_at?: number | null;
+	elapsed_seconds?: number | null;
+	cancel_requested: boolean;
+	download_ready: boolean;
+	artifact_filename?: string | null;
+	artifact_size_bytes?: number | null;
+	error?: string | null;
+	error_code?: string | null;
+	created_at?: number | null;
+	updated_at?: number | null;
+	expires_at?: number | null;
+}
+
+export interface AdminJobsMonitorResponse {
+	overview: AdminJobsOverview;
+	jobs: AdminJobItem[];
+	generated_at: number;
+}
+
+export interface AdminStorageCleanupResponse {
+	summary: Record<string, number>;
+	total_removed: number;
+	overview: AdminJobsOverview;
+}
+
+async function parseAdminFetchError(res: Response, fallback: string): Promise<string> {
+	try {
+		const data = await res.json();
+		if (typeof data?.detail === 'string' && data.detail.trim()) return data.detail;
+		if (typeof data?.title === 'string' && data.title.trim()) return data.title;
+	} catch {
+		// fall through to status text
+	}
+	return `${fallback} (HTTP ${res.status})`;
+}
+
+export async function fetchAdminJobsMonitor(opts?: {
+	limit?: number;
+	status?: string;
+}): Promise<AdminJobsMonitorResponse> {
+	const params = new URLSearchParams();
+	if (opts?.limit != null) params.set('limit', String(opts.limit));
+	if (opts?.status && opts.status !== 'all') params.set('status', opts.status);
+	const qs = params.toString() ? `?${params.toString()}` : '';
+	const res = await fetch(`${API_BASE}/api/v1/admin/jobs${qs}`, {
+		method: 'GET',
+		credentials: 'include',
+		headers: authHeaders()
+	});
+	if (!res.ok) {
+		throw new Error(await parseAdminFetchError(res, 'Failed to load job queue status'));
+	}
+	return res.json();
+}
+
+export async function adminCancelJob(
+	projectId: number,
+	jobId: string
+): Promise<Record<string, any>> {
+	const res = await fetch(
+		`${API_BASE}/api/v1/admin/jobs/${encodeURIComponent(String(projectId))}/${encodeURIComponent(jobId)}/cancel`,
+		{
+			method: 'POST',
+			credentials: 'include',
+			headers: authHeaders()
+		}
+	);
+	if (!res.ok) {
+		throw new Error(await parseAdminFetchError(res, 'Failed to cancel job'));
+	}
+	return res.json();
+}
+
+export async function adminRunStorageCleanup(): Promise<AdminStorageCleanupResponse> {
+	const res = await fetch(`${API_BASE}/api/v1/admin/jobs/cleanup`, {
+		method: 'POST',
+		credentials: 'include',
+		headers: authHeaders()
+	});
+	if (!res.ok) {
+		throw new Error(await parseAdminFetchError(res, 'Failed to run storage cleanup'));
+	}
+	return res.json();
+}

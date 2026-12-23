@@ -4,6 +4,66 @@
  */
 
 export interface paths {
+    "/api/v1/admin/jobs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Inspect Redis/local heavy job queue, active workers, and storage usage (Global Admin only)
+         * @description Return server-wide async job telemetry and active/recent job rows for global admins.
+         */
+        get: operations["list_admin_jobs_v1"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/jobs/cleanup": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Trigger an immediate sweep of expired temp jobs, uploads, and caches (Global Admin only)
+         * @description Run the production storage hygiene sweeper on demand and return refreshed telemetry.
+         */
+        post: operations["admin_run_storage_cleanup_v1"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/jobs/{project_id}/{job_id}/cancel": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Cancel any queued or running project job (Global Admin only)
+         * @description Allow a global administrator to cancel any queued or running job.
+         */
+        post: operations["admin_cancel_job_v1"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/meta/constants": {
         parameters: {
             query?: never;
@@ -5896,6 +5956,177 @@ export interface components {
             role: string;
             /** Username */
             username: string;
+        };
+        /**
+         * AdminJobCounts
+         * @description Aggregate job counts by lifecycle state.
+         */
+        AdminJobCounts: {
+            /**
+             * Cancelled
+             * @default 0
+             */
+            cancelled: number;
+            /**
+             * Completed
+             * @default 0
+             */
+            completed: number;
+            /**
+             * Failed
+             * @default 0
+             */
+            failed: number;
+            /**
+             * Queued
+             * @default 0
+             */
+            queued: number;
+            /**
+             * Running
+             * @default 0
+             */
+            running: number;
+            /**
+             * Total
+             * @default 0
+             */
+            total: number;
+        };
+        /**
+         * AdminJobItem
+         * @description Admin-facing summary row for a background job across any project.
+         */
+        AdminJobItem: {
+            /** Artifact Filename */
+            artifact_filename?: string | null;
+            /** Artifact Size Bytes */
+            artifact_size_bytes?: number | null;
+            /**
+             * Cancel Requested
+             * @default false
+             */
+            cancel_requested: boolean;
+            /** Created At */
+            created_at?: number | null;
+            /**
+             * Download Ready
+             * @default false
+             */
+            download_ready: boolean;
+            /** Elapsed Seconds */
+            elapsed_seconds?: number | null;
+            /** Error */
+            error?: string | null;
+            /** Error Code */
+            error_code?: string | null;
+            /** Expires At */
+            expires_at?: number | null;
+            /** Heartbeat At */
+            heartbeat_at?: number | null;
+            /** Job Id */
+            job_id: string;
+            /** Job Type */
+            job_type: string;
+            /** Progress */
+            progress: number;
+            /** Project Id */
+            project_id: number;
+            /** Project Name */
+            project_name?: string | null;
+            /** Queue Position */
+            queue_position?: number | null;
+            /**
+             * Stage
+             * @default
+             */
+            stage: string;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "queued" | "running" | "completed" | "failed" | "cancelled";
+            /** Updated At */
+            updated_at?: number | null;
+            /** Worker Id */
+            worker_id?: string | null;
+        };
+        /**
+         * AdminJobsMonitorResponse
+         * @description Combined server queue health and recent/active job list for global admins.
+         */
+        AdminJobsMonitorResponse: {
+            /** Generated At */
+            generated_at: number;
+            /** Jobs */
+            jobs?: components["schemas"]["AdminJobItem"][];
+            overview: components["schemas"]["AdminJobsOverview"];
+        };
+        /**
+         * AdminJobsOverview
+         * @description Queue backend health, active worker telemetry, and temp storage footprint.
+         */
+        AdminJobsOverview: {
+            /** Active Workers */
+            active_workers?: string[];
+            /**
+             * Backend Mode
+             * @enum {string}
+             */
+            backend_mode: "redis" | "local";
+            counts: components["schemas"]["AdminJobCounts"];
+            /**
+             * Heartbeat Timeout Seconds
+             * @default 180
+             */
+            heartbeat_timeout_seconds: number;
+            /**
+             * Jobs Dir Bytes
+             * @default 0
+             */
+            jobs_dir_bytes: number;
+            /**
+             * Local Max Workers
+             * @default 2
+             */
+            local_max_workers: number;
+            /**
+             * Max Disk Bytes
+             * @default 0
+             */
+            max_disk_bytes: number;
+            /**
+             * Parquet Cache Bytes
+             * @default 0
+             */
+            parquet_cache_bytes: number;
+            /**
+             * Queue Depth
+             * @default 0
+             */
+            queue_depth: number;
+            /** Queue Key */
+            queue_key: string;
+            /**
+             * Redis Connected
+             * @default false
+             */
+            redis_connected: boolean;
+            /** Redis Error */
+            redis_error?: string | null;
+        };
+        /**
+         * AdminStorageCleanupResponse
+         * @description Counts of stale artifacts removed by an on-demand storage hygiene sweep.
+         */
+        AdminStorageCleanupResponse: {
+            overview: components["schemas"]["AdminJobsOverview"];
+            /** Summary */
+            summary: {
+                [key: string]: number;
+            };
+            /** Total Removed */
+            total_removed: number;
         };
         /** AdminUpdateUserRequest */
         AdminUpdateUserRequest: {
@@ -21219,6 +21450,93 @@ export interface components {
 }
 export type $defs = Record<string, never>;
 export interface operations {
+    list_admin_jobs_v1: {
+        parameters: {
+            query?: {
+                /** @description Maximum number of jobs to return */
+                limit?: number;
+                /** @description Optional filter: all, active, queued, running, completed, failed, cancelled */
+                status?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminJobsMonitorResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    admin_run_storage_cleanup_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminStorageCleanupResponse"];
+                };
+            };
+        };
+    };
+    admin_cancel_job_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                job_id: string;
+                /** @description Target project ID */
+                project_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AsyncJobStatusResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     get_meta_constants_v1: {
         parameters: {
             query?: never;
