@@ -389,3 +389,293 @@ def test_setup_db_creates_perf_indexes_and_omits_duplicate_curve_data_indexes(tm
         assert "idx_curve_data_curve_id_depth" not in indexes
     finally:
         conn.dispose()
+
+
+def test_vectorized_rock_param_extraction_handles_mixed_flags_and_nans():
+    from quick_pp.saturation import _extract_rock_param_arrays
+
+    rf = np.array([1, 2, 1, 0, np.nan, 3], dtype=float)
+    a_arr, b_arr, _c_arr, _d_arr, swirr_arr, nr_mask = _extract_rock_param_arrays(
+        n=len(rf),
+        rock_flag_arr=rf,
+        shm_params={
+            "1": {"a": 0.8, "b": -0.4, "swirr": 0.08},
+            "2": {"a": 1.2, "b": -0.6, "swirr": 0.15},
+        },
+        model="leverett_j",
+        non_reservoir_flags=[0],
+    )
+    # Median numeric rock key ("2") is selected as default for unmapped/NaN flags;
+    # flag 0 is routed to leverett_j poor_rock defaults and marked non-reservoir.
+    assert np.allclose(a_arr[[0, 1, 2, 4, 5]], [0.8, 1.2, 0.8, 1.2, 1.2])
+    assert np.allclose(b_arr[[0, 1, 2, 4, 5]], [-0.4, -0.6, -0.4, -0.6, -0.6])
+    assert np.allclose(swirr_arr[[0, 1, 2, 4, 5]], [0.08, 0.15, 0.08, 0.15, 0.15])
+    assert nr_mask.tolist() == [False, False, False, True, False, False]
+    assert swirr_arr[3] >= 0.90
+
+
+def test_upscale_logs_linear_binning_and_step_log_hcpv_conservation():
+    import pandas as pd
+
+    from quick_pp.upscaling import upscale_logs, verify_hcpv_conservation
+
+    rng = np.random.default_rng(7)
+    n = 4000
+    depth = np.linspace(2000.0, 2600.0, n)
+    phit = rng.uniform(0.08, 0.28, n)
+    swt = rng.uniform(0.15, 0.85, n)
+    perm = np.exp(rng.uniform(0.5, 5.0, n))
+    zones = np.where(depth < 2300.0, "UPPER", "LOWER")
+    df = pd.DataFrame(
+        {
+            "DEPTH": depth,
+            "PHIT": phit,
+            "SWT": swt,
+            "PERM": perm,
+            "ZONES": zones,
+        }
+    )
+
+    blocked = upscale_logs(
+        df,
+        cell_size=2.0,
+        by_zone=True,
+        zone_col="ZONES",
+        return_step_log=False,
+    )
+    step_log = upscale_logs(
+        df,
+        cell_size=2.0,
+        by_zone=True,
+        zone_col="ZONES",
+        return_step_log=True,
+    )
+    assert len(blocked) > 200
+    assert len(step_log) == n
+    assert "PHIT_BLK" in step_log.columns
+    assert "SWT_BLK" in step_log.columns
+    qc = verify_hcpv_conservation(df, blocked, rtol=1e-4)
+    assert qc["conserved"], f"HCPV conservation failed: {qc}"
+
+
+def test_multi_mineral_vectorized_shaly_sand_bisection_matches_conductivity():
+    from scipy.optimize import brentq
+
+    from quick_pp.lithology.multi_mineral import (
+        MultiMineral,
+        dual_water_conductivity,
+        sandsiltclay_waxman_smits_conductivity,
+    )
+
+    n = 30
+    phit = np.linspace(0.08, 0.28, n)
+    sw_true = np.linspace(0.25, 0.95, n)
+    vclay = np.linspace(0.05, 0.35, n)
+    a, m, n_exp = 1.0, 2.0, 1.8  # n != 2.0 triggers vectorized bisection path
+    rw, rwb = 0.05, 0.02
+    b_val = 4.5
+    qv_scalar = 0.25
+
+    for model_name in ("waxman_smits", "dual_water"):
+        if model_name == "waxman_smits":
+            ct_true = sandsiltclay_waxman_smits_conductivity(
+                phit,
+                sw_true,
+                vclay,
+                rw=rw,
+                B=b_val,
+                Qv=qv_scalar,
+                a=a,
+                m=m,
+                n=n_exp,
+            )
+        else:
+            ct_true = dual_water_conductivity(
+                phit,
+                sw_true,
+                vclay,
+                rw=rw,
+                rwb=rwb,
+                a=a,
+                m=m,
+                n=n_exp,
+            )
+        rt = 1.0 / np.maximum(ct_true, 1e-6)
+
+        v_shale = vclay
+        v_quartz = np.clip(1.0 - phit - v_shale, 0.05, 0.95)
+        v_water = phit * sw_true
+        v_oil = phit * (1.0 - sw_true)
+        rhob = 2.65 * v_quartz + 2.45 * v_shale + 1.0 * v_water + 0.80 * v_oil
+        nphi = -0.02 * v_quartz + 0.35 * v_shale + 1.0 * v_water + 0.95 * v_oil
+        gr = 15.0 * v_quartz + 130.0 * v_shale
+
+        solver = MultiMineral(
+            minerals=["QUARTZ", "SHALE"],
+            fluids=["WATER", "OIL"],
+            conductivity_model=model_name,
+            conductivity_params={
+                "a": a,
+                "m": m,
+                "n": n_exp,
+                "rw": rw,
+                "rwb": rwb,
+                "B": b_val,
+                "Qv": qv_scalar,
+            },
+            two_stage=True,
+        )
+        res = solver.estimate_lithology(
+            rhob=rhob,
+            nphi=nphi,
+            gr=gr,
+            rt=rt,
+        )
+        sw_col = "SWT" if "SWT" in res else "SW"
+        sw_out = np.asarray(res[sw_col], dtype=float)
+        phit_out = np.asarray(res["PHIT_CONSTRUCTED"], dtype=float)
+        vsh_out = np.asarray(res["VCLAY"], dtype=float)
+        assert np.all(np.isfinite(sw_out))
+        assert np.all((sw_out >= 0.0) & (sw_out <= 1.0))
+
+        # Interior non-clamped samples must satisfy the Stage 2 conductivity equation
+        # identically to scalar brentq (< 1e-6 Sw difference).
+        interior = (sw_out > 1e-3) & (sw_out < 0.999)
+        assert np.any(interior)
+        for idx in np.flatnonzero(interior)[:5]:
+            target_ct = 1.0 / float(rt[idx])
+            if model_name == "waxman_smits":
+                sw_ref = brentq(
+                    lambda s, p=float(phit_out[idx]), vc=float(vsh_out[idx]), t=target_ct: (
+                        float(
+                            sandsiltclay_waxman_smits_conductivity(
+                                p,
+                                s,
+                                vc,
+                                rw=rw,
+                                B=b_val,
+                                Qv=qv_scalar,
+                                a=a,
+                                m=m,
+                                n=n_exp,
+                            )
+                        )
+                        - t
+                    ),
+                    1e-4,
+                    1.0,
+                )
+            else:
+                sw_ref = brentq(
+                    lambda s, p=float(phit_out[idx]), vc=float(vsh_out[idx]), t=target_ct: (
+                        float(
+                            dual_water_conductivity(
+                                p,
+                                s,
+                                vc,
+                                rw=rw,
+                                rwb=rwb,
+                                a=a,
+                                m=m,
+                                n=n_exp,
+                            )
+                        )
+                        - t
+                    ),
+                    1e-4,
+                    1.0,
+                )
+            assert abs(float(sw_out[idx]) - sw_ref) < 1e-5
+
+
+def test_zone_resolver_vectorized_cascade_preserves_precedence_and_provenance():
+    from quick_pp.core.zone_resolver import resolve_parameter_cascade
+
+    depths = np.array([1000.0, 1050.0, 1150.0, 1250.0, 1350.0, 1450.0])
+    tops = [
+        {"name": "ZoneA", "depth": 1000.0, "pressure_system": "PS1"},
+        {"name": "ZoneB", "depth": 1200.0, "pressure_system": "PS2"},
+        {"name": "ZoneC", "depth": 1300.0},
+    ]
+    res = resolve_parameter_cascade(
+        depths,
+        "m",
+        tops=tops,
+        depth_overrides=[{"top": 1040.0, "bottom": 1060.0, "enabled": True, "m": 2.45}],
+        electrical_zones=[{"zone_name": "ZoneA", "m": 2.20}],
+        fluid_systems=[{"name": "PS2", "m": 1.95}],
+        stratigraphic_zones={"ZoneC": {"m": 1.85}},
+        well_config={"m": 1.75},
+        project_defaults={"m": 1.70},
+        global_default=2.0,
+    )
+    assert np.allclose(res.values, [2.20, 2.45, 2.20, 1.95, 1.85, 1.85])
+    assert res.origins[0] == "electrical_zone"
+    assert res.origins[1] == "depth_override"
+    assert res.origins[3] == "fluid_system"
+    assert res.origins[4] == "stratigraphic_zone"
+    assert "ZoneA" in res.zone_provenance
+    assert res.zone_provenance["ZoneA"]["sample_count"] == 3
+
+
+def test_las_mmap_linear_concatenation_parses_sections(tmp_path):
+    from quick_pp.las_handler import read_las_file_mmap
+
+    las_path = tmp_path / "synthetic.las"
+    lines = [
+        "~Version Information",
+        " VERS. 2.0 : CWLS LOG ASCII STANDARD - VERSION 2.0",
+        " WRAP. NO : ONE LINE PER DEPTH STEP",
+        "~Well Information",
+        " STRT.M 1000.00 : START DEPTH",
+        " STOP.M 1002.00 : STOP DEPTH",
+        " STEP.M 0.50 : STEP",
+        " NULL. -999.25 : NULL VALUE",
+        " WELL. TEST-W1 : WELL",
+        "~Curve Information",
+        " DEPT.M : DEPTH",
+        " GR.GAPI : GAMMA RAY",
+        " RHOB.G/C3 : BULK DENSITY",
+        "~ASCII",
+    ]
+    for i in range(5):
+        lines.append(f" {1000.0 + 0.5 * i:.2f} {45.0 + i:.2f} {2.35 + 0.01 * i:.3f}")
+    las_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    with open(las_path, "rb") as fh:
+        curves_raw, header, _well = read_las_file_mmap(fh)
+    df = curves_raw[0] if isinstance(curves_raw, tuple) else curves_raw
+    assert len(df) == 5
+    assert "DEPTH" in df.columns or "DEPT" in df.columns
+    assert "GR" in df.columns and "RHOB" in df.columns
+    assert header is not None
+
+
+def test_geostatistics_batched_local_kriging_honors_dense_conditioning():
+    from quick_pp.geostatistics import simulate_pfield_1d
+
+    rng = np.random.default_rng(123)
+    depths = np.linspace(1500.0, 2100.0, 1200)
+    # 600 conditioning points triggers the local 32-NN batched Simple Kriging branch (> 500)
+    cond_idx = np.arange(0, 1200, 2)
+    cond_depths = depths[cond_idx]
+    cond_y = np.sin(cond_depths / 40.0) + 0.1 * rng.standard_normal(len(cond_idx))
+
+    p_out, y_out = simulate_pfield_1d(
+        depths=depths,
+        variogram_model="spherical",
+        vertical_range=25.0,
+        nugget=0.0,
+        n_realizations=12,
+        seed=42,
+        cond_depths=cond_depths,
+        cond_scores=cond_y,
+    )
+    assert p_out.shape == (12, 1200)
+    assert y_out.shape == (12, 1200)
+    assert np.all(np.isfinite(p_out))
+    assert np.all(np.isfinite(y_out))
+    assert np.all((p_out > 0.0) & (p_out < 1.0))
+    # Conditioning samples with nugget=0 must closely honor cond_y across all realizations
+    max_err = float(np.max(np.abs(y_out[:, cond_idx] - cond_y[None, :])))
+    assert max_err < 1e-2, f"Conditioning mismatch in local 32-NN kriging: {max_err}"

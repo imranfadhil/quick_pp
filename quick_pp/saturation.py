@@ -4463,43 +4463,50 @@ def _extract_rock_param_arrays(
         else:
             non_res_set.update(non_reservoir_flags)
 
-    if rock_flag_arr is not None and len(by_rock) > 0:
-        for i in range(n):
-            rf = rock_flag_arr[i]
-            if not pd.isna(rf) and rf in non_res_set:
-                is_non_res[i] = True
-                a_arr[i] = float(poor_p.get("a", a_arr[i]))
-                b_arr[i] = float(poor_p.get("b", b_arr[i]))
-                c_arr[i] = float(poor_p.get("c", c_arr[i]))
-                d_arr[i] = float(poor_p.get("d", d_arr[i]))
-                swirr_arr[i] = float(poor_p.get("swirr", 0.95))
+    if rock_flag_arr is not None and (len(by_rock) > 0 or len(non_res_set) > 0):
+        # Iterate over unique rock flags (typically 2-10 values) instead of all N depth rows
+        # to turn O(N * K_evals) Python loops during optimize_fwl into vectorized NumPy masks.
+        rf_arr = np.asarray(rock_flag_arr)
+        unique_flags = pd.unique(rf_arr)
+        for uval in unique_flags:
+            if pd.isna(uval):
                 continue
-            p = by_rock.get(rf)
+            mask = rf_arr == uval
+            if uval in non_res_set:
+                is_non_res[mask] = True
+                if "a" in poor_p:
+                    a_arr[mask] = float(poor_p["a"])
+                if "b" in poor_p:
+                    b_arr[mask] = float(poor_p["b"])
+                if "c" in poor_p:
+                    c_arr[mask] = float(poor_p["c"])
+                if "d" in poor_p:
+                    d_arr[mask] = float(poor_p["d"])
+                swirr_arr[mask] = float(poor_p.get("swirr", 0.95))
+                continue
+            if len(by_rock) == 0:
+                continue
+            p = by_rock.get(uval)
             if p is None:
-                p = by_rock.get(str(rf))
+                p = by_rock.get(str(uval))
             if p is None:
                 try:
-                    p = by_rock.get(int(float(rf)))
+                    p = by_rock.get(int(float(uval)))
                 except Exception:
                     p = None
             if p is None:
                 # No specific SCAL fit for this rock type; keep representative reservoir default parameters
                 continue
-            a_arr[i] = float(p.get("a", a_arr[i]))
-            b_arr[i] = float(p.get("b", b_arr[i]))
-            c_arr[i] = float(p.get("c", c_arr[i]))
-            d_arr[i] = float(p.get("d", d_arr[i]))
+            if "a" in p:
+                a_arr[mask] = float(p["a"])
+            if "b" in p:
+                b_arr[mask] = float(p["b"])
+            if "c" in p:
+                c_arr[mask] = float(p["c"])
+            if "d" in p:
+                d_arr[mask] = float(p["d"])
             if "swirr" in p:
-                swirr_arr[i] = float(p["swirr"])
-    elif rock_flag_arr is not None and len(non_res_set) > 0:
-        for i in range(n):
-            if not pd.isna(rock_flag_arr[i]) and rock_flag_arr[i] in non_res_set:
-                is_non_res[i] = True
-                a_arr[i] = float(poor_p.get("a", a_arr[i]))
-                b_arr[i] = float(poor_p.get("b", b_arr[i]))
-                c_arr[i] = float(poor_p.get("c", c_arr[i]))
-                d_arr[i] = float(poor_p.get("d", d_arr[i]))
-                swirr_arr[i] = float(poor_p.get("swirr", 0.95))
+                swirr_arr[mask] = float(p["swirr"])
 
     return a_arr, b_arr, c_arr, d_arr, swirr_arr, is_non_res
 

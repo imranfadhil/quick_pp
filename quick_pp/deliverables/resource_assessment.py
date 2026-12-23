@@ -567,10 +567,8 @@ def _render_prms_exceedance_png(
     if not isinstance(exc, list) or len(exc) < 3:
         return None
     try:
-        import matplotlib
-
-        matplotlib.use("Agg")
-        import matplotlib.pyplot as plt
+        from matplotlib.backends.backend_agg import FigureCanvasAgg
+        from matplotlib.figure import Figure
     except Exception:
         return None
 
@@ -583,7 +581,9 @@ def _render_prms_exceedance_png(
         stats = st if is_oil else gi
         metric_lbl = "STOIIP (MMbbl)" if is_oil else "GIIP (Bcf)"
 
-        fig, ax = plt.subplots(figsize=(9.0, 5.2), dpi=140)
+        fig = Figure(figsize=(9.0, 5.2), dpi=140)
+        FigureCanvasAgg(fig)
+        ax = fig.add_subplot(1, 1, 1)
         fig.patch.set_facecolor("white")
         ax.plot(
             vols,
@@ -630,10 +630,9 @@ def _render_prms_exceedance_png(
         )
         ax.grid(True, alpha=0.3, linestyle="--")
         ax.legend(loc="upper right", fontsize=8.5)
-        plt.tight_layout()
+        fig.tight_layout()
         buf = io.BytesIO()
         fig.savefig(buf, format="png", dpi=140)
-        plt.close(fig)
         return buf.getvalue()
     except Exception as exc_err:
         logger.debug(f"Could not render PRMS exceedance PNG: {exc_err}")
@@ -653,10 +652,8 @@ def _render_prms_tornado_png(
     if not isinstance(items, list) or not items:
         return None
     try:
-        import matplotlib
-
-        matplotlib.use("Agg")
-        import matplotlib.pyplot as plt
+        from matplotlib.backends.backend_agg import FigureCanvasAgg
+        from matplotlib.figure import Figure
     except Exception:
         return None
 
@@ -673,9 +670,9 @@ def _render_prms_tornado_png(
         st = ft.get("stoiip") or {}
         vol_unit = "MMbbl" if float(st.get("p50") or 0.0) > 0.0 else "Bcf"
 
-        fig, ax = plt.subplots(
-            figsize=(9.5, max(4.0, 0.55 * len(sorted_items) + 1.8)), dpi=140
-        )
+        fig = Figure(figsize=(9.5, max(4.0, 0.55 * len(sorted_items) + 1.8)), dpi=140)
+        FigureCanvasAgg(fig)
+        ax = fig.add_subplot(1, 1, 1)
         fig.patch.set_facecolor("white")
         ax.barh(
             y_pos,
@@ -708,10 +705,9 @@ def _render_prms_tornado_png(
         )
         ax.grid(True, axis="x", alpha=0.3, linestyle="--")
         ax.legend(loc="lower right", fontsize=8.5)
-        plt.tight_layout()
+        fig.tight_layout()
         buf = io.BytesIO()
         fig.savefig(buf, format="png", dpi=140)
-        plt.close(fig)
         return buf.getvalue()
     except Exception as exc_err:
         logger.debug(f"Could not render PRMS volumetric tornado PNG: {exc_err}")
@@ -726,10 +722,8 @@ def _render_cutoff_sensitivity_png(
     if not isinstance(cutoffs_res, dict):
         return None
     try:
-        import matplotlib
-
-        matplotlib.use("Agg")
-        import matplotlib.pyplot as plt
+        from matplotlib.backends.backend_agg import FigureCanvasAgg
+        from matplotlib.figure import Figure
     except Exception:
         return None
 
@@ -761,7 +755,9 @@ def _render_cutoff_sensitivity_png(
         if not any(p[1] for p in panels):
             return None
 
-        fig, axes = plt.subplots(1, 3, figsize=(13.2, 4.2), dpi=140)
+        fig = Figure(figsize=(13.2, 4.2), dpi=140)
+        FigureCanvasAgg(fig)
+        axes = fig.subplots(1, 3)
         fig.patch.set_facecolor("white")
         for ax, (xlabel, pts, app_v, rec_v) in zip(axes, panels, strict=True):
             if not pts:
@@ -795,10 +791,9 @@ def _render_cutoff_sensitivity_png(
             fontsize=10.8,
             fontweight="bold",
         )
-        plt.tight_layout(rect=[0, 0, 1, 0.93])
+        fig.tight_layout(rect=[0, 0, 1, 0.93])
         buf = io.BytesIO()
         fig.savefig(buf, format="png", dpi=140)
-        plt.close(fig)
         return buf.getvalue()
     except Exception as exc_err:
         logger.debug(f"Could not render cutoff sensitivity PNG: {exc_err}")

@@ -129,8 +129,8 @@ def read_las_files(las_files, depth_uom=None):
             - A DataFrame containing the merged curve data from all LAS files.
             - A DataFrame containing the merged header information from all LAS files.
     """
-    merged_data = pd.DataFrame()
-    header_data = pd.DataFrame()
+    data_frames = []
+    header_frames = []
 
     for f in las_files:
         try:
@@ -147,9 +147,17 @@ def read_las_files(las_files, depth_uom=None):
                 if hasattr(f, "seek"):
                     f.seek(0)
                 df, well_header, _ = read_las_file_mmap(f)
-        merged_data = pd.concat([merged_data, df], ignore_index=True)
-        header_data = pd.concat([header_data, well_header], ignore_index=True)
+        if df is not None and not df.empty:
+            data_frames.append(df)
+        if well_header is not None and not well_header.empty:
+            header_frames.append(well_header)
 
+    merged_data = (
+        pd.concat(data_frames, ignore_index=True) if data_frames else pd.DataFrame()
+    )
+    header_data = (
+        pd.concat(header_frames, ignore_index=True) if header_frames else pd.DataFrame()
+    )
     merged_data.reset_index(inplace=True, drop=True)
 
     return merged_data, header_data
@@ -233,48 +241,37 @@ def read_las_file_mmap(file_object, required_sets=["PEP"]):  # noqa
             )
         else:
             well_count = 1
-            counter = 0
-            pointer_list = []
             section_dict = {}
             mmap_obj.seek(0)
-            pointer = 0
-            while pointer < mmap_obj.size():
+            file_size = mmap_obj.size()
+            rename_set = {
+                "V": "VERSION",
+                "W": "WELL",
+                "P": "PARAMETER",
+                "C": "CURVE",
+                "O": "OTHER",
+                "A": "ASCII",
+            }
+            while mmap_obj.tell() < file_size:
                 text = mmap_obj.readline()
-                pointer = mmap_obj.tell()
-                if pointer not in pointer_list:
-                    pointer_list.append(pointer)
-                    counter += 1
+                if not text:
+                    break
                 if b"~" in text:
                     section = (
                         text.decode().replace("~", "").rstrip().split(" ")[0].upper()
                     )
-                    rename_set = {
-                        "V": "VERSION",
-                        "W": "WELL",
-                        "P": "PARAMETER",
-                        "C": "CURVE",
-                        "O": "OTHER",
-                        "A": "ASCII",
-                    }
-                    for initial, word in rename_set.items():
-                        if section == initial:
-                            section = section.replace(initial, word)
-                    section_text = text
-                    text = mmap_obj.readline()
-                    pointer = mmap_obj.tell()
-                    if pointer not in pointer_list:
-                        pointer_list.append(pointer)
-                        counter += 1
-                    while b"~" not in text and len(text) > 0:
-                        section_text = section_text + text
-                        text = mmap_obj.readline()
-                        pointer = mmap_obj.tell()
-                        if pointer not in pointer_list:
-                            pointer_list.append(pointer)
-                            counter += 1
-                    section_dict[section] = section_text
-                    if len(text) > 0:
-                        mmap_obj.seek(pointer_list[counter - 2])
+                    section = rename_set.get(section, section)
+                    chunks = [text]
+                    while True:
+                        line_start = mmap_obj.tell()
+                        next_line = mmap_obj.readline()
+                        if not next_line:
+                            break
+                        if b"~" in next_line:
+                            mmap_obj.seek(line_start)
+                            break
+                        chunks.append(next_line)
+                    section_dict[section] = b"".join(chunks)
 
             mmap_obj.seek(0)  # Reset the pointer location
             curves_df, header_df, welly_object = extract_dataset(section_dict)

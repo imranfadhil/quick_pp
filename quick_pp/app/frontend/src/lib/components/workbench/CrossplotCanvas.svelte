@@ -15274,8 +15274,21 @@
 					font: { family: 'Inter', size: 10, color: '#334155' }
 				};
 			}
+			// Promote dense marker-only scatter clouds (>2,000 points) to WebGL scattergl
+			// so student laptops stay responsive on 5k-30k sample crossplots while keeping
+			// small traces, lines, fills, text labels, and publication SVG export unchanged.
+			const renderTraces = traces.map((t: any) =>{
+				return t &&
+					t.type === 'scatter' &&
+					t.mode === 'markers' &&
+					!t.fill &&
+					Array.isArray(t.x) &&
+					t.x.length > 2000
+					? { ...t, type: 'scattergl' }
+					: t;
+			});
 			untrack(() =>
-				PlotlyLib.react(plotEl, traces, layout, {
+				PlotlyLib.react(plotEl, renderTraces, layout, {
 					responsive: true,
 					displaylogo: false,
 					scrollZoom: depthPlot,

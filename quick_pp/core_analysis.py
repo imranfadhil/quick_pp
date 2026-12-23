@@ -2307,13 +2307,26 @@ def autocorrelate_core_depth(
             cpore_2d = np.vstack([cpore_vals, cpore_anchor_channel * weight_factor]).T
             phit_2d = np.vstack([phit_vals, phit_anchor_channel * weight_factor]).T
 
-            # 5. Run DTW on the augmented 2D data.
-            alignment = dtw(
-                cpore_2d,
-                phit_2d,
-                keep_internals=True,
-                step_pattern="symmetric2",
-            )
+            # 5. Run DTW on the augmented 2D data with a bounded Sakoe-Chiba band
+            # matching the maximum admissible depth shift so runtime/memory stay O(N*W)
+            # instead of O(N^2) while preserving all valid |shift| <= window paths.
+            dtw_kwargs = {
+                "keep_internals": False,
+                "step_pattern": "symmetric2",
+            }
+            if len(log_subset) > 64:
+                log_diffs = np.diff(log_subset["DEPTH"].to_numpy(dtype=float))
+                pos_diffs = log_diffs[np.isfinite(log_diffs) & (log_diffs > 0)]
+                if pos_diffs.size > 0:
+                    dz_log = float(np.median(pos_diffs))
+                    # log_subset spans [min_depth - window, max_depth + window] while
+                    # dense_core_depths spans [min_depth, max_depth]; allow up to 2*window
+                    # index lag so every |aligned_depth - original_depth| <= window remains reachable.
+                    win_pts = max(16, int(np.ceil((2.0 * window) / dz_log)) + 4)
+                    if win_pts < len(log_subset):
+                        dtw_kwargs["window_type"] = "sakoechiba"
+                        dtw_kwargs["window_args"] = {"window_size": win_pts}
+            alignment = dtw(cpore_2d, phit_2d, **dtw_kwargs)
 
             cluster_alignment = pd.DataFrame(
                 {
