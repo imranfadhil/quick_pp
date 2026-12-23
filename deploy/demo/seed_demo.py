@@ -783,6 +783,15 @@ def seed_demo_database(
                 }
             )
 
+    if db_url.startswith("sqlite") and ":memory:" not in db_url:
+        # Flush WAL pages into the main SQLite file so copying the .db file (e.g.
+        # in tests or Docker image layers) preserves all seeded rows.
+        from sqlalchemy import text as _sa_text
+
+        with connector.get_session() as ckpt_sess:
+            ckpt_sess.execute(_sa_text("PRAGMA wal_checkpoint(TRUNCATE)"))
+        connector.dispose()
+
     logger.info(f"Successfully seeded {len(created_projects)} projects into {db_url}")
     return {"db_url": db_url, "model_path": str(model_path), "projects": created_projects}
 

@@ -679,11 +679,12 @@ def apply_depth_interval(
             if well is None:
                 raise InsufficientDataError(f"Well '{well_name}' not found.")
 
-            target_curve_ids = [
-                int(c.curve_id)
+            target_curves = [
+                c
                 for c in well.curves
                 if str(c.mnemonic).strip().upper() in affected_set
             ]
+            target_curve_ids = [int(c.curve_id) for c in target_curves]
             if target_curve_ids:
                 depth_pred = _sql_depth_predicate(
                     db_models.CurveData.depth,
@@ -698,6 +699,10 @@ def apply_depth_interval(
                         depth_pred,
                     )
                 )
+                now_utc = datetime.now(timezone.utc)
+                for curve in target_curves:
+                    curve.version = int(getattr(curve, "version", 0) or 0) + 1
+                    curve.updated_at_utc = now_utc
 
             if prune_ancillary:
                 # Never auto-delete WellSurvey or HoleSection (TVDSS / borehole context)
@@ -749,6 +754,7 @@ def apply_depth_interval(
             flag_modified(well, "header_data")
             session.commit()
 
+        get_parquet_curve_store().invalidate_read_cache(project_id, well_id)
         invalidate_well_cache(project_id=project_id, well_name=well_name)
 
     non_ori_affected = [c for c in affected_curve_names if not c.endswith("_ORI")]
@@ -971,6 +977,8 @@ def restore_depth_snapshot(
 
             if rows_to_insert:
                 session.bulk_insert_mappings(db_models.CurveData, rows_to_insert)
+            orm_curve.version = int(getattr(orm_curve, "version", 0) or 0) + 1
+            orm_curve.updated_at_utc = datetime.now(timezone.utc)
             restored_cols.append(col_up)
 
         finite_d = depths[np.isfinite(depths)]
@@ -982,6 +990,7 @@ def restore_depth_snapshot(
         flag_modified(well, "header_data")
         session.commit()
 
+    get_parquet_curve_store().invalidate_read_cache(project_id, well_id)
     invalidate_well_cache(project_id=project_id, well_name=well_name)
     non_ori = [c for c in restored_cols if not c.endswith("_ORI")]
     _sync_well_curve_provenance_and_staleness(

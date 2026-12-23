@@ -217,7 +217,6 @@ def test_v1_choo_shf_crosscheck_endpoint_fixed_estimated_zonal_and_strict_tvdss(
     from sqlalchemy.orm import sessionmaker
     from sqlalchemy.pool import StaticPool
 
-    from quick_pp.app.backend.api.v1 import deps as v1_deps
     from quick_pp.app.backend.api.v1.routers import choo_shf as choo_shf_router
     from quick_pp.app.backend.main import app
     from quick_pp.app.backend.services import database as db_service
@@ -243,7 +242,7 @@ def test_v1_choo_shf_crosscheck_endpoint_fixed_estimated_zonal_and_strict_tvdss(
         def __exit__(self, exc_type, exc, tb):
             return False
 
-    for mod in (db_service, ws_service, v1_deps, choo_shf_router, auth_mod, utils_db):
+    for mod in (db_service, ws_service, choo_shf_router, auth_mod, utils_db):
         monkeypatch.setattr(mod, "get_db", lambda: _DummyCtx())
     monkeypatch.setattr(auth_mod, "bootstrap_default_admin", lambda: None)
     db_service.invalidate_well_cache()
