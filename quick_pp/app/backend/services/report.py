@@ -16,7 +16,6 @@ import math
 import os
 import re
 import textwrap
-import threading
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
@@ -11717,19 +11716,20 @@ def api_generate_project_report(
     """Generate a standardized 10-section FDP Petrophysical Report for the specified project and wells."""
     req.project_id = project_id
     if async_job:
-        job_id = f"job_{uuid4().hex[:10]}"
-        _save_job(
-            job_id,
-            {
-                "job_id": job_id,
-                "status": "running",
-                "report": None,
-                "error": None,
-            },
+        from quick_pp.app.backend.services.job_manager import get_job_manager
+
+        submitted = get_job_manager().submit_task(
+            project_id=project_id,
+            job_type="report_generate",
+            task_name="report_generate",
+            task_payload={"request": req.model_dump(mode="json")},
+            initial_stage="Queued report generation...",
         )
-        t = threading.Thread(target=_run_report_job, args=(job_id, req), daemon=True)
-        t.start()
-        return {"job_id": job_id, "status": "running"}
+        return {
+            "job_id": submitted["job_id"],
+            "status": "running",
+            "queue_position": submitted.get("queue_position"),
+        }
 
     try:
         return generate_petrophysical_report_service(req)
@@ -11751,6 +11751,38 @@ def api_generate_project_report(
 )
 def api_get_report_job_status(project_id: int, job_id: str):
     """Return status and completed payload for an asynchronous report generation job."""
+    from quick_pp.app.backend.services.job_manager import get_job_manager
+
+    mgr = get_job_manager()
+    manifest = mgr.read_manifest(project_id, job_id)
+    if manifest is not None:
+        raw_status = str(manifest.get("status") or "running")
+        mapped_status = (
+            "running"
+            if raw_status in ("queued", "running")
+            else "completed"
+            if raw_status == "completed"
+            else "failed"
+        )
+        payload_out: Dict[str, Any] = {
+            "job_id": manifest["job_id"],
+            "status": mapped_status,
+            "progress": int(manifest.get("progress", 0)),
+            "stage": str(manifest.get("stage") or ""),
+            "queue_position": (
+                mgr.get_queue_position(job_id) if raw_status == "queued" else None
+            ),
+            "report": manifest.get("result") if mapped_status == "completed" else None,
+            "error": manifest.get("error"),
+        }
+        if manifest.get("error_code"):
+            payload_out["error_code"] = manifest["error_code"]
+        extra_details = manifest.get("error_details")
+        if isinstance(extra_details, dict):
+            for k, v in extra_details.items():
+                payload_out.setdefault(k, v)
+        return payload_out
+
     job = _load_job(job_id)
     if not job:
         raise HTTPException(status_code=404, detail=f"Report job '{job_id}' not found.")

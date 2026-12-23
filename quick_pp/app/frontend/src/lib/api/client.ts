@@ -1267,6 +1267,7 @@ export interface AsyncProjectJobStatus<T = Record<string, any>> {
 	status: 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
 	progress: number;
 	stage: string;
+	queue_position?: number | null;
 	cancel_requested: boolean;
 	download_ready: boolean;
 	artifact_filename?: string | null;

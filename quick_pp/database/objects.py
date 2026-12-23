@@ -1681,23 +1681,6 @@ class Well(object):
 
         df_work = merged_df.set_index("DEPTH")
 
-        # Save zstd-compressed Parquet to project wells directory for fast columnar access
-        try:
-            proj_name = (
-                self._orm_well.project.name
-                if self._orm_well and self._orm_well.project
-                else "default"
-            )
-            wells_parquet_dir = os.path.join("data", "04_project", proj_name, "wells")
-            os.makedirs(wells_parquet_dir, exist_ok=True)
-            safe_uwi = re.sub(r'[<>:"/\\|?*]+', "_", str(self.uwi or self.name))
-            parquet_path = os.path.join(wells_parquet_dir, f"{safe_uwi}.parquet")
-            df_work.reset_index().to_parquet(
-                parquet_path, compression="zstd", index=False
-            )
-        except Exception as e:
-            logger.debug(f"Could not write well Parquet cache for '{self.name}': {e}")
-
         # Drop identifier metadata columns before persisting curves to DB
         drop_meta_cols = [
             c for c in df_work.columns if str(c).upper() in ("WELL_NAME", "UWI")
@@ -2499,11 +2482,7 @@ class Well(object):
 
         if req_cols is not None:
             target_mnems = sorted(
-                {
-                    c.upper()
-                    for c in req_cols
-                    if c.upper() not in ("DEPTH", "WELL_NAME")
-                }
+                {c.upper() for c in req_cols if c.upper() not in ("DEPTH", "WELL_NAME")}
             )
             if not target_mnems:
                 return pd.DataFrame()

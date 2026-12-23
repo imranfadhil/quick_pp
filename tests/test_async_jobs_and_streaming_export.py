@@ -128,7 +128,9 @@ def test_streaming_disk_handover_archive_matches_bytes_archive(tmp_path):
             "data": df,
             "formation_tops": pd.DataFrame([{"name": "Zone_A", "depth": 2500.0}]),
             "fluid_contacts": pd.DataFrame(columns=["name", "depth"]),
-            "perforations": pd.DataFrame(columns=["name", "top", "bottom", "description"]),
+            "perforations": pd.DataFrame(
+                columns=["name", "top", "bottom", "description"]
+            ),
             "hole_sections": pd.DataFrame(columns=["name", "top", "bottom"]),
             "mud_gas_peaks": pd.DataFrame(columns=["name", "depth"]),
             "well_surveys": pd.DataFrame(columns=["md", "inc", "azim"]),
@@ -162,18 +164,17 @@ def test_streaming_disk_handover_archive_matches_bytes_archive(tmp_path):
 
     assert disk_path.is_file()
     assert len(progress_events) >= 3
-    with zipfile.ZipFile(disk_path, "r") as z_disk, zipfile.ZipFile(
-        io.BytesIO(mem_bytes), "r"
-    ) as z_mem:
+    with (
+        zipfile.ZipFile(disk_path, "r") as z_disk,
+        zipfile.ZipFile(io.BytesIO(mem_bytes), "r") as z_mem,
+    ):
         assert sorted(z_disk.namelist()) == sorted(z_mem.namelist())
         las_entries = [n for n in z_disk.namelist() if n.endswith(".las")]
         assert len(las_entries) == 1
         assert z_disk.read(las_entries[0]) == z_mem.read(las_entries[0])
 
 
-def test_v1_async_jobs_router_export_preflight_download_and_rbac(
-    tmp_path, monkeypatch
-):
+def test_v1_async_jobs_router_export_preflight_download_and_rbac(tmp_path, monkeypatch):
     """End-to-end API test for lightweight preflight, streaming .zip export download, and RBAC."""
     monkeypatch.setenv("QPP_ASYNC_JOBS_DIR", str(tmp_path / "api_jobs"))
     monkeypatch.setenv("QPP_PARQUET_STORE_DIR", str(tmp_path / "api_parquet"))
@@ -192,7 +193,9 @@ def test_v1_async_jobs_router_export_preflight_download_and_rbac(
     now_iso = datetime.now(timezone.utc).isoformat()
     tag = uuid.uuid4().hex[:8]
     with get_db() as session:
-        proj = Project(db_session=session, name=f"AsyncJobProj_{tag}", description="jobs")
+        proj = Project(
+            db_session=session, name=f"AsyncJobProj_{tag}", description="jobs"
+        )
         proj.save()
         depths = np.linspace(2100.0, 2115.0, 16)
         proj.read_dataframe(

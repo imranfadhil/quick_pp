@@ -80,7 +80,9 @@ router = APIRouter(prefix="/database", tags=["Database"])
 _merged_data_cache: Dict[str, tuple[float, pd.DataFrame]] = {}
 _cache_ttl = 1800  # 30 minutes
 _cache_max_entries = (
-    12 if os.environ.get("QPP_DEMO_MODE", "").lower() in ("1", "true", "yes") else 50
+    12
+    if os.environ.get("QPP_DEMO_MODE", "").lower() in ("1", "true", "yes")
+    else max(4, int(os.environ.get("QPP_MERGED_CACHE_MAX_WELLS", "16") or "16"))
 )
 _merge_locks: Dict[str, threading.Lock] = {}
 _merge_locks_guard = threading.Lock()
@@ -662,6 +664,17 @@ def delete_project(project_id: int, request: Request):
 
             _ephemeral_wells.pop(project_id, None)
             invalidate_well_cache(project_id=project_id)
+            if not is_demo_mode():
+                try:
+                    from quick_pp.database.parquet_store import (
+                        get_parquet_curve_store,
+                    )
+
+                    get_parquet_curve_store().delete_project_snapshots(project_id)
+                except Exception as exc:
+                    logger.debug(
+                        f"Could not clean Parquet cache for deleted project {project_id}: {exc}"
+                    )
 
             return {
                 "project_id": project_id,
@@ -898,6 +911,19 @@ def delete_well(project_id: int, well_name: str, request: Request):
             invalidate_well_cache(project_id=project_id, well_name=well_name)
             if orig_db_name and orig_db_name != well_name:
                 invalidate_well_cache(project_id=project_id, well_name=orig_db_name)
+            if not is_demo_mode() and target_orm_well is not None:
+                try:
+                    from quick_pp.database.parquet_store import (
+                        get_parquet_curve_store,
+                    )
+
+                    get_parquet_curve_store().delete_well_snapshots(
+                        project_id, int(target_orm_well.well_id)
+                    )
+                except Exception as exc:
+                    logger.debug(
+                        f"Could not clean Parquet cache for deleted well {well_name}: {exc}"
+                    )
 
             return {
                 "project_id": project_id,

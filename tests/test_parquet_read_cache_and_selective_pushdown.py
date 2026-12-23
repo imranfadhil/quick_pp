@@ -172,7 +172,9 @@ def test_choo_shf_uses_selective_column_loader_not_full_well_merge(
     _merged_data_cache.pop(f"{pid}_CHOO-W1_0.16", None)
 
     def _forbid_full_merge(*_args, **_kwargs):
-        raise AssertionError("Choo SHF should not trigger full-well _get_filtered_well_df")
+        raise AssertionError(
+            "Choo SHF should not trigger full-well _get_filtered_well_df"
+        )
 
     monkeypatch.setattr(choo_router, "get_db", _fake_get_db)
     monkeypatch.setattr(choo_router, "_get_filtered_well_df", _forbid_full_merge)

@@ -79,7 +79,9 @@ def _apply_depth_and_zone_filters(
     if zones and any(str(z).strip() for z in zones):
         allowed = {str(z).strip().upper() for z in zones if str(z).strip()}
         row_z = _assign_row_zones(out, tops)
-        z_mask = np.array([str(z).strip().upper() in allowed for z in row_z], dtype=bool)
+        z_mask = np.array(
+            [str(z).strip().upper() in allowed for z in row_z], dtype=bool
+        )
         out = out.loc[z_mask].copy()
     if min_depth is not None and "DEPTH" in out.columns:
         out = out.loc[pd.to_numeric(out["DEPTH"], errors="coerce") >= float(min_depth)]

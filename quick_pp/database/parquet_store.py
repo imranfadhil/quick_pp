@@ -14,6 +14,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -317,7 +318,21 @@ class ParquetCurveStore:
             p.unlink(missing_ok=True)
             removed += 1
         self._read_cache_meta_path(project_id, well_id).unlink(missing_ok=True)
+        try:
+            if not any(wdir.iterdir()):
+                wdir.rmdir()
+        except OSError:
+            pass
         return removed
+
+    def delete_project_snapshots(self, project_id: int) -> int:
+        """Remove all Parquet snapshots and read caches for an entire deleted project."""
+        pdir = self.root_dir / f"project_{int(project_id)}"
+        if not pdir.is_dir():
+            return 0
+        count = sum(1 for _ in pdir.rglob("*.parquet"))
+        shutil.rmtree(pdir, ignore_errors=True)
+        return count
 
 
 _DEFAULT_STORE: Optional[ParquetCurveStore] = None

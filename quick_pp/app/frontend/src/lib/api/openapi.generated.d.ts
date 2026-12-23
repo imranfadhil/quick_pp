@@ -263,7 +263,7 @@ export interface paths {
         put?: never;
         /**
          * Import a Handover Package (.zip) into an existing project asynchronously
-         * @description Persist uploaded archive to disk and ingest it asynchronously to avoid 524 timeouts.
+         * @description Persist uploaded archive into the job directory and ingest asynchronously.
          */
         post: operations["start_import_handover_job_v1"];
         delete?: never;
@@ -283,7 +283,7 @@ export interface paths {
         put?: never;
         /**
          * Execute heavy multi-well computation (SHF, FWL optimization, ML training) asynchronously
-         * @description Run heavy project-wide compute asynchronously on the bounded job pool.
+         * @description Run heavy project-wide compute asynchronously on the Redis or local bounded pool.
          */
         post: operations["start_multi_well_compute_job_v1"];
         delete?: never;
@@ -6222,6 +6222,8 @@ export interface components {
             progress: number;
             /** Project Id */
             project_id: number;
+            /** Queue Position */
+            queue_position?: number | null;
             /** Result */
             result?: {
                 [key: string]: unknown;

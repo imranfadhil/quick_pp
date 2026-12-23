@@ -1955,6 +1955,7 @@ def _write_handover_archive(
     their uncompressed strings, avoiding multi-hundred-MB RAM spikes on multi-well
     exports.
     """
+
     def _progress(pct: int, stage: str) -> None:
         if progress_cb is not None:
             progress_cb(pct, stage)

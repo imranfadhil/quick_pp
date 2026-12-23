@@ -1,16 +1,17 @@
-"""Shared Disk-Backed Asynchronous Job Manager for Heavy Subsurface Workloads.
+"""Shared Disk- and Redis-Backed Asynchronous Job Manager for Heavy Subsurface Workloads.
 
 Provides a lightweight, multi-worker-safe job queue backed by atomic JSON
 manifests and optional binary artifact files (e.g., streamed ``.zip`` exports)
-under a dedicated temporary directory:
+under a shared directory, with two execution backends:
 
-- Eliminates reverse-proxy / Cloudflare HTTP 524 (100 s) timeouts on large
-  project exports, pre-flight checks, handover imports, and multi-well compute.
-- Bounds concurrent heavy jobs via a small ``ThreadPoolExecutor`` queue
-  (default ``QPP_MAX_HEAVY_JOBS=2``) to protect memory-constrained deployments
-  (e.g., 4 GB RAM droplets) from OOM kills.
-- Enforces project-scoped tenant ownership, cooperative cancellation, TTL
-  expiration, and bounded disk capacity cleanup.
+1. **Redis + dedicated ``qpp-worker`` container** (when ``QPP_REDIS_URL`` is set):
+   Web workers enqueue tiny JSON task envelopes onto a Redis list (``RPUSH``) and
+   return immediately; isolated worker processes pull jobs via ``BLPOP`` under a
+   strict global concurrency cap with periodic heartbeats so a heavy export/ML run
+   can never stall or OOM-kill interactive web requests.
+2. **Bounded in-process ``ThreadPoolExecutor`` fallback** (when ``QPP_REDIS_URL`` is
+   unset — desktop installs, SQLite, pytest): runs the exact same JSON tasks locally
+   with zero external dependencies.
 """
 
 from __future__ import annotations
@@ -23,12 +24,13 @@ import os
 import re
 import secrets
 import shutil
+import socket
 import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, BinaryIO, Callable, Dict, List, Optional, Tuple
 
 from quick_pp.app.backend.utils.json_sanitize import sanitize_json_value
 
@@ -38,10 +40,28 @@ JOB_ID_RE = re.compile(r"^[A-Za-z0-9_-]{12,128}$")
 DEFAULT_JOB_TTL_SECONDS = 3600
 DEFAULT_MAX_JOBS = 64
 DEFAULT_MAX_DISK_BYTES = 1536 * 1024 * 1024  # 1.5 GiB
+DEFAULT_REDIS_QUEUE_KEY = "quick_pp:heavy_jobs:queue"
+DEFAULT_HEARTBEAT_INTERVAL_SECONDS = 15.0
+DEFAULT_HEARTBEAT_TIMEOUT_SECONDS = 180.0
 
 
 class JobCancelledError(RuntimeError):
     """Raised cooperatively inside a background job when cancellation is requested."""
+
+
+class JobFailureError(RuntimeError):
+    """Structured expected job failure (e.g., missing report prerequisites) without traceback noise."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        error_code: Optional[str] = None,
+        extra: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        super().__init__(message)
+        self.error_code = error_code
+        self.extra = dict(extra or {})
 
 
 def _default_jobs_root() -> Path:
@@ -56,6 +76,18 @@ def _default_max_workers() -> int:
     if raw.isdigit() and int(raw) >= 1:
         return min(8, int(raw))
     return 2
+
+
+def _default_redis_url() -> Optional[str]:
+    val = os.environ.get("QPP_REDIS_URL", "").strip()
+    return val or None
+
+
+def _default_heartbeat_timeout() -> float:
+    raw = os.environ.get("QPP_JOB_HEARTBEAT_TIMEOUT_SECONDS", "").strip()
+    if raw.isdigit() and int(raw) >= 30:
+        return float(int(raw))
+    return DEFAULT_HEARTBEAT_TIMEOUT_SECONDS
 
 
 def _safe_filename(name: str, fallback: str = "artifact.bin") -> str:
@@ -123,6 +155,7 @@ class JobContext:
             self.job_id,
             progress=clamped,
             stage=str(stage or ""),
+            heartbeat_at=time.time(),
         )
 
     def is_cancelled(self) -> bool:
@@ -136,7 +169,7 @@ class JobContext:
 
 
 class AsyncJobManager:
-    """Disk-backed, bounded-concurrency async job queue safe across Gunicorn workers."""
+    """Disk-backed, Redis-or-local bounded-concurrency async job queue."""
 
     def __init__(
         self,
@@ -146,6 +179,10 @@ class AsyncJobManager:
         ttl_seconds: int = DEFAULT_JOB_TTL_SECONDS,
         max_jobs: int = DEFAULT_MAX_JOBS,
         max_disk_bytes: int = DEFAULT_MAX_DISK_BYTES,
+        redis_url: Optional[str] = None,
+        redis_client: Any = None,
+        queue_key: Optional[str] = None,
+        heartbeat_timeout_seconds: Optional[float] = None,
     ) -> None:
         self.root_dir = (
             Path(root_dir) if root_dir is not None else _default_jobs_root()
@@ -156,8 +193,44 @@ class AsyncJobManager:
         self.ttl_seconds = int(ttl_seconds)
         self.max_jobs = int(max_jobs)
         self.max_disk_bytes = int(max_disk_bytes)
+        self.redis_url = redis_url if redis_url is not None else _default_redis_url()
+        self.queue_key = (
+            queue_key
+            or os.environ.get("QPP_REDIS_QUEUE_KEY", "").strip()
+            or DEFAULT_REDIS_QUEUE_KEY
+        )
+        self.heartbeat_timeout_seconds = float(
+            heartbeat_timeout_seconds
+            if heartbeat_timeout_seconds is not None
+            else _default_heartbeat_timeout()
+        )
+        self._redis_client: Any = redis_client
         self._lock = threading.RLock()
         self._executor: Optional[ThreadPoolExecutor] = None
+
+    @property
+    def uses_redis(self) -> bool:
+        """Return True when jobs are dispatched through Redis to an external worker."""
+        return self._redis_client is not None or bool(self.redis_url)
+
+    def get_redis_client(self) -> Any:
+        """Lazily initialize and return the Redis client when Redis mode is enabled."""
+        if self._redis_client is not None:
+            return self._redis_client
+        if not self.redis_url:
+            return None
+        with self._lock:
+            if self._redis_client is None and self.redis_url:
+                import redis
+
+                self._redis_client = redis.Redis.from_url(
+                    self.redis_url,
+                    decode_responses=True,
+                    socket_connect_timeout=5,
+                    socket_timeout=10,
+                    health_check_interval=30,
+                )
+            return self._redis_client
 
     def _get_executor(self) -> ThreadPoolExecutor:
         with self._lock:
@@ -169,7 +242,7 @@ class AsyncJobManager:
             return self._executor
 
     def shutdown(self, *, wait: bool = False) -> None:
-        """Shut down the background worker pool cleanly without holding the state lock."""
+        """Shut down the local background worker pool cleanly without holding the state lock."""
         with self._lock:
             executor = self._executor
             self._executor = None
@@ -232,7 +305,6 @@ class AsyncJobManager:
                         data = json.loads(mfile.read_text(encoding="utf-8"))
                         status = str(data.get("status") or "")
                         if status in ("queued", "running"):
-                            # Never prune actively running jobs unless abandoned > 6x TTL
                             expired = (now - float(data.get("updated_at", 0.0))) > (
                                 self.ttl_seconds * 6
                             )
@@ -279,24 +351,29 @@ class AsyncJobManager:
             total_count = max(0, total_count - 1)
             total_bytes = max(0, total_bytes - oldest_size)
 
-    def submit(
+    def _create_manifest(
         self,
         *,
         project_id: int,
         job_type: str,
-        fn: Callable[[JobContext], Optional[Dict[str, Any]]],
-        initial_stage: str = "Queued...",
-    ) -> Dict[str, Any]:
-        """Create a disk-backed job manifest and enqueue ``fn`` on the bounded pool."""
+        initial_stage: str,
+        task_name: Optional[str] = None,
+        task_payload: Optional[Dict[str, Any]] = None,
+        staged_upload: Optional[Tuple[str, BinaryIO]] = None,
+    ) -> Tuple[str, Path, Dict[str, Any]]:
         job_id = f"job_{secrets.token_hex(12)}"
         now = time.time()
         manifest: Dict[str, Any] = {
             "job_id": job_id,
             "project_id": int(project_id),
             "job_type": str(job_type),
+            "task_name": task_name,
+            "task_payload": task_payload,
             "status": "queued",
             "progress": 0,
             "stage": str(initial_stage),
+            "worker_id": None,
+            "heartbeat_at": None,
             "created_at": now,
             "updated_at": now,
             "expires_at": now + self.ttl_seconds,
@@ -304,6 +381,7 @@ class AsyncJobManager:
             "result": None,
             "error": None,
             "error_code": None,
+            "error_details": None,
             "artifact_file": None,
             "artifact_filename": None,
             "artifact_media_type": None,
@@ -314,17 +392,62 @@ class AsyncJobManager:
             self._enforce_capacity_unlocked()
             jdir = self._job_dir(job_id)
             jdir.mkdir(parents=True, exist_ok=True)
+            if staged_upload is not None:
+                up_name, up_stream = staged_upload
+                safe_name = _safe_filename(up_name, fallback="upload.zip")
+                dest = (jdir / safe_name).resolve()
+                if dest.parent != jdir.resolve():
+                    raise ValueError("Invalid staged upload path")
+                with open(dest, "wb") as out_fh:
+                    shutil.copyfileobj(up_stream, out_fh, length=1024 * 1024)
             self._write_manifest_unlocked(job_id, manifest)
+        return job_id, jdir, manifest
 
-        ctx = JobContext(
-            self,
-            job_id=job_id,
-            project_id=int(project_id),
-            job_dir=jdir,
+    def _execute_callable(
+        self,
+        ctx: JobContext,
+        job_type: str,
+        fn: Callable[[JobContext], Optional[Dict[str, Any]]],
+    ) -> None:
+        if ctx.is_cancelled():
+            self.update_manifest(
+                ctx.project_id,
+                ctx.job_id,
+                status="cancelled",
+                stage="Cancelled",
+            )
+            return
+
+        worker_id = f"{socket.gethostname()}:{os.getpid()}"
+        self.update_manifest(
+            ctx.project_id,
+            ctx.job_id,
+            status="running",
+            progress=2,
+            stage="Starting...",
+            worker_id=worker_id,
+            heartbeat_at=time.time(),
         )
-        captured_ctx = contextvars.copy_context()
 
-        def _runner() -> None:
+        stop_hb = threading.Event()
+
+        def _heartbeat_loop() -> None:
+            while not stop_hb.wait(DEFAULT_HEARTBEAT_INTERVAL_SECONDS):
+                self.update_manifest(
+                    ctx.project_id,
+                    ctx.job_id,
+                    heartbeat_at=time.time(),
+                )
+
+        hb_thread = threading.Thread(
+            target=_heartbeat_loop,
+            name=f"qpp-hb-{ctx.job_id[:10]}",
+            daemon=True,
+        )
+        hb_thread.start()
+
+        try:
+            res = fn(ctx)
             if ctx.is_cancelled():
                 self.update_manifest(
                     ctx.project_id,
@@ -333,67 +456,202 @@ class AsyncJobManager:
                     stage="Cancelled",
                 )
                 return
+            updates: Dict[str, Any] = {
+                "status": "completed",
+                "progress": 100,
+                "stage": "Completed",
+                "result": res,
+                "error": None,
+                "error_code": None,
+                "error_details": None,
+                "heartbeat_at": time.time(),
+                "expires_at": time.time() + self.ttl_seconds,
+            }
+            if ctx._artifact:
+                updates.update(ctx._artifact)
+            self.update_manifest(ctx.project_id, ctx.job_id, **updates)
+        except JobCancelledError:
             self.update_manifest(
                 ctx.project_id,
                 ctx.job_id,
-                status="running",
-                progress=2,
-                stage="Starting...",
+                status="cancelled",
+                stage="Cancelled",
             )
-            try:
-                res = captured_ctx.run(fn, ctx)
-                if ctx.is_cancelled():
-                    self.update_manifest(
-                        ctx.project_id,
-                        ctx.job_id,
-                        status="cancelled",
-                        stage="Cancelled",
-                    )
-                    return
-                updates: Dict[str, Any] = {
-                    "status": "completed",
-                    "progress": 100,
-                    "stage": "Completed",
-                    "result": res,
-                    "error": None,
-                    "error_code": None,
-                    "expires_at": time.time() + self.ttl_seconds,
-                }
-                if ctx._artifact:
-                    updates.update(ctx._artifact)
-                self.update_manifest(ctx.project_id, ctx.job_id, **updates)
-            except JobCancelledError:
-                self.update_manifest(
-                    ctx.project_id,
-                    ctx.job_id,
-                    status="cancelled",
-                    stage="Cancelled",
-                )
-            except Exception as exc:
-                logger.exception(
-                    "Background job %s (%s) for project %s failed: %s",
-                    job_id,
-                    job_type,
-                    project_id,
-                    exc,
-                )
-                err_code = getattr(exc, "error_code", None)
-                err_msg = getattr(exc, "detail", None) or str(exc)
-                self.update_manifest(
-                    ctx.project_id,
-                    ctx.job_id,
-                    status="failed",
-                    stage="Failed",
-                    error=str(err_msg),
-                    error_code=str(err_code) if err_code else None,
-                    expires_at=time.time() + self.ttl_seconds,
-                )
+        except JobFailureError as exc:
+            logger.warning(
+                "Background job %s (%s) for project %s blocked: %s",
+                ctx.job_id,
+                job_type,
+                ctx.project_id,
+                exc,
+            )
+            self.update_manifest(
+                ctx.project_id,
+                ctx.job_id,
+                status="failed",
+                stage="Failed",
+                error=str(exc),
+                error_code=exc.error_code,
+                error_details=exc.extra or None,
+                expires_at=time.time() + self.ttl_seconds,
+            )
+        except Exception as exc:
+            logger.exception(
+                "Background job %s (%s) for project %s failed: %s",
+                ctx.job_id,
+                job_type,
+                ctx.project_id,
+                exc,
+            )
+            err_code = getattr(exc, "error_code", None)
+            err_msg = getattr(exc, "detail", None) or str(exc)
+            self.update_manifest(
+                ctx.project_id,
+                ctx.job_id,
+                status="failed",
+                stage="Failed",
+                error=str(err_msg),
+                error_code=str(err_code) if err_code else None,
+                expires_at=time.time() + self.ttl_seconds,
+            )
+        finally:
+            stop_hb.set()
 
-        self._get_executor().submit(_runner)
+    def submit(
+        self,
+        *,
+        project_id: int,
+        job_type: str,
+        fn: Callable[[JobContext], Optional[Dict[str, Any]]],
+        initial_stage: str = "Queued...",
+    ) -> Dict[str, Any]:
+        """Create a disk-backed job manifest and enqueue an in-process callable on the local pool."""
+        job_id, jdir, manifest = self._create_manifest(
+            project_id=project_id,
+            job_type=job_type,
+            initial_stage=initial_stage,
+        )
+        ctx = JobContext(
+            self,
+            job_id=job_id,
+            project_id=int(project_id),
+            job_dir=jdir,
+        )
+        captured_ctx = contextvars.copy_context()
+        self._get_executor().submit(
+            lambda: captured_ctx.run(self._execute_callable, ctx, job_type, fn)
+        )
         return self.serialize_status(manifest)
 
+    def submit_task(
+        self,
+        *,
+        project_id: int,
+        job_type: str,
+        task_name: str,
+        task_payload: Dict[str, Any],
+        initial_stage: str = "Queued...",
+        staged_upload: Optional[Tuple[str, BinaryIO]] = None,
+    ) -> Dict[str, Any]:
+        """Enqueue a JSON-serializable named task onto Redis (if configured) or the local pool."""
+        job_id, jdir, manifest = self._create_manifest(
+            project_id=project_id,
+            job_type=job_type,
+            initial_stage=initial_stage,
+            task_name=task_name,
+            task_payload=sanitize_json_value(task_payload),
+            staged_upload=staged_upload,
+        )
+
+        if self.uses_redis:
+            rcli = self.get_redis_client()
+            envelope = json.dumps(
+                {
+                    "job_id": job_id,
+                    "project_id": int(project_id),
+                    "task_name": str(task_name),
+                }
+            )
+            q_len = int(rcli.rpush(self.queue_key, envelope))
+            if q_len > 1:
+                manifest = (
+                    self.update_manifest(
+                        int(project_id),
+                        job_id,
+                        stage=f"Queued (position {q_len})...",
+                    )
+                    or manifest
+                )
+            return self.serialize_status(manifest, queue_position=q_len)
+
+        captured_ctx = contextvars.copy_context()
+        self._get_executor().submit(
+            lambda: captured_ctx.run(self.execute_job, int(project_id), job_id)
+        )
+        return self.serialize_status(manifest)
+
+    def execute_job(self, project_id: int, job_id: str) -> None:
+        """Load a registered JSON task manifest from disk and execute it."""
+        from quick_pp.app.backend.services.job_tasks import dispatch_registered_task
+
+        manifest = self.read_manifest(project_id, job_id, check_stale_heartbeat=False)
+        if manifest is None:
+            logger.warning(
+                "Skipping missing/expired job %s (project %s)", job_id, project_id
+            )
+            return
+        task_name = str(manifest.get("task_name") or "")
+        task_payload = dict(manifest.get("task_payload") or {})
+        job_type = str(manifest.get("job_type") or task_name or "job")
+        ctx = JobContext(
+            self,
+            job_id=job_id,
+            project_id=int(project_id),
+            job_dir=self._job_dir(job_id),
+        )
+        self._execute_callable(
+            ctx,
+            job_type,
+            lambda c: dispatch_registered_task(task_name, c, task_payload),
+        )
+
+    def pop_next_job(self, timeout_seconds: int = 5) -> Optional[Tuple[int, str]]:
+        """Block up to ``timeout_seconds`` waiting for the next queued Redis job."""
+        rcli = self.get_redis_client()
+        if rcli is None:
+            return None
+        popped = rcli.blpop(self.queue_key, timeout=max(1, int(timeout_seconds)))
+        if not popped:
+            return None
+        _, raw_envelope = popped
+        if isinstance(raw_envelope, bytes):
+            raw_envelope = raw_envelope.decode("utf-8")
+        data = json.loads(raw_envelope)
+        return int(data["project_id"]), str(data["job_id"])
+
+    def get_queue_position(self, job_id: str) -> Optional[int]:
+        """Return 1-based queue position in Redis for a queued job (scans first 100 items)."""
+        if not self.uses_redis:
+            return None
+        try:
+            rcli = self.get_redis_client()
+            if rcli is None:
+                return None
+            items = rcli.lrange(self.queue_key, 0, 99)
+            for idx, raw in enumerate(items, start=1):
+                txt = raw.decode("utf-8") if isinstance(raw, bytes) else str(raw)
+                if f'"{job_id}"' in txt:
+                    return idx
+        except Exception as exc:
+            logger.debug("Could not query Redis queue position for %s: %s", job_id, exc)
+        return None
+
     def read_manifest(
-        self, project_id: int, job_id: str
+        self,
+        project_id: int,
+        job_id: str,
+        *,
+        check_stale_heartbeat: bool = True,
     ) -> Optional[Dict[str, Any]]:
         """Read a live job manifest if owned by ``project_id`` and not expired."""
         with self._lock:
@@ -410,12 +668,28 @@ class AsyncJobManager:
             if int(manifest.get("project_id", -1)) != int(project_id):
                 return None
             status = str(manifest.get("status") or "")
+            now = time.time()
             if (
                 status not in ("queued", "running")
-                and float(manifest.get("expires_at", 0.0)) <= time.time()
+                and float(manifest.get("expires_at", 0.0)) <= now
             ):
                 shutil.rmtree(mpath.parent, ignore_errors=True)
                 return None
+
+            # Detect dead/OOM-killed external worker via stale heartbeat
+            if check_stale_heartbeat and status == "running":
+                hb = manifest.get("heartbeat_at") or manifest.get("updated_at") or 0.0
+                if hb and (now - float(hb)) > self.heartbeat_timeout_seconds:
+                    manifest["status"] = "failed"
+                    manifest["stage"] = "Worker terminated unexpectedly"
+                    manifest["error"] = (
+                        "Background worker stopped responding (possible out-of-memory or restart). "
+                        "Please retry the operation."
+                    )
+                    manifest["error_code"] = "WORKER_HEARTBEAT_TIMEOUT"
+                    manifest["updated_at"] = now
+                    manifest["expires_at"] = now + self.ttl_seconds
+                    self._write_manifest_unlocked(job_id, manifest)
             return manifest
 
     def update_manifest(
@@ -423,7 +697,9 @@ class AsyncJobManager:
     ) -> Optional[Dict[str, Any]]:
         """Atomically patch fields on an existing job manifest."""
         with self._lock:
-            manifest = self.read_manifest(project_id, job_id)
+            manifest = self.read_manifest(
+                project_id, job_id, check_stale_heartbeat=False
+            )
             if manifest is None:
                 return None
             manifest.update(updates)
@@ -434,7 +710,9 @@ class AsyncJobManager:
     def request_cancel(self, project_id: int, job_id: str) -> Optional[Dict[str, Any]]:
         """Flag a queued or running job for cooperative cancellation."""
         with self._lock:
-            manifest = self.read_manifest(project_id, job_id)
+            manifest = self.read_manifest(
+                project_id, job_id, check_stale_heartbeat=False
+            )
             if manifest is None:
                 return None
             manifest["cancel_requested"] = True
@@ -447,7 +725,7 @@ class AsyncJobManager:
 
     def is_cancelled(self, project_id: int, job_id: str) -> bool:
         """Return True when cancellation has been requested or the manifest is gone."""
-        manifest = self.read_manifest(project_id, job_id)
+        manifest = self.read_manifest(project_id, job_id, check_stale_heartbeat=False)
         if manifest is None:
             return True
         return bool(manifest.get("cancel_requested", False))
@@ -470,8 +748,19 @@ class AsyncJobManager:
         media = str(manifest.get("artifact_media_type") or "application/octet-stream")
         return art_path, dl_name, media
 
-    def serialize_status(self, manifest: Dict[str, Any]) -> Dict[str, Any]:
+    def serialize_status(
+        self,
+        manifest: Dict[str, Any],
+        *,
+        queue_position: Optional[int] = None,
+    ) -> Dict[str, Any]:
         """Return the public API representation of a job manifest."""
+        q_pos = queue_position
+        if q_pos is None and manifest.get("status") == "queued" and self.uses_redis:
+            q_pos = self.get_queue_position(str(manifest["job_id"]))
+        stage = str(manifest.get("stage") or "")
+        if manifest.get("status") == "queued" and q_pos is not None and q_pos > 1:
+            stage = f"Queued (position {q_pos})..."
         return sanitize_json_value(
             {
                 "job_id": manifest["job_id"],
@@ -479,7 +768,8 @@ class AsyncJobManager:
                 "job_type": manifest["job_type"],
                 "status": manifest["status"],
                 "progress": int(manifest.get("progress", 0)),
-                "stage": str(manifest.get("stage") or ""),
+                "stage": stage,
+                "queue_position": q_pos,
                 "cancel_requested": bool(manifest.get("cancel_requested", False)),
                 "download_ready": bool(
                     manifest.get("status") == "completed"
@@ -522,9 +812,11 @@ def reset_job_manager() -> None:
 
 __all__ = [
     "AsyncJobManager",
+    "DEFAULT_REDIS_QUEUE_KEY",
     "JOB_ID_RE",
     "JobCancelledError",
     "JobContext",
+    "JobFailureError",
     "get_job_manager",
     "reset_job_manager",
 ]
