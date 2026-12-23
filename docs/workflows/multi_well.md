@@ -186,8 +186,8 @@ flowchart TD
     * **Multi-Well Bad-Hole Flagging & Borehole Environmental Conditioning:**
       Executes batch bad-hole detection (`BADHOLE`, `BS`, `DCALI` honoring per-well Hole Sections), generic `WL`/`LWD` borehole environmental and radial invasion corrections (`*_ENV_CORR`, `*_SIGMA`, `*_QC_CONF`), and pooled/per-well missing-data imputation across selected field wells.
 
-    * **Multi-Well Core vs. Porosity Parity & Triage (`quick_pp.core_parity`, `MultiWellCoreParityCanvas.svelte`):**
-      Audits measured core porosity (`CPORE`) against project-basis log porosity (`PHIT` / `PHIE`) across all cored field wells and zones, reporting per-well/zone bias, RMSE, $R^2$, Lin's CCC, triage severity flags, and direct injection into FDP Report Section 04.
+    * **Multi-Well Core vs. Porosity Parity & Static–Dynamic $kh$ Parity QC (`quick_pp.core_parity`, `quick_pp.dst_calibration`, `MultiWellCoreParityCanvas.svelte`, `MultiWellKhParityCanvas.svelte`):**
+      Audits measured core porosity (`CPORE`) against project-basis log porosity (`PHIT` / `PHIE`) across all cored field wells and zones (reporting per-well/zone bias, RMSE, $R^2$, Lin's CCC, triage severity flags, 4-panel publication SVG/table exports, and FDP Report Section 04 injection) and reconciles log-integrated $kh$ against Perf/DST dynamic $kh$ across field wells.
 
     * **Key-Well Reference Marker Distribution:**
       A cored, high-integrity reference well ("Key Well") is selected within a regionally extensive, lithologically stable stratigraphic marker zone (e.g., marine condensed shale or regional clean aquifer sand) to establish target percentiles $(P_{\text{low}}^{\text{ref}}, P_{\text{high}}^{\text{ref}})$, typically $(P_{05}, P_{95})$ or $(P_{10}, P_{90})$.
@@ -434,7 +434,7 @@ results; it can be stale and must be recomputed after curve changes.
 Only checked successful results are applied, with parameter
 snapshots saved per zone. Apply saves the previously calculated preview without recalculating,
 after checking the input fingerprint against the current well data and settings; if input
-data changed, preview again. Preview data is held temporarily in the backend process for 30 minutes and is released on leaving or changing scope. Recompute reservoir summaries and dependent field interpretations after applying results.
+data changed, preview again. Preview data is stored in shared Redis/disk preview storage (`batch_preview_store.py`) for multi-worker safety with a 30-minute TTL and is released on leaving or changing scope. Recompute reservoir summaries and dependent field interpretations after applying results.
 
 ---
 

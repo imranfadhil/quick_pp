@@ -57,7 +57,7 @@ quick_pp --help
 
 If you use `quick_pp` in your research, coursework, or technical evaluations, please cite the software as:
 
-> Fadhil, I. M. (2026). *quick_pp: An Open-Source Python Package and Platform for Integrated Petrophysical Evaluation* (Version 0.3.11) [Computer software]. https://github.com/imranfadhil/quick_pp
+> Fadhil, I. M. (2026). *quick_pp: An Open-Source Python Package and Platform for Integrated Petrophysical Evaluation* (Version 0.3.12) [Computer software]. https://github.com/imranfadhil/quick_pp
 
 ```bibtex
 @software{quick_pp2026,
@@ -67,7 +67,7 @@ If you use `quick_pp` in your research, coursework, or technical evaluations, pl
   publisher    = {GitHub},
   journal      = {GitHub repository},
   howpublished = {\url{https://github.com/imranfadhil/quick_pp}},
-  version      = {0.3.11}
+  version      = {0.3.12}
 }
 ```
 

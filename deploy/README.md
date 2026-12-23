@@ -32,7 +32,9 @@ The Docker Compose stack ([`quick_pp/app/docker/docker-compose.yaml`](../quick_p
 - **`web` (Nginx)**: Unified reverse proxy on port `8080` (and internal `:80`). Routes `/quick_pp/*` to `qpp-backend:6312` and `/` to `qpp-frontend:5469` with a `100 MB` upload limit for LAS files.
 - **`quicktunnel` (Cloudflare Tunnel)**: Runs `cloudflared` outbound to Cloudflare's edge. Supports a permanent **Named Tunnel** (`https://<DOMAIN>` + Cloudflare Zero Trust Access when `CF_TUNNEL_TOKEN` is set in `config.sh` / `config.bat`), or falls back to a free `https://<words>.trycloudflare.com` Quick Tunnel when `CF_TUNNEL_TOKEN` is blank.
 - **`qpp-frontend` (SvelteKit / Node 20)**: Builds and serves the SvelteKit UI on `:5469` using relative API paths (`VITE_BACKEND_URL=""`).
-- **`qpp-backend` (FastAPI / Gunicorn)**: Serves the petrophysical API on `:6312` with in-memory caching for merged well logs.
+- **`qpp-backend` (FastAPI / Gunicorn)**: Serves the petrophysical API on `:6312` with bounded Parquet caching, multi-worker safe storage, and Admin/Cohort governance endpoints.
+- **`qpp-worker` (Async Job Worker)**: Dedicated background worker replicas consuming Redis-backed `AsyncJobManager` queues for heavy exports, batch interpretation, ML training, and CPI/FDP report rendering without blocking HTTP requests.
+- **`redis` (Redis 7 Alpine)**: Persistence-enabled broker and shared state store for async job queues and multi-worker batch evaluation previews.
 - **`postgres` (pgvector/pg17)**: PostgreSQL 17 database.
 
 *(For the isolated Live Demo stack architecture, see [`deploy/demo/README.md`](./demo/README.md).)*

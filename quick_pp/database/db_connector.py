@@ -1,4 +1,5 @@
 import os
+import re
 import threading
 from contextlib import contextmanager
 from typing import Generator
@@ -785,6 +786,7 @@ class DBConnector:
             # worker restarts do not acquire ACCESS EXCLUSIVE locks on live tables
             # when legacy constraints have already been dropped.
             legacy_pg_constraints = (
+                ("wells", "wells_uwi_key"),
                 ("formation_tops", "formation_tops_well_id_name_key"),
                 ("fluid_contacts", "fluid_contacts_well_id_name_key"),
                 ("pressure_tests", "pressure_tests_well_id_depth_key"),
@@ -876,6 +878,12 @@ class DBConnector:
             with DBConnector._engine.begin() as conn:
                 conn.execute(
                     text(
+                        'CREATE UNIQUE INDEX IF NOT EXISTS "uq_idx_wells_project_uwi" '
+                        'ON "wells"("project_id", "uwi")'
+                    )
+                )
+                conn.execute(
+                    text(
                         'CREATE UNIQUE INDEX IF NOT EXISTS "uq_idx_core_samples_well_sample_depth" '
                         'ON "core_samples"("well_id", "sample_name", "depth")'
                     )
@@ -955,6 +963,78 @@ class DBConnector:
             with DBConnector._engine.connect() as conn:
                 raw_conn = conn.connection
                 cursor = raw_conn.cursor()
+
+                # 0. wells (migrate legacy global UNIQUE(uwi) to per-project UNIQUE(project_id, uwi))
+                row = cursor.execute(
+                    "SELECT sql FROM sqlite_master WHERE type='table' AND name='wells'"
+                ).fetchone()
+                wells_sql = row[0] if row and row[0] else ""
+                has_composite_uwi = bool(
+                    re.search(
+                        r'UNIQUE\s*\(\s*"?project_id"?\s*,\s*"?uwi"?\s*\)',
+                        wells_sql,
+                        re.IGNORECASE,
+                    )
+                )
+                has_legacy_global_uwi = bool(
+                    re.search(
+                        r'"?uwi"?\s+\w+\s+UNIQUE\b|UNIQUE\s*\(\s*"?uwi"?\s*\)',
+                        wells_sql,
+                        re.IGNORECASE,
+                    )
+                )
+                if row and has_legacy_global_uwi and not has_composite_uwi:
+                    cursor.execute("PRAGMA foreign_keys=OFF;")
+                    well_cols_info = [
+                        c[1]
+                        for c in cursor.execute('PRAGMA table_info("wells")').fetchall()
+                    ]
+                    cursor.execute("""
+                        CREATE TABLE "wells_migration_tmp" (
+                            "well_id" INTEGER PRIMARY KEY AUTOINCREMENT,
+                            "project_id" INTEGER NOT NULL REFERENCES "projects"("project_id") ON DELETE CASCADE,
+                            "name" TEXT NOT NULL,
+                            "uwi" TEXT NOT NULL,
+                            "header_data" JSON,
+                            "config_data" JSON,
+                            "depth_uom" TEXT,
+                            "created_at" DATETIME DEFAULT CURRENT_TIMESTAMP,
+                            "updated_at" DATETIME DEFAULT CURRENT_TIMESTAMP,
+                            UNIQUE("project_id", "uwi")
+                        );
+                    """)
+                    common_well_cols = [
+                        c
+                        for c in (
+                            "well_id",
+                            "project_id",
+                            "name",
+                            "uwi",
+                            "header_data",
+                            "config_data",
+                            "depth_uom",
+                            "created_at",
+                            "updated_at",
+                        )
+                        if c in well_cols_info
+                    ]
+                    well_col_str = ", ".join(f'"{c}"' for c in common_well_cols)
+                    cursor.execute(
+                        f'INSERT OR IGNORE INTO "wells_migration_tmp"({well_col_str}) '
+                        f'SELECT {well_col_str} FROM "wells";'
+                    )
+                    cursor.execute('DROP TABLE "wells";')
+                    cursor.execute(
+                        'ALTER TABLE "wells_migration_tmp" RENAME TO "wells";'
+                    )
+                    cursor.execute(
+                        'CREATE INDEX IF NOT EXISTS "idx_wells_project_id" ON "wells" ("project_id");'
+                    )
+                    cursor.execute(
+                        'CREATE INDEX IF NOT EXISTS "idx_wells_project_name" ON "wells" ("project_id", "name");'
+                    )
+                    cursor.execute("PRAGMA foreign_keys=ON;")
+                    raw_conn.commit()
 
                 # 1. formation_tops
                 row = cursor.execute(

@@ -443,6 +443,8 @@ flowchart TD
         B = m \left( \frac{2}{C} + 1 \right) + 2
         $$
 
+        Step 5 also provides an inline **Choo (2010) SHF cross-check** (`api/v1/routers/choo_shf.py`) against the evaluated Step 4 `SWT` curve to verify capillary-height consistency directly from the permeability parameters.
+
     * **Kozeny-Carman Clean / Unconsolidated Sand Model (`kozeny_carman_permeability`):**
 
         $$
@@ -526,6 +528,7 @@ flowchart TD
       Sweeps candidate $V_{\text{sh}}$, $\phi$, and $S_w$ cutoffs on the active basis (`PHIT`/`SWT` or `PHIE`/`SWE`) against cumulative Hydrocarbon Pore Volume ($\text{HCPV}$) and Net Pay thickness to identify inflection knees at a target HCPV recovery percentile (default 95%).
 
     * **Thickness- and Pore-Volume-Weighted Zonal Integration (`calc_reservoir_summary`):**
+      Integrates gross and net intervals on a true vertical depth / thickness (`TVD`/`TVT`) basis (with step-thickness capping $\le 1.5 \times \text{median step}$ so depth gaps are never interpolated across):
 
         $$
         H_{\text{gross}} = \sum_{i \in \text{Zone}} h_i, \qquad H_{\text{net}} = \sum_{i \in \text{Pay}} h_i, \qquad \text{NTG} = \frac{H_{\text{net}}}{H_{\text{gross}}}
