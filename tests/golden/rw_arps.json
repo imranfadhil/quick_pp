@@ -1,5 +1,5 @@
 {
-  "description": "Cross-language golden vectors for Bateman-Konen Gen-9 Rw, Arps shift, halite-saturated Rw, and Hill-Shirley-Klein Qv.",
+  "description": "Cross-language golden vectors for Bateman-Konen Gen-9 Rw, Arps shift, halite-saturated Rw, Hill-Shirley-Klein Qv, and Juhasz (1981) Waxman-Smits B(T, Rw).",
   "rtol": 1e-06,
   "atol": 1e-06,
   "rw_gen9": [
@@ -86,6 +86,33 @@
       "swb": 0.05,
       "salinity_ppm": 150000.0,
       "expected_qv": 0.16666666666666669
+    }
+  ],
+  "b_waxman_smits": [
+    {
+      "temp_c": 4.0,
+      "rw": 0.25,
+      "expected_b": 0.0
+    },
+    {
+      "temp_c": 25.0,
+      "rw": 0.17490435689497438,
+      "expected_b": 3.718899112995721
+    },
+    {
+      "temp_c": 75.0,
+      "rw": 0.08431684397244636,
+      "expected_b": 11.593332309946788
+    },
+    {
+      "temp_c": 110.0,
+      "rw": 0.022016126922128315,
+      "expected_b": 17.79627426989059
+    },
+    {
+      "temp_c": 40.0,
+      "rw": 0.7991229213659627,
+      "expected_b": 3.2715934329317276
     }
   ]
 }

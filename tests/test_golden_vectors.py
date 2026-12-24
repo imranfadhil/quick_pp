@@ -33,6 +33,7 @@ from quick_pp.environment import arps_resistivity
 from quick_pp.qaqc import estimate_hc_hydrogen_index
 from quick_pp.saturation import (
     compute_continuous_m,
+    estimate_b_waxman_smits,
     estimate_m_archie,
     estimate_qv_from_swb,
     estimate_rw_temperature_salinity,
@@ -87,6 +88,10 @@ def test_golden_rw_arps():
     for case in data["qv_from_swb"]:
         qv = float(estimate_qv_from_swb(case["swb"], case["salinity_ppm"]))
         assert np.isclose(qv, case["expected_qv"], rtol=rtol, atol=atol)
+
+    for case in data["b_waxman_smits"]:
+        b_val = float(estimate_b_waxman_smits(case["temp_c"], case["rw"]))
+        assert np.isclose(b_val, case["expected_b"], rtol=rtol, atol=atol)
 
 
 # ---------------------------------------------------------------------------

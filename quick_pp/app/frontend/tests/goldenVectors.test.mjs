@@ -38,6 +38,7 @@ import {
 import { evalPermTransformEquation } from '../src/lib/utils/permTransform.ts';
 import {
 	arpsShiftRw,
+	estimateBWaxmanSmitsJuhasz,
 	estimateQvFromSwb,
 	haliteSaturatedRw,
 	rwFromSalinityGen9,
@@ -103,6 +104,18 @@ test('Golden [rw_arps.json]: Gen-9 Rw, Arps shift, halite Rw, and Qv match Pytho
 			`qv(${c.swb}, ${c.salinity_ppm})`
 		);
 	}
+
+	for (const c of data.b_waxman_smits) {
+		assertClose(
+			estimateBWaxmanSmitsJuhasz(c.temp_c, c.rw),
+			c.expected_b,
+			rtol,
+			atol,
+			`b_ws(${c.temp_c}, ${c.rw})`
+		);
+	}
+	assert.ok(Number.isNaN(estimateBWaxmanSmitsJuhasz(Number.NaN, 0.1)));
+	assert.ok(Number.isNaN(estimateBWaxmanSmitsJuhasz(75, Number.NaN)));
 });
 
 test('Golden [continuous_m.json]: all 9 continuous m(phi) models match Python SSOT', () => {
