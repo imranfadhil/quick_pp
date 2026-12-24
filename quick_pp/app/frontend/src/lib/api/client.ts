@@ -1312,6 +1312,35 @@ export interface AsyncJobPollOptions {
 	onJobStarted?: (jobId: string) => void;
 	pollIntervalMs?: number;
 	maxWaitMs?: number;
+	signal?: AbortSignal;
+}
+
+function createAbortError(): Error {
+	if (typeof DOMException !== 'undefined') {
+		return new DOMException('Operation aborted.', 'AbortError');
+	}
+	const err = new Error('Operation aborted.');
+	err.name = 'AbortError';
+	return err;
+}
+
+function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
+	if (signal?.aborted) {
+		return Promise.reject(createAbortError());
+	}
+	return new Promise((resolve, reject) => {
+		const timer = setTimeout(() => {
+			if (signal) signal.removeEventListener('abort', onAbort);
+			resolve();
+		}, ms);
+		const onAbort = () => {
+			clearTimeout(timer);
+			reject(createAbortError());
+		};
+		if (signal) {
+			signal.addEventListener('abort', onAbort, { once: true });
+		}
+	});
 }
 
 /**
@@ -1352,27 +1381,38 @@ export async function pollProjectJob<T = Record<string, any>>(
 	const pollUrl = `${API_BASE}/api/v1/projects/${pid}/jobs/${jid}`;
 	const intervalMs = options?.pollIntervalMs ?? 900;
 	const maxWaitMs = options?.maxWaitMs ?? 20 * 60 * 1000; // 20 min ceiling for huge multi-well fields
+	const signal = options?.signal;
 	const startedAt = Date.now();
 	let transientFailures = 0;
 	let pollAttempt = 0;
 
 	while (Date.now() - startedAt < maxWaitMs) {
+		if (signal?.aborted) {
+			throw createAbortError();
+		}
 		try {
 			const res = await fetch(pollUrl, {
 				method: 'GET',
 				credentials: 'include',
-				headers: authHeaders()
+				headers: authHeaders(),
+				signal
 			});
+			if (signal?.aborted) {
+				throw createAbortError();
+			}
 			if (!res.ok) {
 				if ((res.status === 502 || res.status === 503 || res.status === 504 || res.status === 524) && transientFailures < 5) {
 					transientFailures += 1;
-					await new Promise((resolve) => setTimeout(resolve, Math.min(4000, intervalMs * 2)));
+					await sleepWithAbort(Math.min(4000, intervalMs * 2), signal);
 					continue;
 				}
 				throw await parseErrorResponse(res, 'Failed to poll background job status');
 			}
 			transientFailures = 0;
 			const status = (await res.json()) as AsyncProjectJobStatus<T>;
+			if (signal?.aborted) {
+				throw createAbortError();
+			}
 			options?.onProgress?.(status);
 			if (status.status === 'completed') {
 				return status;
@@ -1383,16 +1423,19 @@ export async function pollProjectJob<T = Record<string, any>>(
 			if (status.status === 'failed') {
 				throw new Error(status.error || 'Background job failed on backend.');
 			}
-		} catch (err) {
+		} catch (err: any) {
+			if (err?.name === 'AbortError' || signal?.aborted) {
+				throw err?.name === 'AbortError' ? err : createAbortError();
+			}
 			if (err instanceof TypeError && transientFailures < 5) {
 				transientFailures += 1;
-				await new Promise((resolve) => setTimeout(resolve, Math.min(4000, intervalMs * 2)));
+				await sleepWithAbort(Math.min(4000, intervalMs * 2), signal);
 				continue;
 			}
 			throw err;
 		}
 		const waitMs = computeBackoffPollDelayMs(pollAttempt++, intervalMs);
-		await new Promise((resolve) => setTimeout(resolve, waitMs));
+		await sleepWithAbort(waitMs, signal);
 	}
 	throw new Error('Background job timed out waiting for completion.');
 }
@@ -1441,7 +1484,8 @@ export async function runDeliverablesPreflight(
 			method: 'POST',
 			credentials: 'include',
 			headers: { ...authHeaders(), 'Content-Type': 'application/json' },
-			body: JSON.stringify(payload ?? {})
+			body: JSON.stringify(payload ?? {}),
+			signal: options?.signal
 		},
 		'Failed to run pre-flight gate checks'
 	);
@@ -1479,7 +1523,8 @@ export async function downloadDeliverablesPackage(
 			method: 'POST',
 			credentials: 'include',
 			headers: { ...authHeaders(), 'Content-Type': 'application/json' },
-			body: JSON.stringify(payload)
+			body: JSON.stringify(payload),
+			signal: options?.signal
 		},
 		'Failed to start deliverables export job'
 	);
@@ -1492,13 +1537,20 @@ export async function downloadDeliverablesPackage(
 			? startJob
 			: await pollProjectJob(projectId, startJob.job_id, options);
 
+	options?.onProgress?.({
+		...done,
+		progress: 100,
+		stage: 'Downloading archive (.zip)...'
+	});
+
 	const dlUrl = `${API_BASE}/api/v1/projects/${pid}/jobs/${encodeURIComponent(done.job_id)}/download`;
 	const dlRes = await trackedFetch(
 		dlUrl,
 		{
 			method: 'GET',
 			credentials: 'include',
-			headers: authHeaders()
+			headers: authHeaders(),
+			signal: options?.signal
 		},
 		'Failed to download completed deliverables package'
 	);

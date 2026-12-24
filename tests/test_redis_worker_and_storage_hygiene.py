@@ -93,10 +93,12 @@ def test_redis_queue_dispatch_position_worker_execution_and_heartbeat_timeout(
     assert m1 is not None and m1["status"] == "completed"
     assert m1["result"] == {"echo": "first", "project_id": 7}
 
-    # Now job 2 is at queue position 1
+    # Now job 2 is at queue position 1 and no longer shows a stale "position 2" stage
     m2_queued = mgr.read_manifest(7, s2["job_id"])
     assert m2_queued is not None
-    assert mgr.serialize_status(m2_queued)["queue_position"] == 1
+    s2_pos1 = mgr.serialize_status(m2_queued)
+    assert s2_pos1["queue_position"] == 1
+    assert "position 2" not in s2_pos1["stage"]
 
     assert run_worker_once(mgr, timeout_seconds=1) is True
     assert run_worker_once(mgr, timeout_seconds=1) is False

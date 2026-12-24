@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { onDestroy, untrack } from 'svelte';
 	import {
 		cancelProjectJob,
 		downloadDeliverablesPackage,
@@ -9,6 +10,13 @@
 	} from '$lib/api/client';
 	import { projectData } from '$lib/state/projectData.svelte';
 	import { workbench } from '$lib/state/workbench.svelte';
+	import {
+		applyJobProgressUpdate,
+		createIdleJobProgress,
+		createStartingJobProgress,
+		selectDisplayedJobProgress,
+		type TrackedJobProgress
+	} from '$lib/utils/exportJobProgress';
 	import { satBasisCurves } from '$lib/utils/satBasis';
 
 	type ProfileId = Exclude<ExportProfileId, 'petrophysics_archive'>;
@@ -70,11 +78,27 @@
 	let preflight = $state<DeliverablesPreflightResponse | null>(null);
 	let isChecking = $state<boolean>(false);
 	let isExporting = $state<boolean>(false);
-	let activeJobId = $state<string | null>(null);
-	let jobProgress = $state<number>(0);
-	let jobStage = $state<string>('');
+	let preflightJob = $state<TrackedJobProgress>(createIdleJobProgress());
+	let exportJob = $state<TrackedJobProgress>(createIdleJobProgress());
 	let errorMsg = $state<string | null>(null);
-	let initializedForProject = $state<string | null>(null);
+
+	// Non-reactive lifecycle & cancellation guards so mutations never re-trigger $effect.
+	let initializedForProject: string | null = null;
+	let wasOpen = false;
+	let lastOpenProjectId: string | null = null;
+	let preflightRunSeq = 0;
+	let preflightAbort: AbortController | null = null;
+	let exportRunSeq = 0;
+	let exportAbort: AbortController | null = null;
+
+	let displayedJob = $derived(
+		selectDisplayedJobProgress({
+			isExporting,
+			exportJob,
+			isChecking,
+			preflightJob
+		})
+	);
 
 	type ProfileGroup = 'data' | 'deliverables';
 	const PROFILES: Array<{
@@ -129,6 +153,7 @@
 	}
 
 	function selectProfile(p: ProfileId, triggerPreflight = true) {
+		if (isExporting && triggerPreflight) return;
 		profile = p;
 		// Interpretation ships interpreted curves only by default; other packages ship all curves
 		if (p === 'interpretation' && curveSet === 'all') curveSet = 'interpretation';
@@ -139,7 +164,6 @@
 			triggerPreflight &&
 			needsFull &&
 			workbench.projectId &&
-			!isChecking &&
 			!isExporting &&
 			(!preflight || preflight.lightweight_mode)
 		) {
@@ -215,14 +239,50 @@
 		};
 	}
 
+	function isAbortError(err: unknown): boolean {
+		return (
+			typeof err === 'object' &&
+			err !== null &&
+			'name' in err &&
+			(err as { name?: unknown }).name === 'AbortError'
+		);
+	}
+
+	function abortPreflight(cancelRemote = true) {
+		const prevJobId = preflightJob.jobId;
+		const prevActive = preflightJob.status === 'queued' || preflightJob.status === 'running';
+		const projectId = workbench.projectId;
+
+		preflightRunSeq += 1;
+		if (preflightAbort) {
+			preflightAbort.abort();
+			preflightAbort = null;
+		}
+		isChecking = false;
+		preflightJob = createIdleJobProgress();
+
+		if (cancelRemote && projectId && prevJobId && prevActive) {
+			void cancelProjectJob(projectId, prevJobId).catch(() => {
+				// Best-effort cleanup of superseded pre-flight job.
+			});
+		}
+	}
+
 	async function runPreflight(hydrateFromSaved = false, fullValidation = false) {
-		if (!workbench.projectId) return;
-		isChecking = true;
-		errorMsg = null;
-		jobProgress = 0;
-		jobStage = fullValidation
+		if (!workbench.projectId || isExporting) return;
+		abortPreflight(true);
+
+		const projectId = workbench.projectId;
+		const runId = ++preflightRunSeq;
+		const controller = new AbortController();
+		preflightAbort = controller;
+
+		const initialStage = fullValidation
 			? 'Running full subsurface pre-flight checks...'
 			: 'Validating package inventory...';
+		isChecking = true;
+		errorMsg = null;
+		preflightJob = createStartingJobProgress(initialStage);
 		try {
 			const payload = hydrateFromSaved
 				? {
@@ -232,15 +292,18 @@
 						full_validation: fullValidation
 					}
 				: { ...buildPayload(), full_validation: fullValidation };
-			const res = await runDeliverablesPreflight(workbench.projectId, payload, {
+			const res = await runDeliverablesPreflight(projectId, payload, {
+				signal: controller.signal,
 				onJobStarted: (jid) => {
-					activeJobId = jid;
+					if (runId !== preflightRunSeq) return;
+					preflightJob = { ...preflightJob, jobId: jid };
 				},
 				onProgress: (st) => {
-					jobProgress = st.progress;
-					jobStage = st.stage || jobStage;
+					if (runId !== preflightRunSeq) return;
+					preflightJob = applyJobProgressUpdate(preflightJob, st, initialStage);
 				}
 			});
+			if (runId !== preflightRunSeq) return;
 			preflight = res;
 
 			if (hydrateFromSaved) {
@@ -307,11 +370,14 @@
 				satnumMapping = { ...res.satnum_map };
 			}
 		} catch (e: any) {
+			if (runId !== preflightRunSeq || isAbortError(e)) return;
 			errorMsg = e?.message || 'Failed to run pre-flight validation';
 		} finally {
-			isChecking = false;
-			activeJobId = null;
-			jobStage = '';
+			if (runId === preflightRunSeq) {
+				isChecking = false;
+				preflightAbort = null;
+				preflightJob = createIdleJobProgress();
+			}
 		}
 	}
 
@@ -322,7 +388,7 @@
 	);
 
 	async function handleExport() {
-		if (!workbench.projectId) return;
+		if (!workbench.projectId || isExporting) return;
 		// A backup is valid regardless of interpretation state; warn for everything else
 		if (
 			profile !== 'project_archive' &&
@@ -333,34 +399,52 @@
 		) {
 			return;
 		}
+		// Immediately stop any in-flight/queued pre-flight so it never contends with or overwrites export progress.
+		abortPreflight(true);
+
+		const projectId = workbench.projectId;
+		const runId = ++exportRunSeq;
+		const controller = new AbortController();
+		exportAbort = controller;
+
 		isExporting = true;
 		errorMsg = null;
-		jobProgress = 0;
-		jobStage = 'Queuing archive build...';
+		exportJob = createStartingJobProgress('Queuing archive build...');
 		try {
-			await downloadDeliverablesPackage(workbench.projectId, buildPayload(), {
+			await downloadDeliverablesPackage(projectId, buildPayload(), {
+				signal: controller.signal,
 				onJobStarted: (jid) => {
-					activeJobId = jid;
+					if (runId !== exportRunSeq) return;
+					exportJob = { ...exportJob, jobId: jid };
 				},
 				onProgress: (st) => {
-					jobProgress = st.progress;
-					jobStage = st.stage || 'Building archive...';
+					if (runId !== exportRunSeq) return;
+					exportJob = applyJobProgressUpdate(exportJob, st, 'Building archive...');
 				}
 			});
 		} catch (e: any) {
+			if (runId !== exportRunSeq || isAbortError(e)) return;
 			errorMsg = e?.message || 'Failed to export deliverables package';
 		} finally {
-			isExporting = false;
-			activeJobId = null;
-			jobStage = '';
+			if (runId === exportRunSeq) {
+				isExporting = false;
+				exportAbort = null;
+				exportJob = createIdleJobProgress();
+			}
 		}
 	}
 
 	async function handleCancelActiveJob() {
-		if (!workbench.projectId || !activeJobId) return;
+		const target = displayedJob;
+		if (!workbench.projectId || !target?.jobId) return;
+		const targetJobId = target.jobId;
+		if (target.kind === 'export') {
+			exportJob = { ...exportJob, stage: 'Cancelling...' };
+		} else {
+			preflightJob = { ...preflightJob, stage: 'Cancelling...' };
+		}
 		try {
-			await cancelProjectJob(workbench.projectId, activeJobId);
-			jobStage = 'Cancelling...';
+			await cancelProjectJob(workbench.projectId, targetJobId);
 		} catch {
 			// Poll loop will report final status
 		}
@@ -399,20 +483,39 @@
 		workbench.deliverablesExportOpen = false;
 	}
 
-	$effect(() => {
-		if (workbench.deliverablesExportOpen && workbench.projectId) {
-			const projKey = String(workbench.projectId);
-			if (initializedForProject !== projKey) {
-				initializedForProject = projKey;
-				const def = normalizeProfile(workbench.deliverablesExportDefaultProfile);
-				if (def) selectProfile(def, false);
-				runPreflight(true);
-			} else {
-				const def = normalizeProfile(workbench.deliverablesExportDefaultProfile);
-				if (def) selectProfile(def, false);
-				runPreflight(false);
-			}
+	onDestroy(() => {
+		abortPreflight(false);
+		exportRunSeq += 1;
+		if (exportAbort) {
+			exportAbort.abort();
+			exportAbort = null;
 		}
+	});
+
+	$effect(() => {
+		const isOpen = workbench.deliverablesExportOpen;
+		const projectId = workbench.projectId ? String(workbench.projectId) : null;
+		untrack(() => {
+			if (!isOpen) {
+				wasOpen = false;
+				abortPreflight(true);
+				return;
+			}
+			if (!projectId) return;
+			const justOpened = !wasOpen || lastOpenProjectId !== projectId;
+			wasOpen = true;
+			lastOpenProjectId = projectId;
+			if (!justOpened || isExporting) return;
+
+			const def = normalizeProfile(workbench.deliverablesExportDefaultProfile);
+			if (def) selectProfile(def, false);
+			if (initializedForProject !== projectId) {
+				initializedForProject = projectId;
+				void runPreflight(true);
+			} else {
+				void runPreflight(false);
+			}
+		});
 	});
 
 	function statusBadgeClass(st: string): string {
@@ -472,8 +575,9 @@
 								{#each PROFILES.filter((p) => p.group === grp.g) as p}
 									<button
 										type="button"
+										disabled={isExporting}
 										onclick={() => selectProfile(p.id)}
-										class="flex flex-col items-start rounded-sm border p-2 text-left transition-colors {profile ===
+										class="flex flex-col items-start rounded-sm border p-2 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-60 {profile ===
 										p.id
 											? 'border-[var(--accent-primary)] bg-blue-50/70 ring-1 ring-[var(--accent-primary)]'
 											: 'border-[var(--border-hairline)] bg-[var(--bg-app)] hover:bg-[var(--bg-subtle)]'}"
@@ -1022,41 +1126,63 @@
 					</div>
 				{/if}
 
-				{#if isChecking || isExporting}
+				{#if displayedJob}
 					<div
 						class="space-y-1.5 rounded-sm border border-blue-200 bg-blue-50/70 px-3 py-2 text-[11px] text-blue-950"
 						aria-live="polite"
 					>
 						<div class="flex items-center justify-between gap-2">
-							<span class="font-semibold">
-								{jobStage || (isExporting ? 'Building archive (.zip)...' : 'Running pre-flight checks...')}
-							</span>
-							<div class="flex items-center gap-2">
-								<span class="mono-num text-[10.5px] font-bold">{jobProgress}%</span>
-								{#if activeJobId}
+							<div class="flex min-w-0 items-center gap-1.5">
+								<span
+									class="shrink-0 rounded-xs border border-blue-300 bg-white/90 px-1.5 py-0.2 text-[9.5px] font-bold tracking-wide text-blue-800 uppercase"
+								>
+									{displayedJob.badgeLabel}
+								</span>
+								<span class="truncate font-semibold">
+									{displayedJob.stage ||
+										(displayedJob.kind === 'export'
+											? 'Building archive (.zip)...'
+											: 'Running pre-flight checks...')}
+								</span>
+							</div>
+							<div class="flex shrink-0 items-center gap-2">
+								<span class="mono-num text-[10.5px] font-bold">{displayedJob.percentText}</span>
+								{#if displayedJob.jobId}
 									<button
 										type="button"
+										disabled={displayedJob.stage === 'Cancelling...'}
 										onclick={handleCancelActiveJob}
-										class="rounded-xs border border-blue-300 bg-white px-2 py-0.5 text-[10px] font-semibold text-blue-900 hover:bg-blue-100"
+										class="rounded-xs border border-blue-300 bg-white px-2 py-0.5 text-[10px] font-semibold text-blue-900 hover:bg-blue-100 disabled:opacity-50"
 									>
 										Cancel
 									</button>
 								{/if}
 							</div>
 						</div>
-						<div
-							class="h-1.5 w-full overflow-hidden rounded-full bg-blue-200/80"
-							role="progressbar"
-							aria-label="Export job progress"
-							aria-valuemin={0}
-							aria-valuemax={100}
-							aria-valuenow={jobProgress}
-						>
+						{#if displayedJob.isQueued}
 							<div
-								class="h-full bg-[var(--accent-primary)] transition-all duration-300"
-								style="width: {Math.max(4, Math.min(100, jobProgress))}%"
-							></div>
-						</div>
+								class="h-1.5 w-full overflow-hidden rounded-full bg-blue-200/80"
+								role="progressbar"
+								aria-label="{displayedJob.badgeLabel} job queued"
+								aria-valuetext={displayedJob.percentText}
+							>
+								<div class="h-full w-full animate-pulse bg-blue-400/75"></div>
+							</div>
+						{:else}
+							<div
+								class="h-1.5 w-full overflow-hidden rounded-full bg-blue-200/80"
+								role="progressbar"
+								aria-label="{displayedJob.badgeLabel} job progress"
+								aria-valuemin={0}
+								aria-valuemax={100}
+								aria-valuenow={displayedJob.progress}
+							>
+								<div
+									class="h-full bg-[var(--accent-primary)] transition-all duration-300"
+									style="width: {displayedJob.barWidthPct}%"
+								></div>
+							</div>
+						{/if}
 					</div>
 				{/if}
 
