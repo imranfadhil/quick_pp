@@ -1289,7 +1289,11 @@ class ProjectDataState {
 	} | null>(null);
 
 	shfParams = $state({
-		calibrationSource: 'scal' as 'scal' | 'pseudo_j',
+		calibrationSource: 'scal' as 'scal' | 'pseudo_j' | 'choo',
+		chooB0: 0.4,
+		chooSaveAsShf: false,
+		chooColorBy: 'well' as 'well' | 'zone' | 'swb',
+		chooPlotView: 'j_swb' as 'j_swb' | 'parity',
 		pseudoJForm: 'leverett_pc' as 'leverett_pc' | 'height',
 		pseudoJPair: 'phit_swt' as 'phie_swe' | 'phit_swt',
 		pseudoJVshMax: 0.45,
@@ -1394,7 +1398,7 @@ class ProjectDataState {
 	/** Restored SHF fits, consumed by the next SHF run when no in-memory SHF result exists. */
 	shfSavedFits: {
 		model: string;
-		calibration_source?: 'scal' | 'pseudo_j';
+		calibration_source?: 'scal' | 'pseudo_j' | 'choo';
 		pseudo_j_form?: 'leverett_pc' | 'height';
 		pseudo_j_pair?: 'phie_swe' | 'phit_swt';
 		fit_scope?: 'global' | 'per_rt';
@@ -1647,8 +1651,8 @@ class ProjectDataState {
 	} | null>(null);
 
 	shfResult = $state.raw<{
-		model?: 'leverett_j' | 'skelt_harrison' | 'cuddy';
-		calibration_source?: 'scal' | 'pseudo_j';
+		model?: 'leverett_j' | 'skelt_harrison' | 'cuddy' | 'choo';
+		calibration_source?: 'scal' | 'pseudo_j' | 'choo';
 		pseudo_j_form?: 'leverett_pc' | 'height';
 		pseudo_j_pair?: 'phie_swe' | 'phit_swt';
 		has_real_scal?: boolean;
@@ -1802,6 +1806,47 @@ class ProjectDataState {
 			sw_col?: string;
 			perm_col?: string;
 			warnings?: string[];
+		} | null;
+		choo_data?: {
+			b0: number;
+			basis: 'phit_swt';
+			total_points: number;
+			iso_swb_curves: Array<{
+				swb: number;
+				je: number;
+				b: number;
+				j_entry: number;
+				sw: number[];
+				j: number[];
+			}>;
+			parity_overall: {
+				n: number;
+				rmse: number | null;
+				mae: number | null;
+				bias: number | null;
+				r2: number | null;
+			};
+			parity_by_well: Array<{
+				well: string;
+				n: number;
+				rmse: number | null;
+				mae: number | null;
+				bias: number | null;
+				r2: number | null;
+				mean_swb: number | null;
+			}>;
+			well_names: string[];
+			depths: number[];
+			tvd: number[];
+			zones: string[];
+			j: number[];
+			sw_choo: number[];
+			swt: Array<number | null>;
+			swb: number[];
+			h: number[];
+			phit: number[];
+			phie: number[];
+			perm: number[];
 		} | null;
 		well_names: string[];
 		depths: number[];
@@ -4697,7 +4742,7 @@ class ProjectDataState {
 		const existingShf = this.shfResult;
 		const existingScal =
 			this.scalFitResult ??
-			(existingShf?.calibration_source !== 'pseudo_j' ? existingShf : null);
+			((existingShf?.calibration_source ?? 'scal') === 'scal' ? existingShf : null);
 		const savedScal = this.shfSavedFits;
 		const canKeepExistingScal =
 			!resetFits &&
@@ -5850,7 +5895,7 @@ class ProjectDataState {
 	autoFilterCorruptedScalPoints(mode: 'all' | 'outliers' | 'asymptotes' = 'all'): number {
 		const scalRes =
 			this.scalFitResult ??
-			(this.shfResult?.calibration_source !== 'pseudo_j' ? this.shfResult : null);
+			((this.shfResult?.calibration_source ?? 'scal') === 'scal' ? this.shfResult : null);
 		const scal = scalRes?.scal_data;
 		if (!scal || !Array.isArray(scal.j) || scal.j.length === 0) return 0;
 
@@ -6177,12 +6222,18 @@ class ProjectDataState {
 		} else if (moduleKey === 'shf' && this.shfResult) {
 			wellNames = this.shfResult.well_names;
 			depths = this.shfResult.depths;
-			curves = {
-				SHF: (this.shfResult.shf || []).map((v) =>
-					v !== null && v !== undefined && Number.isFinite(v) ? v : null
-				)
-			};
-			curveLabel = 'SHF';
+			const shfVals = (this.shfResult.shf || []).map((v) =>
+				v !== null && v !== undefined && Number.isFinite(v) ? v : null
+			);
+			if (this.shfResult.calibration_source === 'choo') {
+				curves = this.shfParams.chooSaveAsShf
+					? { SW_CHOO: shfVals, SHF: shfVals }
+					: { SW_CHOO: shfVals };
+				curveLabel = this.shfParams.chooSaveAsShf ? 'SW_CHOO & SHF' : 'SW_CHOO';
+			} else {
+				curves = { SHF: shfVals };
+				curveLabel = 'SHF';
+			}
 		} else {
 			return null;
 		}

@@ -10872,12 +10872,296 @@
 		}
 
 		// SHF mode: SCAL Curve Fit / Pseudo-J Fit or Sw vs Height Above FWL
+		function buildChooTraces() {
+			const sp = projectData.shfParams;
+			const sr = projectData.shfResult;
+			const cd = sr?.choo_data;
+			const plotView = sp.chooPlotView ?? 'j_swb';
+			const colorBy = sp.chooColorBy ?? 'well';
+
+			if (!cd || !Array.isArray(cd.sw_choo) || cd.sw_choo.length === 0) {
+				baseLayout.dragmode = 'zoom';
+				baseLayout.xaxis.title = {
+					text:
+						plotView === 'parity'
+							? 'Log Total Water Saturation SWT (v/v)'
+							: 'Total Water Saturation Sw (v/v) — Click "Compute SHF" to evaluate Choo (2010)'
+				};
+				baseLayout.yaxis.title = {
+					text:
+						plotView === 'parity'
+							? 'Choo Capillary Water Saturation SW_CHOO (v/v)'
+							: 'Leverett J (dimless)'
+				};
+				return { traces, layout: baseLayout };
+			}
+
+			const allowedWells =
+				projectData.wells.length > 0 &&
+				projectData.selectedWellNames.length < projectData.wells.length
+					? new Set(projectData.selectedWellNames)
+					: null;
+			const allowedZones =
+				workbench.selectedZones.length > 0 ? new Set(workbench.selectedZones) : null;
+			const minD = workbench.depthFilter?.min ?? -Infinity;
+			const maxD = workbench.depthFilter?.max ?? Infinity;
+
+			const activeSys =
+				projectData.shfOptParams.solvePerZone &&
+				sp.activeSystem &&
+				sp.activeSystem !== 'ALL'
+					? sp.activeSystem
+					: null;
+			const activeSysMembers = activeSys
+				? new Set(projectData.shfMemberZonesOf(activeSys).map((z) => z.toUpperCase()))
+				: null;
+
+			const idxList: number[] = [];
+			for (let i = 0; i < cd.sw_choo.length; i++) {
+				const wn = cd.well_names?.[i];
+				if (allowedWells && wn && !allowedWells.has(wn)) continue;
+				const zn = cd.zones?.[i];
+				if (allowedZones && zn && !allowedZones.has(zn)) continue;
+				if (activeSysMembers && (!zn || !activeSysMembers.has(zn.toUpperCase()))) continue;
+				const d = cd.depths?.[i];
+				if (typeof d === 'number' && (d < minD || d > maxD)) continue;
+				idxList.push(i);
+			}
+
+			const PALETTE = [
+				'#2563eb',
+				'#16a34a',
+				'#d97706',
+				'#dc2626',
+				'#9333ea',
+				'#0891b2',
+				'#db2777',
+				'#4f46e5',
+				'#0d9488',
+				'#ea580c'
+			];
+
+			if (plotView === 'parity') {
+				const addGroupScatter = (
+					name: string,
+					xs: number[],
+					ys: number[],
+					texts: string[],
+					color: string
+				) => {
+					if (xs.length === 0) return;
+					traces.push({
+						type: 'scatter',
+						mode: 'markers',
+						name,
+						x: xs,
+						y: ys,
+						text: texts,
+						hovertemplate: '%{text}<extra></extra>',
+						marker: { size: 5.5, color, opacity: 0.78 }
+					});
+				};
+
+				if (colorBy === 'swb') {
+					const xs: number[] = [];
+					const ys: number[] = [];
+					const cs: number[] = [];
+					const texts: string[] = [];
+					for (const i of idxList) {
+						const obs = cd.swt?.[i];
+						const pred = cd.sw_choo[i];
+						const swb = cd.swb[i];
+						if (obs !== null && obs !== undefined && Number.isFinite(obs) && Number.isFinite(pred)) {
+							xs.push(obs);
+							ys.push(pred);
+							cs.push(Number.isFinite(swb) ? swb : 0);
+							texts.push(
+								`${cd.well_names[i]} | ${cd.zones[i]}<br>SWT=${obs.toFixed(3)}, SW_CHOO=${pred.toFixed(3)}, Swb=${(swb ?? 0).toFixed(2)}`
+							);
+						}
+					}
+					traces.push({
+						type: 'scatter',
+						mode: 'markers',
+						name: 'SW_CHOO vs SWT',
+						x: xs,
+						y: ys,
+						text: texts,
+						hovertemplate: '%{text}<extra></extra>',
+						marker: {
+							size: 5.5,
+							color: cs,
+							colorscale: 'Viridis',
+							cmin: 0,
+							cmax: 0.6,
+							opacity: 0.82,
+							colorbar: { title: { text: 'Swb (v/v)', font: { size: 10 } }, thickness: 11 }
+						}
+					});
+				} else {
+					const groups = new Map<string, { xs: number[]; ys: number[]; texts: string[] }>();
+					for (const i of idxList) {
+						const obs = cd.swt?.[i];
+						const pred = cd.sw_choo[i];
+						if (obs === null || obs === undefined || !Number.isFinite(obs) || !Number.isFinite(pred)) continue;
+						const gk = colorBy === 'zone' ? (cd.zones[i] || 'Unknown') : (cd.well_names[i] || 'Well');
+						if (!groups.has(gk)) groups.set(gk, { xs: [], ys: [], texts: [] });
+						const g = groups.get(gk)!;
+						g.xs.push(obs);
+						g.ys.push(pred);
+						g.texts.push(
+							`${cd.well_names[i]} | ${cd.zones[i]}<br>SWT=${obs.toFixed(3)}, SW_CHOO=${pred.toFixed(3)}, Swb=${(cd.swb[i] ?? 0).toFixed(2)}`
+						);
+					}
+					let ci = 0;
+					for (const [gk, g] of groups.entries()) {
+						addGroupScatter(gk, g.xs, g.ys, g.texts, PALETTE[ci % PALETTE.length]);
+						ci++;
+					}
+				}
+
+				// 1:1 line and ±0.10 v/v error bands
+				traces.push({
+					type: 'scatter',
+					mode: 'lines',
+					name: '1:1 Parity',
+					x: [0, 1],
+					y: [0, 1],
+					line: { color: '#0f172a', width: 1.5, dash: 'solid' },
+					hoverinfo: 'skip'
+				});
+				traces.push({
+					type: 'scatter',
+					mode: 'lines',
+					name: '±0.10 v/v',
+					x: [0, 0.9, null, 0.1, 1],
+					y: [0.1, 1, null, 0, 0.9],
+					line: { color: '#64748b', width: 1.1, dash: 'dot' },
+					hoverinfo: 'skip'
+				});
+
+				const pm = cd.parity_overall;
+				const statsSuffix =
+					pm && pm.rmse !== null
+						? ` — RMSE=${pm.rmse.toFixed(3)}, Bias=${(pm.bias ?? 0) >= 0 ? '+' : ''}${(pm.bias ?? 0).toFixed(3)}, R²=${pm.r2 !== null ? pm.r2.toFixed(2) : '—'}`
+						: '';
+				baseLayout.dragmode = 'zoom';
+				baseLayout.xaxis.title = { text: `Log Total Water Saturation SWT (v/v)${statsSuffix}` };
+				baseLayout.yaxis.title = { text: 'Choo Capillary Water Saturation SW_CHOO (v/v)' };
+				baseLayout.xaxis.range = [0, 1];
+				baseLayout.yaxis.range = [0, 1];
+				return { traces, layout: baseLayout };
+			}
+
+			// Default Choo view: J vs Sw with Python SSOT iso-Swb reference curves
+			const useSwt = idxList.some((i) => cd.swt?.[i] !== null && cd.swt?.[i] !== undefined);
+			if (colorBy === 'swb') {
+				const xs: number[] = [];
+				const ys: number[] = [];
+				const cs: number[] = [];
+				const texts: string[] = [];
+				for (const i of idxList) {
+					const xVal = useSwt && cd.swt?.[i] !== null && cd.swt?.[i] !== undefined ? cd.swt[i]! : cd.sw_choo[i];
+					const jVal = cd.j[i];
+					if (Number.isFinite(xVal) && Number.isFinite(jVal) && jVal > 0) {
+						xs.push(xVal);
+						ys.push(jVal);
+						cs.push(Number.isFinite(cd.swb[i]) ? cd.swb[i] : 0);
+						texts.push(
+							`${cd.well_names[i]} | ${cd.zones[i]}<br>${useSwt ? 'SWT' : 'SW_CHOO'}=${xVal.toFixed(3)}, J=${jVal.toFixed(3)}, Swb=${(cd.swb[i] ?? 0).toFixed(2)}`
+						);
+					}
+				}
+				traces.push({
+					type: 'scatter',
+					mode: 'markers',
+					name: useSwt ? 'Log SWT vs J' : 'SW_CHOO vs J',
+					x: xs,
+					y: ys,
+					text: texts,
+					hovertemplate: '%{text}<extra></extra>',
+					marker: {
+						size: 5.5,
+						color: cs,
+						colorscale: 'Viridis',
+						cmin: 0,
+						cmax: 0.6,
+						opacity: 0.8,
+						colorbar: { title: { text: 'Swb (v/v)', font: { size: 10 } }, thickness: 11 }
+					}
+				});
+			} else {
+				const groups = new Map<string, { xs: number[]; ys: number[]; texts: string[] }>();
+				for (const i of idxList) {
+					const xVal = useSwt && cd.swt?.[i] !== null && cd.swt?.[i] !== undefined ? cd.swt[i]! : cd.sw_choo[i];
+					const jVal = cd.j[i];
+					if (!Number.isFinite(xVal) || !Number.isFinite(jVal) || jVal <= 0) continue;
+					const gk = colorBy === 'zone' ? (cd.zones[i] || 'Unknown') : (cd.well_names[i] || 'Well');
+					if (!groups.has(gk)) groups.set(gk, { xs: [], ys: [], texts: [] });
+					const g = groups.get(gk)!;
+					g.xs.push(xVal);
+					g.ys.push(jVal);
+					g.texts.push(
+						`${cd.well_names[i]} | ${cd.zones[i]}<br>${useSwt ? 'SWT' : 'SW_CHOO'}=${xVal.toFixed(3)}, J=${jVal.toFixed(3)}, Swb=${(cd.swb[i] ?? 0).toFixed(2)}`
+					);
+				}
+				let ci = 0;
+				for (const [gk, g] of groups.entries()) {
+					traces.push({
+						type: 'scatter',
+						mode: 'markers',
+						name: gk,
+						x: g.xs,
+						y: g.ys,
+						text: g.texts,
+						hovertemplate: '%{text}<extra></extra>',
+						marker: { size: 5, color: PALETTE[ci % PALETTE.length], opacity: 0.7 }
+					});
+					ci++;
+				}
+			}
+
+			// Overlay Python SSOT iso-Swb reference curves with distinct line styles
+			const isoDashes = ['solid', 'dash', 'dot', 'dashdot'];
+			const isoColors = ['#0f766e', '#0369a1', '#b45309', '#991b1b'];
+			(cd.iso_swb_curves ?? []).forEach((curve, idx) => {
+				if (!curve?.sw?.length || !curve?.j?.length) return;
+				traces.push({
+					type: 'scatter',
+					mode: 'lines',
+					name: `Choo Swb=${curve.swb.toFixed(2)} (b0=${cd.b0.toFixed(2)})`,
+					x: curve.sw,
+					y: curve.j,
+					line: {
+						color: isoColors[idx % isoColors.length],
+						width: 2,
+						dash: isoDashes[idx % isoDashes.length]
+					},
+					hovertemplate: `Iso-Swb=${curve.swb.toFixed(2)}: Sw=%{x:.3f}, J=%{y:.3f}<extra></extra>`
+				});
+			});
+
+			baseLayout.dragmode = 'zoom';
+			baseLayout.xaxis.title = {
+				text: useSwt
+					? `Log Total Water Saturation SWT (v/v) vs Choo iso-Swb (b0=${cd.b0.toFixed(2)})`
+					: `Choo Capillary Water Saturation SW_CHOO (v/v) (b0=${cd.b0.toFixed(2)})`
+			};
+			baseLayout.xaxis.range = [0, 1];
+			baseLayout.yaxis.title = { text: 'Leverett J = 0.2166·(Pc/σcosθ)·√(k/φt) (dimless)' };
+			if (shfLogScale) {
+				baseLayout.yaxis.type = 'log';
+			}
+			return { traces, layout: baseLayout };
+		}
+
 		if (effectiveMode === 'shf') {
 			const sp = projectData.shfParams;
 			const fwl = sp.fwl;
 			const sr = projectData.shfResult;
 			const scal = sr?.scal_data;
 			const isPseudoJMode = (sp.calibrationSource ?? 'scal') === 'pseudo_j';
+			const isChooMode = (sp.calibrationSource ?? 'scal') === 'choo';
 
 			if (workbench.scope === 'multi-well' && shfView === 'fwl_diag') {
 				const opt = projectData.shfOptResult;
@@ -11209,6 +11493,9 @@
 			}
 
 			if (workbench.scope === 'multi-well' && shfView === 'scal_fit') {
+				if (isChooMode) {
+					return buildChooTraces();
+				}
 				if (isPseudoJMode) {
 					return buildPseudoJTraces();
 				}
@@ -15021,6 +15308,9 @@
 			void projectData.scalFitResult;
 			void projectData.shfResult;
 			void projectData.shfParams.calibrationSource;
+			void projectData.shfParams.chooB0;
+			void projectData.shfParams.chooColorBy;
+			void projectData.shfParams.chooPlotView;
 			void projectData.shfParams.pseudoJForm;
 			void projectData.shfParams.pseudoJPair;
 			void projectData.shfParams.pseudoJOverlayScal;
@@ -17282,12 +17572,14 @@
 		{:else if effectiveMode === 'shf'}
 			{@const isPseudoJToolbar =
 				(projectData.shfParams.calibrationSource ?? 'scal') === 'pseudo_j'}
+			{@const isChooToolbar =
+				(projectData.shfParams.calibrationSource ?? 'scal') === 'choo'}
 			{@const realScalCount =
 				projectData.shfResult?.has_real_scal === true
 					? (projectData.shfResult?.scal_data?.pc?.length ?? 0)
 					: 0}
 			<div class="flex items-center gap-1">
-				{#each [['scal_fit', isPseudoJToolbar ? 'Pseudo-J Fit' : 'SCAL Curve Fit'], ['height_profile', 'Sw vs. Height'], ...(workbench.scope === 'multi-well' ? [['fwl_diag', 'FWL Diagnostics']] : [])] as [vKey, vLbl]}
+				{#each [['scal_fit', isChooToolbar ? 'Choo J–Swb' : isPseudoJToolbar ? 'Pseudo-J Fit' : 'SCAL Curve Fit'], ['height_profile', 'Sw vs. Height'], ...(workbench.scope === 'multi-well' ? [['fwl_diag', 'FWL Diagnostics']] : [])] as [vKey, vLbl]}
 					<button
 						type="button"
 						onclick={() => (shfView = vKey as any)}
@@ -17300,7 +17592,47 @@
 					</button>
 				{/each}
 				{#if shfView === 'scal_fit'}
-					{#if isPseudoJToolbar || (projectData.shfResult?.model ?? projectData.shfParams.model ?? 'leverett_j') === 'leverett_j'}
+					{#if isChooToolbar}
+						<div
+							class="inline-flex rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)]"
+						>
+							{#each [['j_swb', 'J vs Sw'], ['parity', 'SW_CHOO vs SWT']] as [pKey, pLbl]}
+								<button
+									type="button"
+									onclick={() =>
+										(projectData.shfParams.chooPlotView = pKey as
+											| 'j_swb'
+											| 'parity')}
+									class="h-5 px-1.5 text-[10px] font-medium transition-colors first:border-r first:border-[var(--border-hairline)] {(projectData
+										.shfParams.chooPlotView ?? 'j_swb') === pKey
+										? 'bg-emerald-600 font-semibold text-white'
+										: 'text-[var(--text-secondary)] hover:bg-slate-100'}"
+								>
+									{pLbl}
+								</button>
+							{/each}
+						</div>
+						<div
+							class="inline-flex rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)]"
+						>
+							{#each [['well', 'Well'], ['zone', 'Zone'], ['swb', 'Swb']] as [cKey, cLbl]}
+								<button
+									type="button"
+									onclick={() =>
+										(projectData.shfParams.chooColorBy = cKey as
+											| 'well'
+											| 'zone'
+											| 'swb')}
+									class="h-5 px-1.5 text-[10px] font-medium transition-colors [&:not(:last-child)]:border-r [&:not(:last-child)]:border-[var(--border-hairline)] {(projectData
+										.shfParams.chooColorBy ?? 'well') === cKey
+										? 'bg-slate-700 font-semibold text-white'
+										: 'text-[var(--text-secondary)] hover:bg-slate-100'}"
+								>
+									{cLbl}
+								</button>
+							{/each}
+						</div>
+					{:else if isPseudoJToolbar || (projectData.shfResult?.model ?? projectData.shfParams.model ?? 'leverett_j') === 'leverett_j'}
 						<div
 							class="inline-flex rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)]"
 						>

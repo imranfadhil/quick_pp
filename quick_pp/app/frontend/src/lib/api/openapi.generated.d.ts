@@ -17866,6 +17866,11 @@ export interface components {
         /** WorkspaceOptimizeFwlRequest */
         WorkspaceOptimizeFwlRequest: {
             /**
+             * Choo B0
+             * @description Choo (2010) clean-rock desaturation exponent b0 when model == 'choo'
+             */
+            choo_b0?: number | null;
+            /**
              * Equal Well Weights
              * @default false
              */
@@ -20834,10 +20839,22 @@ export interface components {
         WorkspaceShfRequest: {
             /**
              * Calibration Source
-             * @description SHF calibration source: 'scal' (laboratory core Pc/J) or 'pseudo_j' (log-derived Pseudo-J)
+             * @description SHF calibration source: 'scal' (laboratory core Pc/J), 'pseudo_j' (log-derived Pseudo-J), or 'choo' (Choo 2010 analytical dual-water SHF)
              * @default scal
              */
             calibration_source: string;
+            /**
+             * Choo B0
+             * @description Choo (2010) clean-rock desaturation exponent b0 (typical clastic range 0.3-0.5)
+             * @default 0.4
+             */
+            choo_b0: number;
+            /**
+             * Choo Save As Shf
+             * @description When True in Choo mode, also save SW_CHOO values to the SHF curve (default saves SW_CHOO only)
+             * @default false
+             */
+            choo_save_as_shf: boolean;
             /** Cutoffs */
             cutoffs?: number[];
             /**

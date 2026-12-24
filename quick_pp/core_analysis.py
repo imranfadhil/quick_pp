@@ -1473,7 +1473,7 @@ def _height_to_pc(depth, fwl, gw, ghc, unit="imperial"):
     """
     conv = 0.433 * 3.28084 if str(unit).strip().lower() in ("metric", "m") else 0.433
     h = np.maximum(np.asarray(fwl, dtype=float) - np.asarray(depth, dtype=float), 0.0)
-    return h * (float(gw) - float(ghc)) * conv
+    return h * (np.asarray(gw, dtype=float) - np.asarray(ghc, dtype=float)) * conv
 
 
 def brooks_corey_pc_func(pc, swirr, pd, lam):
@@ -1814,8 +1814,17 @@ def sw_shf_choo(
         Annual Logging Symposium, Perth, Australia, paper SPWLA-2010-68417, eqs. 16-23.
         Leverett, M.C. (1941). Capillary Behavior in Porous Solids. Trans. AIME, 142, 152-169.
     """
-    ctx = {"ift": ift, "theta": theta, "gw": gw, "ghc": ghc, "b0": b0}
-    if not np.isfinite(float(ift)) or float(ift) <= 0.0:
+    ift_arr = np.asarray(ift, dtype=float)
+    gw_arr = np.asarray(gw, dtype=float)
+    ghc_arr = np.asarray(ghc, dtype=float)
+    ctx = {
+        "ift": float(np.nanmedian(ift_arr)) if ift_arr.size else np.nan,
+        "theta": theta,
+        "gw": float(np.nanmedian(gw_arr)) if gw_arr.size else np.nan,
+        "ghc": float(np.nanmedian(ghc_arr)) if ghc_arr.size else np.nan,
+        "b0": b0,
+    }
+    if ift_arr.size == 0 or not np.all(np.isfinite(ift_arr)) or np.any(ift_arr <= 0.0):
         raise PhysicalBoundsError(
             "Interfacial tension must be > 0 dyne/cm.", context=ctx
         )
@@ -1824,8 +1833,12 @@ def sw_shf_choo(
             "Choo SHF assumes water-wet rock: contact angle must be in [0, 90) degrees.",
             context=ctx,
         )
-    if not (
-        np.isfinite(float(gw)) and np.isfinite(float(ghc)) and float(gw) > float(ghc)
+    if (
+        gw_arr.size == 0
+        or ghc_arr.size == 0
+        or not np.all(np.isfinite(gw_arr))
+        or not np.all(np.isfinite(ghc_arr))
+        or np.any(gw_arr <= ghc_arr)
     ):
         raise PhysicalBoundsError(
             "Water density must be finite and exceed hydrocarbon density for buoyancy.",
@@ -1834,12 +1847,12 @@ def sw_shf_choo(
     if not np.isfinite(float(b0)) or float(b0) <= 0.0:
         raise PhysicalBoundsError("Desaturation exponent b0 must be > 0.", context=ctx)
 
-    is_scalar = all(np.ndim(x) == 0 for x in (perm, phit, phie, depth))
+    is_scalar = all(np.ndim(x) == 0 for x in (perm, phit, phie, depth, ift, gw, ghc))
     k = np.asarray(perm, dtype=float)
     pt = np.asarray(phit, dtype=float)
     pe = np.asarray(phie, dtype=float)
     h_raw = np.asarray(fwl, dtype=float) - np.asarray(depth, dtype=float)
-    pc = _height_to_pc(depth, fwl, gw, ghc, unit)  # psi; NaN propagates
+    pc = _height_to_pc(depth, fwl, gw_arr, ghc_arr, unit)  # psi; NaN propagates
 
     with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
         valid = (
@@ -1862,13 +1875,78 @@ def sw_shf_choo(
         j = (
             Config.LEVERETT_J_CONST
             * pc
-            / (float(ift) * np.cos(np.radians(float(theta))))
+            / (ift_arr * np.cos(np.radians(float(theta))))
             * np.sqrt(np.where(valid, k, 1.0) / safe_pt)
         )
         sw = np.where(j > 0.0, np.minimum(je / j**b, 1.0), 1.0)
 
     sw = np.where(valid, np.where(h_raw <= 0.0, 1.0, sw), np.nan)
     return float(sw) if is_scalar else sw
+
+
+def choo_iso_swb_curves(
+    b0: float = 0.4,
+    swb_values: tuple[float, ...] = (0.05, 0.15, 0.30, 0.50),
+    n_points: int = 60,
+) -> list[dict]:
+    """Generate theoretical iso-$S_{wb}$ Leverett-$J$ vs. $S_w$ curves from Choo (2010) eqs. 18–20.
+
+    Inverts $S_w = J_e / J^b$ to $J(S_w) = (J_e / S_w)^{1/b}$ over
+    $S_w \\in [\\max(S_{wb}, 0.02), 1.0]$ for each clay-bound-water saturation level $S_{wb}$.
+
+    Args:
+        b0 (float, optional): Clean-rock desaturation exponent $b_0 > 0$. Defaults to 0.4.
+        swb_values (tuple[float, ...], optional): Clay-bound-water saturation contours
+            [v/v of total pore volume]. Defaults to ``(0.05, 0.15, 0.30, 0.50)``.
+        n_points (int, optional): Number of log-spaced $S_w$ points per contour. Defaults to 60.
+
+    Returns:
+        list[dict]: One dict per $S_{wb}$ contour with keys ``swb``, ``je``, ``b``,
+        ``j_entry``, ``sw`` (list of float), and ``j`` (list of float).
+
+    Raises:
+        PhysicalBoundsError: If ``b0 <= 0`` or not finite.
+
+    Assumptions:
+        - Water-wet clastic primary drainage equilibrium (Choo 2010 eqs. 18–20).
+        - Clay-bound water $S_{wb}$ does not desaturate with buoyancy, so each curve
+          terminates at $S_w = \\max(S_{wb}, 0.02)$.
+
+    References:
+        Choo, C.F. (2010). State-of-the-Art Permeability Determination from Well Logs
+        to Predict Drainage Capillary Water Saturation in Clastic Rocks. SPWLA 51st
+        Annual Logging Symposium, Perth, Australia, paper SPWLA-2010-68417, eqs. 18-20.
+    """
+    b0_f = float(b0)
+    if not np.isfinite(b0_f) or b0_f <= 0.0:
+        raise PhysicalBoundsError(
+            "Desaturation exponent b0 must be > 0.", context={"b0": b0}
+        )
+    n_pts = max(int(n_points), 10)
+    curves: list[dict] = []
+    for raw_swb in swb_values:
+        swb = float(np.clip(float(raw_swb), CHOO_SWB_MIN, 0.95))
+        log_inv = float(np.log10(1.0 + 1.0 / swb))
+        je = float(10.0 ** ((2.0 * b0_f - 1.0) * log_inv + np.log10(1.0 + swb)))
+        b = float(b0_f * log_inv / 3.0)
+        if b <= 1e-9:
+            continue
+        sw_min = max(swb, 0.02)
+        sw_grid = np.geomspace(sw_min, 1.0, n_pts)
+        with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+            j_grid = (je / sw_grid) ** (1.0 / b)
+        valid = np.isfinite(j_grid) & (j_grid > 0.0) & (j_grid <= 1e5)
+        curves.append(
+            {
+                "swb": round(swb, 4),
+                "je": round(je, 5),
+                "b": round(b, 5),
+                "j_entry": round(float(je ** (1.0 / b)), 5),
+                "sw": [round(float(x), 5) for x in sw_grid[valid]],
+                "j": [round(float(x), 5) for x in j_grid[valid]],
+            }
+        )
+    return curves
 
 
 def estimate_choo_fwl_from_swt(

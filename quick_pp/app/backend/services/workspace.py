@@ -80,12 +80,14 @@ from quick_pp.basis import (
 from quick_pp.conditioning import DEFAULT_NOISE_CAP_MULT, harmonize_nuclear_logs
 from quick_pp.config import Config
 from quick_pp.core_analysis import (
+    CHOO_SWB_MIN,
     MULTIVARIATE_PREDICTOR_ORDER,
     auto_cuddy_params,
     auto_j_params,
     auto_skelt_harrison_params,
     bootstrap_j_band,
     calc_pseudo_j,
+    choo_iso_swb_curves,
     cuddy_func,
     eval_multivariate_poroperm,
     fit_multivariate_poroperm,
@@ -95,6 +97,7 @@ from quick_pp.core_analysis import (
     j_fit_residual_by_group,
     leverett_j,
     skelt_harrison_func,
+    sw_shf_choo,
     sw_shf_cuddy,
     sw_shf_leverett_j,
     sw_shf_pseudo_j,
@@ -6587,7 +6590,17 @@ class WorkspaceShfRequest(BaseModel):
     )
     calibration_source: str = Field(
         "scal",
-        description="SHF calibration source: 'scal' (laboratory core Pc/J) or 'pseudo_j' (log-derived Pseudo-J)",
+        description="SHF calibration source: 'scal' (laboratory core Pc/J), 'pseudo_j' (log-derived Pseudo-J), or 'choo' (Choo 2010 analytical dual-water SHF)",
+    )
+    choo_b0: float = Field(
+        0.4,
+        gt=0.0,
+        le=1.0,
+        description="Choo (2010) clean-rock desaturation exponent b0 (typical clastic range 0.3-0.5)",
+    )
+    choo_save_as_shf: bool = Field(
+        False,
+        description="When True in Choo mode, also save SW_CHOO values to the SHF curve (default saves SW_CHOO only)",
     )
     pseudo_j_form: str = Field(
         "leverett_pc",
@@ -26592,12 +26605,16 @@ def _build_pseudo_j_dataset(
 def workspace_shf_compute(project_id: int, req: WorkspaceShfRequest) -> Dict[str, Any]:
     """Compute SHF curves and SCAL or Log-Derived Pseudo-J capillary pressure fits across project wells."""
     try:
-        calibration_source = (
-            "pseudo_j"
-            if str(getattr(req, "calibration_source", "scal") or "scal").strip().lower()
-            in ("pseudo_j", "pseudo-j", "pseudoj", "log")
-            else "scal"
+        raw_cal_src = (
+            str(getattr(req, "calibration_source", "scal") or "scal").strip().lower()
         )
+        if raw_cal_src in ("choo", "choo_shf", "choo_analytical"):
+            calibration_source = "choo"
+        elif raw_cal_src in ("pseudo_j", "pseudo-j", "pseudoj", "log"):
+            calibration_source = "pseudo_j"
+        else:
+            calibration_source = "scal"
+        choo_b0 = float(getattr(req, "choo_b0", 0.4) or 0.4)
         pseudo_j_form = (
             "height"
             if str(getattr(req, "pseudo_j_form", "leverett_pc") or "leverett_pc")
@@ -26610,7 +26627,9 @@ def workspace_shf_compute(project_id: int, req: WorkspaceShfRequest) -> Dict[str
             project_id, getattr(req, "pseudo_j_pair", None)
         ).pseudo_j_pair
         model = str(req.model or "leverett_j").strip().lower()
-        if calibration_source == "pseudo_j" or model not in (
+        if calibration_source == "choo":
+            model = "choo"
+        elif calibration_source == "pseudo_j" or model not in (
             "leverett_j",
             "skelt_harrison",
             "cuddy",
@@ -27440,8 +27459,11 @@ def workspace_shf_compute(project_id: int, req: WorkspaceShfRequest) -> Dict[str
         pseudo_j_payload: Optional[Dict[str, Any]] = None
         pseudo_j_df_full: Optional[pd.DataFrame] = None
         j_free_info: Dict[str, Dict[str, Any]] = {}
+        choo_payload: Optional[Dict[str, Any]] = None
 
-        if calibration_source == "pseudo_j":
+        if calibration_source == "choo":
+            fits = {"global": {"b0": round(choo_b0, 4)}}
+        elif calibration_source == "pseudo_j":
             with get_db() as session:
                 try:
                     proj_pj = db_objects.Project.load(session, project_id=project_id)
@@ -27618,6 +27640,8 @@ def workspace_shf_compute(project_id: int, req: WorkspaceShfRequest) -> Dict[str
                         "r2": 1.0,
                         "count": 0,
                     }
+            elif calibration_source == "choo":
+                fits = {"global": {"b0": round(choo_b0, 4)}}
             elif calibration_source == "pseudo_j":
                 src_fits = fits_sw if j_sat_mode == "sw" else fits_swn
                 for rf_k, f_val in src_fits.items():
@@ -27912,6 +27936,9 @@ def workspace_shf_compute(project_id: int, req: WorkspaceShfRequest) -> Dict[str
         by_well_shf: Dict[str, List[Dict[str, Any]]] = {}
         skipped_no_tvd_wells: List[str] = []
         wells_with_tvd: set[str] = set()
+        choo_diag_rows: List[Dict[str, Any]] = []
+        choo_missing_phie_wells: List[str] = []
+        choo_missing_swt_wells: List[str] = []
 
         with get_db() as session:
             try:
@@ -27970,12 +27997,23 @@ def workspace_shf_compute(project_id: int, req: WorkspaceShfRequest) -> Dict[str
                             ps = ps / 100.0
                         p_s = p_s.combine_first(ps)
 
-                # Continuous permeability: strictly PERM_TRANS in Pseudo-J mode; fallback chain in Lab SCAL mode
+                # Continuous permeability: strictly PERM_TRANS in Pseudo-J mode;
+                # prefer PERM (e.g. Choo perm) then PERM_TRANS in Choo mode; fallback chain in Lab SCAL mode
                 k_s = pd.Series(np.nan, index=w_sorted.index, dtype=float)
-                perm_eval_cols = (
-                    ("PERM_TRANS",)
-                    if calibration_source == "pseudo_j"
-                    else (
+                if calibration_source == "pseudo_j":
+                    perm_eval_cols: Tuple[str, ...] = ("PERM_TRANS",)
+                elif calibration_source == "choo":
+                    perm_eval_cols = (
+                        "PERM",
+                        "PERM_TRANS",
+                        "KLOGH",
+                        "PERMEABILITY",
+                        "K",
+                        "CPERM",
+                        "CORE_PERM",
+                    )
+                else:
+                    perm_eval_cols = (
                         "PERM_TRANS",
                         "PERM",
                         "KLOGH",
@@ -27984,12 +28022,35 @@ def workspace_shf_compute(project_id: int, req: WorkspaceShfRequest) -> Dict[str
                         "CPERM",
                         "CORE_PERM",
                     )
-                )
                 for kcol in perm_eval_cols:
                     if kcol in w_sorted.columns:
                         ks = pd.to_numeric(w_sorted[kcol], errors="coerce")
                         ks = ks.where(ks > 0, np.nan)
                         k_s = k_s.combine_first(ks)
+
+                # Choo mode also needs PHIE (for Swb = 1 - PHIE/PHIT) and SWT (strictly total basis parity)
+                phie_s = pd.Series(np.nan, index=w_sorted.index, dtype=float)
+                swt_s = pd.Series(np.nan, index=w_sorted.index, dtype=float)
+                if calibration_source == "choo":
+                    for pecol in ("PHIE", "PHIE_EFF"):
+                        if pecol in w_sorted.columns:
+                            pes = pd.to_numeric(w_sorted[pecol], errors="coerce")
+                            pes = pes.where(pes >= 0, np.nan)
+                            if pes.notna().any() and float(pes.median()) > 1.0:
+                                pes = pes / 100.0
+                            phie_s = phie_s.combine_first(pes)
+                    if not phie_s.notna().any():
+                        choo_missing_phie_wells.append(wn)
+                        phie_s = p_s.copy()
+                    for swcol in ("SWT", "SW", "SW_WS", "SW_ARCHIE"):
+                        if swcol in w_sorted.columns:
+                            sws = pd.to_numeric(w_sorted[swcol], errors="coerce")
+                            if sws.notna().any() and float(sws.median()) > 1.5:
+                                sws = sws / 100.0
+                            sws = sws.where((sws >= 0) & (sws <= 1.2), np.nan)
+                            swt_s = swt_s.combine_first(sws)
+                    if not swt_s.notna().any():
+                        choo_missing_swt_wells.append(wn)
 
                 swirr_curve_s = (
                     pd.to_numeric(w_sorted["SWIRR"], errors="coerce")
@@ -28078,6 +28139,8 @@ def workspace_shf_compute(project_id: int, req: WorkspaceShfRequest) -> Dict[str
 
                 p_list_w = p_s.tolist()
                 k_list_w = k_s.tolist()
+                phie_list_w = phie_s.tolist()
+                swt_list_w = swt_s.tolist()
                 rf_list_w = rf_s.tolist()
 
                 gas_flag_s_w = pd.Series(0, index=w_sorted.index, dtype=int)
@@ -28110,6 +28173,8 @@ def workspace_shf_compute(project_id: int, req: WorkspaceShfRequest) -> Dict[str
                     md_v,
                     tvd_v,
                     p_v,
+                    pe_v,
+                    swt_v,
                     k_v,
                     rf_v,
                     zn_v,
@@ -28122,6 +28187,8 @@ def workspace_shf_compute(project_id: int, req: WorkspaceShfRequest) -> Dict[str
                     md_arr.tolist(),
                     tvd_arr_w.tolist(),
                     p_list_w,
+                    phie_list_w,
+                    swt_list_w,
                     k_list_w,
                     rf_list_w,
                     z_list_w,
@@ -28164,13 +28231,17 @@ def workspace_shf_compute(project_id: int, req: WorkspaceShfRequest) -> Dict[str
                     rf_int_v = int(round(float(rf_v))) if has_rf else None
                     rf_key = str(rf_int_v) if rf_int_v is not None else None
                     is_non_res = (
-                        (
-                            rf_int_v is not None
-                            and highest_flag is not None
-                            and rf_int_v == highest_flag
+                        False
+                        if calibration_source == "choo"
+                        else (
+                            (
+                                rf_int_v is not None
+                                and highest_flag is not None
+                                and rf_int_v == highest_flag
+                            )
+                            or rf_key is None
+                            or rf_key not in fits
                         )
-                        or rf_key is None
-                        or rf_key not in fits
                     )
 
                     zn_clean = str(zn_v or "Unknown").strip()
@@ -28187,7 +28258,7 @@ def workspace_shf_compute(project_id: int, req: WorkspaceShfRequest) -> Dict[str
 
                     tvd_f = float(tvd_v)
                     p_f = float(p_v) if has_p else 0.0
-                    if calibration_source == "pseudo_j":
+                    if calibration_source in ("pseudo_j", "choo"):
                         if not has_k:
                             continue
                         k_f = float(k_v)
@@ -28201,7 +28272,11 @@ def workspace_shf_compute(project_id: int, req: WorkspaceShfRequest) -> Dict[str
                     if is_non_res or p_f <= 0.005:
                         shf_clean: Optional[float] = 1.0
                     else:
-                        fit_p = fits[rf_key]
+                        fit_p = (
+                            fits.get("global", {"b0": choo_b0})
+                            if calibration_source == "choo"
+                            else fits[rf_key]
+                        )
                         a = float(fit_p.get("a", 0.2))
                         b = abs(float(fit_p.get("b", 0.3)))
 
@@ -28236,7 +28311,82 @@ def workspace_shf_compute(project_id: int, req: WorkspaceShfRequest) -> Dict[str
                             rho_v=rho_v,
                         )
 
-                        if calibration_source == "pseudo_j":
+                        if calibration_source == "choo":
+                            has_pe = (
+                                pe_v is not None
+                                and not pd.isna(pe_v)
+                                and math.isfinite(float(pe_v))
+                                and float(pe_v) >= 0.0
+                            )
+                            pe_f = min(float(pe_v), p_f) if has_pe else p_f
+                            shf_raw = float(
+                                sw_shf_choo(
+                                    perm=k_f,
+                                    phit=p_f,
+                                    phie=pe_f,
+                                    depth=tvd_f,
+                                    fwl=eff_fwl,
+                                    ift=sample_ift,
+                                    theta=float(req.theta),
+                                    gw=float(req.gw),
+                                    ghc=sample_ghc,
+                                    b0=choo_b0,
+                                    unit=req.unit,
+                                )
+                            )
+                            if math.isfinite(shf_raw):
+                                h_f = float(eff_fwl - tvd_f)
+                                swb_f = float(
+                                    np.clip(
+                                        1.0 - pe_f / max(p_f, 1e-6),
+                                        CHOO_SWB_MIN,
+                                        1.0,
+                                    )
+                                )
+                                pc_f = (
+                                    max(h_f, 0.0)
+                                    * max(float(req.gw) - sample_ghc, 1e-6)
+                                    * conv
+                                )
+                                cos_t = max(
+                                    math.cos(math.radians(float(req.theta))), 1e-6
+                                )
+                                j_f = (
+                                    Config.LEVERETT_J_CONST
+                                    * (pc_f / max(sample_ift * cos_t, 1e-9))
+                                    * math.sqrt(k_f / max(p_f, 1e-6))
+                                )
+                                swt_f = (
+                                    float(np.clip(float(swt_v), 0.0, 1.0))
+                                    if (
+                                        swt_v is not None
+                                        and not pd.isna(swt_v)
+                                        and math.isfinite(float(swt_v))
+                                    )
+                                    else None
+                                )
+                                if h_f > 0.0:
+                                    choo_diag_rows.append(
+                                        {
+                                            "well": wn,
+                                            "depth": round(float(md_v), 4),
+                                            "tvd": round(tvd_f, 2),
+                                            "zone": zn_clean,
+                                            "j": round(j_f, 5),
+                                            "sw_choo": round(
+                                                float(np.clip(shf_raw, 0.0, 1.0)), 5
+                                            ),
+                                            "swt": round(swt_f, 5)
+                                            if swt_f is not None
+                                            else None,
+                                            "swb": round(swb_f, 4),
+                                            "h": round(h_f, 2),
+                                            "phit": round(p_f, 5),
+                                            "phie": round(pe_f, 5),
+                                            "perm": round(k_f, 5),
+                                        }
+                                    )
+                        elif calibration_source == "pseudo_j":
                             swirr_log_v = 0.0
                             if j_sat_mode == "swn":
                                 if (
@@ -28339,9 +28489,18 @@ def workspace_shf_compute(project_id: int, req: WorkspaceShfRequest) -> Dict[str
                         )
 
                     if shf_clean is not None:
-                        well_rows_shf.append(
-                            {"DEPTH": round(float(md_v), 4), "SHF": shf_clean}
-                        )
+                        if calibration_source == "choo":
+                            row_entry: Dict[str, Any] = {
+                                "DEPTH": round(float(md_v), 4),
+                                "SW_CHOO": shf_clean,
+                            }
+                            if bool(getattr(req, "choo_save_as_shf", False)):
+                                row_entry["SHF"] = shf_clean
+                            well_rows_shf.append(row_entry)
+                        else:
+                            well_rows_shf.append(
+                                {"DEPTH": round(float(md_v), 4), "SHF": shf_clean}
+                            )
                         out_well_names.append(wn)
                         out_depths.append(round(float(md_v), 4))
                         out_tvd.append(round(tvd_f, 2))
@@ -28568,11 +28727,108 @@ def workspace_shf_compute(project_id: int, req: WorkspaceShfRequest) -> Dict[str
             ),
         }
 
+        if calibration_source == "choo":
+            if choo_missing_phie_wells:
+                fit_warnings.append(
+                    f"PHIE missing on {len(choo_missing_phie_wells)} well(s) ({', '.join(choo_missing_phie_wells[:5])}) — fell back to clean-sand limit (Swb = {CHOO_SWB_MIN})."
+                )
+            if choo_missing_swt_wells:
+                fit_warnings.append(
+                    f"SWT missing on {len(choo_missing_swt_wells)} well(s) ({', '.join(choo_missing_swt_wells[:5])}) — SW_CHOO computed without SWT parity metrics for those wells."
+                )
+
+            def _calc_parity(pairs: List[Tuple[float, float]]) -> Dict[str, Any]:
+                if not pairs:
+                    return {
+                        "n": 0,
+                        "rmse": None,
+                        "mae": None,
+                        "bias": None,
+                        "r2": None,
+                    }
+                arr = np.asarray(pairs, dtype=float)
+                pred = arr[:, 0]
+                obs = arr[:, 1]
+                diff = pred - obs
+                rmse = float(np.sqrt(np.mean(diff**2)))
+                mae = float(np.mean(np.abs(diff)))
+                bias = float(np.mean(diff))
+                ss_res = float(np.sum(diff**2))
+                ss_tot = float(np.sum((obs - float(np.mean(obs))) ** 2))
+                r2 = float(1.0 - ss_res / ss_tot) if ss_tot > 1e-12 else None
+                return {
+                    "n": int(len(pairs)),
+                    "rmse": round(rmse, 4),
+                    "mae": round(mae, 4),
+                    "bias": round(bias, 4),
+                    "r2": round(r2, 4) if r2 is not None else None,
+                }
+
+            all_pairs: List[Tuple[float, float]] = []
+            by_well_pairs: Dict[str, List[Tuple[float, float]]] = {}
+            by_well_swb: Dict[str, List[float]] = {}
+            for r in choo_diag_rows:
+                w_k = r["well"]
+                by_well_swb.setdefault(w_k, []).append(float(r["swb"]))
+                if r["swt"] is not None:
+                    pair = (float(r["sw_choo"]), float(r["swt"]))
+                    all_pairs.append(pair)
+                    by_well_pairs.setdefault(w_k, []).append(pair)
+
+            parity_overall = _calc_parity(all_pairs)
+            parity_by_well: List[Dict[str, Any]] = []
+            for w_k in sorted(by_well_swb.keys()):
+                pm = _calc_parity(by_well_pairs.get(w_k, []))
+                swb_vals = by_well_swb[w_k]
+                parity_by_well.append(
+                    {
+                        "well": w_k,
+                        **pm,
+                        "mean_swb": round(float(np.mean(swb_vals)), 4)
+                        if swb_vals
+                        else None,
+                    }
+                )
+
+            max_pts = 6000
+            if len(choo_diag_rows) > max_pts:
+                idx_sample = np.linspace(
+                    0, len(choo_diag_rows) - 1, max_pts, dtype=int
+                )
+                plot_rows = [choo_diag_rows[int(i)] for i in idx_sample]
+            else:
+                plot_rows = choo_diag_rows
+
+            choo_payload = {
+                "b0": round(choo_b0, 4),
+                "basis": "phit_swt",
+                "total_points": len(choo_diag_rows),
+                "iso_swb_curves": choo_iso_swb_curves(b0=choo_b0),
+                "parity_overall": parity_overall,
+                "parity_by_well": parity_by_well,
+                "well_names": [r["well"] for r in plot_rows],
+                "depths": [r["depth"] for r in plot_rows],
+                "tvd": [r["tvd"] for r in plot_rows],
+                "zones": [r["zone"] for r in plot_rows],
+                "j": [r["j"] for r in plot_rows],
+                "sw_choo": [r["sw_choo"] for r in plot_rows],
+                "swt": [r["swt"] for r in plot_rows],
+                "swb": [r["swb"] for r in plot_rows],
+                "h": [r["h"] for r in plot_rows],
+                "phit": [r["phit"] for r in plot_rows],
+                "phie": [r["phie"] for r in plot_rows],
+                "perm": [r["perm"] for r in plot_rows],
+            }
+
         shf_anchors = [
             "mw-step-5-shf",
-            "method-shf-pseudo-j"
-            if calibration_source == "pseudo_j"
-            else "method-shf-scal-models",
+            "method-shf-choo"
+            if calibration_source == "choo"
+            else (
+                "method-shf-pseudo-j"
+                if calibration_source == "pseudo_j"
+                else "method-shf-scal-models"
+            ),
             "method-fwl-contact-optimizer",
         ]
         shf_warnings = list(fit_warnings or [])
@@ -28580,6 +28836,15 @@ def workspace_shf_compute(project_id: int, req: WorkspaceShfRequest) -> Dict[str
             shf_warnings.append(
                 f"Skipped {len(skipped_no_tvd_wells)} well(s) lacking directional TVD/TVDSS (MD is never substituted): {', '.join(skipped_no_tvd_wells[:5])}."
             )
+        shf_output_curves = (
+            (
+                ["SW_CHOO", "SHF"]
+                if bool(getattr(req, "choo_save_as_shf", False))
+                else ["SW_CHOO"]
+            )
+            if calibration_source == "choo"
+            else ["SW_SHF"]
+        )
         shf_provenance = record_project_calc_provenance(
             project_id=project_id,
             module="shf",
@@ -28598,16 +28863,23 @@ def workspace_shf_compute(project_id: int, req: WorkspaceShfRequest) -> Dict[str
                 },
                 "fitted_rts": {"value": len(fits or {}), "origin": "calibrated"},
                 **(
+                    {"choo_b0": {"value": choo_b0, "origin": "user"}}
+                    if calibration_source == "choo"
+                    else {}
+                ),
+                **(
                     {"pseudo_j_pair": {"value": pseudo_j_pair, "origin": "project"}}
                     if calibration_source == "pseudo_j"
                     else {}
                 ),
             },
-            output_curve_names=["SW_SHF"],
-            units={"fwl_tvdss": "m TVDSS", "SW_SHF": "v/v"},
+            output_curve_names=shf_output_curves,
+            units={"fwl_tvdss": "m TVDSS", "SW_SHF": "v/v", "SW_CHOO": "v/v"},
             qc=compute_qc_counts(out_shf, clip_min=0.0, clip_max=1.0),
             warnings=shf_warnings,
-            basis=get_project_poro_sat_basis(project_id),
+            basis="total"
+            if calibration_source == "choo"
+            else get_project_poro_sat_basis(project_id),
             scope={
                 "mode": "zones" if req.zones else "full_well",
                 "zones": list(req.zones or []),
@@ -28634,6 +28906,7 @@ def workspace_shf_compute(project_id: int, req: WorkspaceShfRequest) -> Dict[str
             "fwl_by_zone": fwl_zone_map,
             "scal_data": scal_payload,
             "pseudo_j_data": pseudo_j_payload,
+            "choo_data": choo_payload,
             "saved": req.save,
             "saved_wells": saved_wells,
             "skipped_no_tvd_wells": skipped_no_tvd_wells,
@@ -31821,6 +32094,12 @@ class WorkspaceOptimizeFwlRequest(BaseModel):
         None,
         description="Optional porosity-saturation pair ('phie_swe' or 'phit_swt') to align FWL optimization with Pseudo-J",
     )
+    choo_b0: Optional[float] = Field(
+        None,
+        gt=0.0,
+        le=1.0,
+        description="Choo (2010) clean-rock desaturation exponent b0 when model == 'choo'",
+    )
     unit: str = Field("metric")
     save: bool = Field(False)
 
@@ -34623,11 +34902,17 @@ def workspace_optimize_fwl(
             if len(wdf) < 2:
                 skipped_no_tvd_wells.append(wn)
                 continue
-            opt_pair = _resolve_project_basis_contract(
-                project_id, getattr(req, "pseudo_j_pair", None)
-            ).pseudo_j_pair
+            is_choo_opt = str(req.model or "").strip().lower() in ("choo", "choo_shf")
+            opt_pair = (
+                "phit_swt"
+                if is_choo_opt
+                else _resolve_project_basis_contract(
+                    project_id, getattr(req, "pseudo_j_pair", None)
+                ).pseudo_j_pair
+            )
             if (
-                opt_pair == "phie_swe"
+                not is_choo_opt
+                and opt_pair == "phie_swe"
                 and "PHIE" in wdf.columns
                 and pd.to_numeric(wdf["PHIE"], errors="coerce").notna().any()
             ):
@@ -34641,7 +34926,23 @@ def workspace_optimize_fwl(
                     wdf["PHIT"] = pd.to_numeric(wdf["NPHI"], errors="coerce").clip(
                         0.01, 0.45
                     )
-            if (
+            if is_choo_opt and "PHIE" in wdf.columns:
+                pe_opt = pd.to_numeric(wdf["PHIE"], errors="coerce")
+                if pe_opt.notna().any() and float(pe_opt.median()) > 1.0:
+                    pe_opt = pe_opt / 100.0
+                wdf["PHIE"] = pe_opt
+            if is_choo_opt:
+                if (
+                    "PERM" in wdf.columns
+                    and pd.to_numeric(wdf["PERM"], errors="coerce").notna().any()
+                ):
+                    wdf["PERM"] = pd.to_numeric(wdf["PERM"], errors="coerce")
+                elif (
+                    "PERM_TRANS" in wdf.columns
+                    and pd.to_numeric(wdf["PERM_TRANS"], errors="coerce").notna().any()
+                ):
+                    wdf["PERM"] = pd.to_numeric(wdf["PERM_TRANS"], errors="coerce")
+            elif (
                 "PERM_TRANS" in wdf.columns
                 and pd.to_numeric(wdf["PERM_TRANS"], errors="coerce").notna().any()
             ):
@@ -34651,9 +34952,13 @@ def workspace_optimize_fwl(
             ) and "PHIT" in wdf.columns:
                 wdf["PERM"] = (10.0 ** (14.0 * wdf["PHIT"] - 1.5)).clip(0.01, 10000.0)
             sw_pref_order = (
-                ("SWE", "SWE_WS", "SWE_ARCHIE", "SWT", "SW", "SW_WS", "SW_ARCHIE")
-                if opt_pair == "phie_swe"
-                else ("SWT", "SW", "SWE", "SW_WS", "SW_ARCHIE")
+                ("SWT", "SW", "SW_WS", "SW_ARCHIE", "SWE")
+                if is_choo_opt
+                else (
+                    ("SWE", "SWE_WS", "SWE_ARCHIE", "SWT", "SW", "SW_WS", "SW_ARCHIE")
+                    if opt_pair == "phie_swe"
+                    else ("SWT", "SW", "SWE", "SW_WS", "SW_ARCHIE")
+                )
             )
             obs_sw_col = next(
                 (
@@ -34713,12 +35018,28 @@ def workspace_optimize_fwl(
             if req.zone_groups
             else None
         )
+        is_choo_opt_call = str(req.model or "").strip().lower() in ("choo", "choo_shf")
+        eff_shm_params = req.shm_params
+        if is_choo_opt_call:
+            b0_opt = (
+                float(req.choo_b0)
+                if req.choo_b0 is not None
+                else float(
+                    (req.shm_params or {}).get("b0")
+                    or ((req.shm_params or {}).get("global") or {}).get("b0")
+                    or 0.4
+                )
+            )
+            eff_shm_params = {"b0": b0_opt}
         res = optimize_fwl(
             df=combined,
             depth_col="TVD",
             sw_col="SWT",
+            phie_col="PHIE"
+            if (is_choo_opt_call and "PHIE" in combined.columns)
+            else None,
             model=req.model,
-            shm_params=req.shm_params,
+            shm_params=eff_shm_params,
             ift=req.ift,
             theta=req.theta,
             gw=req.gw,
