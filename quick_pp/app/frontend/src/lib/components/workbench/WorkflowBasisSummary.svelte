@@ -244,7 +244,13 @@
 			if (SKIP_PARAM_KEYS.has(k)) continue;
 			const { value: rawVal } = unwrapParamEntry(params[k]);
 			if (rawVal === null || rawVal === undefined) continue;
-			if (typeof rawVal === 'object') continue;
+			if (
+				typeof rawVal === 'object' &&
+				!('zones' in rawVal) &&
+				!('systems' in rawVal)
+			) {
+				continue;
+			}
 			const unit = units[k] ? ` ${units[k]}` : '';
 			const formatted = formatProvenanceValue(rawVal);
 			if (formatted === '—' || formatted === 'null') continue;

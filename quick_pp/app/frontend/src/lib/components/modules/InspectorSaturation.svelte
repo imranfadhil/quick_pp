@@ -17,6 +17,7 @@
 		type CalculationProvenanceEnvelope
 	} from '$lib/components/workbench/CalculationProvenanceDrawer.svelte';
 	import {
+		buildFluidSalinityProvenance,
 		computeClippingQc,
 		splitStalenessForOutputs
 	} from '$lib/utils/provenanceHelpers';
@@ -148,7 +149,14 @@
 			fallbackMode: sp.electricalFallbackMode ?? 'auto',
 			continuousMModel: sp.continuousMModel ?? 'calibrated'
 		});
-		const rwOrigin = hasFluidSystems ? 'fluid_system' : 'user';
+		const salinityProv = buildFluidSalinityProvenance({
+			useFluidSystems: Boolean(sp.useFluidSystems),
+			defaultSalinity: sp.waterSalinity,
+			fallbackMode: sp.fluidFallbackMode ?? 'default',
+			appliedMeta: satFluidSystemsApplied?.water_salinity ?? null,
+			fluidSystems: projectData.fluidSystems
+		});
+		const rwOrigin = hasFluidSystems ? salinityProv.origin : 'user';
 		const anchors = ['sw-step-4-saturation', 'method-saturation-models'];
 		if (method === 'dual_water' || method === 'waxman_smits') {
 			anchors.push('method-dual-water-waxman-smits');
@@ -169,7 +177,7 @@
 				n: electricalParams.n,
 				rw_mode: { value: sp.rwMode, origin: rwOrigin },
 				rw_pickett: { value: sp.rwPickett, origin: rwOrigin },
-				water_salinity_ppm: { value: sp.waterSalinity, origin: rwOrigin },
+				water_salinity_ppm: salinityProv,
 				...(method === 'waxman_smits'
 					? { cec_clay: { value: sp.cecClay, origin: 'user' } }
 					: method === 'dual_water'

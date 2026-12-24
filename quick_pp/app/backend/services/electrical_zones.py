@@ -594,3 +594,100 @@ def summarize_core_electrical_by_zone(project_id: int) -> List[Dict[str, Any]]:
             }
         )
     return summary
+
+
+def build_electrical_provenance_params(
+    zone_electrical_meta: Optional[Dict[str, Any]],
+    *,
+    a_values: Any,
+    m_values: Any,
+    n_values: Any,
+    default_a: float,
+    default_m: float,
+    default_n: float,
+    apply_continuous_m: bool = False,
+) -> Dict[str, Dict[str, Any]]:
+    """Build structured ``params_used`` entries for ``a``, ``m_p50``, and ``n``.
+
+    When zone electrical parameters are active, preserves per-zone values in
+    ``{"zones": {...}, "fallback": {...}}`` form instead of collapsing all zones
+    to a single whole-well median.
+    """
+    a_arr = np.asarray(a_values, dtype=float)
+    m_arr = np.asarray(m_values, dtype=float)
+    n_arr = np.asarray(n_values, dtype=float)
+
+    a_med = (
+        round(float(np.nanmedian(a_arr)), 3)
+        if a_arr.size > 0 and np.isfinite(a_arr).any()
+        else round(float(default_a), 3)
+    )
+    m_med = (
+        round(float(np.nanmedian(m_arr)), 3)
+        if m_arr.size > 0 and np.isfinite(m_arr).any()
+        else round(float(default_m), 3)
+    )
+    n_med = (
+        round(float(np.nanmedian(n_arr)), 3)
+        if n_arr.size > 0 and np.isfinite(n_arr).any()
+        else round(float(default_n), 3)
+    )
+
+    zones_dict = (
+        zone_electrical_meta.get("zones")
+        if isinstance(zone_electrical_meta, dict)
+        and isinstance(zone_electrical_meta.get("zones"), dict)
+        else None
+    )
+    if not zones_dict:
+        base_origin = "calibrated" if apply_continuous_m else "user"
+        return {
+            "a": {"value": a_med, "origin": "user"},
+            "m_p50": {"value": m_med, "origin": base_origin},
+            "n": {"value": n_med, "origin": "user"},
+        }
+
+    fb_rows = int(zone_electrical_meta.get("fallback_rows") or 0)
+    fb_mode = str(zone_electrical_meta.get("fallback_mode") or "constant")
+    fb_m_mode = str(zone_electrical_meta.get("fallback_m_mode") or fb_mode)
+    origin = "electrical_zone + fallback" if fb_rows > 0 else "electrical_zone"
+
+    def _pack(
+        key: str,
+        fb_val: float,
+        *,
+        is_m: bool = False,
+    ) -> Dict[str, Any]:
+        z_map: Dict[str, float] = {}
+        for z_name, z_info in zones_dict.items():
+            if not isinstance(z_info, dict):
+                continue
+            raw_v = z_info.get(key)
+            if raw_v is None and key == "m_p50":
+                raw_v = z_info.get("m")
+            if raw_v is not None:
+                try:
+                    fv = float(raw_v)
+                    if np.isfinite(fv):
+                        z_map[str(z_name)] = round(fv, 3)
+                except (TypeError, ValueError):
+                    pass
+        if not z_map:
+            return {"value": round(float(fb_val), 3), "origin": origin}
+        val_obj: Dict[str, Any] = {"zones": z_map}
+        if fb_rows > 0:
+            if is_m and fb_mode == "correlation":
+                val_obj["fallback"] = {"rows": fb_rows, "mode": fb_m_mode}
+            else:
+                val_obj["fallback"] = {
+                    "rows": fb_rows,
+                    "mode": "constant",
+                    "value": round(float(fb_val), 3),
+                }
+        return {"value": val_obj, "origin": origin}
+
+    return {
+        "a": _pack("a", default_a),
+        "m_p50": _pack("m_p50", default_m, is_m=True),
+        "n": _pack("n", default_n),
+    }

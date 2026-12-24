@@ -239,9 +239,15 @@ export function formatProvenanceValue(val: any): string {
 	if (typeof val === 'string') return val;
 	if (Array.isArray(val)) return val.map(formatProvenanceValue).join(', ');
 	if (typeof val === 'object') {
-		if ('zones' in val && val.zones && typeof val.zones === 'object') {
-			const zoneParts = Object.entries(val.zones).map(
-				([z, v]) => `${z}: ${formatProvenanceValue(v)}`
+		const mapObj =
+			'zones' in val && val.zones && typeof val.zones === 'object'
+				? val.zones
+				: 'systems' in val && val.systems && typeof val.systems === 'object'
+					? val.systems
+					: null;
+		if (mapObj) {
+			const entryParts = Object.entries(mapObj).map(
+				([k, v]) => `${k}: ${formatProvenanceValue(v)}`
 			);
 			if (val.fallback && typeof val.fallback === 'object') {
 				const fb = val.fallback;
@@ -249,15 +255,103 @@ export function formatProvenanceValue(val: any): string {
 					fb.value !== undefined
 						? `${fb.mode ?? 'const'}=${formatProvenanceValue(fb.value)}`
 						: String(fb.mode ?? 'fallback');
-				zoneParts.push(`fallback (${fb.rows ?? '?'} rows): ${fbLabel}`);
+				entryParts.push(`fallback (${fb.rows ?? '?'} rows): ${fbLabel}`);
 			}
-			return zoneParts.join(' · ');
+			return entryParts.join(' · ');
 		}
 		return Object.entries(val)
 			.map(([k, v]) => `${k}=${formatProvenanceValue(v)}`)
 			.join(', ');
 	}
 	return String(val);
+}
+
+export interface FluidSalinityProvenanceInput {
+	useFluidSystems: boolean;
+	defaultSalinity: number;
+	fallbackMode?: string;
+	appliedMeta?: {
+		fallback_rows?: number;
+		propagated_rows?: number;
+		fallback_mode?: string;
+		systems?: Record<string, { value?: number | null; rw_p50?: number | null; rows?: number }>;
+	} | null;
+	fluidSystems?: Array<{
+		pressure_system?: string | null;
+		formation_water_salinity_ppm?: number | null;
+		rw_ref?: number | null;
+	}> | null;
+}
+
+export function buildFluidSalinityProvenance(opts: FluidSalinityProvenanceInput): {
+	value:
+		| number
+		| {
+				systems: Record<string, number>;
+				fallback?: { rows?: number; mode: string; value?: number };
+		  };
+	origin: string;
+} {
+	const { useFluidSystems, defaultSalinity, fallbackMode = 'default', appliedMeta, fluidSystems } =
+		opts;
+	if (!useFluidSystems) {
+		return { value: Math.round(defaultSalinity), origin: 'user' };
+	}
+
+	const appliedSystems = appliedMeta?.systems;
+	if (appliedSystems && Object.keys(appliedSystems).length > 0) {
+		const sysMap: Record<string, number> = {};
+		for (const [name, info] of Object.entries(appliedSystems)) {
+			const v = info?.value;
+			if (typeof v === 'number' && Number.isFinite(v)) {
+				sysMap[name] = Math.round(v);
+			}
+		}
+		if (Object.keys(sysMap).length > 0) {
+			const fbRows = Number(appliedMeta?.fallback_rows ?? 0);
+			const propRows = Number(appliedMeta?.propagated_rows ?? 0);
+			const fbMode = String(appliedMeta?.fallback_mode ?? fallbackMode);
+			const valObj: {
+				systems: Record<string, number>;
+				fallback?: { rows?: number; mode: string; value?: number };
+			} = { systems: sysMap };
+			if (fbRows > 0) {
+				valObj.fallback = {
+					rows: fbRows,
+					mode: fbMode,
+					value: Math.round(defaultSalinity)
+				};
+				return { value: valObj, origin: 'fluid_system + fallback' };
+			}
+			if (propRows > 0) {
+				valObj.fallback = { rows: propRows, mode: 'nearest_salinity' };
+				return { value: valObj, origin: 'fluid_system + nearest' };
+			}
+			return { value: valObj, origin: 'fluid_system' };
+		}
+	}
+
+	if (Array.isArray(fluidSystems) && fluidSystems.length > 0) {
+		const sysMap: Record<string, number> = {};
+		for (const fs of fluidSystems) {
+			const name = String(fs?.pressure_system ?? '').trim();
+			const sal = fs?.formation_water_salinity_ppm;
+			if (name && typeof sal === 'number' && Number.isFinite(sal) && sal > 0) {
+				sysMap[name] = Math.round(sal);
+			}
+		}
+		if (Object.keys(sysMap).length > 0) {
+			return {
+				value: {
+					systems: sysMap,
+					fallback: { mode: fallbackMode, value: Math.round(defaultSalinity) }
+				},
+				origin: 'fluid_system'
+			};
+		}
+	}
+
+	return { value: Math.round(defaultSalinity), origin: 'user' };
 }
 
 export function formatProvenanceAuditMarkdown(
