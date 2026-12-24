@@ -31,6 +31,9 @@ function matchesBlockSystem(
 export type WellSectionPreset = 'geological' | 'qaqc' | 'reservoir' | 'fluid' | 'composite';
 export type WellSectionDatumMode = 'structural' | 'flattened-top' | 'flattened-fwl' | 'md';
 export type WellSectionZoneDisplayMode = 'context' | 'isolated';
+export type WellSectionRhobScale = '1.95-2.95' | '1.85-2.85';
+export type WellSectionSpacingMode = 'equal' | 'proportional';
+export type WellSectionExportScale = 'screen' | 'detailed' | '1:2500' | '1:5000';
 export type WellSectionSortMode =
 	| 'crest-tvd'
 	| 'fault-block'
@@ -955,4 +958,516 @@ export function applyHighResSliceToWell(
 		};
 	}
 	return { well: baseWell, activeTier: 'overview' };
+}
+
+export interface RhobScaleSpec {
+	id: WellSectionRhobScale;
+	min: number;
+	max: number;
+	label: string;
+	shortLabel: string;
+	leftText: string;
+	rightText: string;
+}
+
+/**
+ * Resolve RHOB scale bounds for Neutron-Density compatible overlay:
+ * - `1.95-2.95`: Limestone-compatible scale (2.71 g/cc aligns with NPHI ~0.00 v/v)
+ * - `1.85-2.85`: Sandstone-compatible scale (2.65 g/cc quartz aligns with sandstone-referenced NPHI)
+ */
+export function rhobScaleBounds(scale: WellSectionRhobScale): RhobScaleSpec {
+	if (scale === '1.85-2.85') {
+		return {
+			id: '1.85-2.85',
+			min: 1.85,
+			max: 2.85,
+			label: '1.85–2.85 g/cc (Sandstone)',
+			shortLabel: '1.85–2.85',
+			leftText: '1.85',
+			rightText: '2.85'
+		};
+	}
+	return {
+		id: '1.95-2.95',
+		min: 1.95,
+		max: 2.95,
+		label: '1.95–2.95 g/cc (Limestone)',
+		shortLabel: '1.95–2.95',
+		leftText: '1.95',
+		rightText: '2.95'
+	};
+}
+
+export interface WellDeviationBadge {
+	mdTvdRatio: number;
+	approxIncDeg: number;
+	label: string;
+	detail: string;
+}
+
+/**
+ * Estimate effective borehole deviation from logged MD vs TVD span so
+ * high-angle / horizontal wells are explicitly flagged on TVDSS panels
+ * (apparent TVD thickness != true stratigraphic thickness in deviated wells).
+ */
+export function computeWellDeviationBadge(well: WellSectionWellData): WellDeviationBadge | null {
+	if (well.has_tvd === false) return null;
+	const mdArr = well.depths ?? [];
+	const tvdArr = well.tvd ?? [];
+	let minMd = Infinity;
+	let maxMd = -Infinity;
+	let minTvd = Infinity;
+	let maxTvd = -Infinity;
+
+	const n = Math.min(mdArr.length, tvdArr.length);
+	for (let i = 0; i < n; i++) {
+		const m = mdArr[i];
+		const t = tvdArr[i];
+		if (m === null || t === null || !Number.isFinite(m) || !Number.isFinite(t)) continue;
+		if (m < minMd) minMd = m;
+		if (m > maxMd) maxMd = m;
+		if (t < minTvd) minTvd = t;
+		if (t > maxTvd) maxTvd = t;
+	}
+
+	if (!Number.isFinite(minMd) || !Number.isFinite(minTvd)) {
+		if (
+			typeof well.min_md === 'number' &&
+			typeof well.max_md === 'number' &&
+			typeof well.min_tvd === 'number' &&
+			typeof well.max_tvd === 'number'
+		) {
+			minMd = well.min_md;
+			maxMd = well.max_md;
+			minTvd = well.min_tvd;
+			maxTvd = well.max_tvd;
+		} else {
+			return null;
+		}
+	}
+
+	const dMd = maxMd - minMd;
+	const dTvd = maxTvd - minTvd;
+	if (!Number.isFinite(dMd) || !Number.isFinite(dTvd) || dMd <= 5 || dTvd <= 1) return null;
+
+	const ratio = dMd / dTvd;
+	// Ratio >= 1.08 corresponds to ~22+ deg average inclination
+	if (ratio < 1.08) return null;
+
+	const cosInc = Math.max(0, Math.min(1, 1 / ratio));
+	const approxIncDeg = Math.round((Math.acos(cosInc) * 180) / Math.PI);
+	const isHz = ratio >= 2.2 || approxIncDeg >= 63;
+	return {
+		mdTvdRatio: Math.round(ratio * 100) / 100,
+		approxIncDeg,
+		label: isHz ? `HZ ~${approxIncDeg}°` : `DEV ${approxIncDeg}°`,
+		detail: `Deviated trajectory (ΔMD/ΔTVD = ${ratio.toFixed(2)}×, avg ~${approxIncDeg}°). Apparent TVD thickness differs from MD.`
+	};
+}
+
+export interface InterWellGapSpec {
+	leftIdx: number;
+	rightIdx: number;
+	gutterPx: number;
+	distanceMeters: number | null;
+	distanceLabel: string | null;
+}
+
+export function formatDistanceLabel(distMeters: number | null, depthUnit: 'm' | 'ft' = 'm'): string | null {
+	if (distMeters === null || !Number.isFinite(distMeters) || distMeters < 0) return null;
+	if (depthUnit === 'ft') {
+		const ft = distMeters * 3.280839895;
+		if (ft >= 5280) return `${(ft / 5280).toFixed(2)} mi`;
+		return `${Math.round(ft)} ft`;
+	}
+	if (distMeters >= 1000) return `${(distMeters / 1000).toFixed(2)} km`;
+	return `${Math.round(distMeters)} m`;
+}
+
+/**
+ * Compute per-gutter pixel widths and surface XY inter-well distances.
+ * In `proportional` mode, gutters scale linearly with Euclidean XY distance
+ * clamped within `[minGutterPx, maxGutterPx]` so distant wells stay readable.
+ */
+export function computeInterWellGaps(
+	wells: ReadonlyArray<Pick<WellSectionWellData, 'surface_x' | 'surface_y'>>,
+	mode: WellSectionSpacingMode,
+	baseGutterPx: number = 32,
+	depthUnit: 'm' | 'ft' = 'm',
+	minGutterPx: number = 24,
+	maxGutterPx: number = 148
+): {
+	gaps: InterWellGapSpec[];
+	totalDistanceMeters: number | null;
+	hasAnyDistance: boolean;
+} {
+	const gaps: InterWellGapSpec[] = [];
+	const validDists: number[] = [];
+
+	for (let i = 0; i < wells.length - 1; i++) {
+		const a = wells[i];
+		const b = wells[i + 1];
+		const hasXY =
+			typeof a.surface_x === 'number' &&
+			Number.isFinite(a.surface_x) &&
+			typeof a.surface_y === 'number' &&
+			Number.isFinite(a.surface_y) &&
+			typeof b.surface_x === 'number' &&
+			Number.isFinite(b.surface_x) &&
+			typeof b.surface_y === 'number' &&
+			Number.isFinite(b.surface_y);
+		const dist = hasXY
+			? Math.hypot((b.surface_x as number) - (a.surface_x as number), (b.surface_y as number) - (a.surface_y as number))
+			: null;
+		if (dist !== null) validDists.push(dist);
+		gaps.push({
+			leftIdx: i,
+			rightIdx: i + 1,
+			gutterPx: baseGutterPx,
+			distanceMeters: dist,
+			distanceLabel: formatDistanceLabel(dist, depthUnit)
+		});
+	}
+
+	const hasAnyDistance = validDists.length > 0;
+	const totalDistanceMeters = hasAnyDistance ? validDists.reduce((s, d) => s + d, 0) : null;
+
+	if (mode === 'proportional' && hasAnyDistance) {
+		const maxDist = Math.max(...validDists, 1);
+		for (const g of gaps) {
+			if (g.distanceMeters !== null) {
+				const frac = g.distanceMeters / maxDist;
+				g.gutterPx = Math.round(minGutterPx + frac * (maxGutterPx - minGutterPx));
+			} else {
+				g.gutterPx = baseGutterPx;
+			}
+		}
+	}
+
+	return { gaps, totalDistanceMeters, hasAnyDistance };
+}
+
+export interface TopLabelLayoutInput {
+	id: string;
+	yPx: number;
+	label: string;
+	color: string;
+}
+
+export interface TopLabelLayoutItem extends TopLabelLayoutInput {
+	labelYPx: number;
+	needsLeader: boolean;
+}
+
+/**
+ * Greedy anti-collision vertical label solver for crowded formation tops.
+ * Preserves top-to-bottom stratigraphic order while enforcing at least `minGapPx`
+ * separation and keeping all labels within `[yMinPx, yMaxPx]`.
+ */
+export function layoutDeconflictedTopLabels(
+	items: ReadonlyArray<TopLabelLayoutInput>,
+	minGapPx: number = 10.5,
+	yMinPx: number = 14,
+	yMaxPx: number = 1000
+): TopLabelLayoutItem[] {
+	if (items.length === 0) return [];
+	const sorted = [...items].sort((a, b) => a.yPx - b.yPx);
+	const ys = sorted.map((it) => Math.max(yMinPx, Math.min(yMaxPx, it.yPx)));
+
+	// Forward pass: push overlapping labels downward
+	for (let i = 1; i < ys.length; i++) {
+		if (ys[i] < ys[i - 1] + minGapPx) {
+			ys[i] = ys[i - 1] + minGapPx;
+		}
+	}
+
+	// Backward pass: if bottom overflowed yMaxPx, pull upward without violating order
+	if (ys[ys.length - 1] > yMaxPx) {
+		ys[ys.length - 1] = yMaxPx;
+		for (let i = ys.length - 2; i >= 0; i--) {
+			if (ys[i] > ys[i + 1] - minGapPx) {
+				ys[i] = ys[i + 1] - minGapPx;
+			}
+		}
+	}
+
+	// Final clamp to [yMinPx, yMaxPx]
+	for (let i = 0; i < ys.length; i++) {
+		ys[i] = Math.max(yMinPx, Math.min(yMaxPx, ys[i]));
+	}
+
+	return sorted.map((it, i) => ({
+		...it,
+		labelYPx: ys[i],
+		needsLeader: Math.abs(ys[i] - it.yPx) >= 2.5
+	}));
+}
+
+export interface FluidContactSpan {
+	type: 'FWL' | 'GOC';
+	startWellIdx: number;
+	endWellIdx: number;
+	depthVal: number;
+	rawTvd: number;
+	color: string;
+}
+
+/**
+ * Group adjacent wells sharing the same effective FWL/GOC (within `tolMeters`)
+ * into continuous compartment-wide horizontal spans, breaking cleanly at
+ * sealing fault-block dividers (`faultBreakAfterIndices`).
+ */
+export function buildFluidContactSpans(
+	orderedWells: ReadonlyArray<WellSectionWellData>,
+	datumOffsets: Map<string, WellDatumResolution>,
+	wellFwlMap: Map<string, number | null>,
+	wellGocMap: Map<string, number | null>,
+	faultBreakAfterIndices: ReadonlyArray<number>,
+	useTvd: boolean,
+	tolMeters: number = 0.5
+): FluidContactSpan[] {
+	if (!useTvd || orderedWells.length === 0) return [];
+	const breakSet = new Set(faultBreakAfterIndices);
+	const spans: FluidContactSpan[] = [];
+
+	const collect = (
+		type: 'FWL' | 'GOC',
+		valueMap: Map<string, number | null>,
+		color: string
+	) => {
+		let cur: FluidContactSpan | null = null;
+		for (let i = 0; i < orderedWells.length; i++) {
+			const w = orderedWells[i];
+			const dRes = datumOffsets.get(w.well_name);
+			const raw = valueMap.get(w.well_name) ?? null;
+			const valid =
+				w.has_tvd !== false &&
+				dRes !== undefined &&
+				!dRes.missingDatum &&
+				dRes.offset !== null &&
+				raw !== null &&
+				Number.isFinite(raw);
+
+			if (!valid) {
+				if (cur) {
+					spans.push(cur);
+					cur = null;
+				}
+				continue;
+			}
+
+			const yVal = (raw as number) - (dRes.offset as number);
+			const brokenBefore = i > 0 && breakSet.has(i - 1);
+
+			if (cur && !brokenBefore && Math.abs(cur.depthVal - yVal) <= tolMeters) {
+				cur.endWellIdx = i;
+			} else {
+				if (cur) spans.push(cur);
+				cur = {
+					type,
+					startWellIdx: i,
+					endWellIdx: i,
+					depthVal: yVal,
+					rawTvd: raw as number,
+					color
+				};
+			}
+		}
+		if (cur) spans.push(cur);
+	};
+
+	collect('FWL', wellFwlMap, '#1D4ED8');
+	collect('GOC', wellGocMap, '#DC2626');
+	return spans;
+}
+
+export interface IndexMapWellPoint {
+	name: string;
+	px: number;
+	py: number;
+	inSection: boolean;
+	orderIdx: number;
+}
+
+export interface SectionIndexMapGeometry {
+	points: IndexMapWellPoint[];
+	traversePath: Array<{ px: number; py: number; name: string }>;
+	orientationLabel: string;
+	scaleBarPx: number;
+	scaleBarLabel: string;
+}
+
+/**
+ * Compute cardinal direction (e.g. `SW → NE`, `W → E`) from start/end XY coordinates.
+ */
+export function computeCardinalOrientation(
+	x0: number,
+	y0: number,
+	x1: number,
+	y1: number
+): string {
+	const dx = x1 - x0;
+	const dy = y1 - y0;
+	if (!Number.isFinite(dx) || !Number.isFinite(dy) || Math.hypot(dx, dy) < 1e-3) {
+		return "A → A'";
+	}
+	// Compass azimuth clockwise from North (Y+ = North, X+ = East)
+	const az = ((Math.atan2(dx, dy) * 180) / Math.PI + 360) % 360;
+	const dirs = ['N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW'];
+	const idxEnd = Math.round(az / 45) % 8;
+	const idxStart = (idxEnd + 4) % 8;
+	return `${dirs[idxStart]} → ${dirs[idxEnd]}`;
+}
+
+/**
+ * Project project wells and the ordered cross-section traverse into a compact
+ * mini base-map inset box (`boxW × boxH`) with an aspect-preserving scale bar.
+ */
+export function buildSectionIndexMapGeometry(
+	allWells: ReadonlyArray<{ name: string; surface_x?: number | null; surface_y?: number | null }>,
+	sectionWellNames: ReadonlyArray<string>,
+	boxW: number = 148,
+	boxH: number = 78,
+	depthUnit: 'm' | 'ft' = 'm'
+): SectionIndexMapGeometry | null {
+	const valid = allWells.filter(
+		(w) =>
+			typeof w.surface_x === 'number' &&
+			Number.isFinite(w.surface_x) &&
+			typeof w.surface_y === 'number' &&
+			Number.isFinite(w.surface_y)
+	);
+	const sectionIndexByName = new Map(sectionWellNames.map((n, i) => [n, i]));
+	const sectionValid = valid.filter((w) => sectionIndexByName.has(w.name));
+	if (sectionValid.length < 2) return null;
+
+	let minX = Infinity;
+	let maxX = -Infinity;
+	let minY = Infinity;
+	let maxY = -Infinity;
+	for (const w of valid) {
+		const x = w.surface_x as number;
+		const y = w.surface_y as number;
+		if (x < minX) minX = x;
+		if (x > maxX) maxX = x;
+		if (y < minY) minY = y;
+		if (y > maxY) maxY = y;
+	}
+
+	const padX = 14;
+	const padTop = 14;
+	const padBot = 16;
+	const innerW = Math.max(20, boxW - padX * 2);
+	const innerH = Math.max(20, boxH - padTop - padBot);
+	const spanX = Math.max(1, maxX - minX);
+	const spanY = Math.max(1, maxY - minY);
+	const scale = Math.min(innerW / spanX, innerH / spanY);
+
+	const usedW = spanX * scale;
+	const usedH = spanY * scale;
+	const offX = padX + (innerW - usedW) / 2;
+	const offY = padTop + (innerH - usedH) / 2;
+
+	const toPx = (x: number) => offX + (x - minX) * scale;
+	const toPy = (y: number) => offY + (maxY - y) * scale; // North up
+
+	const points: IndexMapWellPoint[] = valid.map((w) => {
+		const idx = sectionIndexByName.get(w.name);
+		return {
+			name: w.name,
+			px: toPx(w.surface_x as number),
+			py: toPy(w.surface_y as number),
+			inSection: idx !== undefined,
+			orderIdx: idx ?? -1
+		};
+	});
+
+	const byName = new Map(valid.map((w) => [w.name, w]));
+	const traversePath: Array<{ px: number; py: number; name: string }> = [];
+	for (const wn of sectionWellNames) {
+		const w = byName.get(wn);
+		if (!w) continue;
+		traversePath.push({
+			name: wn,
+			px: toPx(w.surface_x as number),
+			py: toPy(w.surface_y as number)
+		});
+	}
+
+	const firstW = byName.get(traversePath[0]?.name ?? '');
+	const lastW = byName.get(traversePath[traversePath.length - 1]?.name ?? '');
+	const orientationLabel =
+		firstW && lastW
+			? computeCardinalOrientation(
+					firstW.surface_x as number,
+					firstW.surface_y as number,
+					lastW.surface_x as number,
+					lastW.surface_y as number
+				)
+			: "A → A'";
+
+	// Choose a clean round scale bar length (~25-40% of box width)
+	const targetMeters = (innerW * 0.32) / Math.max(1e-9, scale);
+	const niceSteps = [100, 200, 500, 1000, 2000, 5000, 10000, 20000];
+	let barMeters = niceSteps[0];
+	for (const st of niceSteps) {
+		if (st <= targetMeters * 1.35) barMeters = st;
+	}
+	const scaleBarPx = Math.max(14, Math.min(innerW * 0.55, barMeters * scale));
+	const scaleBarLabel = formatDistanceLabel(barMeters, depthUnit) ?? `${barMeters} m`;
+
+	return {
+		points,
+		traversePath,
+		orientationLabel,
+		scaleBarPx,
+		scaleBarLabel
+	};
+}
+
+/**
+ * Compute target export plot height (px) for a chosen vertical scale preset.
+ * Uses CSS 96 px/in (3.7795 px/mm) for nominal paper ratios `1:2500` and `1:5000`.
+ */
+export function resolveExportPlotHeight(
+	yDomainMeters: readonly [number, number],
+	screenViewportHeight: number,
+	scale: WellSectionExportScale
+): { plotHeightPx: number; scaleLabel: string } {
+	const spanM = Math.max(1, Math.abs(yDomainMeters[1] - yDomainMeters[0]));
+	const pxPerMm = 96 / 25.4; // 3.7795 CSS px per mm
+
+	if (scale === '1:2500') {
+		// 1 m subsurface = 0.4 mm paper
+		const rawH = Math.round(spanM * (1000 / 2500) * pxPerMm) + 24;
+		return {
+			plotHeightPx: Math.max(520, Math.min(3200, rawH)),
+			scaleLabel: '1:2,500'
+		};
+	}
+	if (scale === '1:5000') {
+		// 1 m subsurface = 0.2 mm paper
+		const rawH = Math.round(spanM * (1000 / 5000) * pxPerMm) + 24;
+		return {
+			plotHeightPx: Math.max(460, Math.min(2600, rawH)),
+			scaleLabel: '1:5,000'
+		};
+	}
+	if (scale === 'detailed') {
+		// Auto-tall readable stretch (~1.15 px/m, clamped to [840, 2000] px)
+		const rawH = Math.round(Math.max(screenViewportHeight * 1.65, spanM * 1.15));
+		const clamped = Math.max(840, Math.min(2000, rawH));
+		const approxDenom = Math.round((spanM * 1000 * pxPerMm) / Math.max(100, clamped - 24) / 100) * 100;
+		return {
+			plotHeightPx: clamped,
+			scaleLabel: `Detailed (~1:${Math.max(200, approxDenom).toLocaleString()})`
+		};
+	}
+
+	const screenH = Math.max(240, Math.floor(screenViewportHeight));
+	const approxDenom = Math.round((spanM * 1000 * pxPerMm) / Math.max(100, screenH - 24) / 100) * 100;
+	return {
+		plotHeightPx: screenH,
+		scaleLabel: `Screen (~1:${Math.max(200, approxDenom).toLocaleString()})`
+	};
 }

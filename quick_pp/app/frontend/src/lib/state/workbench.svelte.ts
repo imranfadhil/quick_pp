@@ -24,7 +24,9 @@ import {
 	presetForMultiWellStep,
 	type WellSectionDatumMode,
 	type WellSectionPreset,
+	type WellSectionRhobScale,
 	type WellSectionSortMode,
+	type WellSectionSpacingMode,
 	type WellSectionZoneDisplayMode
 } from '../utils/multiWellSection';
 
@@ -1661,7 +1663,14 @@ class WorkbenchState {
 	);
 	sectionDatumMode = $state<WellSectionDatumMode>('structural');
 	sectionZoneDisplayMode = $state<WellSectionZoneDisplayMode>('context');
+	/** Dimmed context padding (m) above/below selected zones in Context mode; 0 = full logged well. */
+	sectionContextPaddingM = $state<number>(50);
 	sectionSortMode = $state<WellSectionSortMode>('crest-tvd');
+	sectionSpacingMode = $state<WellSectionSpacingMode>('equal');
+	/** Compatible RHOB scale for Neutron-Density overlay ('1.95-2.95' limestone or '1.85-2.85' sandstone). */
+	sectionRhobScale = $state<WellSectionRhobScale>('1.95-2.95');
+	/** Show logarithmic Deep Resistivity (RT) track in Geological correlation preset (Triple-Combo). */
+	sectionShowGeologicalRt = $state<boolean>(true);
 	sectionShowCorrelationLines = $state<boolean>(true);
 	sectionShowZoneShading = $state<boolean>(true);
 	sectionShowRt = $state<boolean>(true);

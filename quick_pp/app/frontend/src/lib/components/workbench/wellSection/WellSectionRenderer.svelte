@@ -13,22 +13,40 @@
 		type Canvas2DLike
 	} from '$lib/utils/svgCanvasRecorder';
 	import {
+		buildFluidContactSpans,
+		buildSectionIndexMapGeometry,
+		formatDistanceLabel,
 		grEarthFillColor,
 		isDepthInIntervals,
+		layoutDeconflictedTopLabels,
 		mapLinearX,
 		mapLogX,
+		resolveExportPlotHeight,
+		rhobScaleBounds,
 		rockTypeColor,
 		zoneCorrelationColor,
 		type CorrelationLink,
 		type CorrelationPolygon,
+		type InterWellGapSpec,
 		type WellDatumResolution,
+		type WellDeviationBadge,
 		type WellSectionDatumMode,
+		type WellSectionExportScale,
 		type WellSectionPreset,
+		type WellSectionRhobScale,
+		type WellSectionSpacingMode,
 		type WellSectionWellData,
 		type WellSectionZoneDisplayMode,
 		type WellZoneInterval
 	} from '$lib/utils/multiWellSection';
 	import type { WellColumnLayout } from './WellSectionHeader.svelte';
+
+	export interface WellSectionExportOptions {
+		filename?: string;
+		scale?: WellSectionExportScale;
+		includeTitleAndLegend?: boolean;
+		includeIndexMap?: boolean;
+	}
 
 	interface Props {
 		columns: WellColumnLayout[];
@@ -39,8 +57,21 @@
 		flattenTopName: string;
 		useTvd: boolean;
 		preset: WellSectionPreset;
+		presetLabel?: string;
+		activeZoneLabel?: string;
 		qaqcCurve: string;
+		rhobScale?: WellSectionRhobScale;
 		zoneDisplayMode: WellSectionZoneDisplayMode;
+		contextPaddingM?: number;
+		spacingMode?: WellSectionSpacingMode;
+		interWellGaps?: InterWellGapSpec[];
+		totalSectionDistanceMeters?: number | null;
+		wellDeviationMap?: Map<string, WellDeviationBadge | null>;
+		allProjectWellCoords?: Array<{
+			name: string;
+			surface_x?: number | null;
+			surface_y?: number | null;
+		}>;
 		datumOffsets: Map<string, WellDatumResolution>;
 		zoneIntervalsByWell: Map<string, WellZoneInterval[]>;
 		correlationLinks: CorrelationLink[];
@@ -82,8 +113,17 @@
 		flattenTopName,
 		useTvd,
 		preset,
+		presetLabel = '',
+		activeZoneLabel = 'All Zones',
 		qaqcCurve,
+		rhobScale = '1.95-2.95',
 		zoneDisplayMode,
+		contextPaddingM = 0,
+		spacingMode = 'equal',
+		interWellGaps = [],
+		totalSectionDistanceMeters = null,
+		wellDeviationMap = new Map(),
+		allProjectWellCoords = [],
 		datumOffsets,
 		zoneIntervalsByWell,
 		correlationLinks,
@@ -132,12 +172,17 @@
 	let basisInfo = $derived(satBasisCurves(projectData.poroSatBasis));
 
 	let plotHeight = $derived(Math.max(120, viewportHeight - PAD_TOP - PAD_BOTTOM));
+	let rhobSpec = $derived(rhobScaleBounds(rhobScale));
 
-	function yToPx(d: number): number {
+	function yToPxAt(d: number, pH: number): number {
 		const [yMin, yMax] = yDomain;
 		const span = yMax - yMin;
 		if (!Number.isFinite(span) || Math.abs(span) < 1e-6) return PAD_TOP;
-		return PAD_TOP + ((d - yMin) / span) * plotHeight;
+		return PAD_TOP + ((d - yMin) / span) * pH;
+	}
+
+	function yToPx(d: number): number {
+		return yToPxAt(d, plotHeight);
 	}
 
 	function pxToY(py: number): number {
@@ -146,19 +191,66 @@
 		return yMin + frac * (yMax - yMin);
 	}
 
-	// Axis ticks in current display unit
-	let yTicks = $derived.by(() => {
+	function computeYTicks(pH: number) {
 		const [yMin, yMax] = yDomain;
 		if (!Number.isFinite(yMin) || !Number.isFinite(yMax) || yMax <= yMin) return [];
 		const rawTicks = depthAxisTicks([yMin, yMax], depthDisplay.unit);
 		return rawTicks.tickvals
 			.map((val, idx) => ({
 				val,
-				yPx: yToPx(val),
+				yPx: yToPxAt(val, pH),
 				label:
 					rawTicks.ticktext[idx] ?? String(Math.round(depthFromMeters(val, depthDisplay.unit)))
 			}))
-			.filter((t) => t.yPx >= PAD_TOP - 2 && t.yPx <= PAD_TOP + plotHeight + 2);
+			.filter((t) => t.yPx >= PAD_TOP - 2 && t.yPx <= PAD_TOP + pH + 2);
+	}
+
+	// Axis ticks in current display unit
+	let yTicks = $derived.by(() => computeYTicks(plotHeight));
+
+	// Compartment-wide continuous horizontal fluid contact spans (FWL / GOC)
+	let fluidContactSpans = $derived.by(() =>
+		buildFluidContactSpans(
+			columns.map((c) => c.well),
+			datumOffsets,
+			wellEffectiveFwlMap,
+			wellEffectiveGocMap,
+			faultBreakAfterIndices,
+			useTvd
+		)
+	);
+
+	// De-conflicted per-well formation top label positions for the live SVG overlay
+	function computeDeconflictedTopsForColumn(col: WellColumnLayout, pH: number) {
+		const w = col.well;
+		const datumRes = datumOffsets.get(w.well_name);
+		if (!showTops || !w.tops?.length || !datumRes || datumRes.missingDatum || datumRes.offset === null) {
+			return [];
+		}
+		const dOff = datumRes.offset;
+		const visible: Array<{ id: string; yPx: number; label: string; color: string }> = [];
+		for (let tIdx = 0; tIdx < w.tops.length; tIdx++) {
+			const top = w.tops[tIdx];
+			const rawD = useTvd ? top.tvd : top.depth;
+			if (rawD === null || !Number.isFinite(rawD)) continue;
+			const ty = yToPxAt(rawD - dOff, pH);
+			if (ty < PAD_TOP || ty > PAD_TOP + pH) continue;
+			visible.push({
+				id: `${w.well_name}-top-${tIdx}`,
+				yPx: ty,
+				label: top.name.slice(0, 16),
+				color: zoneCorrelationColor(top.name)
+			});
+		}
+		return layoutDeconflictedTopLabels(visible, 10.5, PAD_TOP + 10, PAD_TOP + pH - 4);
+	}
+
+	let liveTopLayoutsByWell = $derived.by(() => {
+		const map = new Map<string, ReturnType<typeof computeDeconflictedTopsForColumn>>();
+		for (const col of columns) {
+			map.set(col.well.well_name, computeDeconflictedTopsForColumn(col, plotHeight));
+		}
+		return map;
 	});
 
 	// Measure viewport height dynamically
@@ -212,7 +304,8 @@
 
 	function qaqcScaleForCurve(curveName: string): { min: number; max: number; log: boolean } {
 		const c = curveName.toUpperCase();
-		if (c.includes('RHOB') || c.includes('DEN')) return { min: 1.95, max: 2.95, log: false };
+		if (c.includes('RHOB') || c.includes('DEN'))
+			return { min: rhobSpec.min, max: rhobSpec.max, log: false };
 		if (c.includes('NPHI') || c.includes('NEU')) return { min: -0.05, max: 0.45, log: false };
 		if (c.includes('RT') || c.includes('RES') || c.includes('ILD') || c.includes('LLD'))
 			return { min: 0.2, max: 2000, log: true };
@@ -311,7 +404,8 @@
 		ctx: Canvas2DLike,
 		col: WellColumnLayout,
 		datumOffset: number,
-		alpha: number
+		alpha: number,
+		pH: number = plotHeight
 	) {
 		const w = col.well;
 		const axisArr = useTvd ? w.tvd : w.depths;
@@ -332,7 +426,7 @@
 			const effD = rawD - datumOffset;
 			if (effD < loVis || effD > hiVis) continue;
 			visIdx.push(i);
-			visY.push(yToPx(effD));
+			visY.push(yToPxAt(effD, pH));
 		}
 		if (visIdx.length === 0) return;
 
@@ -367,7 +461,7 @@
 			// Clip horizontally to subtrack bounds
 			ctx.save();
 			ctx.beginPath();
-			ctx.rect(sx, PAD_TOP, sw, plotHeight);
+			ctx.rect(sx, PAD_TOP, sw, pH);
 			ctx.clip();
 
 			if (st.id === 'gr') {
@@ -473,7 +567,7 @@
 			} else if (st.id === 'nphi_rhob') {
 				const nphiArr = w.nphi ?? [];
 				const rhobArr = w.rhob ?? [];
-				// Limestone compatible scale: NPHI 0.45 (left) -> -0.15 (right); RHOB 1.95 (left) -> 2.95 (right)
+				// Compatible N/D scale: NPHI 0.45 (left) -> -0.15 (right); RHOB 1.95..2.95 (limestone) or 1.85..2.85 (sandstone)
 				const nphiXs = visIdx.map((idx) => {
 					const v = nphiArr[idx];
 					return v !== null && v !== undefined && Number.isFinite(v)
@@ -483,7 +577,7 @@
 				const rhobXs = visIdx.map((idx) => {
 					const v = rhobArr[idx];
 					return v !== null && v !== undefined && Number.isFinite(v)
-						? mapLinearX(v, 1.95, 2.95, sx, sw)
+						? mapLinearX(v, rhobSpec.min, rhobSpec.max, sx, sw)
 						: null;
 				});
 
@@ -615,8 +709,8 @@
 						if (cs.cpore === null || !Number.isFinite(cs.cpore)) continue;
 						const rawD = useTvd ? cs.tvd : cs.depth;
 						if (rawD === null || !Number.isFinite(rawD)) continue;
-						const py = yToPx(rawD - datumOffset);
-						if (py < PAD_TOP || py > PAD_TOP + plotHeight) continue;
+						const py = yToPxAt(rawD - datumOffset, pH);
+						if (py < PAD_TOP || py > PAD_TOP + pH) continue;
 						const px = mapLinearX(cs.cpore, 0, 0.4, sx, sw);
 						ctx.beginPath();
 						ctx.arc(px, py, 2.7, 0, Math.PI * 2);
@@ -680,8 +774,8 @@
 						if (cs.cperm === null || !Number.isFinite(cs.cperm) || cs.cperm <= 0) continue;
 						const rawD = useTvd ? cs.tvd : cs.depth;
 						if (rawD === null || !Number.isFinite(rawD)) continue;
-						const py = yToPx(rawD - datumOffset);
-						if (py < PAD_TOP || py > PAD_TOP + plotHeight) continue;
+						const py = yToPxAt(rawD - datumOffset, pH);
+						if (py < PAD_TOP || py > PAD_TOP + pH) continue;
 						const px = mapLogX(cs.cperm, 0.01, 10000, sx, sw);
 						ctx.beginPath();
 						ctx.arc(px, py, 2.7, 0, Math.PI * 2);
@@ -706,15 +800,15 @@
 				if (showContacts && useTvd && w.has_tvd !== false) {
 					const effFwl = wellEffectiveFwlMap.get(w.well_name) ?? null;
 					const effGoc = wellEffectiveGocMap.get(w.well_name) ?? null;
-					const wellTopY = yToPx((w.min_tvd ?? yMin) - datumOffset);
-					const wellBotY = yToPx((w.max_tvd ?? yMax) - datumOffset);
+					const wellTopY = yToPxAt((w.min_tvd ?? yMin) - datumOffset, pH);
+					const wellBotY = yToPxAt((w.max_tvd ?? yMax) - datumOffset, pH);
 					const clampedTop = Math.max(PAD_TOP, wellTopY);
-					const clampedBot = Math.min(PAD_TOP + plotHeight, wellBotY);
+					const clampedBot = Math.min(PAD_TOP + pH, wellBotY);
 
 					if (effFwl !== null && Number.isFinite(effFwl)) {
-						const fwlY = yToPx(effFwl - datumOffset);
+						const fwlY = yToPxAt(effFwl - datumOffset, pH);
 						const gocY =
-							effGoc !== null && Number.isFinite(effGoc) ? yToPx(effGoc - datumOffset) : null;
+							effGoc !== null && Number.isFinite(effGoc) ? yToPxAt(effGoc - datumOffset, pH) : null;
 						const hasGas = Boolean(
 							w.gas_flag?.some((f) => f === 1) ||
 								w.bvg?.some((v) => v !== null && Number(v) > 0.005)
@@ -824,8 +918,8 @@
 					for (const pt of w.pressure_tests) {
 						const rawD = useTvd ? pt.tvd : pt.depth;
 						if (rawD === null || !Number.isFinite(rawD)) continue;
-						const py = yToPx(rawD - datumOffset);
-						if (py < PAD_TOP || py > PAD_TOP + plotHeight) continue;
+						const py = yToPxAt(rawD - datumOffset, pH);
+						if (py < PAD_TOP || py > PAD_TOP + pH) continue;
 						const px = sx + sw - 9;
 						const fl = (pt.fluid_type ?? '').toUpperCase();
 						const color =
@@ -859,7 +953,16 @@
 		ctx.restore();
 	}
 
-	function drawSectionScene(ctx: Canvas2DLike, wPx: number, hPx: number) {
+	function drawSectionScene(
+		ctx: Canvas2DLike,
+		wPx: number,
+		hPx: number,
+		opts: { forExport?: boolean } = {}
+	) {
+		const pH = Math.max(120, hPx - PAD_TOP - PAD_BOTTOM);
+		const ticks = computeYTicks(pH);
+		const forExport = opts.forExport === true;
+
 		ctx.clearRect(0, 0, wPx, hPx);
 
 		// Clean daylight background
@@ -873,7 +976,7 @@
 		// Horizontal depth gridlines across entire canvas
 		ctx.strokeStyle = '#EEF2F6';
 		ctx.lineWidth = 1;
-		for (const tk of yTicks) {
+		for (const tk of ticks) {
 			const y = Math.round(tk.yPx) + 0.5;
 			ctx.beginPath();
 			ctx.moveTo(axisWidth, y);
@@ -885,11 +988,12 @@
 		for (const col of columns) {
 			const w = col.well;
 			const datumRes = datumOffsets.get(w.well_name);
-			const isActive = workbench.wellId === w.well_name;
+			// Strip interactive UI selection highlight on publication exports
+			const isActive = !forExport && workbench.wellId === w.well_name;
 
 			// Column container fill & vertical borders
 			ctx.fillStyle = isActive ? 'rgba(239, 246, 255, 0.35)' : '#FFFFFF';
-			ctx.fillRect(col.x, PAD_TOP, col.width, plotHeight);
+			ctx.fillRect(col.x, PAD_TOP, col.width, pH);
 
 			// Subtrack vertical gridlines
 			for (const st of col.subtracks) {
@@ -897,7 +1001,7 @@
 				ctx.lineWidth = 0.8;
 				ctx.beginPath();
 				ctx.moveTo(Math.round(st.x) + 0.5, PAD_TOP);
-				ctx.lineTo(Math.round(st.x) + 0.5, PAD_TOP + plotHeight);
+				ctx.lineTo(Math.round(st.x) + 0.5, PAD_TOP + pH);
 				ctx.stroke();
 
 				// Internal log or linear grid lines
@@ -909,7 +1013,7 @@
 						const gx = Math.round(mapLogX(dec, 0.2, 2000, st.x, st.width)) + 0.5;
 						ctx.beginPath();
 						ctx.moveTo(gx, PAD_TOP);
-						ctx.lineTo(gx, PAD_TOP + plotHeight);
+						ctx.lineTo(gx, PAD_TOP + pH);
 						ctx.stroke();
 					}
 				} else if (st.id === 'perm_core') {
@@ -917,7 +1021,7 @@
 						const gx = Math.round(mapLogX(dec, 0.01, 10000, st.x, st.width)) + 0.5;
 						ctx.beginPath();
 						ctx.moveTo(gx, PAD_TOP);
-						ctx.lineTo(gx, PAD_TOP + plotHeight);
+						ctx.lineTo(gx, PAD_TOP + pH);
 						ctx.stroke();
 					}
 				} else if (st.id !== 'drt_strip' && st.id !== 'badhole') {
@@ -925,7 +1029,7 @@
 						const gx = Math.round(st.x + st.width * frac) + 0.5;
 						ctx.beginPath();
 						ctx.moveTo(gx, PAD_TOP);
-						ctx.lineTo(gx, PAD_TOP + plotHeight);
+						ctx.lineTo(gx, PAD_TOP + pH);
 						ctx.stroke();
 					}
 				}
@@ -935,13 +1039,13 @@
 			if (!datumRes || datumRes.missingDatum || datumRes.offset === null) {
 				ctx.save();
 				ctx.beginPath();
-				ctx.rect(col.x, PAD_TOP, col.width, plotHeight);
+				ctx.rect(col.x, PAD_TOP, col.width, pH);
 				ctx.clip();
 				ctx.fillStyle = 'rgba(254, 243, 199, 0.28)';
-				ctx.fillRect(col.x, PAD_TOP, col.width, plotHeight);
+				ctx.fillRect(col.x, PAD_TOP, col.width, pH);
 				ctx.strokeStyle = 'rgba(217, 119, 6, 0.18)';
 				ctx.lineWidth = 1;
-				for (let yy = PAD_TOP - col.width; yy < PAD_TOP + plotHeight; yy += 14) {
+				for (let yy = PAD_TOP - col.width; yy < PAD_TOP + pH; yy += 14) {
 					ctx.beginPath();
 					ctx.moveTo(col.x, yy);
 					ctx.lineTo(col.x + col.width, yy + col.width);
@@ -961,16 +1065,31 @@
 
 				if (hasZoneFilter) {
 					if (zoneDisplayMode === 'context') {
-						// Draw dimmed full stratigraphic context first
-						drawWellCurvesInSubtracks(ctx, col, datumRes.offset, 0.2);
+						// Draw dimmed stratigraphic context, optionally clipped to +/- contextPaddingM around active zones
+						if (contextPaddingM > 0 && intervals.length > 0) {
+							ctx.save();
+							ctx.beginPath();
+							for (const iv of intervals) {
+								const y0 = Math.max(PAD_TOP, yToPxAt(iv.top - contextPaddingM - datumRes.offset, pH));
+								const y1 = Math.min(PAD_TOP + pH, yToPxAt(iv.base + contextPaddingM - datumRes.offset, pH));
+								if (y1 > y0) {
+									ctx.rect(col.x, y0, col.width, y1 - y0);
+								}
+							}
+							ctx.clip();
+							drawWellCurvesInSubtracks(ctx, col, datumRes.offset, 0.22, pH);
+							ctx.restore();
+						} else {
+							drawWellCurvesInSubtracks(ctx, col, datumRes.offset, 0.2, pH);
+						}
 					}
 					// Clip strictly to exact selected zone intervals and draw at full opacity
 					if (intervals.length > 0) {
 						ctx.save();
 						ctx.beginPath();
 						for (const iv of intervals) {
-							const y0 = Math.max(PAD_TOP, yToPx(iv.top - datumRes.offset));
-							const y1 = Math.min(PAD_TOP + plotHeight, yToPx(iv.base - datumRes.offset));
+							const y0 = Math.max(PAD_TOP, yToPxAt(iv.top - datumRes.offset, pH));
+							const y1 = Math.min(PAD_TOP + pH, yToPxAt(iv.base - datumRes.offset, pH));
 							if (y1 > y0) {
 								ctx.rect(col.x, y0, col.width, y1 - y0);
 							}
@@ -979,17 +1098,17 @@
 						// Slight crisp white backing so full-opacity curves stand out cleanly over dimmed context
 						ctx.fillStyle = isActive ? 'rgba(239, 246, 255, 0.92)' : 'rgba(255, 255, 255, 0.92)';
 						for (const iv of intervals) {
-							const y0 = Math.max(PAD_TOP, yToPx(iv.top - datumRes.offset));
-							const y1 = Math.min(PAD_TOP + plotHeight, yToPx(iv.base - datumRes.offset));
+							const y0 = Math.max(PAD_TOP, yToPxAt(iv.top - datumRes.offset, pH));
+							const y1 = Math.min(PAD_TOP + pH, yToPxAt(iv.base - datumRes.offset, pH));
 							if (y1 > y0) {
 								ctx.fillRect(col.x, y0, col.width, y1 - y0);
 							}
 						}
-						drawWellCurvesInSubtracks(ctx, col, datumRes.offset, 1.0);
+						drawWellCurvesInSubtracks(ctx, col, datumRes.offset, 1.0, pH);
 						ctx.restore();
 					}
 				} else {
-					drawWellCurvesInSubtracks(ctx, col, datumRes.offset, 1.0);
+					drawWellCurvesInSubtracks(ctx, col, datumRes.offset, 1.0, pH);
 				}
 			}
 
@@ -1000,7 +1119,7 @@
 				Math.round(col.x) + 0.5,
 				PAD_TOP + 0.5,
 				Math.round(col.width) - 1,
-				plotHeight - 1
+				pH - 1
 			);
 		}
 	}
@@ -1034,7 +1153,9 @@
 		void useTvd;
 		void preset;
 		void qaqcCurve;
+		void rhobScale;
 		void zoneDisplayMode;
+		void contextPaddingM;
 		void datumOffsets;
 		void zoneIntervalsByWell;
 		void liveShfLookup;
@@ -1217,7 +1338,9 @@
 		});
 	});
 
-	const EXPORT_HEADER_H = 54;
+	const EXPORT_TITLE_H = 74;
+	const EXPORT_HEADER_H = 66;
+	const EXPORT_FOOTER_H = 30;
 
 	function datumAxisLabel(): string {
 		if (datumMode === 'md') return 'MD';
@@ -1226,8 +1349,209 @@
 		return 'TVDSS';
 	}
 
+	function datumLongLabel(): string {
+		if (datumMode === 'md') return 'Measured Depth (MD)';
+		if (datumMode === 'flattened-top') return `Stratigraphic Flattened (${flattenTopName || 'Top'})`;
+		if (datumMode === 'flattened-fwl') return 'Fluid Flattened (HAFWL = 0)';
+		return 'Structural (TVDSS)';
+	}
+
+	/** Draw publication title banner with optional A-A' mini base-map inset. */
+	function drawExportTitleBanner(
+		ctx: Canvas2DLike,
+		outW: number,
+		titleH: number,
+		scaleLabel: string,
+		exportPlotH: number,
+		includeIndexMap: boolean
+	) {
+		ctx.fillStyle = '#FFFFFF';
+		ctx.fillRect(0, 0, outW, titleH);
+		ctx.strokeStyle = '#CBD5E1';
+		ctx.lineWidth = 1;
+		ctx.beginPath();
+		ctx.moveTo(0, titleH - 0.5);
+		ctx.lineTo(outW, titleH - 0.5);
+		ctx.stroke();
+
+		const mapW = 162;
+		const mapH = titleH - 10;
+		const indexMap =
+			includeIndexMap && outW >= 460
+				? buildSectionIndexMapGeometry(
+						allProjectWellCoords,
+						columns.map((c) => c.well.well_name),
+						mapW,
+						mapH,
+						depthDisplay.unit
+					)
+				: null;
+
+		const leftX = 12;
+		const modeTitle =
+			datumMode === 'structural'
+				? 'Structural Cross-Section'
+				: datumMode === 'flattened-top'
+					? 'Stratigraphic Cross-Section'
+					: datumMode === 'flattened-fwl'
+						? 'Fluid-Datum Cross-Section'
+						: 'Measured-Depth Cross-Section';
+		const panelTitle = `${modeTitle} — ${presetLabel || preset}`;
+
+		ctx.fillStyle = '#0F172A';
+		ctx.font = '700 13px ui-sans-serif, system-ui, sans-serif';
+		ctx.textAlign = 'left';
+		ctx.fillText(panelTitle, leftX, 20);
+
+		// Compute vertical exaggeration when proportional spacing & total XY distance exist
+		let veNote = '';
+		if (
+			spacingMode === 'proportional' &&
+			totalSectionDistanceMeters !== null &&
+			totalSectionDistanceMeters > 10
+		) {
+			const horizSpanPx = Math.max(
+				100,
+				columns.length >= 2
+					? columns[columns.length - 1].x + columns[columns.length - 1].width / 2 - (columns[0].x + columns[0].width / 2)
+					: outW - axisWidth
+			);
+			const vertSpanM = Math.max(1, Math.abs(yDomain[1] - yDomain[0]));
+			const pxPerMeterH = horizSpanPx / totalSectionDistanceMeters;
+			const pxPerMeterV = Math.max(100, exportPlotH - PAD_TOP - PAD_BOTTOM) / vertSpanM;
+			const ve = pxPerMeterV / Math.max(1e-6, pxPerMeterH);
+			if (Number.isFinite(ve) && ve > 0.05 && ve < 500) {
+				veNote = ` · V.E. ${ve >= 10 ? ve.toFixed(0) : ve.toFixed(1)}×`;
+			}
+		}
+
+		const distNote =
+			totalSectionDistanceMeters !== null
+				? ` · Traverse: ${formatDistanceLabel(totalSectionDistanceMeters, depthDisplay.unit)}`
+				: '';
+		const orientNote = indexMap ? ` (${indexMap.orientationLabel})` : '';
+
+		ctx.fillStyle = '#334155';
+		ctx.font = '500 9.5px ui-sans-serif, system-ui, sans-serif';
+		ctx.fillText(
+			`Datum: ${datumLongLabel()} · Depth: ${depthDisplay.unit} · Scale: ${scaleLabel}${veNote}${distNote}${orientNote}`,
+			leftX,
+			38
+		);
+
+		const rhobNote = preset === 'geological' ? ` · RHOB: ${rhobSpec.label}` : '';
+		const basisNote = `${basisInfo.phi}/${basisInfo.sw}`;
+		ctx.fillStyle = '#64748B';
+		ctx.font = '500 8.5px ui-sans-serif, system-ui, sans-serif';
+		ctx.fillText(
+			`Wells: ${columns.length} · Zones: ${activeZoneLabel} · Basis: ${basisNote}${rhobNote}`,
+			leftX,
+			54
+		);
+
+		// Render Mini A -> A' Traverse Base-Map Inset on right side of title banner
+		if (indexMap) {
+			const mx = outW - mapW - 10;
+			const my = 5;
+			ctx.save();
+			ctx.fillStyle = '#F8FAFC';
+			ctx.fillRect(mx, my, mapW, mapH);
+			ctx.strokeStyle = '#CBD5E1';
+			ctx.lineWidth = 0.8;
+			ctx.strokeRect(mx + 0.5, my + 0.5, mapW - 1, mapH - 1);
+
+			// Inset title + North arrow
+			ctx.fillStyle = '#475569';
+			ctx.font = '700 7px ui-sans-serif, system-ui, sans-serif';
+			ctx.textAlign = 'left';
+			ctx.fillText(`INDEX MAP (${indexMap.orientationLabel})`, mx + 5, my + 9);
+
+			// North arrow in top-right of map box
+			const nx = mx + mapW - 10;
+			const ny = my + 17;
+			ctx.strokeStyle = '#334155';
+			ctx.lineWidth = 0.9;
+			ctx.beginPath();
+			ctx.moveTo(nx, ny);
+			ctx.lineTo(nx, ny - 8);
+			ctx.moveTo(nx - 2.5, ny - 5);
+			ctx.lineTo(nx, ny - 8);
+			ctx.lineTo(nx + 2.5, ny - 5);
+			ctx.stroke();
+			ctx.fillStyle = '#334155';
+			ctx.font = '700 6.5px ui-sans-serif, system-ui, sans-serif';
+			ctx.textAlign = 'center';
+			ctx.fillText('N', nx, ny - 9.5);
+
+			// Background field wells (muted dots)
+			for (const pt of indexMap.points) {
+				if (pt.inSection) continue;
+				ctx.beginPath();
+				ctx.arc(mx + pt.px, my + pt.py, 1.8, 0, Math.PI * 2);
+				ctx.fillStyle = '#CBD5E1';
+				ctx.fill();
+			}
+
+			// Section traverse line A -> A'
+			if (indexMap.traversePath.length >= 2) {
+				ctx.strokeStyle = '#2563EB';
+				ctx.lineWidth = 1.3;
+				ctx.beginPath();
+				indexMap.traversePath.forEach((pt, idx) => {
+					if (idx === 0) ctx.moveTo(mx + pt.px, my + pt.py);
+					else ctx.lineTo(mx + pt.px, my + pt.py);
+				});
+				ctx.stroke();
+			}
+
+			// Active section well dots + A / A' end labels
+			indexMap.traversePath.forEach((pt, idx) => {
+				ctx.beginPath();
+				ctx.arc(mx + pt.px, my + pt.py, 2.5, 0, Math.PI * 2);
+				ctx.fillStyle = idx === 0 || idx === indexMap.traversePath.length - 1 ? '#1D4ED8' : '#3B82F6';
+				ctx.fill();
+				ctx.strokeStyle = '#FFFFFF';
+				ctx.lineWidth = 0.7;
+				ctx.stroke();
+
+				if (idx === 0 || idx === indexMap.traversePath.length - 1) {
+					ctx.fillStyle = '#1E3A8A';
+					ctx.font = '700 7.5px ui-sans-serif, system-ui, sans-serif';
+					ctx.textAlign = 'left';
+					ctx.fillText(idx === 0 ? 'A' : "A'", mx + pt.px + 4, my + pt.py + 2.5);
+				}
+			});
+
+			// Map scale bar at bottom-left
+			const sx = mx + 6;
+			const sy = my + mapH - 6;
+			ctx.strokeStyle = '#334155';
+			ctx.lineWidth = 1.2;
+			ctx.beginPath();
+			ctx.moveTo(sx, sy);
+			ctx.lineTo(sx + indexMap.scaleBarPx, sy);
+			ctx.moveTo(sx, sy - 2.5);
+			ctx.lineTo(sx, sy + 1);
+			ctx.moveTo(sx + indexMap.scaleBarPx, sy - 2.5);
+			ctx.lineTo(sx + indexMap.scaleBarPx, sy + 1);
+			ctx.stroke();
+			ctx.fillStyle = '#475569';
+			ctx.font = '600 6.5px ui-monospace, SFMono-Regular, Menlo, monospace';
+			ctx.textAlign = 'left';
+			ctx.fillText(indexMap.scaleBarLabel, sx + indexMap.scaleBarPx + 3, sy + 2);
+			ctx.restore();
+		}
+	}
+
 	/** Draw crisp well/track header strip (shared by PNG and true-vector SVG export). */
-	function drawSectionHeader(ctx: Canvas2DLike, outW: number, headerH: number) {
+	function drawSectionHeader(
+		ctx: Canvas2DLike,
+		outW: number,
+		headerH: number,
+		opts: { forExport?: boolean } = {}
+	) {
+		const forExport = opts.forExport === true;
+
 		ctx.fillStyle = '#F8FAFC';
 		ctx.fillRect(0, 0, outW, headerH);
 
@@ -1249,19 +1573,44 @@
 		ctx.fillStyle = '#334155';
 		ctx.font = '700 9px ui-sans-serif, system-ui, sans-serif';
 		ctx.textAlign = 'center';
-		ctx.fillText(datumAxisLabel(), axisWidth / 2, 16);
+		ctx.fillText(datumAxisLabel(), axisWidth / 2, 18);
 
 		ctx.fillStyle = '#475569';
 		ctx.font = '600 8.5px ui-monospace, SFMono-Regular, Menlo, monospace';
-		ctx.fillText(`(${depthDisplay.unit})`, axisWidth / 2, 30);
+		ctx.fillText(`(${depthDisplay.unit})`, axisWidth / 2, 34);
 
 		ctx.fillStyle = '#64748B';
 		ctx.font = '500 7.5px ui-sans-serif, system-ui, sans-serif';
-		ctx.fillText(`${basisInfo.phi}/${basisInfo.sw}`, axisWidth / 2, 44);
+		ctx.fillText(`${basisInfo.phi}/${basisInfo.sw}`, axisWidth / 2, 50);
 
-		// Per-well header cells with subtrack names, scale limits & legend strokes
+		// Inter-well distance callouts across gutters
+		for (let i = 0; i < columns.length - 1; i++) {
+			const gap = interWellGaps[i];
+			const cL = columns[i];
+			const cR = columns[i + 1];
+			if (!gap?.distanceLabel || !cL || !cR) continue;
+			const x0 = cL.x + cL.width + 2;
+			const x1 = cR.x - 2;
+			if (x1 - x0 < 16) continue;
+			const midX = (x0 + x1) / 2;
+			const lineY = 26;
+			ctx.strokeStyle = '#94A3B8';
+			ctx.lineWidth = 0.8;
+			ctx.beginPath();
+			ctx.moveTo(x0, lineY);
+			ctx.lineTo(x1, lineY);
+			ctx.stroke();
+			ctx.fillStyle = '#475569';
+			ctx.font = '600 6.5px ui-monospace, SFMono-Regular, Menlo, monospace';
+			ctx.textAlign = 'center';
+			ctx.fillText(gap.distanceLabel, midX, lineY - 3);
+		}
+
+		// Per-well header cells with deviation badge, stacked 2-row scale limits & legend strokes
 		for (const col of columns) {
-			const isActive = workbench.wellId === col.well.well_name;
+			const isActive = !forExport && workbench.wellId === col.well.well_name;
+			const devBadge = wellDeviationMap.get(col.well.well_name) ?? null;
+
 			ctx.fillStyle = isActive ? '#EFF6FF' : '#FFFFFF';
 			ctx.fillRect(col.x, 0, col.width, headerH - 1);
 
@@ -1269,24 +1618,36 @@
 			ctx.lineWidth = 1;
 			ctx.strokeRect(col.x + 0.5, 0.5, col.width - 1, headerH - 1);
 
+			// Row 1: Well Name + optional Deviation Badge
 			ctx.fillStyle = isActive ? '#1D4ED8' : '#0F172A';
 			ctx.font = '700 10.5px ui-sans-serif, system-ui, sans-serif';
-			ctx.textAlign = 'center';
-			ctx.fillText(col.well.well_name, col.x + col.width / 2, 15);
+			ctx.textAlign = devBadge && col.width >= 115 ? 'left' : 'center';
+			ctx.fillText(
+				col.well.well_name,
+				devBadge && col.width >= 115 ? col.x + 5 : col.x + col.width / 2,
+				14.5
+			);
+
+			if (devBadge && col.width >= 95) {
+				ctx.fillStyle = '#6D28D9';
+				ctx.font = '700 6.8px ui-monospace, SFMono-Regular, Menlo, monospace';
+				ctx.textAlign = 'right';
+				ctx.fillText(devBadge.label, col.x + col.width - 4, 14);
+			}
 
 			// Subtrack divider line
 			ctx.strokeStyle = '#E2E8F0';
 			ctx.lineWidth = 0.75;
 			ctx.beginPath();
-			ctx.moveTo(col.x + 1, 21.5);
-			ctx.lineTo(col.x + col.width - 1, 21.5);
+			ctx.moveTo(col.x + 1, 20.5);
+			ctx.lineTo(col.x + col.width - 1, 20.5);
 			ctx.stroke();
 
 			for (const st of col.subtracks) {
 				if (st.width <= 4) continue;
 				ctx.save();
 				ctx.beginPath();
-				ctx.rect(st.x, 22, st.width, headerH - 23);
+				ctx.rect(st.x, 21, st.width, headerH - 22);
 				ctx.clip();
 
 				// Vertical subtrack separator
@@ -1294,28 +1655,48 @@
 					ctx.strokeStyle = '#E2E8F0';
 					ctx.lineWidth = 0.75;
 					ctx.beginPath();
-					ctx.moveTo(Math.round(st.x) + 0.5, 22);
+					ctx.moveTo(Math.round(st.x) + 0.5, 21);
 					ctx.lineTo(Math.round(st.x) + 0.5, headerH - 1);
 					ctx.stroke();
 				}
 
-				// Subtrack title
-				ctx.fillStyle = '#334155';
-				ctx.font = '600 7.5px ui-sans-serif, system-ui, sans-serif';
-				ctx.textAlign = 'center';
-				ctx.fillText(st.title, st.x + st.width / 2, 32);
+				if (st.scaleRows && st.scaleRows.length > 0) {
+					// Stacked 2-row scales (e.g., NPHI row + RHOB row) — zero collision!
+					st.scaleRows.slice(0, 2).forEach((row, rIdx) => {
+						const ry = rIdx === 0 ? 33 : 49;
+						ctx.fillStyle = row.color;
+						ctx.font = '700 6.5px ui-sans-serif, system-ui, sans-serif';
+						ctx.textAlign = 'center';
+						ctx.fillText(row.label, st.x + st.width / 2, ry - 4);
 
-				// Left / right scale limits (if subtrack is wide enough)
-				if (st.width >= 34 && (st.leftScale || st.rightScale)) {
-					ctx.fillStyle = '#64748B';
-					ctx.font = '500 7px ui-monospace, SFMono-Regular, Menlo, monospace';
-					if (st.leftScale) {
-						ctx.textAlign = 'left';
-						ctx.fillText(st.leftScale, st.x + 2, 43);
-					}
-					if (st.rightScale) {
-						ctx.textAlign = 'right';
-						ctx.fillText(st.rightScale, st.x + st.width - 2, 43);
+						if (st.width >= 38) {
+							ctx.font = '600 6.5px ui-monospace, SFMono-Regular, Menlo, monospace';
+							ctx.textAlign = 'left';
+							ctx.fillText(row.left, st.x + 2, ry + 4.5);
+							ctx.textAlign = 'right';
+							ctx.fillText(row.right, st.x + st.width - 2, ry + 4.5);
+						}
+					});
+				} else {
+					// Single-curve title + unit + left/right scales
+					ctx.fillStyle = '#334155';
+					ctx.font = '700 7.5px ui-sans-serif, system-ui, sans-serif';
+					ctx.textAlign = 'center';
+					const titleWithUnit =
+						st.unit && st.width >= 56 ? `${st.title} (${st.unit})` : st.title;
+					ctx.fillText(titleWithUnit, st.x + st.width / 2, 34);
+
+					if (st.width >= 30 && (st.leftScale || st.rightScale)) {
+						ctx.fillStyle = '#64748B';
+						ctx.font = '600 6.8px ui-monospace, SFMono-Regular, Menlo, monospace';
+						if (st.leftScale) {
+							ctx.textAlign = 'left';
+							ctx.fillText(st.leftScale, st.x + 2, 49);
+						}
+						if (st.rightScale) {
+							ctx.textAlign = 'right';
+							ctx.fillText(st.rightScale, st.x + st.width - 2, 49);
+						}
 					}
 				}
 
@@ -1341,13 +1722,426 @@
 		}
 	}
 
-	/** Export crisp high-DPI PNG composite (Canvas2D + SVG correlation overlay + well headers) */
-	export function exportSectionPng(filename: string = 'multi_well_section.png') {
-		if (!browser || !canvasEl || !svgEl) return;
+	/**
+	 * Render the vector overlay layer (depth axis, correlation polygons + centered zone names,
+	 * top correlation links, fault dividers, datum line, de-conflicted top labels with leaders,
+	 * compartment-wide continuous fluid contacts, and perforations) at any target height `hPx`.
+	 */
+	function drawSectionOverlay(ctx: Canvas2DLike, outW: number, hPx: number) {
+		const pH = Math.max(120, hPx - PAD_TOP - PAD_BOTTOM);
+		const ticks = computeYTicks(pH);
+		const [yMinD, yMaxD] = yDomain;
+
+		// Left Depth Axis Ticks & Labels
+		ctx.strokeStyle = '#CBD5E1';
+		ctx.lineWidth = 1;
+		ctx.beginPath();
+		ctx.moveTo(axisWidth, PAD_TOP);
+		ctx.lineTo(axisWidth, PAD_TOP + pH);
+		ctx.stroke();
+
+		for (const tk of ticks) {
+			ctx.strokeStyle = '#94A3B8';
+			ctx.lineWidth = 1;
+			ctx.beginPath();
+			ctx.moveTo(axisWidth - 4, tk.yPx);
+			ctx.lineTo(axisWidth, tk.yPx);
+			ctx.stroke();
+
+			ctx.fillStyle = '#475569';
+			ctx.font = '500 9.5px ui-monospace, SFMono-Regular, Menlo, monospace';
+			ctx.textAlign = 'end';
+			ctx.fillText(tk.label, axisWidth - 6, tk.yPx + 3);
+		}
+
+		// Clip plot overlays strictly to the well area
+		ctx.save();
+		ctx.beginPath();
+		ctx.rect(axisWidth, PAD_TOP, Math.max(1, outW - axisWidth), pH);
+		ctx.clip();
+
+		// 1. Tinted Stratigraphic Correlation Polygons + centered zone names
+		if (showCorrelationLines && showZoneShading) {
+			for (const poly of correlationPolygons) {
+				const cL = columns[poly.leftWellIdx];
+				const cR = columns[poly.rightWellIdx];
+				if (!cL || !cR) continue;
+				const xL = cL.x + cL.width;
+				const xR = cR.x;
+				const yTL = yToPxAt(poly.topLeft, pH);
+				const yTR = yToPxAt(poly.topRight, pH);
+				const yBR = yToPxAt(poly.botRight, pH);
+				const yBL = yToPxAt(poly.botLeft, pH);
+				const fullyInView =
+					poly.topLeft >= yMinD &&
+					poly.botLeft <= yMaxD &&
+					poly.topRight >= yMinD &&
+					poly.botRight <= yMaxD;
+
+				ctx.save();
+				ctx.globalAlpha = fullyInView ? 1 : 0.45;
+				ctx.fillStyle = poly.fillColor;
+				ctx.beginPath();
+				ctx.moveTo(xL, yTL);
+				ctx.lineTo(xR, yTR);
+				ctx.lineTo(xR, yBR);
+				ctx.lineTo(xL, yBL);
+				ctx.closePath();
+				ctx.fill();
+				ctx.restore();
+
+				// Centered zone name inside gutter polygon when tall & wide enough
+				const avgThickPx = (Math.abs(yBL - yTL) + Math.abs(yBR - yTR)) * 0.5;
+				const gapW = xR - xL;
+				const midY = (yTL + yTR + yBL + yBR) * 0.25;
+				if (avgThickPx >= 14 && gapW >= 26 && midY >= PAD_TOP + 8 && midY <= PAD_TOP + pH - 6) {
+					ctx.fillStyle = zoneCorrelationColor(poly.zoneName);
+					ctx.font = '700 7px ui-sans-serif, system-ui, sans-serif';
+					ctx.textAlign = 'center';
+					const maxChars = Math.max(3, Math.floor(gapW / 4.8));
+					ctx.fillText(poly.zoneName.slice(0, maxChars), (xL + xR) / 2, midY + 2.5);
+				}
+			}
+		}
+
+		// 2. Inter-Well Formation Top Correlation Lines
+		if (showCorrelationLines && showTops) {
+			for (const link of correlationLinks) {
+				const cL = columns[link.leftWellIdx];
+				const cR = columns[link.rightWellIdx];
+				if (!cL || !cR) continue;
+				const leftIn = link.yLeft >= yMinD && link.yLeft <= yMaxD;
+				const rightIn = link.yRight >= yMinD && link.yRight <= yMaxD;
+				const bothIn = leftIn && rightIn;
+				const oneIn = leftIn !== rightIn;
+
+				ctx.save();
+				ctx.strokeStyle = link.color;
+				ctx.lineWidth = bothIn ? 1.3 : oneIn ? 1.05 : 0.95;
+				ctx.globalAlpha = bothIn ? 0.78 : oneIn ? 0.36 : 0.2;
+				ctx.setLineDash(bothIn ? [] : oneIn ? [4, 3] : [3, 3]);
+				ctx.beginPath();
+				ctx.moveTo(cL.x + cL.width, yToPxAt(link.yLeft, pH));
+				ctx.lineTo(cR.x, yToPxAt(link.yRight, pH));
+				ctx.stroke();
+				ctx.restore();
+			}
+		}
+
+		// 3. Sealing Fault Block Vertical Dividers
+		for (const idx of faultBreakAfterIndices) {
+			const cL = columns[idx];
+			const cR = columns[idx + 1];
+			if (!cL || !cR) continue;
+			const fx = (cL.x + cL.width + cR.x) / 2;
+			ctx.save();
+			ctx.strokeStyle = '#4F46E5';
+			ctx.lineWidth = 1.6;
+			ctx.setLineDash([5, 3]);
+			ctx.beginPath();
+			ctx.moveTo(fx, PAD_TOP);
+			ctx.lineTo(fx, PAD_TOP + pH);
+			ctx.stroke();
+			ctx.setLineDash([]);
+			ctx.fillStyle = '#EEF2FF';
+			ctx.fillRect(fx - 15, PAD_TOP + 6, 30, 13);
+			ctx.strokeStyle = '#818CF8';
+			ctx.lineWidth = 0.8;
+			ctx.strokeRect(fx - 15, PAD_TOP + 6, 30, 13);
+			ctx.fillStyle = '#3730A3';
+			ctx.font = '700 7.5px ui-sans-serif, system-ui, sans-serif';
+			ctx.textAlign = 'center';
+			ctx.fillText('FAULT', fx, PAD_TOP + 15.5);
+			ctx.restore();
+		}
+
+		// 4. Flattening Datum Line (y = 0)
+		if (datumMode === 'flattened-top' || datumMode === 'flattened-fwl') {
+			const y0Px = yToPxAt(0, pH);
+			if (y0Px >= PAD_TOP && y0Px <= PAD_TOP + pH) {
+				ctx.save();
+				ctx.strokeStyle = '#2563EB';
+				ctx.lineWidth = 1.5;
+				ctx.setLineDash([6, 3]);
+				ctx.beginPath();
+				ctx.moveTo(axisWidth, y0Px);
+				ctx.lineTo(outW, y0Px);
+				ctx.stroke();
+				ctx.setLineDash([]);
+				ctx.fillStyle = '#EFF6FF';
+				ctx.fillRect(axisWidth + 4, y0Px - 12, 134, 12);
+				ctx.strokeStyle = '#93C5FD';
+				ctx.lineWidth = 0.7;
+				ctx.strokeRect(axisWidth + 4, y0Px - 12, 134, 12);
+				ctx.fillStyle = '#1D4ED8';
+				ctx.font = '700 8px ui-sans-serif, system-ui, sans-serif';
+				ctx.textAlign = 'left';
+				ctx.fillText(
+					datumMode === 'flattened-fwl'
+						? 'Datum: FWL (HAFWL = 0)'
+						: `Datum: ${flattenTopName || 'Top'}`,
+					axisWidth + 8,
+					y0Px - 3.5
+				);
+				ctx.restore();
+			}
+		}
+
+		// 5. Compartment-Wide Continuous Fluid Contacts (FWL / GOC spanning across gutters within fault block)
+		if (showContacts && useTvd) {
+			for (const span of fluidContactSpans) {
+				const cStart = columns[span.startWellIdx];
+				const cEnd = columns[span.endWellIdx];
+				if (!cStart || !cEnd) continue;
+				const cy = yToPxAt(span.depthVal, pH);
+				if (cy < PAD_TOP || cy > PAD_TOP + pH) continue;
+				const x0 = cStart.x;
+				const x1 = cEnd.x + cEnd.width;
+				const badgeText = `${span.type} ${depthFromMeters(span.rawTvd, depthDisplay.unit).toFixed(0)} ${depthDisplay.unit}`;
+				const badgeW = Math.max(48, badgeText.length * 4.7 + 8);
+
+				ctx.save();
+				ctx.strokeStyle = span.color;
+				ctx.lineWidth = span.type === 'FWL' ? 1.65 : 1.55;
+				ctx.setLineDash(span.type === 'FWL' ? [6, 3] : [4, 2]);
+				ctx.beginPath();
+				ctx.moveTo(x0, cy);
+				ctx.lineTo(x1, cy);
+				ctx.stroke();
+				ctx.setLineDash([]);
+
+				ctx.fillStyle = 'rgba(255, 255, 255, 0.9)';
+				ctx.fillRect(x1 - badgeW - 2, cy - 11.5, badgeW, 10.5);
+				ctx.strokeStyle = span.color;
+				ctx.lineWidth = 0.6;
+				ctx.strokeRect(x1 - badgeW - 2, cy - 11.5, badgeW, 10.5);
+				ctx.fillStyle = span.color;
+				ctx.font = '700 7.2px ui-monospace, SFMono-Regular, Menlo, monospace';
+				ctx.textAlign = 'right';
+				ctx.fillText(badgeText, x1 - 5, cy - 3.8);
+				ctx.restore();
+			}
+		}
+
+		// 6. Per-Well Formation Tops (de-conflicted), Other Contacts & Perforations
+		for (const col of columns) {
+			const w = col.well;
+			const datumRes = datumOffsets.get(w.well_name);
+			if (!datumRes || datumRes.missingDatum || datumRes.offset === null) continue;
+			const dOff = datumRes.offset;
+
+			// Formation Tops with anti-collision staggered labels + leader ticks
+			const topLayouts = computeDeconflictedTopsForColumn(col, pH);
+			for (const tl of topLayouts) {
+				ctx.save();
+				ctx.strokeStyle = tl.color;
+				ctx.lineWidth = 1.1;
+				ctx.setLineDash([3, 2]);
+				ctx.beginPath();
+				ctx.moveTo(col.x, tl.yPx);
+				ctx.lineTo(col.x + col.width, tl.yPx);
+				ctx.stroke();
+				ctx.setLineDash([]);
+
+				const labelX = tl.needsLeader ? col.x + 8 : col.x + 2;
+				if (tl.needsLeader) {
+					ctx.strokeStyle = tl.color;
+					ctx.lineWidth = 0.75;
+					ctx.beginPath();
+					ctx.moveTo(col.x + 1, tl.yPx);
+					ctx.lineTo(labelX, tl.labelYPx - 3.5);
+					ctx.stroke();
+				}
+
+				const pillW = Math.min(col.width - (labelX - col.x) - 4, Math.max(24, tl.label.length * 4.6 + 6));
+				ctx.fillStyle = 'rgba(255, 255, 255, 0.88)';
+				ctx.fillRect(labelX, tl.labelYPx - 9.5, pillW, 9.5);
+				ctx.fillStyle = tl.color;
+				ctx.font = '700 7.2px ui-sans-serif, system-ui, sans-serif';
+				ctx.textAlign = 'left';
+				ctx.fillText(tl.label, labelX + 2, tl.labelYPx - 2.3);
+				ctx.restore();
+			}
+
+			// Additional non-FWL/GOC contacts
+			if (showContacts && useTvd && w.has_tvd !== false) {
+				for (const ct of w.contacts ?? []) {
+					if (ct.tvd === null || !Number.isFinite(ct.tvd) || ['FWL', 'GOC'].includes(ct.type.toUpperCase())) {
+						continue;
+					}
+					const cy = yToPxAt(ct.tvd - dOff, pH);
+					if (cy < PAD_TOP || cy > PAD_TOP + pH) continue;
+					const cColor = ct.type.toUpperCase().includes('G') ? '#DC2626' : '#0284C7';
+					ctx.save();
+					ctx.strokeStyle = cColor;
+					ctx.lineWidth = 1.3;
+					ctx.setLineDash([3, 2]);
+					ctx.beginPath();
+					ctx.moveTo(col.x, cy);
+					ctx.lineTo(col.x + col.width, cy);
+					ctx.stroke();
+					ctx.setLineDash([]);
+					ctx.fillStyle = cColor;
+					ctx.font = '700 7px ui-sans-serif, system-ui, sans-serif';
+					ctx.textAlign = 'right';
+					ctx.fillText(ct.type, col.x + col.width - 4, cy - 2.5);
+					ctx.restore();
+				}
+			}
+
+			// Perforations strip on right edge
+			if (showPerfs && w.perforations?.length) {
+				for (const pf of w.perforations) {
+					const pTop = useTvd ? pf.top_tvd : pf.top;
+					const pBot = useTvd ? pf.bottom_tvd : pf.bottom;
+					if (pTop === null || pBot === null || !Number.isFinite(pTop) || !Number.isFinite(pBot)) continue;
+					const y1 = Math.max(PAD_TOP, yToPxAt(pTop - dOff, pH));
+					const y2 = Math.min(PAD_TOP + pH, yToPxAt(pBot - dOff, pH));
+					if (y2 <= y1) continue;
+					ctx.fillStyle = '#1E293B';
+					ctx.fillRect(col.x + col.width - 5, y1, 4, Math.max(2, y2 - y1));
+					ctx.strokeStyle = '#F59E0B';
+					ctx.lineWidth = 0.6;
+					ctx.strokeRect(col.x + col.width - 5, y1, 4, Math.max(2, y2 - y1));
+				}
+			}
+		}
+
+		ctx.restore();
+	}
+
+	/** Draw publication symbology legend strip at bottom of exported SVG/PNG. */
+	function drawExportLegendFooter(ctx: Canvas2DLike, outW: number, footerH: number) {
+		ctx.fillStyle = '#F8FAFC';
+		ctx.fillRect(0, 0, outW, footerH);
+		ctx.strokeStyle = '#CBD5E1';
+		ctx.lineWidth = 1;
+		ctx.beginPath();
+		ctx.moveTo(0, 0.5);
+		ctx.lineTo(outW, 0.5);
+		ctx.stroke();
+
+		const items: Array<{ kind: 'swatch' | 'line' | 'dash' | 'dot'; color: string; border?: string; label: string }> =
+			[];
+		if (preset === 'geological') {
+			items.push(
+				{ kind: 'swatch', color: '#FACC15', label: 'Sand / N-D HC Crossover' },
+				{ kind: 'swatch', color: '#18181B', label: 'Coal' },
+				{ kind: 'dash', color: '#2563EB', label: 'NPHI (v/v)' },
+				{ kind: 'line', color: '#DC2626', label: `RHOB (${rhobSpec.shortLabel} g/cc)` }
+			);
+			if (columns[0]?.subtracks.some((s) => s.id === 'rt')) {
+				items.push({ kind: 'line', color: '#B91C1C', label: 'RT (Ω·m, log)' });
+			}
+		} else if (preset === 'reservoir') {
+			items.push(
+				{ kind: 'line', color: '#1D4ED8', label: `${basisInfo.phi} (v/v)` },
+				{ kind: 'line', color: '#0F766E', label: 'PERM_TRANS (mD)' },
+				{ kind: 'swatch', color: '#15803D', label: 'Net Pay' },
+				{ kind: 'dot', color: '#0F172A', label: 'RCA Core' }
+			);
+		} else if (preset === 'qaqc') {
+			items.push(
+				{ kind: 'dash', color: '#64748B', label: `${qaqcCurve} Raw` },
+				{ kind: 'line', color: '#1D4ED8', label: `${qaqcCurve} Normalized` },
+				{ kind: 'swatch', color: '#DC2626', label: 'Badhole' }
+			);
+		} else {
+			items.push(
+				{ kind: 'swatch', color: '#16A34A', label: 'Oil (BVO)' },
+				{ kind: 'swatch', color: '#EF4444', label: 'Gas (BVG)' },
+				{ kind: 'dash', color: '#B91C1C', label: 'SHF Model' },
+				{ kind: 'line', color: '#DC2626', label: 'RT (Ω·m)' }
+			);
+		}
+
+		if (showContacts && useTvd) {
+			items.push({ kind: 'dash', color: '#1D4ED8', label: 'FWL' });
+		}
+		if (showPerfs) {
+			items.push({ kind: 'swatch', color: '#1E293B', border: '#F59E0B', label: 'Perforations' });
+		}
+		if (faultBreakAfterIndices.length > 0) {
+			items.push({ kind: 'dash', color: '#4F46E5', label: 'Sealing Fault' });
+		}
+
+		let curX = 12;
+		const midY = footerH / 2;
+		ctx.font = '600 8px ui-sans-serif, system-ui, sans-serif';
+		ctx.textAlign = 'left';
+
+		for (const it of items) {
+			const estW = 16 + it.label.length * 4.6 + 12;
+			if (curX + estW > outW - 90) break;
+
+			if (it.kind === 'swatch') {
+				ctx.fillStyle = it.color;
+				ctx.fillRect(curX, midY - 4, 10, 8);
+				if (it.border) {
+					ctx.strokeStyle = it.border;
+					ctx.lineWidth = 0.8;
+					ctx.strokeRect(curX, midY - 4, 10, 8);
+				}
+			} else if (it.kind === 'dot') {
+				ctx.beginPath();
+				ctx.arc(curX + 5, midY, 3, 0, Math.PI * 2);
+				ctx.fillStyle = it.color;
+				ctx.fill();
+			} else {
+				ctx.save();
+				ctx.strokeStyle = it.color;
+				ctx.lineWidth = 1.6;
+				ctx.setLineDash(it.kind === 'dash' ? [3, 2] : []);
+				ctx.beginPath();
+				ctx.moveTo(curX, midY);
+				ctx.lineTo(curX + 12, midY);
+				ctx.stroke();
+				ctx.restore();
+			}
+
+			ctx.fillStyle = '#334155';
+			ctx.fillText(it.label, curX + 15, midY + 2.8);
+			curX += estW;
+		}
+
+		ctx.fillStyle = '#94A3B8';
+		ctx.font = '500 7.5px ui-sans-serif, system-ui, sans-serif';
+		ctx.textAlign = 'right';
+		ctx.fillText('quick_pp Multi-Well Section', outW - 10, midY + 2.8);
+	}
+
+	function normalizeExportOpts(
+		arg: string | WellSectionExportOptions | undefined,
+		defaultFilename: string
+	): Required<WellSectionExportOptions> {
+		if (typeof arg === 'string') {
+			return {
+				filename: arg,
+				scale: 'detailed',
+				includeTitleAndLegend: true,
+				includeIndexMap: true
+			};
+		}
+		return {
+			filename: arg?.filename ?? defaultFilename,
+			scale: arg?.scale ?? 'detailed',
+			includeTitleAndLegend: arg?.includeTitleAndLegend ?? true,
+			includeIndexMap: arg?.includeIndexMap ?? true
+		};
+	}
+
+	/** Export crisp high-DPI publication PNG composite (shared vector pipeline at chosen vertical scale). */
+	export function exportSectionPng(arg?: string | WellSectionExportOptions) {
+		if (!browser) return;
+		const opts = normalizeExportOpts(arg, 'multi_well_section.png');
 		const dpr = 2;
+		const outW = Math.max(100, Math.floor(totalWidth));
+		const { plotHeightPx, scaleLabel } = resolveExportPlotHeight(yDomain, viewportHeight, opts.scale);
+		const titleH = opts.includeTitleAndLegend ? EXPORT_TITLE_H : 0;
 		const headerH = EXPORT_HEADER_H;
-		const outW = Math.floor(totalWidth);
-		const outH = Math.floor(viewportHeight + headerH);
+		const footerH = opts.includeTitleAndLegend ? EXPORT_FOOTER_H : 0;
+		const outH = titleH + headerH + plotHeightPx + footerH;
+
 		const outCanvas = document.createElement('canvas');
 		outCanvas.width = outW * dpr;
 		outCanvas.height = outH * dpr;
@@ -1358,64 +2152,78 @@
 		ctx.fillStyle = '#FFFFFF';
 		ctx.fillRect(0, 0, outW, outH);
 
-		drawSectionHeader(ctx, outW, headerH);
+		if (titleH > 0) {
+			drawExportTitleBanner(ctx, outW, titleH, scaleLabel, plotHeightPx, opts.includeIndexMap);
+		}
 
-		// Draw Canvas2D curves below header
-		ctx.drawImage(canvasEl, 0, headerH, outW, viewportHeight);
+		ctx.save();
+		ctx.translate(0, titleH);
+		drawSectionHeader(ctx, outW, headerH, { forExport: true });
+		ctx.restore();
 
-		// Rasterize SVG correlation overlay on top
-		const svgClone = svgEl.cloneNode(true) as SVGSVGElement;
-		svgClone.setAttribute('xmlns', 'http://www.w3.org/2000/svg');
-		const svgData = new XMLSerializer().serializeToString(svgClone);
-		const svgBlob = new Blob([svgData], { type: 'image/svg+xml;charset=utf-8' });
-		const url = URL.createObjectURL(svgBlob);
-		const img = new Image();
-		img.onload = () => {
-			ctx.drawImage(img, 0, headerH, outW, viewportHeight);
-			URL.revokeObjectURL(url);
-			const link = document.createElement('a');
-			link.download = filename;
-			link.href = outCanvas.toDataURL('image/png');
-			link.click();
-		};
-		img.onerror = () => {
-			URL.revokeObjectURL(url);
-			const link = document.createElement('a');
-			link.download = filename;
-			link.href = outCanvas.toDataURL('image/png');
-			link.click();
-		};
-		img.src = url;
+		ctx.save();
+		ctx.translate(0, titleH + headerH);
+		drawSectionScene(ctx, outW, plotHeightPx, { forExport: true });
+		drawSectionOverlay(ctx, outW, plotHeightPx);
+		ctx.restore();
+
+		if (footerH > 0) {
+			ctx.save();
+			ctx.translate(0, titleH + headerH + plotHeightPx);
+			drawExportLegendFooter(ctx, outW, footerH);
+			ctx.restore();
+		}
+
+		const link = document.createElement('a');
+		link.download = opts.filename;
+		link.href = outCanvas.toDataURL('image/png');
+		link.click();
 	}
 
-	/** Export true-vector publication SVG (vector header + vector curves/fills + vector correlation overlay) */
-	export function exportSectionSvg(filename: string = 'multi_well_section.svg') {
-		if (!browser || !svgEl) return;
-		const headerH = EXPORT_HEADER_H;
+	/** Export true-vector publication SVG (shared vector pipeline at chosen vertical scale). */
+	export function exportSectionSvg(arg?: string | WellSectionExportOptions) {
+		if (!browser) return;
+		const opts = normalizeExportOpts(arg, 'multi_well_section.svg');
 		const outW = Math.max(100, Math.floor(totalWidth));
-		const plotH = Math.max(120, Math.floor(viewportHeight));
+		const { plotHeightPx, scaleLabel } = resolveExportPlotHeight(yDomain, viewportHeight, opts.scale);
+		const titleH = opts.includeTitleAndLegend ? EXPORT_TITLE_H : 0;
+		const headerH = EXPORT_HEADER_H;
+		const footerH = opts.includeTitleAndLegend ? EXPORT_FOOTER_H : 0;
+
+		const titleRec = titleH > 0 ? new SvgCanvasRecorder('mw-ttl') : null;
+		if (titleRec) {
+			drawExportTitleBanner(titleRec, outW, titleH, scaleLabel, plotHeightPx, opts.includeIndexMap);
+		}
 
 		const headerRec = new SvgCanvasRecorder('mw-hdr');
-		drawSectionHeader(headerRec, outW, headerH);
+		drawSectionHeader(headerRec, outW, headerH, { forExport: true });
 
 		const curvesRec = new SvgCanvasRecorder('mw-sec');
-		drawSectionScene(curvesRec, outW, plotH);
+		drawSectionScene(curvesRec, outW, plotHeightPx, { forExport: true });
 
-		const svgClone = svgEl.cloneNode(true) as SVGSVGElement;
-		svgClone.setAttribute('xmlns', 'http://www.w3.org/2000/svg');
-		const overlayMarkup = new XMLSerializer().serializeToString(svgClone);
+		const overlayRec = new SvgCanvasRecorder('mw-ovl');
+		drawSectionOverlay(overlayRec, outW, plotHeightPx);
 
-		const title = `Multi-Well Section — ${preset} (${datumAxisLabel()}, ${depthDisplay.unit})`;
+		const footerRec = footerH > 0 ? new SvgCanvasRecorder('mw-ftr') : null;
+		if (footerRec) {
+			drawExportLegendFooter(footerRec, outW, footerH);
+		}
+
+		const title = `Multi-Well Section — ${presetLabel || preset} (${datumAxisLabel()}, ${depthDisplay.unit}, ${scaleLabel})`;
 		const svgText = composeWellSectionSvg({
 			width: outW,
+			titleHeight: titleH,
+			titleFragment: titleRec?.finalize(),
 			headerHeight: headerH,
-			plotHeight: plotH,
 			headerFragment: headerRec.finalize(),
+			plotHeight: plotHeightPx,
 			curvesFragment: curvesRec.finalize(),
-			overlaySvgMarkup: overlayMarkup,
+			overlayFragment: overlayRec.finalize(),
+			footerHeight: footerH,
+			footerFragment: footerRec?.finalize(),
 			title
 		});
-		downloadSvgString(filename, svgText);
+		downloadSvgString(opts.filename, svgText);
 	}
 </script>
 
@@ -1472,7 +2280,7 @@
 		{/each}
 
 		<g clip-path="url(#mw-section-plot-clip)">
-			<!-- 1. Stratigraphic Correlation Polygon Shading between adjacent wells (faded when off-screen) -->
+			<!-- 1. Stratigraphic Correlation Polygon Shading + Centered Zone Names -->
 			{#if showCorrelationLines && showZoneShading}
 				{#each correlationPolygons as poly, pIdx (`poly-${pIdx}`)}
 					{@const cL = columns[poly.leftWellIdx]}
@@ -1480,17 +2288,36 @@
 					{#if cL && cR}
 						{@const xL = cL.x + cL.width}
 						{@const xR = cR.x}
+						{@const yTL = yToPx(poly.topLeft)}
+						{@const yTR = yToPx(poly.topRight)}
+						{@const yBR = yToPx(poly.botRight)}
+						{@const yBL = yToPx(poly.botLeft)}
 						{@const [yMinD, yMaxD] = yDomain}
 						{@const fullyInView =
 							poly.topLeft >= yMinD &&
 							poly.botLeft <= yMaxD &&
 							poly.topRight >= yMinD &&
 							poly.botRight <= yMaxD}
+						{@const avgThickPx = (Math.abs(yBL - yTL) + Math.abs(yBR - yTR)) * 0.5}
+						{@const gapW = xR - xL}
+						{@const midY = (yTL + yTR + yBL + yBR) * 0.25}
 						<polygon
-							points="{xL},{yToPx(poly.topLeft)} {xR},{yToPx(poly.topRight)} {xR},{yToPx(poly.botRight)} {xL},{yToPx(poly.botLeft)}"
+							points="{xL},{yTL} {xR},{yTR} {xR},{yBR} {xL},{yBL}"
 							fill={poly.fillColor}
 							fill-opacity={fullyInView ? 1 : 0.45}
 						/>
+						{#if avgThickPx >= 14 && gapW >= 26 && midY >= PAD_TOP + 8 && midY <= PAD_TOP + plotHeight - 6}
+							<text
+								x={(xL + xR) / 2}
+								y={midY + 2.5}
+								text-anchor="middle"
+								fill={zoneCorrelationColor(poly.zoneName)}
+								font-size="7"
+								font-weight="700"
+							>
+								{poly.zoneName.slice(0, Math.max(3, Math.floor(gapW / 4.8)))}
+							</text>
+						{/if}
 					{/if}
 				{/each}
 			{/if}
@@ -1578,104 +2405,105 @@
 				{/if}
 			{/if}
 
-			<!-- 5. Per-Well Formation Tops, Fluid Contacts & Perforations -->
+			<!-- 5. Compartment-Wide Continuous Fluid Contacts (FWL / GOC spanning across gutters within fault block) -->
+			{#if showContacts && useTvd}
+				{#each fluidContactSpans as span, sIdx (`fc-${span.type}-${sIdx}`)}
+					{@const cStart = columns[span.startWellIdx]}
+					{@const cEnd = columns[span.endWellIdx]}
+					{#if cStart && cEnd}
+						{@const cy = yToPx(span.depthVal)}
+						{#if cy >= PAD_TOP && cy <= PAD_TOP + plotHeight}
+							{@const x0 = cStart.x}
+							{@const x1 = cEnd.x + cEnd.width}
+							{@const badgeText = `${span.type} ${depthFromMeters(span.rawTvd, depthDisplay.unit).toFixed(0)} ${depthDisplay.unit}`}
+							{@const badgeW = Math.max(48, badgeText.length * 4.7 + 8)}
+							<line
+								x1={x0}
+								y1={cy}
+								x2={x1}
+								y2={cy}
+								stroke={span.color}
+								stroke-width={span.type === 'FWL' ? '1.65' : '1.55'}
+								stroke-dasharray={span.type === 'FWL' ? '6 3' : '4 2'}
+							/>
+							<rect
+								x={x1 - badgeW - 2}
+								y={cy - 11.5}
+								width={badgeW}
+								height="10.5"
+								rx="1.5"
+								fill="rgba(255,255,255,0.9)"
+								stroke={span.color}
+								stroke-width="0.6"
+							/>
+							<text
+								x={x1 - 5}
+								y={cy - 3.8}
+								text-anchor="end"
+								fill={span.color}
+								font-size="7.2"
+								font-weight="700"
+								font-family="ui-monospace, SFMono-Regular, Menlo, monospace"
+							>
+								{badgeText}
+							</text>
+						{/if}
+					{/if}
+				{/each}
+			{/if}
+
+			<!-- 6. Per-Well Formation Tops (de-conflicted), Other Contacts & Perforations -->
 			{#each columns as col (col.well.well_name)}
 				{@const w = col.well}
 				{@const datumRes = datumOffsets.get(w.well_name)}
+				{@const topLayouts = liveTopLayoutsByWell.get(w.well_name) ?? []}
 				{#if datumRes && !datumRes.missingDatum && datumRes.offset !== null}
 					{@const dOff = datumRes.offset}
 
-					<!-- Formation Tops inside well column -->
-					{#if showTops && w.tops?.length}
-						{#each w.tops as top, tIdx (`${w.well_name}-top-${tIdx}`)}
-							{@const rawD = useTvd ? top.tvd : top.depth}
-							{#if rawD !== null && Number.isFinite(rawD)}
-								{@const ty = yToPx(rawD - dOff)}
-								{#if ty >= PAD_TOP && ty <= PAD_TOP + plotHeight}
-									{@const tCol = zoneCorrelationColor(top.name)}
-									<line
-										x1={col.x}
-										y1={ty}
-										x2={col.x + col.width}
-										y2={ty}
-										stroke={tCol}
-										stroke-width="1.15"
-										stroke-dasharray="3 2"
-									/>
-									<rect
-										x={col.x + 2}
-										y={ty - 10}
-										width={Math.min(col.width - 6, Math.max(26, top.name.length * 4.8 + 6))}
-										height="10"
-										rx="1.5"
-										fill="rgba(255,255,255,0.86)"
-									/>
-									<text
-										x={col.x + 4}
-										y={ty - 2.5}
-										fill={tCol}
-										font-size="7.5"
-										font-weight="700"
-									>
-										{top.name.slice(0, 16)}
-									</text>
-								{/if}
-							{/if}
-						{/each}
-					{/if}
+					<!-- Formation Tops inside well column (anti-collision staggered labels + leader ticks) -->
+					{#each topLayouts as tl (tl.id)}
+						{@const labelX = tl.needsLeader ? col.x + 8 : col.x + 2}
+						{@const pillW = Math.min(col.width - (labelX - col.x) - 4, Math.max(24, tl.label.length * 4.6 + 6))}
+						<line
+							x1={col.x}
+							y1={tl.yPx}
+							x2={col.x + col.width}
+							y2={tl.yPx}
+							stroke={tl.color}
+							stroke-width="1.1"
+							stroke-dasharray="3 2"
+						/>
+						{#if tl.needsLeader}
+							<line
+								x1={col.x + 1}
+								y1={tl.yPx}
+								x2={labelX}
+								y2={tl.labelYPx - 3.5}
+								stroke={tl.color}
+								stroke-width="0.75"
+							/>
+						{/if}
+						<rect
+							x={labelX}
+							y={tl.labelYPx - 9.5}
+							width={pillW}
+							height="9.5"
+							rx="1.5"
+							fill="rgba(255,255,255,0.88)"
+						/>
+						<text
+							x={labelX + 2}
+							y={tl.labelYPx - 2.3}
+							fill={tl.color}
+							font-size="7.2"
+							font-weight="700"
+						>
+							{tl.label}
+						</text>
+					{/each}
 
-					<!-- Fluid Contacts (strictly TVD-based; never shown in MD mode) -->
+					<!-- Additional non-FWL/GOC contacts -->
 					{#if showContacts && useTvd && w.has_tvd !== false}
-						{@const effFwl = wellEffectiveFwlMap.get(w.well_name) ?? null}
-						{@const effGoc = wellEffectiveGocMap.get(w.well_name) ?? null}
-						{#if effFwl !== null && Number.isFinite(effFwl)}
-							{@const fy = yToPx(effFwl - dOff)}
-							{#if fy >= PAD_TOP && fy <= PAD_TOP + plotHeight}
-								<line
-									x1={col.x}
-									y1={fy}
-									x2={col.x + col.width}
-									y2={fy}
-									stroke="#1D4ED8"
-									stroke-width="1.6"
-									stroke-dasharray="5 2"
-								/>
-								<text
-									x={col.x + col.width - 4}
-									y={fy - 3}
-									text-anchor="end"
-									fill="#1D4ED8"
-									font-size="7.5"
-									font-weight="700"
-								>
-									FWL {depthFromMeters(effFwl, depthDisplay.unit).toFixed(0)}
-								</text>
-							{/if}
-						{/if}
-						{#if effGoc !== null && Number.isFinite(effGoc)}
-							{@const gy = yToPx(effGoc - dOff)}
-							{#if gy >= PAD_TOP && gy <= PAD_TOP + plotHeight}
-								<line
-									x1={col.x}
-									y1={gy}
-									x2={col.x + col.width}
-									y2={gy}
-									stroke="#DC2626"
-									stroke-width="1.5"
-									stroke-dasharray="4 2"
-								/>
-								<text
-									x={col.x + col.width - 4}
-									y={gy - 3}
-									text-anchor="end"
-									fill="#DC2626"
-									font-size="7.5"
-									font-weight="700"
-								>
-									GOC {depthFromMeters(effGoc, depthDisplay.unit).toFixed(0)}
-								</text>
-							{/if}
-						{/if}
 						{#each w.contacts ?? [] as ct, cIdx (`${w.well_name}-ct-${cIdx}`)}
 							{#if ct.tvd !== null && Number.isFinite(ct.tvd) && !['FWL', 'GOC'].includes(ct.type.toUpperCase())}
 								{@const cy = yToPx(ct.tvd - dOff)}

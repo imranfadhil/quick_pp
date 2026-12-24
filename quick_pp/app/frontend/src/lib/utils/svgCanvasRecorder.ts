@@ -316,11 +316,12 @@ export class SvgCanvasRecorder implements Canvas2DLike {
 	}
 
 	save(): void {
+		this.flushPendingPath();
 		this.stack.push({
 			...this.state,
-			lineDash: [...this.state.lineDash],
-			openGroups: 0
+			lineDash: [...this.state.lineDash]
 		});
+		this.state.openGroups = 0;
 	}
 
 	restore(): void {
@@ -680,49 +681,89 @@ export interface ComposeWellSectionSvgOptions {
 	plotHeight: number;
 	headerFragment: RecordedSvgFragment;
 	curvesFragment: RecordedSvgFragment;
-	overlaySvgMarkup: string;
+	overlaySvgMarkup?: string;
+	overlayFragment?: RecordedSvgFragment;
+	titleHeight?: number;
+	titleFragment?: RecordedSvgFragment;
+	footerHeight?: number;
+	footerFragment?: RecordedSvgFragment;
 	title?: string;
 }
 
 /**
  * Compose a standalone, multi-layer publication SVG combining:
- *  1. Vector header strip (`#well-section-header`)
- *  2. Vector log curves, fills & markers (`#well-section-curves`)
- *  3. Vector correlation polygons, tops, contacts, faults & depth axis (`#well-section-overlay`)
+ *  - Optional publication title & index-map banner (`#well-section-title`)
+ *  - Vector header strip (`#well-section-header`)
+ *  - Vector log curves, fills & markers (`#well-section-curves`)
+ *  - Vector correlation polygons, tops, contacts, faults & depth axis (`#well-section-overlay`)
+ *  - Optional symbology legend footer (`#well-section-legend`)
  */
 export function composeWellSectionSvg(opts: ComposeWellSectionSvgOptions): string {
 	const width = Math.max(1, Math.floor(opts.width));
+	const titleH = Math.max(0, Math.floor(opts.titleHeight ?? 0));
 	const headerH = Math.max(0, Math.floor(opts.headerHeight));
 	const plotH = Math.max(1, Math.floor(opts.plotHeight));
-	const totalH = headerH + plotH;
+	const footerH = Math.max(0, Math.floor(opts.footerHeight ?? 0));
+	const totalH = titleH + headerH + plotH + footerH;
 
-	const overlayParts = splitSerializedSvgOverlay(opts.overlaySvgMarkup);
-	const overlayDefs = normalizeSvgRgbaAttributes(overlayParts.defs);
-	const overlayBody = normalizeSvgRgbaAttributes(overlayParts.body);
+	const headerY = titleH;
+	const plotY = titleH + headerH;
+	const footerY = titleH + headerH + plotH;
+
+	let overlayDefs = '';
+	let overlayLines: string[] = [];
+	if (opts.overlayFragment) {
+		overlayDefs = opts.overlayFragment.defs.join('\n    ');
+		overlayLines = opts.overlayFragment.body.map((line) => `    ${line}`);
+	} else if (opts.overlaySvgMarkup) {
+		const overlayParts = splitSerializedSvgOverlay(opts.overlaySvgMarkup);
+		overlayDefs = normalizeSvgRgbaAttributes(overlayParts.defs);
+		const overlayBody = normalizeSvgRgbaAttributes(overlayParts.body);
+		if (overlayBody) overlayLines = [`    ${overlayBody}`];
+	}
 
 	const allDefs = [
+		...(opts.titleFragment?.defs ?? []),
 		...opts.headerFragment.defs,
 		...opts.curvesFragment.defs,
-		...(overlayDefs ? [overlayDefs] : [])
+		...(overlayDefs ? [overlayDefs] : []),
+		...(opts.footerFragment?.defs ?? [])
 	].filter(Boolean);
 
 	const titleTag = opts.title ? `  <title>${escapeXml(opts.title)}</title>\n` : '';
 	const defsBlock =
 		allDefs.length > 0 ? `  <defs>\n    ${allDefs.join('\n    ')}\n  </defs>\n` : '';
 
+	const layers: string[] = [];
+	if (titleH > 0 && opts.titleFragment) {
+		layers.push(`  <g id="well-section-title">`);
+		layers.push(...opts.titleFragment.body.map((line) => `    ${line}`));
+		layers.push(`  </g>`);
+	}
+	layers.push(
+		headerY > 0
+			? `  <g id="well-section-header" transform="translate(0, ${headerY})">`
+			: `  <g id="well-section-header">`
+	);
+	layers.push(...opts.headerFragment.body.map((line) => `    ${line}`));
+	layers.push(`  </g>`);
+	layers.push(`  <g id="well-section-curves" transform="translate(0, ${plotY})">`);
+	layers.push(...opts.curvesFragment.body.map((line) => `    ${line}`));
+	layers.push(`  </g>`);
+	layers.push(`  <g id="well-section-overlay" transform="translate(0, ${plotY})">`);
+	layers.push(...overlayLines);
+	layers.push(`  </g>`);
+	if (footerH > 0 && opts.footerFragment) {
+		layers.push(`  <g id="well-section-legend" transform="translate(0, ${footerY})">`);
+		layers.push(...opts.footerFragment.body.map((line) => `    ${line}`));
+		layers.push(`  </g>`);
+	}
+
 	return [
 		'<?xml version="1.0" encoding="UTF-8"?>',
 		`<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${totalH}" viewBox="0 0 ${width} ${totalH}" font-family="ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, sans-serif">`,
 		`${titleTag}${defsBlock}  <rect x="0" y="0" width="${width}" height="${totalH}" fill="#FFFFFF"/>`,
-		`  <g id="well-section-header">`,
-		...opts.headerFragment.body.map((line) => `    ${line}`),
-		`  </g>`,
-		`  <g id="well-section-curves" transform="translate(0, ${headerH})">`,
-		...opts.curvesFragment.body.map((line) => `    ${line}`),
-		`  </g>`,
-		`  <g id="well-section-overlay" transform="translate(0, ${headerH})">`,
-		...(overlayBody ? [`    ${overlayBody}`] : []),
-		`  </g>`,
+		...layers,
 		'</svg>'
 	].join('\n');
 }

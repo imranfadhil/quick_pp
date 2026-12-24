@@ -29976,7 +29976,7 @@ class WorkspaceStickPlotRequest(BaseModel):
 
 
 _SECTION_PRESET_CURVES: Dict[str, set[str]] = {
-    "geological": {"gr", "vclay", "vcoal", "nphi", "rhob", "badhole"},
+    "geological": {"gr", "vclay", "vcoal", "nphi", "rhob", "rt", "badhole"},
     "qaqc": {"gr", "qaqc_raw", "qaqc_norm", "badhole"},
     "reservoir": {
         "gr",
@@ -31378,6 +31378,17 @@ def workspace_stick_plot(
                                 pd.to_numeric(
                                     sub[nphi_c_tmp], errors="coerce"
                                 ).to_numpy(dtype=float)
+                            )
+                        rt_c_geo = _first_present(
+                            sub,
+                            ("RT", "RD", "RDEP", "RDEEP", "LLD", "RILD", "RESD", "ILD"),
+                        )
+                        if rt_c_geo:
+                            rt_pos_geo = pd.to_numeric(
+                                sub[rt_c_geo], errors="coerce"
+                            ).clip(lower=1e-3)
+                            env_arrays.append(
+                                np.log10(rt_pos_geo.to_numpy(dtype=float))
                             )
                     elif preset_key == "fluid":
                         if "BVO" in sub.columns:

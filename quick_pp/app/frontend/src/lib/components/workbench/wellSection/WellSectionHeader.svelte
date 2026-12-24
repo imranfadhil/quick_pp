@@ -6,7 +6,9 @@
 	import { satBasisCurves } from '$lib/utils/satBasis';
 	import {
 		type FaultBlockSpan,
+		type InterWellGapSpec,
 		type WellDatumResolution,
+		type WellDeviationBadge,
 		type WellSectionPreset,
 		type WellSectionWellData
 	} from '$lib/utils/multiWellSection';
@@ -20,8 +22,16 @@
 			x: number;
 			width: number;
 			title: string;
+			unit?: string;
 			leftScale: string;
 			rightScale: string;
+			scaleRows?: Array<{
+				label: string;
+				left: string;
+				right: string;
+				color: string;
+				dashed?: boolean;
+			}>;
 			accentClass: string;
 			legendBars: Array<{ color: string; dashed?: boolean; title: string }>;
 		}>;
@@ -30,6 +40,8 @@
 	interface Props {
 		columns: WellColumnLayout[];
 		faultBlockSpans: FaultBlockSpan[];
+		interWellGaps?: InterWellGapSpec[];
+		wellDeviationMap?: Map<string, WellDeviationBadge | null>;
 		datumOffsets: Map<string, WellDatumResolution>;
 		wellKpis: Map<
 			string,
@@ -56,6 +68,8 @@
 	let {
 		columns,
 		faultBlockSpans,
+		interWellGaps = [],
+		wellDeviationMap = new Map(),
 		datumOffsets,
 		wellKpis,
 		preset,
@@ -109,7 +123,7 @@
 	{/if}
 
 	<!-- Main Per-Well Track Header Strip -->
-	<div class="relative h-[80px] border-b border-[var(--border-hairline)] bg-[var(--bg-surface)]">
+	<div class="relative h-[88px] border-b border-[var(--border-hairline)] bg-[var(--bg-surface)]">
 		<!-- Depth Axis Column Header -->
 		<div
 			style="width: {axisWidth}px;"
@@ -140,6 +154,24 @@
 			{@const isActive = workbench.wellId === w.well_name}
 			{@const kpi = wellKpis.get(w.well_name)}
 			{@const datumRes = datumOffsets.get(w.well_name)}
+			{@const devBadge = wellDeviationMap.get(w.well_name) ?? null}
+			{@const rightGap = interWellGaps[wIdx]}
+			{#if rightGap && rightGap.distanceLabel && columns[wIdx + 1]}
+				{@const gapX = col.x + col.width}
+				{@const gapW = Math.max(12, columns[wIdx + 1].x - gapX)}
+				<div
+					style="left: {gapX}px; width: {gapW}px;"
+					title="Surface inter-well spacing ({w.well_name} ↔ {columns[wIdx + 1].well.well_name}): {rightGap.distanceLabel}"
+					class="pointer-events-none absolute inset-y-0 flex flex-col items-center justify-center px-0.5 text-center"
+				>
+					<span class="mono-num truncate text-[6.5px] font-semibold text-slate-500">
+						{rightGap.distanceLabel}
+					</span>
+					<div class="mt-0.5 flex w-full items-center">
+						<span class="h-[1px] flex-1 bg-slate-300"></span>
+					</div>
+				</div>
+			{/if}
 			<div
 				style="left: {col.x}px; width: {col.width}px;"
 				class="absolute inset-y-0 flex flex-col justify-between overflow-hidden border-x px-1 py-0.5 transition-colors {isActive
@@ -224,6 +256,15 @@
 						</span>
 					{/if}
 
+					{#if devBadge}
+						<span
+							class="mono-num shrink-0 rounded-2xs bg-violet-50 px-1 py-[1px] font-semibold text-violet-700"
+							title={devBadge.detail}
+						>
+							{devBadge.label}
+						</span>
+					{/if}
+
 					{#if workbench.selectedZones.length > 0 && kpi}
 						<span
 							class="mono-num shrink-0 rounded-2xs px-1 py-[1px] font-semibold {kpi.matchedZoneCount > 0
@@ -282,7 +323,7 @@
 				</div>
 
 				<!-- Row 4: Micro-Track Scale Legends (aligned 1:1 with Canvas2D subtracks) -->
-				<div class="relative h-[22px] w-full">
+				<div class="relative h-[30px] w-full">
 					{#each col.subtracks as st, stIdx (st.id)}
 						{@const relLeft = st.x - col.x - 4}
 						<div
@@ -291,15 +332,31 @@
 								? 'border-l border-slate-200/90 pl-0.5'
 								: 'pr-0.5'}"
 						>
-							<div
-								class="mono-num flex items-center justify-between text-[6.5px] leading-none font-semibold"
-							>
-								<span class="text-slate-500">{st.leftScale}</span>
-								<span class="truncate px-0.5 font-sans font-bold {st.accentClass}">
-									{st.title}
-								</span>
-								<span class="text-slate-500">{st.rightScale}</span>
-							</div>
+							{#if st.scaleRows && st.scaleRows.length > 0}
+								<div class="flex flex-col gap-[1px]">
+									{#each st.scaleRows as row, rIdx (rIdx)}
+										<div
+											class="mono-num flex items-center justify-between text-[6px] leading-none font-semibold"
+											style="color: {row.color};"
+											title="{row.label}: {row.left} → {row.right}"
+										>
+											<span>{row.left}</span>
+											<span class="truncate px-0.5 font-sans font-bold opacity-85">{row.label}</span>
+											<span>{row.right}</span>
+										</div>
+									{/each}
+								</div>
+							{:else}
+								<div
+									class="mono-num flex items-center justify-between text-[6.5px] leading-none font-semibold"
+								>
+									<span class="text-slate-500">{st.leftScale}</span>
+									<span class="truncate px-0.5 font-sans font-bold {st.accentClass}">
+										{st.title}
+									</span>
+									<span class="text-slate-500">{st.rightScale}</span>
+								</div>
+							{/if}
 							<div class="mt-[2px] flex w-full items-center gap-0.5">
 								{#each st.legendBars as bar, bIdx (bIdx)}
 									<div
