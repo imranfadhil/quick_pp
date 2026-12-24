@@ -28,10 +28,13 @@ export interface BqvRwSettings {
 
 export type BqvIntervalMode = 'selection' | 'zone' | 'depth';
 
+export type BqvClayBasis = 'dry_bulk' | 'matrix_normalized' | 'wet_shale';
+
 export interface BqvIntervalResolution {
 	indices: number[];
 	source: 'pinned' | 'brush' | 'zone' | 'depth' | 'all';
 	label: string;
+	excludedAboveFwlCount: number;
 }
 
 export interface BqvCalibrationIntervalOptions {
@@ -43,6 +46,33 @@ export interface BqvCalibrationIntervalOptions {
 	bottomDepthM?: number | null;
 	depths: readonly number[];
 	resolveZoneAtDepth?: (depth: number) => string;
+	/** Optional Free Water Level (same depth units as `depths`). When `belowFwlOnly` is true, samples shallower than `fwlM` are excluded. */
+	fwlM?: number | null;
+	belowFwlOnly?: boolean;
+}
+
+export interface BqvDryClayResolution {
+	values: number[];
+	label: string;
+	basis: BqvClayBasis;
+	usedVshaleFallback: boolean;
+}
+
+export interface ClayMineralogyCecBand {
+	label: string;
+	rangeHint: string;
+	inTypicalRange: boolean;
+}
+
+export interface BqvMStarDiagnostic {
+	freeIntercept: number | null;
+	freeSlope: number | null;
+	targetIntercept: number | null;
+	interceptPctDiff: number | null;
+	cleanSandM: number | null;
+	cleanSandCount: number;
+	suggestedM: number | null;
+	status: 'ok' | 'warn' | 'insufficient';
 }
 
 export function getBqvFitIndices(
@@ -66,8 +96,39 @@ export function resolveBqvCalibrationIndices(
 		topDepthM,
 		bottomDepthM,
 		depths,
-		resolveZoneAtDepth
+		resolveZoneAtDepth,
+		fwlM,
+		belowFwlOnly
 	} = options;
+
+	const applyFwlGuard = (
+		baseIndices: number[],
+		source: BqvIntervalResolution['source'],
+		baseLabel: string
+	): BqvIntervalResolution => {
+		const enforceFwl =
+			Boolean(belowFwlOnly) && fwlM !== null && fwlM !== undefined && Number.isFinite(fwlM) && fwlM > 0;
+		if (!enforceFwl) {
+			return { indices: baseIndices, source, label: baseLabel, excludedAboveFwlCount: 0 };
+		}
+		const filtered: number[] = [];
+		let excludedAboveFwlCount = 0;
+		for (const idx of baseIndices) {
+			const d = depths[idx];
+			if (!Number.isFinite(d)) continue;
+			if (d < fwlM!) {
+				excludedAboveFwlCount++;
+				continue;
+			}
+			filtered.push(idx);
+		}
+		return {
+			indices: filtered,
+			source,
+			label: excludedAboveFwlCount > 0 ? `${baseLabel} (below FWL)` : baseLabel,
+			excludedAboveFwlCount
+		};
+	};
 
 	if (mode === 'zone') {
 		if (selectedZone && resolveZoneAtDepth) {
@@ -75,17 +136,9 @@ export function resolveBqvCalibrationIndices(
 				const d = depths[idx];
 				return Number.isFinite(d) && resolveZoneAtDepth(d) === selectedZone;
 			});
-			return {
-				indices,
-				source: 'zone',
-				label: `Zone: ${selectedZone}`
-			};
+			return applyFwlGuard(indices, 'zone', `Zone: ${selectedZone}`);
 		}
-		return {
-			indices: visibleIndices,
-			source: 'all',
-			label: 'All visible samples'
-		};
+		return applyFwlGuard(visibleIndices, 'all', 'All visible samples');
 	}
 
 	if (mode === 'depth') {
@@ -102,42 +155,303 @@ export function resolveBqvCalibrationIndices(
 				if (maxD !== null && d > maxD) return false;
 				return true;
 			});
-			return {
-				indices,
-				source: 'depth',
-				label: 'Depth interval'
-			};
+			return applyFwlGuard(indices, 'depth', 'Depth interval');
 		}
-		return {
-			indices: visibleIndices,
-			source: 'all',
-			label: 'All visible samples'
-		};
+		return applyFwlGuard(visibleIndices, 'all', 'All visible samples');
 	}
 
 	// Default: 'selection' mode
 	// Live brush previews immediately; otherwise a pinned selection stays locked even after clearing the brush.
 	if (brushedIndices.size > 0) {
-		return {
-			indices: visibleIndices.filter((idx) => brushedIndices.has(idx)),
-			source: 'brush',
-			label: 'Live selection'
-		};
+		return applyFwlGuard(
+			visibleIndices.filter((idx) => brushedIndices.has(idx)),
+			'brush',
+			'Live selection'
+		);
 	}
 
 	if (pinnedIndices && pinnedIndices.length > 0) {
 		const pinnedSet = new Set(pinnedIndices);
+		return applyFwlGuard(
+			visibleIndices.filter((idx) => pinnedSet.has(idx)),
+			'pinned',
+			'Pinned selection'
+		);
+	}
+
+	return applyFwlGuard(visibleIndices, 'all', 'All visible samples');
+}
+
+/**
+ * Resolve bulk dry-clay volume fraction `Vcl,dry` aligned with the backend
+ * Waxman-Smits `estimate_qv(vclay_ws_dry, phit, ...)` basis in `workspace.py`:
+ * - Lithology `VCLAY` is matrix-normalized -> `Vcl,dry = VCLAY * (1 - PHIT)`
+ * - Thomas-Stieber `VSH_DIS` is bulk wet-shale dispersed fraction -> inside the sand lamina,
+ *   `V_dis_sand = VSH_DIS / max(1 - VSH_LAM, 0.02)` and `Vcl,dry = V_dis_sand * (1 - PHIT_SH)`.
+ * - Fallback `VSHALE` (wet-shale bulk) -> `Vcl,dry = VSHALE * (1 - PHIT_SH)`.
+ */
+export function buildBqvDryClayCurve(options: {
+	vclay?: readonly number[];
+	vshale?: readonly number[];
+	phit: readonly number[];
+	useTs?: boolean;
+	vshDis?: readonly number[];
+	vshLam?: readonly number[];
+	phitSh?: readonly number[];
+}): BqvDryClayResolution {
+	const { vclay, vshale, phit, useTs = false, vshDis, vshLam, phitSh } = options;
+	const hasVclay = Boolean(vclay && vclay.some((v) => Number.isFinite(v)));
+	const hasVshDis = Boolean(useTs && vshDis && vshDis.some((v) => Number.isFinite(v)));
+	const len = Math.max(phit.length, vclay?.length ?? 0, vshale?.length ?? 0, vshDis?.length ?? 0);
+	const values = new Array<number>(len).fill(Number.NaN);
+
+	for (let i = 0; i < len; i++) {
+		const phi = phit[i];
+		const pshRaw = phitSh?.[i];
+		const psh =
+			pshRaw !== undefined && Number.isFinite(pshRaw)
+				? Math.min(Math.max(pshRaw, 0), 0.8)
+				: 0.15;
+		const oneMinusPsh = Math.max(1 - psh, 0.2);
+
+		if (hasVshDis && vshDis && Number.isFinite(vshDis[i])) {
+			const vlamRaw = vshLam?.[i];
+			const vlam =
+				vlamRaw !== undefined && Number.isFinite(vlamRaw)
+					? Math.min(Math.max(vlamRaw, 0), 0.99)
+					: 0;
+			const vDisSandWet = Math.min(Math.max(vshDis[i] / Math.max(1 - vlam, 0.02), 0), 1);
+			values[i] = Math.min(Math.max(vDisSandWet * oneMinusPsh, 0), 1);
+			continue;
+		}
+
+		if (hasVclay && vclay && Number.isFinite(vclay[i])) {
+			if (Number.isFinite(phi)) {
+				const phiClamped = Math.min(Math.max(phi, 0), 1);
+				const vclClamped = Math.min(Math.max(vclay[i], 0), 1);
+				values[i] = Math.min(Math.max(vclClamped * (1 - phiClamped), 0), 1);
+			}
+			continue;
+		}
+
+		if (vshale && Number.isFinite(vshale[i])) {
+			const vshClamped = Math.min(Math.max(vshale[i], 0), 1);
+			values[i] = Math.min(Math.max(vshClamped * oneMinusPsh, 0), 1);
+		}
+	}
+
+	if (hasVshDis) {
 		return {
-			indices: visibleIndices.filter((idx) => pinnedSet.has(idx)),
-			source: 'pinned',
-			label: 'Pinned selection'
+			values,
+			label: 'Vcl,dry (TS)',
+			basis: 'wet_shale',
+			usedVshaleFallback: false
+		};
+	}
+	if (hasVclay) {
+		return {
+			values,
+			label: 'Vcl,dry',
+			basis: 'matrix_normalized',
+			usedVshaleFallback: false
+		};
+	}
+	return {
+		values,
+		label: 'Vsh,dry (fallback)',
+		basis: 'wet_shale',
+		usedVshaleFallback: true
+	};
+}
+
+/**
+ * Juhasz (1981) equivalent clay counterion conductance B(T, Rw) [(S/m)/(meq/cm^3)].
+ * Matches `quick_pp.saturation.estimate_b_waxman_smits` (non-negative numerator clamp).
+ */
+export function estimateBWaxmanSmitsJuhasz(tempC: number, rw: number): number {
+	if (!Number.isFinite(tempC) || !Number.isFinite(rw)) return Number.NaN;
+	const rwSafe = Math.max(rw, 1e-6);
+	const num = Math.max(-1.28 + 0.225 * tempC - 0.0004059 * tempC * tempC, 0);
+	const denom = Math.max(1 + (0.045 * tempC - 0.27) * Math.pow(rwSafe, 1.23), 1e-6);
+	return num / denom;
+}
+
+/**
+ * Return the median finite depth of `indices` (for centering BQv temperature/Rw reference
+ * on the active water-leg calibration interval), falling back to `fallbackDepth`.
+ */
+export function computeCalibrationMedianDepth(
+	indices: readonly number[],
+	depths: readonly number[],
+	fallbackDepth: number
+): number {
+	const vals: number[] = [];
+	for (const idx of indices) {
+		const d = depths[idx];
+		if (Number.isFinite(d)) vals.push(d);
+	}
+	if (vals.length === 0) return fallbackDepth;
+	vals.sort((a, b) => a - b);
+	const mid = Math.floor(vals.length / 2);
+	const med = vals.length % 2 === 1 ? vals[mid] : 0.5 * (vals[mid - 1] + vals[mid]);
+	return Number(med.toFixed(1));
+}
+
+/**
+ * Literature-based dry-clay CEC sanity band (Waxman & Smits 1968; Juhasz 1981; Ellis & Singer 2007).
+ */
+export function classifyClayMineralogyCec(cecMeqPerG: number): ClayMineralogyCecBand {
+	if (!Number.isFinite(cecMeqPerG) || cecMeqPerG < 0.01) {
+		return { label: 'Below typical clay range', rangeHint: '< 0.01 meq/g', inTypicalRange: false };
+	}
+	if (cecMeqPerG <= 0.15) {
+		return { label: 'Kaolinite-dominant', rangeHint: '0.03–0.15 meq/g', inTypicalRange: true };
+	}
+	if (cecMeqPerG <= 0.4) {
+		return { label: 'Illite / mixed illite–kaolinite', rangeHint: '0.10–0.40 meq/g', inTypicalRange: true };
+	}
+	if (cecMeqPerG <= 0.8) {
+		return { label: 'Mixed-layer illite/smectite', rangeHint: '0.40–0.80 meq/g', inTypicalRange: true };
+	}
+	if (cecMeqPerG <= 1.5) {
+		return { label: 'Smectite-dominant', rangeHint: '0.80–1.50 meq/g', inTypicalRange: true };
+	}
+	return { label: 'Above typical smectite range', rangeHint: '> 1.50 meq/g', inTypicalRange: false };
+}
+
+/**
+ * Diagnose m* circularity on the BQv Cwa vs Vcl,dry/PHIT crossplot by:
+ * 1) Comparing the free-intercept OLS fit against the expected clean-sand intercept 1/(a*Rw).
+ * 2) Computing clean-sand water-leg m* directly on low-clay samples (Vcl,dry <= 0.10).
+ * 3) Iterating m* via bounded bisection so the free-intercept Cwa intercept matches 1/(a*Rw).
+ */
+export function diagnoseBqvMStarConsistency(
+	rt: readonly number[],
+	phit: readonly number[],
+	vclayDry: readonly number[],
+	depths: readonly number[],
+	indices: readonly number[],
+	targetIntercept: number,
+	currentM: number,
+	a: number,
+	excludeFlags?: ResolvedSampleFlags
+): BqvMStarDiagnostic {
+	const freeFit = fitBqvCrossplot(
+		rt as number[],
+		phit as number[],
+		vclayDry as number[],
+		depths as number[],
+		indices as number[],
+		currentM,
+		excludeFlags
+	);
+	if (
+		freeFit.points.length < 2 ||
+		freeFit.intercept === null ||
+		!Number.isFinite(targetIntercept) ||
+		targetIntercept <= 0
+	) {
+		return {
+			freeIntercept: freeFit.intercept,
+			freeSlope: freeFit.slope,
+			targetIntercept: Number.isFinite(targetIntercept) ? targetIntercept : null,
+			interceptPctDiff: null,
+			cleanSandM: null,
+			cleanSandCount: 0,
+			suggestedM: null,
+			status: 'insufficient'
 		};
 	}
 
+	const interceptPctDiff = ((freeFit.intercept - targetIntercept) / targetIntercept) * 100;
+
+	// Clean-sand water-leg m* on low-clay points (Vcl,dry <= 0.10)
+	const rwTarget = a > 0 ? 1 / (a * targetIntercept) : Number.NaN;
+	const cleanMs: number[] = [];
+	if (Number.isFinite(rwTarget) && rwTarget > 0) {
+		for (const pt of freeFit.points) {
+			const vcl = vclayDry[pt.index];
+			const phi = phit[pt.index];
+			const res = rt[pt.index];
+			if (
+				Number.isFinite(vcl) &&
+				vcl <= 0.1 &&
+				Number.isFinite(phi) &&
+				phi > 0.03 &&
+				phi < 0.99 &&
+				Number.isFinite(res) &&
+				res > 0
+			) {
+				const mClean = Math.log((a * rwTarget) / res) / Math.log(phi);
+				if (Number.isFinite(mClean) && mClean >= 1.2 && mClean <= 3.5) {
+					cleanMs.push(mClean);
+				}
+			}
+		}
+	}
+	cleanMs.sort((x, y) => x - y);
+	const cleanSandM =
+		cleanMs.length > 0
+			? cleanMs.length % 2 === 1
+				? cleanMs[Math.floor(cleanMs.length / 2)]
+				: 0.5 * (cleanMs[cleanMs.length / 2 - 1] + cleanMs[cleanMs.length / 2])
+			: null;
+
+	// Iterate m* so free-intercept Cwa intercept equals 1/(a*Rw).
+	// Since phi < 1, Cwa = 1/(Rt * phi^m) increases strictly with m, so freeIntercept(m) is generally increasing.
+	const evalInterceptDiff = (mTry: number): number | null => {
+		const f = fitBqvCrossplot(
+			rt as number[],
+			phit as number[],
+			vclayDry as number[],
+			depths as number[],
+			indices as number[],
+			mTry,
+			excludeFlags
+		);
+		if (f.intercept === null || !Number.isFinite(f.intercept)) return null;
+		return f.intercept - targetIntercept;
+	};
+
+	let suggestedM: number | null = null;
+	const loM = 1.2;
+	const hiM = 3.5;
+	const fLo = evalInterceptDiff(loM);
+	const fHi = evalInterceptDiff(hiM);
+	if (fLo !== null && fHi !== null && fLo * fHi <= 0) {
+		let aM = loM;
+		let bM = hiM;
+		let fa = fLo;
+		for (let iter = 0; iter < 32; iter++) {
+			const mid = 0.5 * (aM + bM);
+			const fMid = evalInterceptDiff(mid);
+			if (fMid === null) break;
+			if (Math.abs(fMid) / targetIntercept < 1e-4) {
+				suggestedM = mid;
+				break;
+			}
+			if (fa * fMid <= 0) {
+				bM = mid;
+			} else {
+				aM = mid;
+				fa = fMid;
+			}
+			suggestedM = mid;
+		}
+	}
+
+	const status: BqvMStarDiagnostic['status'] =
+		Math.abs(interceptPctDiff) <= 15 && freeFit.intercept > 0 ? 'ok' : 'warn';
+
 	return {
-		indices: visibleIndices,
-		source: 'all',
-		label: 'All visible samples'
+		freeIntercept: freeFit.intercept,
+		freeSlope: freeFit.slope,
+		targetIntercept,
+		interceptPctDiff,
+		cleanSandM,
+		cleanSandCount: cleanMs.length,
+		suggestedM,
+		status
 	};
 }
 

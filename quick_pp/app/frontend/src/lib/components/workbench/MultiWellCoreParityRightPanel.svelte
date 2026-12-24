@@ -15,19 +15,9 @@
 		recommendedActionLabel,
 		statusBadgeClasses
 	} from '$lib/utils/coreParityTriage';
+	import { OKABE_ITO_EXTENDED } from '$lib/utils/crossplotExport';
 
-	const PALETTE = [
-		'#2563EB',
-		'#DC2626',
-		'#059669',
-		'#D97706',
-		'#7C3AED',
-		'#0891B2',
-		'#DB2777',
-		'#4F46E5',
-		'#65A30D',
-		'#EA580C'
-	];
+	const PALETTE = OKABE_ITO_EXTENDED;
 
 	const MARKER_SYMBOLS = [
 		'circle',

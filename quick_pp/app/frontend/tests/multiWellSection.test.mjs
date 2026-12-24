@@ -3,18 +3,26 @@ import test from 'node:test';
 import {
 	applyHighResSliceToWell,
 	buildCorrelationGeometry,
+	buildFluidContactSpans,
+	buildSectionIndexMapGeometry,
+	computeCardinalOrientation,
 	computeFaultBlockSpans,
+	computeInterWellGaps,
+	computeWellDeviationBadge,
 	DEFAULT_SECTION_WELL_CAP,
 	isDepthInIntervals,
 	isWindowCovered,
+	layoutDeconflictedTopLabels,
 	loadSavedSectionWells,
 	mapLinearX,
 	mapLogX,
 	planHighResViewportSlice,
 	presetForMultiWellStep,
+	resolveExportPlotHeight,
 	resolveInitialSectionWells,
 	resolveWellDatumOffset,
 	resolveWellZoneIntervals,
+	rhobScaleBounds,
 	saveSectionWells
 } from '../src/lib/utils/multiWellSection.ts';
 
@@ -286,4 +294,157 @@ test('planHighResViewportSlice plans overscanned per-well windows and avoids red
 	assert.equal(merged.well.min_tvd, 1000);
 	assert.equal(merged.well.max_tvd, 4000);
 	assert.equal(merged.well.returned_row_count, 899);
+});
+
+test('rhobScaleBounds switches cleanly between Limestone (1.95-2.95) and Sandstone (1.85-2.85) scales', () => {
+	const ls = rhobScaleBounds('1.95-2.95');
+	assert.equal(ls.min, 1.95);
+	assert.equal(ls.max, 2.95);
+	assert.equal(ls.leftText, '1.95');
+	assert.equal(ls.rightText, '2.95');
+
+	const ss = rhobScaleBounds('1.85-2.85');
+	assert.equal(ss.min, 1.85);
+	assert.equal(ss.max, 2.85);
+	assert.equal(ss.leftText, '1.85');
+	assert.equal(ss.rightText, '2.85');
+});
+
+test('computeWellDeviationBadge flags high-angle and horizontal wells while staying quiet on vertical wells', () => {
+	const vertical = {
+		well_name: '2-5-1',
+		has_tvd: true,
+		depths: [2000, 2500, 3000],
+		tvd: [1998, 2497, 2995]
+	};
+	assert.equal(computeWellDeviationBadge(vertical), null);
+
+	const deviated = {
+		well_name: '2-5-H2',
+		has_tvd: true,
+		depths: [2000, 2750, 3500],
+		tvd: [2000, 2500, 3000] // ratio = 1.5 -> acos(1/1.5) = ~48 deg
+	};
+	const devBadge = computeWellDeviationBadge(deviated);
+	assert.ok(devBadge);
+	assert.equal(devBadge.approxIncDeg, 48);
+	assert.match(devBadge.label, /^DEV 48°$/);
+
+	const horizontal = {
+		well_name: '2-5-H20',
+		has_tvd: true,
+		depths: [2000, 3500],
+		tvd: [2000, 2500] // ratio = 3.0 -> ~71 deg
+	};
+	const hzBadge = computeWellDeviationBadge(horizontal);
+	assert.ok(hzBadge);
+	assert.match(hzBadge.label, /^HZ ~71°$/);
+});
+
+test('computeInterWellGaps scales proportional gutters by XY distance and formats metric/imperial units', () => {
+	const wells = [
+		{ surface_x: 0, surface_y: 0 },
+		{ surface_x: 500, surface_y: 0 }, // 500 m
+		{ surface_x: 2500, surface_y: 0 } // 2000 m
+	];
+	const eq = computeInterWellGaps(wells, 'equal', 32, 'm');
+	assert.equal(eq.gaps.length, 2);
+	assert.equal(eq.gaps[0].gutterPx, 32);
+	assert.equal(eq.gaps[1].gutterPx, 32);
+	assert.equal(eq.gaps[0].distanceLabel, '500 m');
+	assert.equal(eq.gaps[1].distanceLabel, '2.00 km');
+	assert.equal(eq.totalDistanceMeters, 2500);
+
+	const prop = computeInterWellGaps(wells, 'proportional', 32, 'ft', 24, 148);
+	assert.ok(prop.gaps[1].gutterPx > prop.gaps[0].gutterPx);
+	assert.equal(prop.gaps[1].gutterPx, 148);
+	assert.match(prop.gaps[0].distanceLabel ?? '', /ft$/);
+	assert.match(prop.gaps[1].distanceLabel ?? '', /mi$/);
+});
+
+test('layoutDeconflictedTopLabels separates crowded tops while preserving stratigraphic order and bounds', () => {
+	const crowded = [
+		{ id: 't1', yPx: 100, label: 'Tarbert', color: '#16A34A' },
+		{ id: 't2', yPx: 102, label: 'Ness', color: '#9333EA' },
+		{ id: 't3', yPx: 104, label: 'Etive', color: '#059669' },
+		{ id: 't4', yPx: 107, label: 'Rannoch', color: '#DB2777' }
+	];
+	const laid = layoutDeconflictedTopLabels(crowded, 10.5, 14, 300);
+	assert.equal(laid.length, 4);
+	for (let i = 1; i < laid.length; i++) {
+		assert.ok(laid[i].labelYPx - laid[i - 1].labelYPx >= 10.49);
+	}
+	assert.equal(laid[0].needsLeader, false);
+	assert.equal(laid[3].needsLeader, true);
+});
+
+test('buildFluidContactSpans links contiguous same-FWL wells across gutters and breaks cleanly at faults', () => {
+	const makeW = (name) => ({ well_name: name, has_tvd: true });
+	const wells = [makeW('W1'), makeW('W2'), makeW('W3'), makeW('W4')];
+	const offsets = new Map(wells.map((w) => [w.well_name, { offset: 0, missingDatum: false, reason: null }]));
+	const fwlMap = new Map([
+		['W1', 3100],
+		['W2', 3100.2],
+		['W3', 3100],
+		['W4', 3250]
+	]);
+	const gocMap = new Map([
+		['W1', 2950],
+		['W2', 2950],
+		['W3', null],
+		['W4', null]
+	]);
+	// Sealing fault between index 1 (W2) and index 2 (W3)
+	const spans = buildFluidContactSpans(wells, offsets, fwlMap, gocMap, [1], true);
+	const fwlSpans = spans.filter((s) => s.type === 'FWL');
+	const gocSpans = spans.filter((s) => s.type === 'GOC');
+	assert.equal(fwlSpans.length, 3); // [W1..W2], [W3], [W4]
+	assert.deepEqual(
+		fwlSpans.map((s) => [s.startWellIdx, s.endWellIdx]),
+		[
+			[0, 1],
+			[2, 2],
+			[3, 3]
+		]
+	);
+	assert.equal(gocSpans.length, 1);
+	assert.deepEqual([gocSpans[0].startWellIdx, gocSpans[0].endWellIdx], [0, 1]);
+});
+
+test('buildSectionIndexMapGeometry projects field wells, A-A traverse, cardinal orientation, and scale bar', () => {
+	assert.equal(computeCardinalOrientation(0, 0, 1000, 1000), 'SW → NE');
+	assert.equal(computeCardinalOrientation(0, 0, 1000, 0), 'W → E');
+
+	const geom = buildSectionIndexMapGeometry(
+		[
+			{ name: 'W1', surface_x: 0, surface_y: 0 },
+			{ name: 'W2', surface_x: 1000, surface_y: 500 },
+			{ name: 'W3', surface_x: 2000, surface_y: 2000 },
+			{ name: 'W-OFF', surface_x: 500, surface_y: 1800 }
+		],
+		['W1', 'W2', 'W3'],
+		160,
+		72,
+		'm'
+	);
+	assert.ok(geom);
+	assert.equal(geom.points.length, 4);
+	assert.equal(geom.traversePath.length, 3);
+	assert.equal(geom.orientationLabel, 'SW → NE');
+	assert.ok(geom.scaleBarPx >= 14);
+	assert.ok(geom.scaleBarLabel.length > 0);
+});
+
+test('resolveExportPlotHeight expands tall structural sections cleanly for detailed and paper scales', () => {
+	// 820 m (~2,700 ft) structural span on a 480 px viewport
+	const screen = resolveExportPlotHeight([2850, 3670], 480, 'screen');
+	const detailed = resolveExportPlotHeight([2850, 3670], 480, 'detailed');
+	const s2500 = resolveExportPlotHeight([2850, 3670], 480, '1:2500');
+	const s5000 = resolveExportPlotHeight([2850, 3670], 480, '1:5000');
+
+	assert.equal(screen.plotHeightPx, 480);
+	assert.ok(detailed.plotHeightPx > screen.plotHeightPx);
+	assert.ok(s2500.plotHeightPx > s5000.plotHeightPx);
+	assert.equal(s2500.scaleLabel, '1:2,500');
+	assert.equal(s5000.scaleLabel, '1:5,000');
 });

@@ -652,15 +652,6 @@ class AsyncJobManager:
                 }
             )
             q_len = int(rcli.rpush(self.queue_key, envelope))
-            if q_len > 1:
-                manifest = (
-                    self.update_manifest(
-                        int(project_id),
-                        job_id,
-                        stage=f"Queued (position {q_len})...",
-                    )
-                    or manifest
-                )
             return self.serialize_status(manifest, queue_position=q_len)
 
         captured_ctx = contextvars.copy_context()

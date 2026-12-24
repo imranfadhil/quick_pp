@@ -3424,6 +3424,7 @@ def _collect_project_handover_bundles(
         seen_names = set()
 
         target_wells: List[Tuple[int, str, str]] = []
+        well_id_to_curr_name: Dict[int, str] = {}
         for orm_well in proj._orm_project.wells:
             curr_name = renamed_w_map.get(orm_well.name, orm_well.name)
             if orm_well.name in deleted_w_set or curr_name in deleted_w_set:
@@ -3432,6 +3433,91 @@ def _collect_project_handover_bundles(
                 continue
             seen_names.add(curr_name)
             target_wells.append((orm_well.well_id, orm_well.name, curr_name))
+            well_id_to_curr_name[int(orm_well.well_id)] = curr_name
+
+        # Export CalcRun and ParameterSet provenance ledger for the project and exported wells
+        try:
+            exported_wids = set(well_id_to_curr_name.keys())
+            run_rows = (
+                session.query(db_models.CalcRun)
+                .filter(db_models.CalcRun.project_id == project_id)
+                .order_by(db_models.CalcRun.ts_utc.asc())
+                .all()
+            )
+            exported_runs: List[Dict[str, Any]] = []
+            for r in run_rows:
+                if r.well_id is not None and int(r.well_id) not in exported_wids:
+                    continue
+                exported_runs.append(
+                    {
+                        "run_id": r.run_id,
+                        "well_name": (
+                            well_id_to_curr_name.get(int(r.well_id))
+                            if r.well_id is not None
+                            else None
+                        ),
+                        "triggered_by": r.triggered_by,
+                        "agent_tool_call_id": r.agent_tool_call_id,
+                        "ts_utc": (
+                            r.ts_utc.isoformat()
+                            if hasattr(r.ts_utc, "isoformat")
+                            else str(r.ts_utc)
+                        ),
+                        "module": r.module,
+                        "method": r.method,
+                        "ssot_anchor": r.ssot_anchor,
+                        "params_resolved": r.params_resolved or {},
+                        "input_curve_hashes": r.input_curve_hashes or {},
+                        "output_curve_names": r.output_curve_names or [],
+                        "seed": r.seed,
+                        "code_version": r.code_version,
+                        "git_sha": r.git_sha,
+                        "qc_summary": r.qc_summary or {},
+                        "warnings": r.warnings or [],
+                        "override_metadata": r.override_metadata,
+                    }
+                )
+            ps_rows = (
+                session.query(db_models.ParameterSet)
+                .filter(db_models.ParameterSet.project_id == project_id)
+                .order_by(db_models.ParameterSet.ts_utc.asc())
+                .all()
+            )
+            exported_param_sets: List[Dict[str, Any]] = []
+            for ps in ps_rows:
+                if ps.well_id is not None and int(ps.well_id) not in exported_wids:
+                    continue
+                exported_param_sets.append(
+                    {
+                        "well_name": (
+                            well_id_to_curr_name.get(int(ps.well_id))
+                            if ps.well_id is not None
+                            else None
+                        ),
+                        "module": ps.module,
+                        "version": int(ps.version or 1),
+                        "params_json": ps.params_json or {},
+                        "origin": ps.origin or "user",
+                        "triggered_by": ps.triggered_by or "api",
+                        "calc_run_id": ps.calc_run_id,
+                        "ts_utc": (
+                            ps.ts_utc.isoformat()
+                            if hasattr(ps.ts_utc, "isoformat")
+                            else str(ps.ts_utc)
+                        ),
+                        "comment": ps.comment,
+                    }
+                )
+            if exported_runs:
+                proj_cfg["calc_runs"] = exported_runs
+            if exported_param_sets:
+                proj_cfg["parameter_sets"] = exported_param_sets
+        except Exception as exc_prov:
+            logger.debug(
+                "Could not collect CalcRun/ParameterSet provenance for project %s: %s",
+                project_id,
+                exc_prov,
+            )
 
     # Release the outer DB session BEFORE spawning worker threads that check out
     # their own sessions to prevent pool self-deadlocks under concurrent exports.

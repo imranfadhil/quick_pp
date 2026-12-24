@@ -49,6 +49,8 @@ class AppStatusState {
 
 	private taskCounter = 0;
 	private toastTimer: ReturnType<typeof setTimeout> | null = null;
+	private toastRemainingMs = 4000;
+	private toastStartedAt = 0;
 
 	isBusy = $derived<boolean>(this.activeTasks.length > 0);
 	currentTask = $derived<ActiveTask | null>(
@@ -104,6 +106,7 @@ class AppStatusState {
 			message?: string;
 			detail?: string | null;
 			silent?: boolean;
+			toast?: boolean;
 		}
 	): number {
 		return untrack(() => {
@@ -129,7 +132,11 @@ class AppStatusState {
 			this.lastDurationMs = durationMs;
 
 			if (nextLevel !== 'idle') {
-				if (durationMs >= 400 || nextLevel === 'error' || nextLevel === 'warning') {
+				const shouldToast =
+					nextLevel === 'error' ||
+					nextLevel === 'warning' ||
+					(outcome?.toast !== false && durationMs >= 400);
+				if (shouldToast) {
 					this.showToast(
 						nextLevel === 'error' ? 'error' : nextLevel === 'warning' ? 'warning' : 'success',
 						nextMsg,
@@ -223,10 +230,29 @@ class AppStatusState {
 			message,
 			detail
 		};
+		this.toastRemainingMs = durationMs;
+		this.toastStartedAt = Date.now();
 		this.toastTimer = setTimeout(() => {
 			this.toast = null;
 			this.toastTimer = null;
 		}, durationMs);
+	}
+
+	pauseToast() {
+		if (!this.toast || !this.toastTimer) return;
+		clearTimeout(this.toastTimer);
+		this.toastTimer = null;
+		const elapsed = Date.now() - this.toastStartedAt;
+		this.toastRemainingMs = Math.max(1000, this.toastRemainingMs - elapsed);
+	}
+
+	resumeToast() {
+		if (!this.toast || this.toastTimer) return;
+		this.toastStartedAt = Date.now();
+		this.toastTimer = setTimeout(() => {
+			this.toast = null;
+			this.toastTimer = null;
+		}, this.toastRemainingMs);
 	}
 
 	dismissToast() {

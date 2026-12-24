@@ -21,40 +21,59 @@ Running `python scripts/release.py --bump <VERSION>` automatically updates:
 
 ## 2. Standard Release Workflow (Future Releases)
 
-### Step A — Bump Version & Run Full Verification Pipeline
-From the repository root:
-```powershell
-.\.venv\Scripts\python.exe scripts/release.py --bump 0.3.1
+`quick_pp` uses a short-lived `release/v<X.Y.Z>` PR branch into protected `main` and tags the merged `main` commit (see [`CONTRIBUTING.md`](../CONTRIBUTING.md#branching-pr--release-strategy)).
+
+### Step A — Create a Release Branch, Bump Version & Run Full Verification Pipeline
+From an up-to-date `main`:
+```bash
+git checkout main && git pull --ff-only
+git checkout -b release/v0.3.13
+```
+
+Run the version bump and full verification pipeline from the repository root:
+```bash
+python scripts/release.py --bump 0.3.13
+# On Windows: .\.venv\Scripts\python.exe scripts/release.py --bump 0.3.13
 ```
 Or if the version is already bumped and you want to run the full verification pipeline:
-```powershell
-.\.venv\Scripts\python.exe scripts/release.py
+```bash
+python scripts/release.py
 ```
 
 This executes 6 automated checks before any upload:
-1. **Version Sync Check**: Confirms all 5 version files match.
+1. **Version Sync Check**: Confirms all versioned files match.
 2. **Backend & Library Tests**: Runs `pytest -q` across all unit, API, UAM, and live demo tests.
 3. **Frontend Check & Build**: Runs `npm run check` (`svelte-check`) and `npm run build` in `quick_pp/app/frontend` so the compiled production UI is bundled into the wheel.
 4. **Clean Package Build**: Cleans `dist/` and `build/`, then builds `dist/quick_pp-<ver>.tar.gz` and `dist/quick_pp-<ver>-py3-none-any.whl` via `uv build`.
 5. **Twine & Wheel Audit**: Runs `twine check` on the archives and inspects the `.whl` zip contents to guarantee no `node_modules/`, `.svelte-kit/`, `.env`, or `.db` files leaked.
 6. **Smoke Test**: Imports `quick_pp` and verifies `quick_pp.__version__` and the `quick_pp` CLI entrypoint.
 
-### Step B — Commit & Tag the Release in Git
-```powershell
-git add pyproject.toml quick_pp/__init__.py CITATION.cff uv.lock docs/community/changelog.md quick_pp/app/frontend/package.json quick_pp/app/frontend/src/lib/state/auth.svelte.ts
-git commit -m "Bump version to 0.3.1"
-git tag v0.3.1
-git push origin main --tags
+### Step B — Open Release PR, Merge into `main`, and Tag on `main`
+Update [`docs/community/changelog.md`](../docs/community/changelog.md), then commit and push the release branch:
+```bash
+git add pyproject.toml quick_pp/__init__.py CITATION.cff uv.lock docs/community/changelog.md \
+  quick_pp/app/frontend/package.json quick_pp/app/frontend/package-lock.json \
+  quick_pp/app/frontend/src/lib/state/auth.svelte.ts \
+  quick_pp/app/frontend/src/lib/components/shell/WorkflowGuideSheet.svelte
+git commit -m "chore(release): bump version to 0.3.13"
+git push -u origin release/v0.3.13
 ```
 
-### Step C — Publish to PyPI
-Once Step A has succeeded and built `dist/`, publish directly without re-running tests:
-```powershell
-# Optional: Upload to TestPyPI first
-.\.venv\Scripts\python.exe scripts/release.py --skip-tests --skip-frontend --testpypi
+Open a PR from `release/v0.3.13` → `main` and wait for full CI to pass. Once merged, tag the **merged `main` commit** and push the tag:
+```bash
+git checkout main && git pull --ff-only
+git tag -a v0.3.13 -m "Release v0.3.13"
+git push origin v0.3.13
+```
 
-# Upload to Production PyPI
-.\.venv\Scripts\python.exe scripts/release.py --skip-tests --skip-frontend --publish
+### Step C — Publish to PyPI & Docker Hub
+From the tagged `main` commit (after verifying `dist/` is built for the release version), publish without re-running tests:
+```bash
+# Optional: Upload to TestPyPI first
+python scripts/release.py --skip-tests --skip-frontend --testpypi
+
+# Upload to Production PyPI & push Docker image
+python scripts/release.py --skip-tests --skip-frontend --publish
 ```
 
 > **Authentication Tip:** `twine` will prompt for your PyPI API token (`__token__`), or you can set `$env:TWINE_USERNAME="__token__"` and `$env:TWINE_PASSWORD="pypi-..."` (or configure `~/.pypirc`).

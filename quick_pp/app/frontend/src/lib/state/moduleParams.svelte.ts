@@ -804,8 +804,11 @@ class ModuleParamsState {
 				entry = modMap['well'];
 				matchType = 'fallback_all';
 			}
-			if (!entry && key === 'well' && Object.keys(modMap).length === 0) {
+			if (!entry && key === 'well') {
 				entry = legacyWellEntry(module, cfg);
+				if (entry && Object.keys(modMap).length > 0) {
+					matchType = 'fallback_all';
+				}
 			}
 			if (entry && entry.params) {
 				try {

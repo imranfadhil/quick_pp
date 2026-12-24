@@ -461,3 +461,107 @@ def expected_phase_densities(
         "temperature_c": round(surf_temp_c + temp_grad_c_per_km * tvd / 1000.0, 1),
         "pressure_mpa": round(pres_mpa, 3) if pres_mpa is not None else None,
     }
+
+
+def build_fluid_salinity_provenance_params(
+    fluid_salinity_meta: Optional[Dict[str, Any]],
+    *,
+    rw_values: Any,
+    salinity_ppm: float,
+    default_salinity: float,
+    use_pickett_rw: bool = False,
+) -> Dict[str, Dict[str, Any]]:
+    """Build structured ``params_used`` entries for ``water_salinity_ppm`` and ``rw_p50``.
+
+    When project Fluid Systems are applied, preserves per-pressure-system salinity and
+    downhole ``Rw`` values in ``{"systems": {...}, "fallback": {...}}`` form instead of
+    collapsing all pressure systems into a single whole-well median scalar.
+    """
+    rw_arr = np.asarray(rw_values, dtype=float)
+    rw_med = (
+        round(float(np.nanmedian(rw_arr)), 4)
+        if rw_arr.size > 0 and np.isfinite(rw_arr).any()
+        else None
+    )
+
+    systems_dict = (
+        fluid_salinity_meta.get("systems")
+        if isinstance(fluid_salinity_meta, dict)
+        and isinstance(fluid_salinity_meta.get("systems"), dict)
+        else None
+    )
+    if not systems_dict:
+        rw_origin = "calibrated" if use_pickett_rw else "user"
+        return {
+            "rw_p50": {"value": rw_med, "origin": rw_origin},
+            "water_salinity_ppm": {
+                "value": round(float(salinity_ppm), 0),
+                "origin": rw_origin,
+            },
+        }
+
+    fb_rows = int(fluid_salinity_meta.get("fallback_rows") or 0)
+    prop_rows = int(fluid_salinity_meta.get("propagated_rows") or 0)
+    fb_mode = str(fluid_salinity_meta.get("fallback_mode") or "default")
+    has_fb = fb_rows > 0
+    sal_origin = (
+        "fluid_system + fallback"
+        if has_fb
+        else ("fluid_system + nearest" if prop_rows > 0 else "fluid_system")
+    )
+
+    sal_by_sys: Dict[str, float] = {}
+    rw_by_sys: Dict[str, float] = {}
+    for sys_name, s_info in systems_dict.items():
+        if not isinstance(s_info, dict):
+            continue
+        s_val = s_info.get("value")
+        if s_val is not None:
+            try:
+                fv = float(s_val)
+                if np.isfinite(fv):
+                    sal_by_sys[str(sys_name)] = round(fv, 0)
+            except (TypeError, ValueError):
+                pass
+        rw_v = s_info.get("rw_p50")
+        if rw_v is not None:
+            try:
+                fv_rw = float(rw_v)
+                if np.isfinite(fv_rw):
+                    rw_by_sys[str(sys_name)] = round(fv_rw, 4)
+            except (TypeError, ValueError):
+                pass
+
+    if sal_by_sys:
+        sal_val_obj: Dict[str, Any] = {"systems": sal_by_sys}
+        if has_fb:
+            sal_val_obj["fallback"] = {
+                "rows": fb_rows,
+                "mode": fb_mode,
+                "value": round(float(default_salinity), 0),
+            }
+        elif prop_rows > 0:
+            sal_val_obj["fallback"] = {
+                "rows": prop_rows,
+                "mode": "nearest_salinity",
+            }
+        sal_entry: Dict[str, Any] = {"value": sal_val_obj, "origin": sal_origin}
+    else:
+        sal_entry = {"value": round(float(salinity_ppm), 0), "origin": sal_origin}
+
+    if use_pickett_rw:
+        rw_entry: Dict[str, Any] = {"value": rw_med, "origin": "calibrated"}
+    elif rw_by_sys:
+        rw_val_obj: Dict[str, Any] = {"systems": rw_by_sys}
+        if has_fb:
+            rw_val_obj["fallback"] = {"rows": fb_rows, "mode": fb_mode}
+        elif prop_rows > 0:
+            rw_val_obj["fallback"] = {"rows": prop_rows, "mode": "nearest_salinity"}
+        rw_entry = {"value": rw_val_obj, "origin": sal_origin}
+    else:
+        rw_entry = {"value": rw_med, "origin": sal_origin}
+
+    return {
+        "rw_p50": rw_entry,
+        "water_salinity_ppm": sal_entry,
+    }

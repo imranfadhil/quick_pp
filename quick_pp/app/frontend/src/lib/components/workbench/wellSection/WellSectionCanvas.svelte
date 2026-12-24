@@ -13,14 +13,19 @@
 		applyHighResSliceToWell,
 		buildCorrelationGeometry,
 		computeFaultBlockSpans,
+		computeInterWellGaps,
+		computeWellDeviationBadge,
 		getWellPrimaryBlock,
 		isDepthInIntervals,
 		planHighResViewportSlice,
 		PRESET_META,
 		resolveWellDatumOffset,
 		resolveWellZoneIntervals,
+		rhobScaleBounds,
 		wellHasUsableTvd,
 		type WellDatumResolution,
+		type WellDeviationBadge,
+		type WellSectionExportScale,
 		type WellSectionPreset,
 		type WellSectionWellData,
 		type WellZoneInterval
@@ -28,17 +33,24 @@
 	import LogTrackCanvas from '../LogTrackCanvas.svelte';
 	import WellPickerPopover from './WellPickerPopover.svelte';
 	import WellSectionHeader, { type WellColumnLayout } from './WellSectionHeader.svelte';
-	import WellSectionRenderer from './WellSectionRenderer.svelte';
+	import WellSectionRenderer, { type WellSectionExportOptions } from './WellSectionRenderer.svelte';
 
 	const AXIS_WIDTH = 56;
-	const WELL_GUTTER_PX = 30; // Space between adjacent wells for crisp inter-well correlation lines & fault dividers
+	const WELL_GUTTER_PX = 32; // Space between adjacent wells for crisp inter-well correlation lines, distances & fault dividers
 	const PRESET_ORDER: WellSectionPreset[] = ['geological', 'qaqc', 'reservoir', 'fluid', 'composite'];
 	const QAQC_CURVE_OPTIONS = ['GR', 'RHOB', 'NPHI', 'RT', 'DTC', 'PEF'];
 
 	let scrollContainerEl = $state<HTMLDivElement | null>(null);
-	let rendererRef = $state<{ exportSectionPng: (filename?: string) => void } | null>(null);
+	let rendererRef = $state<{
+		exportSectionPng: (arg?: string | WellSectionExportOptions) => void;
+		exportSectionSvg: (arg?: string | WellSectionExportOptions) => void;
+	} | null>(null);
 	let containerWidth = $state<number>(920);
 	let showWellPicker = $state<boolean>(false);
+	let showExportMenu = $state<boolean>(false);
+	let exportScale = $state<WellSectionExportScale>('detailed');
+	let exportIncludeTitleAndLegend = $state<boolean>(true);
+	let exportIncludeIndexMap = $state<boolean>(true);
 
 	// Interactive depth zoom & inspection state
 	let yRange = $state<[number, number] | null>(null);
@@ -50,6 +62,7 @@
 
 	let activePreset = $derived<WellSectionPreset>(workbench.effectiveSectionPreset);
 	let basisInfo = $derived(satBasisCurves(projectData.poroSatBasis));
+	let rhobSpec = $derived(rhobScaleBounds(workbench.sectionRhobScale));
 
 	// Sync QAQC curve with MultiWellQaqc result if user ran QAQC on a specific curve
 	$effect(() => {
@@ -592,21 +605,55 @@
 		};
 	});
 
+	// Borehole deviation badge per well (flags deviated/horizontal wells on TVDSS panels)
+	let wellDeviationMap = $derived.by(() => {
+		const map = new Map<string, WellDeviationBadge | null>();
+		for (const w of resolvedDisplayInfo.wells) {
+			map.set(w.well_name, computeWellDeviationBadge(w));
+		}
+		return map;
+	});
+
+	// Inter-well spacing gutters (Equal vs Proportional XY distance)
+	let interWellGapResult = $derived.by(() =>
+		computeInterWellGaps(
+			resolvedDisplayInfo.wells,
+			hasSpatialCoords ? workbench.sectionSpacingMode : 'equal',
+			WELL_GUTTER_PX,
+			depthDisplay.unit
+		)
+	);
+
+	// Project well surface coordinates for the A -> A' mini base-map inset on publication exports
+	let allProjectWellCoords = $derived(
+		loadedWells.map((w) => ({
+			name: w.well_name,
+			surface_x: w.surface_x,
+			surface_y: w.surface_y
+		}))
+	);
+
 	// Build pixel-exact column & subtrack layout for Header + Canvas2D + SVG
 	let layoutSpec = $derived.by(() => {
 		const displayWells = resolvedDisplayInfo.wells;
 		const n = displayWells.length;
-		const minW = PRESET_META[activePreset].minWellWidthPx;
+		const showGeoRt = activePreset === 'geological' && workbench.sectionShowGeologicalRt;
+		const minW = showGeoRt
+			? Math.max(PRESET_META.geological.minWellWidthPx, 172)
+			: PRESET_META[activePreset].minWellWidthPx;
 		const avail = Math.max(240, containerWidth - AXIS_WIDTH - 12);
-		const gutters = Math.max(0, n - 1) * WELL_GUTTER_PX;
-		const idealWellW = n > 0 ? Math.max(minW, Math.floor((avail - gutters) / n)) : minW;
+		const gaps = interWellGapResult.gaps;
+		const totalGutterPx = gaps.reduce((s, g) => s + g.gutterPx, 0);
+		const idealWellW = n > 0 ? Math.max(minW, Math.floor((avail - totalGutterPx) / n)) : minW;
 		const totalWidth = Math.max(
 			containerWidth,
-			AXIS_WIDTH + n * idealWellW + gutters + 12
+			AXIS_WIDTH + n * idealWellW + totalGutterPx + 12
 		);
 
+		let curColX = AXIS_WIDTH + 4;
 		const columns: WellColumnLayout[] = displayWells.map((well, idx) => {
-			const x = AXIS_WIDTH + 4 + idx * (idealWellW + WELL_GUTTER_PX);
+			const x = curColX;
+			curColX += idealWellW + (gaps[idx]?.gutterPx ?? WELL_GUTTER_PX);
 			const innerX = x + 2;
 			const innerW = Math.max(40, idealWellW - 4);
 			const subtracks: WellColumnLayout['subtracks'] = [];
@@ -616,8 +663,16 @@
 					id: string;
 					frac: number;
 					title: string;
+					unit?: string;
 					leftScale: string;
 					rightScale: string;
+					scaleRows?: Array<{
+						label: string;
+						left: string;
+						right: string;
+						color: string;
+						dashed?: boolean;
+					}>;
 					accentClass: string;
 					legendBars: Array<{ color: string; dashed?: boolean; title: string }>;
 				}>
@@ -634,8 +689,10 @@
 						x: cursor,
 						width: w,
 						title: d.title,
+						unit: d.unit,
 						leftScale: d.leftScale,
 						rightScale: d.rightScale,
+						scaleRows: d.scaleRows,
 						accentClass: d.accentClass,
 						legendBars: d.legendBars
 					});
@@ -644,11 +701,12 @@
 			};
 
 			if (activePreset === 'geological') {
-				addSubs([
+				const geoDefs: Parameters<typeof addSubs>[0] = [
 					{
 						id: 'gr',
-						frac: 0.5,
+						frac: showGeoRt ? 0.34 : 0.48,
 						title: 'GR/Coal',
+						unit: 'API',
 						leftScale: '0',
 						rightScale: '150',
 						accentClass: 'text-emerald-800',
@@ -656,20 +714,42 @@
 							{ color: '#14532D', title: 'Gamma Ray (0–150 gAPI)' },
 							{ color: '#18181B', title: 'Coal seam' }
 						]
-					},
-					{
-						id: 'nphi_rhob',
-						frac: 0.5,
-						title: 'N/D',
-						leftScale: '.45|1.95',
-						rightScale: '-.15|2.95',
-						accentClass: 'text-red-700',
-						legendBars: [
-							{ color: '#2563EB', dashed: true, title: 'NPHI (0.45 → -0.15 v/v)' },
-							{ color: '#DC2626', title: 'RHOB (1.95 → 2.95 g/cc)' }
-						]
 					}
-				]);
+				];
+				if (showGeoRt) {
+					geoDefs.push({
+						id: 'rt',
+						frac: 0.24,
+						title: 'RT',
+						unit: 'Ω·m',
+						leftScale: '.2',
+						rightScale: '2k',
+						accentClass: 'text-red-700',
+						legendBars: [{ color: '#DC2626', title: 'Deep Resistivity (0.2–2000 Ω·m, log)' }]
+					});
+				}
+				geoDefs.push({
+					id: 'nphi_rhob',
+					frac: showGeoRt ? 0.42 : 0.52,
+					title: 'N/D',
+					leftScale: `.45|${rhobSpec.leftText}`,
+					rightScale: `-.15|${rhobSpec.rightText}`,
+					scaleRows: [
+						{ label: 'NPHI', left: '0.45', right: '-0.15', color: '#2563EB', dashed: true },
+						{
+							label: 'RHOB',
+							left: rhobSpec.leftText,
+							right: rhobSpec.rightText,
+							color: '#DC2626'
+						}
+					],
+					accentClass: 'text-red-700',
+					legendBars: [
+						{ color: '#2563EB', dashed: true, title: 'NPHI (0.45 → -0.15 v/v)' },
+						{ color: '#DC2626', title: `RHOB (${rhobSpec.label})` }
+					]
+				});
+				addSubs(geoDefs);
 			} else if (activePreset === 'qaqc') {
 				const cName = (well.qaqc_curve ?? workbench.sectionQaqcCurve ?? 'GR').toUpperCase();
 				const isRhob = cName.includes('RHOB');
@@ -689,8 +769,9 @@
 						id: 'qaqc',
 						frac: 0.86,
 						title: `${cName} Raw/Norm`,
-						leftScale: isRhob ? '1.95' : isNphi ? '-0.05' : isRt ? '0.2' : '0',
-						rightScale: isRhob ? '2.95' : isNphi ? '0.45' : isRt ? '2k' : '150',
+						unit: isRhob ? 'g/cc' : isNphi ? 'v/v' : isRt ? 'Ω·m' : 'API',
+						leftScale: isRhob ? rhobSpec.leftText : isNphi ? '-0.05' : isRt ? '0.2' : '0',
+						rightScale: isRhob ? rhobSpec.rightText : isNphi ? '0.45' : isRt ? '2k' : '150',
 						accentClass: 'text-blue-700',
 						legendBars: [
 							{ color: '#64748B', dashed: true, title: `${cName} Raw / Original` },
@@ -1135,31 +1216,89 @@
 					</select>
 				{/if}
 
-				<!-- Multi-Zone Context vs Isolated Toggle (when global zone filter active) -->
+				<!-- Multi-Zone Context vs Isolated Toggle + Context Buffer (when global zone filter active) -->
 				{#if workbench.selectedZones.length > 0}
+					<div class="flex shrink-0 items-center gap-1">
+						<div
+							class="flex h-5.5 shrink-0 items-center rounded-xs border border-blue-200 bg-blue-50/60 p-0.5 text-[9.5px]"
+							title="Context mode dims unselected zones to preserve stratigraphic thickness; Isolated hides them"
+						>
+							<button
+								type="button"
+								onclick={() => (workbench.sectionZoneDisplayMode = 'context')}
+								class="h-4.5 rounded-2xs px-1.5 font-medium {workbench.sectionZoneDisplayMode ===
+								'context'
+									? 'bg-blue-600 font-semibold text-white'
+									: 'text-blue-800 hover:bg-blue-100'}"
+							>
+								Context
+							</button>
+							<button
+								type="button"
+								onclick={() => (workbench.sectionZoneDisplayMode = 'isolated')}
+								class="h-4.5 rounded-2xs px-1.5 font-medium {workbench.sectionZoneDisplayMode ===
+								'isolated'
+									? 'bg-blue-600 font-semibold text-white'
+									: 'text-blue-800 hover:bg-blue-100'}"
+							>
+								Isolated
+							</button>
+						</div>
+						{#if workbench.sectionZoneDisplayMode === 'context'}
+							<select
+								bind:value={workbench.sectionContextPaddingM}
+								aria-label="Dimmed context padding around filtered zones"
+								title="Clip dimmed overburden/underburden context around active zones"
+								class="h-5.5 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] py-0 pr-4 pl-1 text-[9.5px] font-medium text-[var(--text-secondary)]"
+							>
+								<option value={50}>{depthDisplay.unit === 'ft' ? '±165 ft' : '±50 m'}</option>
+								<option value={150}>{depthDisplay.unit === 'ft' ? '±500 ft' : '±150 m'}</option>
+								<option value={0}>Full Well</option>
+							</select>
+						{/if}
+					</div>
+				{/if}
+
+				<!-- Compatible RHOB Scale Selector (Limestone 1.95-2.95 vs Sandstone 1.85-2.85 g/cc) -->
+				{#if activePreset === 'geological' || (activePreset === 'qaqc' && workbench.sectionQaqcCurve.toUpperCase().includes('RHOB'))}
+					<div class="flex shrink-0 items-center gap-1">
+						<span class="text-[var(--text-muted)]">RHOB:</span>
+						<select
+							bind:value={workbench.sectionRhobScale}
+							aria-label="RHOB display scale"
+							title="Switch Neutron-Density RHOB scale between Limestone (1.95–2.95 g/cc) and Sandstone (1.85–2.85 g/cc)"
+							class="h-5.5 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] py-0 pr-5 pl-1.5 text-[10px] font-medium text-[var(--text-primary)]"
+						>
+							<option value="1.95-2.95">1.95–2.95 g/cc (Ls)</option>
+							<option value="1.85-2.85">1.85–2.85 g/cc (Ss)</option>
+						</select>
+					</div>
+				{/if}
+
+				<!-- Inter-Well Spacing Toggle (Equal vs Proportional XY Distance) -->
+				{#if hasSpatialCoords}
 					<div
-						class="flex h-5.5 shrink-0 items-center rounded-xs border border-blue-200 bg-blue-50/60 p-0.5 text-[9.5px]"
-						title="Context mode dims unselected zones to preserve stratigraphic thickness; Isolated hides them"
+						class="flex h-5.5 shrink-0 items-center rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-0.5 text-[9.5px]"
+						title="Toggle uniform column gutters vs proportional XY surface spacing"
 					>
 						<button
 							type="button"
-							onclick={() => (workbench.sectionZoneDisplayMode = 'context')}
-							class="h-4.5 rounded-2xs px-1.5 font-medium {workbench.sectionZoneDisplayMode ===
-							'context'
-								? 'bg-blue-600 font-semibold text-white'
-								: 'text-blue-800 hover:bg-blue-100'}"
+							onclick={() => (workbench.sectionSpacingMode = 'equal')}
+							class="h-4.5 rounded-2xs px-1.5 font-medium {workbench.sectionSpacingMode === 'equal'
+								? 'bg-slate-700 font-semibold text-white'
+								: 'text-[var(--text-secondary)] hover:bg-slate-100'}"
 						>
-							Context
+							Equal
 						</button>
 						<button
 							type="button"
-							onclick={() => (workbench.sectionZoneDisplayMode = 'isolated')}
-							class="h-4.5 rounded-2xs px-1.5 font-medium {workbench.sectionZoneDisplayMode ===
-							'isolated'
-								? 'bg-blue-600 font-semibold text-white'
-								: 'text-blue-800 hover:bg-blue-100'}"
+							onclick={() => (workbench.sectionSpacingMode = 'proportional')}
+							class="h-4.5 rounded-2xs px-1.5 font-medium {workbench.sectionSpacingMode ===
+							'proportional'
+								? 'bg-slate-700 font-semibold text-white'
+								: 'text-[var(--text-secondary)] hover:bg-slate-100'}"
 						>
-							Isolated
+							Distance
 						</button>
 					</div>
 				{/if}
@@ -1178,6 +1317,20 @@
 					/>
 					<span>Correlate</span>
 				</label>
+
+				{#if activePreset === 'geological'}
+					<label
+						class="flex cursor-pointer items-center gap-1 text-[10px] text-[var(--text-secondary)]"
+						title="Toggle logarithmic Deep Resistivity (RT) track for Triple-Combo correlation (GR | RT | N/D)"
+					>
+						<input
+							type="checkbox"
+							bind:checked={workbench.sectionShowGeologicalRt}
+							class="h-3 w-3 rounded-xs border-[var(--border-hairline)] text-[var(--accent-primary)] focus:ring-0"
+						/>
+						<span>RT</span>
+					</label>
+				{/if}
 
 				{#if activePreset === 'fluid'}
 					<label
@@ -1303,17 +1456,111 @@
 					Reset Zoom
 				</button>
 
-				<button
-					type="button"
-					onclick={() =>
-						rendererRef?.exportSectionPng(
-							`well_section_${activePreset}_${workbench.sectionDatumMode}.png`
-						)}
-					title="Export Multi-Well Section as high-DPI PNG"
-					class="h-5.5 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 text-[10px] font-medium text-[var(--text-secondary)] hover:bg-slate-100"
-				>
-					PNG
-				</button>
+				<div class="relative flex shrink-0 items-center gap-1">
+					<button
+						type="button"
+						onclick={() => (showExportMenu = !showExportMenu)}
+						title="Publication Export Options (SVG / PNG, Vertical Scale, Title/Legend, A–A' Index Map)"
+						aria-label="Open Multi-Well Section Export Options"
+						aria-expanded={showExportMenu}
+						class="flex h-5.5 items-center gap-1 rounded-sm border px-1.5 text-[10px] font-semibold transition-colors {showExportMenu
+							? 'border-[var(--accent-primary)] bg-blue-50 text-blue-800'
+							: 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-slate-100'}"
+					>
+						<span>Export</span>
+						<span class="text-[8px]">▾</span>
+					</button>
+
+					{#if showExportMenu}
+						<div
+							class="absolute top-6.5 right-0 z-50 w-56 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-2.5 text-[10.5px] shadow-lg"
+						>
+							<div class="mb-2 flex items-center justify-between border-b border-slate-100 pb-1">
+								<span class="font-bold text-[var(--text-primary)]">Publication Export</span>
+								<button
+									type="button"
+									onclick={() => (showExportMenu = false)}
+									aria-label="Close export options"
+									class="rounded-2xs px-1 text-xs text-slate-400 hover:bg-slate-100 hover:text-slate-700"
+								>
+									×
+								</button>
+							</div>
+
+							<div class="mb-2">
+								<label
+									for="mw-export-scale"
+									class="mb-0.5 block text-[9.5px] font-semibold text-[var(--text-secondary)]"
+								>
+									Vertical Scale / Height
+								</label>
+								<select
+									id="mw-export-scale"
+									bind:value={exportScale}
+									class="h-6 w-full rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 text-[10px] font-medium text-[var(--text-primary)]"
+								>
+									<option value="detailed">Detailed (Auto-Tall)</option>
+									<option value="1:2500">1:2,500 Paper Scale</option>
+									<option value="1:5000">1:5,000 Paper Scale</option>
+									<option value="screen">Current Screen Height</option>
+								</select>
+							</div>
+
+							<div class="mb-2.5 flex flex-col gap-1 text-[10px] text-[var(--text-secondary)]">
+								<label class="flex cursor-pointer items-center gap-1.5">
+									<input
+										type="checkbox"
+										bind:checked={exportIncludeTitleAndLegend}
+										class="h-3 w-3 rounded-xs border-[var(--border-hairline)] text-[var(--accent-primary)]"
+									/>
+									<span>Title Block &amp; Symbology Legend</span>
+								</label>
+								<label class="flex cursor-pointer items-center gap-1.5">
+									<input
+										type="checkbox"
+										bind:checked={exportIncludeIndexMap}
+										disabled={!hasSpatialCoords}
+										class="h-3 w-3 rounded-xs border-[var(--border-hairline)] text-[var(--accent-primary)] disabled:opacity-40"
+									/>
+									<span>A–A&apos; Mini Index Map Inset</span>
+								</label>
+							</div>
+
+							<div class="grid grid-cols-2 gap-1.5">
+								<button
+									type="button"
+									onclick={() => {
+										rendererRef?.exportSectionSvg({
+											filename: `well_section_${activePreset}_${workbench.sectionDatumMode}.svg`,
+											scale: exportScale,
+											includeTitleAndLegend: exportIncludeTitleAndLegend,
+											includeIndexMap: exportIncludeIndexMap
+										});
+										showExportMenu = false;
+									}}
+									class="h-6.5 rounded-xs border border-blue-600 bg-blue-600 px-2 text-[10px] font-semibold text-white hover:bg-blue-700"
+								>
+									Download SVG
+								</button>
+								<button
+									type="button"
+									onclick={() => {
+										rendererRef?.exportSectionPng({
+											filename: `well_section_${activePreset}_${workbench.sectionDatumMode}.png`,
+											scale: exportScale,
+											includeTitleAndLegend: exportIncludeTitleAndLegend,
+											includeIndexMap: exportIncludeIndexMap
+										});
+										showExportMenu = false;
+									}}
+									class="h-6.5 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 text-[10px] font-semibold text-[var(--text-primary)] hover:bg-slate-100"
+								>
+									Download PNG
+								</button>
+							</div>
+						</div>
+					{/if}
+				</div>
 			</div>
 		</div>
 
@@ -1383,6 +1630,8 @@
 				<WellSectionHeader
 					columns={layoutSpec.columns}
 					{faultBlockSpans}
+					interWellGaps={interWellGapResult.gaps}
+					{wellDeviationMap}
 					{datumOffsets}
 					{wellKpis}
 					preset={activePreset}
@@ -1405,8 +1654,19 @@
 					flattenTopName={effectiveFlattenTop}
 					{useTvd}
 					preset={activePreset}
+					presetLabel={activePreset === 'geological' && workbench.sectionShowGeologicalRt
+						? 'Geological Triple-Combo (GR | RT | N/D)'
+						: PRESET_META[activePreset].label}
+					{activeZoneLabel}
 					qaqcCurve={workbench.sectionQaqcCurve}
+					rhobScale={workbench.sectionRhobScale}
 					zoneDisplayMode={workbench.sectionZoneDisplayMode}
+					contextPaddingM={workbench.sectionContextPaddingM}
+					spacingMode={hasSpatialCoords ? workbench.sectionSpacingMode : 'equal'}
+					interWellGaps={interWellGapResult.gaps}
+					totalSectionDistanceMeters={interWellGapResult.totalDistanceMeters}
+					{wellDeviationMap}
+					{allProjectWellCoords}
 					{datumOffsets}
 					{zoneIntervalsByWell}
 					correlationLinks={correlationGeom.links}

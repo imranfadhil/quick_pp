@@ -2953,6 +2953,19 @@ def _write_handover_archive(
         exported_at = datetime.datetime.now(datetime.timezone.utc).strftime(
             "%Y-%m-%dT%H:%M:%SZ"
         )
+        raw_proj_cfg = dict(project_config or {})
+        export_calc_runs = raw_proj_cfg.pop("calc_runs", None)
+        export_param_sets = raw_proj_cfg.pop("parameter_sets", None)
+        clean_calc_runs = (
+            _sanitize_json_value(list(export_calc_runs))
+            if isinstance(export_calc_runs, (list, tuple))
+            else []
+        )
+        clean_param_sets = (
+            _sanitize_json_value(list(export_param_sets))
+            if isinstance(export_param_sets, (list, tuple))
+            else []
+        )
         manifest_data = {
             "project_name": project_name,
             "project_description": project_description or "",
@@ -3010,15 +3023,19 @@ def _write_handover_archive(
                 "blocked_cells": int(len(static_bundle.blocked_logs_df))
                 if static_bundle is not None
                 else 0,
+                "calc_runs": int(len(clean_calc_runs)),
+                "parameter_sets": int(len(clean_param_sets)),
             },
-            "project_parameters": _sanitize_json_value(dict(project_config or {})),
+            "project_parameters": _sanitize_json_value(raw_proj_cfg),
             "wells": params_manifest_wells,
+            "provenance_ledger": {
+                "calc_runs": clean_calc_runs,
+                "parameter_sets": clean_param_sets,
+            },
         }
         manifest_data["osdu_provenance"] = build_osdu_provenance_manifest(
             manifest_data,
-            calc_runs=project_config.get("calc_runs")
-            if isinstance(project_config, dict)
-            else None,
+            calc_runs=clean_calc_runs or None,
         )
         zf.writestr(
             f"{root_prefix}/06_summaries_and_audit/CPI_Parameters_Manifest.json",
@@ -3817,6 +3834,55 @@ def import_handover_archive(
             flag_modified(proj._orm_project, "config_data")
             db_session.flush()
 
+        # Build canonical well-name resolver from manifest so LAS-sanitized names
+        # (e.g. '15-9-19-A' from '15/9-19 A' or 'Well-1' from 'Well 1') always match
+        # their manifest entry and keep their original canonical well name.
+        _manifest_wells_raw = (
+            manifest_data.get("wells")
+            if isinstance(manifest_data.get("wells"), dict)
+            else {}
+        )
+        _manifest_alias_to_canonical: Dict[str, str] = {}
+        for _mk in _manifest_wells_raw:
+            _mk_str = str(_mk).strip()
+            if not _mk_str:
+                continue
+            for _alias in (
+                _mk_str,
+                _mk_str.replace("/", "-").replace(" ", "-").strip(),
+                _sanitize_name(_mk_str),
+                _mk_str.lower(),
+                _mk_str.replace("/", "-").replace(" ", "-").strip().lower(),
+                _sanitize_name(_mk_str).lower(),
+            ):
+                if _alias and _alias not in _manifest_alias_to_canonical:
+                    _manifest_alias_to_canonical[_alias] = _mk_str
+
+        def _resolve_manifest_well(
+            *candidates: Optional[str],
+        ) -> tuple[str, Dict[str, Any]]:
+            for cand in candidates:
+                c_str = str(cand or "").strip()
+                if not c_str:
+                    continue
+                for probe in (
+                    c_str,
+                    c_str.replace("/", "-").replace(" ", "-").strip(),
+                    _sanitize_name(c_str),
+                    c_str.lower(),
+                    c_str.replace("/", "-").replace(" ", "-").strip().lower(),
+                    _sanitize_name(c_str).lower(),
+                ):
+                    canon = _manifest_alias_to_canonical.get(probe)
+                    if canon is not None:
+                        entry = _manifest_wells_raw.get(canon)
+                        return canon, (entry if isinstance(entry, dict) else {})
+            fallback = next(
+                (str(c).strip() for c in candidates if str(c or "").strip()),
+                "UNKNOWN_WELL",
+            )
+            return fallback, {}
+
         # 2. Ingest Continuous Well Logs from LAS files
         las_entries = [
             n
@@ -3835,12 +3901,19 @@ def import_handover_archive(
                         io.BytesIO(las_bytes), filename=os.path.basename(las_entry)
                     )
                     meta = extract_las_metadata(header_las)
-                    w_name = (
-                        meta.well_name
-                        or os.path.splitext(os.path.basename(las_entry))[0]
+                    las_stem = os.path.splitext(os.path.basename(las_entry))[0]
+                    raw_las_well = (
+                        (meta.raw_well_header or {}).get("WELL")
+                        if isinstance(meta.raw_well_header, dict)
+                        else None
                     )
-                    uwi = meta.uwi or w_name
-                    depth_uom = meta.depth_unit or "m"
+                    w_name, w_manifest = _resolve_manifest_well(
+                        raw_las_well, meta.well_name, las_stem
+                    )
+                    uwi = str(w_manifest.get("uwi") or meta.uwi or w_name)
+                    depth_uom = str(
+                        w_manifest.get("depth_uom") or meta.depth_unit or "m"
+                    )
 
                     existing_names = set(proj.get_well_names())
                     if w_name in existing_names:
@@ -3897,7 +3970,6 @@ def import_handover_archive(
                         replaced_curves_by_well[w_name] = replaced
 
                     # Restore full well header metadata & curve units/descriptions from manifest when present
-                    w_manifest = manifest_data.get("wells", {}).get(w_name, {})
                     manifest_hdr_full = w_manifest.get("well_header_data")
                     if isinstance(manifest_hdr_full, dict) and manifest_hdr_full:
                         merged_full_hdr = dict(well_obj.header_data or {})
@@ -3917,12 +3989,19 @@ def import_handover_archive(
 
                     # Check manifest for well CPI parameters and sync both _config_instance and config_data
                     w_params = dict(w_manifest.get("parameters") or {})
+                    has_manifest_module_params = isinstance(
+                        w_params.get("module_params"), dict
+                    )
                     if meta.raw_parameters:
                         for pk, pv in meta.raw_parameters.items():
                             pk_low = str(pk).strip().lower()
                             if (
                                 re.match(r"^zone_\d+$", pk_low)
                                 or pk_low == "dataset_type"
+                                or (
+                                    has_manifest_module_params
+                                    and pk_low.startswith("module_params_")
+                                )
                             ):
                                 continue
                             if pk_low not in w_params:
@@ -5593,6 +5672,211 @@ def import_handover_archive(
                 logger.warning(msg)
                 warnings.append(msg)
 
+        # 12. Restore CalcRun & ParameterSet provenance ledger when present in manifest
+        total_calc_runs = 0
+        total_parameter_sets = 0
+        prov_ledger = manifest_data.get("provenance_ledger")
+        if isinstance(prov_ledger, dict):
+            import uuid as _uuid
+
+            valid_triggers = {"ui", "api", "cli", "mcp_agent"}
+
+            def _parse_ts(ts_val: Any) -> datetime.datetime:
+                if isinstance(ts_val, datetime.datetime):
+                    return (
+                        ts_val
+                        if ts_val.tzinfo is not None
+                        else ts_val.replace(tzinfo=datetime.timezone.utc)
+                    )
+                if isinstance(ts_val, str) and ts_val.strip():
+                    try:
+                        s_ts = ts_val.strip().replace("Z", "+00:00")
+                        dt = datetime.datetime.fromisoformat(s_ts)
+                        return (
+                            dt
+                            if dt.tzinfo is not None
+                            else dt.replace(tzinfo=datetime.timezone.utc)
+                        )
+                    except ValueError:
+                        pass
+                return datetime.datetime.now(datetime.timezone.utc)
+
+            def _resolve_target_well_obj(raw_wn: Any) -> Optional[Any]:
+                if raw_wn is None or not str(raw_wn).strip():
+                    return None
+                canon_wn, _ = _resolve_manifest_well(str(raw_wn))
+                if canon_wn in imported_wells:
+                    return imported_wells[canon_wn]
+                if str(raw_wn).strip() in imported_wells:
+                    return imported_wells[str(raw_wn).strip()]
+                if canon_wn in set(proj.get_well_names()):
+                    return proj.get_well(canon_wn)
+                return None
+
+            run_id_map: Dict[str, str] = {}
+            raw_runs = prov_ledger.get("calc_runs")
+            if isinstance(raw_runs, list) and raw_runs:
+                try:
+                    with db_session.begin_nested():
+                        for r_item in raw_runs:
+                            if not isinstance(r_item, dict):
+                                continue
+                            mod = str(r_item.get("module") or "").strip()
+                            meth = str(r_item.get("method") or "").strip()
+                            if not mod or not meth:
+                                continue
+                            raw_wn = r_item.get("well_name")
+                            target_w = _resolve_target_well_obj(raw_wn)
+                            if raw_wn and target_w is None:
+                                continue
+                            target_wid = (
+                                int(target_w.well_id) if target_w is not None else None
+                            )
+
+                            orig_rid = str(r_item.get("run_id") or "").strip()
+                            final_rid = orig_rid or str(_uuid.uuid4())
+                            existing_run = (
+                                db_session.query(db_models.CalcRun)
+                                .filter(db_models.CalcRun.run_id == final_rid)
+                                .first()
+                            )
+                            if existing_run is not None:
+                                if existing_run.project_id == proj.project_id:
+                                    run_id_map[orig_rid] = final_rid
+                                    continue
+                                final_rid = str(_uuid.uuid4())
+                            if orig_rid:
+                                run_id_map[orig_rid] = final_rid
+
+                            trig = str(r_item.get("triggered_by") or "api").strip()
+                            if trig not in valid_triggers:
+                                trig = "api"
+                            out_names = [
+                                str(c).strip().upper()
+                                for c in (r_item.get("output_curve_names") or [])
+                                if str(c).strip()
+                            ]
+                            out_cids: List[int] = []
+                            if target_w is not None and out_names:
+                                by_mnem = {
+                                    str(c.mnemonic).strip().upper(): c
+                                    for c in (
+                                        getattr(target_w._orm_well, "curves", []) or []
+                                    )
+                                }
+                                for mnem in out_names:
+                                    c_obj = by_mnem.get(mnem)
+                                    if c_obj is not None:
+                                        c_obj.last_calc_run_id = final_rid
+                                        c_obj.is_stale = False
+                                        out_cids.append(int(c_obj.curve_id))
+
+                            db_session.add(
+                                db_models.CalcRun(
+                                    run_id=final_rid,
+                                    project_id=proj.project_id,
+                                    well_id=target_wid,
+                                    user_id=created_by_user_id,
+                                    triggered_by=trig,
+                                    agent_tool_call_id=r_item.get("agent_tool_call_id"),
+                                    ts_utc=_parse_ts(r_item.get("ts_utc")),
+                                    module=mod,
+                                    method=meth,
+                                    ssot_anchor=r_item.get("ssot_anchor"),
+                                    params_resolved=_sanitize_json_value(
+                                        r_item.get("params_resolved") or {}
+                                    ),
+                                    input_curve_hashes=_sanitize_json_value(
+                                        r_item.get("input_curve_hashes") or {}
+                                    ),
+                                    output_curve_names=out_names,
+                                    output_curve_ids=out_cids,
+                                    seed=r_item.get("seed"),
+                                    code_version=str(
+                                        r_item.get("code_version") or quick_pp_version
+                                    )[:32],
+                                    git_sha=r_item.get("git_sha"),
+                                    qc_summary=_sanitize_json_value(
+                                        r_item.get("qc_summary") or {}
+                                    ),
+                                    warnings=list(r_item.get("warnings") or []),
+                                    override_metadata=_sanitize_json_value(
+                                        r_item.get("override_metadata")
+                                    )
+                                    if r_item.get("override_metadata") is not None
+                                    else None,
+                                )
+                            )
+                            total_calc_runs += 1
+                        db_session.flush()
+                except Exception as e:
+                    msg = f"Error importing CalcRun provenance ledger: {e}"
+                    logger.warning(msg)
+                    warnings.append(msg)
+
+            raw_psets = prov_ledger.get("parameter_sets")
+            if isinstance(raw_psets, list) and raw_psets:
+                try:
+                    with db_session.begin_nested():
+                        for ps_item in raw_psets:
+                            if not isinstance(ps_item, dict):
+                                continue
+                            mod = str(ps_item.get("module") or "").strip()
+                            params_j = ps_item.get("params_json")
+                            if not mod or not isinstance(params_j, dict):
+                                continue
+                            raw_wn = ps_item.get("well_name")
+                            target_w = _resolve_target_well_obj(raw_wn)
+                            if raw_wn and target_w is None:
+                                continue
+                            target_wid = (
+                                int(target_w.well_id) if target_w is not None else None
+                            )
+                            orig_crid = str(ps_item.get("calc_run_id") or "").strip()
+                            mapped_crid = (
+                                run_id_map.get(orig_crid) if orig_crid else None
+                            )
+                            ver = int(ps_item.get("version") or 1)
+                            if mapped_crid:
+                                dup = (
+                                    db_session.query(db_models.ParameterSet)
+                                    .filter(
+                                        db_models.ParameterSet.project_id
+                                        == proj.project_id,
+                                        db_models.ParameterSet.well_id == target_wid,
+                                        db_models.ParameterSet.module == mod,
+                                        db_models.ParameterSet.calc_run_id
+                                        == mapped_crid,
+                                    )
+                                    .first()
+                                )
+                                if dup is not None:
+                                    continue
+                            trig = str(ps_item.get("triggered_by") or "api").strip()
+                            if trig not in valid_triggers:
+                                trig = "api"
+                            db_session.add(
+                                db_models.ParameterSet(
+                                    project_id=proj.project_id,
+                                    well_id=target_wid,
+                                    module=mod,
+                                    version=ver,
+                                    params_json=_sanitize_json_value(params_j),
+                                    origin=str(ps_item.get("origin") or "user")[:32],
+                                    user_id=created_by_user_id,
+                                    triggered_by=trig,
+                                    calc_run_id=mapped_crid,
+                                    ts_utc=_parse_ts(ps_item.get("ts_utc")),
+                                    comment=ps_item.get("comment"),
+                                )
+                            )
+                            total_parameter_sets += 1
+                        db_session.flush()
+                except Exception as e:
+                    msg = f"Error importing ParameterSet history: {e}"
+                    logger.warning(msg)
+                    warnings.append(msg)
+
         db_session.flush()
         db_session.commit()
 
@@ -5617,6 +5901,8 @@ def import_handover_archive(
             "scal_pc_points": total_scal_pc,
             "scal_relperm_points": total_scal_rp,
             "scal_relperm_conditions": total_scal_rp_cond,
+            "calc_runs": total_calc_runs,
+            "parameter_sets": total_parameter_sets,
         }
 
         return {

@@ -17,6 +17,7 @@
 		type CalculationProvenanceEnvelope
 	} from '$lib/components/workbench/CalculationProvenanceDrawer.svelte';
 	import {
+		buildFluidSalinityProvenance,
 		computeClippingQc,
 		splitStalenessForOutputs
 	} from '$lib/utils/provenanceHelpers';
@@ -54,6 +55,11 @@
 		summarizeActiveElectricalZones
 	} from '$lib/utils/electricalZones';
 	import {
+		buildBqvDryClayCurve,
+		classifyClayMineralogyCec,
+		computeCalibrationMedianDepth,
+		diagnoseBqvMStarConsistency,
+		estimateBWaxmanSmitsJuhasz,
 		fillMissingCurve,
 		estimateTempAndRw,
 		estimateBqvReferenceRw,
@@ -143,7 +149,14 @@
 			fallbackMode: sp.electricalFallbackMode ?? 'auto',
 			continuousMModel: sp.continuousMModel ?? 'calibrated'
 		});
-		const rwOrigin = hasFluidSystems ? 'fluid_system' : 'user';
+		const salinityProv = buildFluidSalinityProvenance({
+			useFluidSystems: Boolean(sp.useFluidSystems),
+			defaultSalinity: sp.waterSalinity,
+			fallbackMode: sp.fluidFallbackMode ?? 'default',
+			appliedMeta: satFluidSystemsApplied?.water_salinity ?? null,
+			fluidSystems: projectData.fluidSystems
+		});
+		const rwOrigin = hasFluidSystems ? salinityProv.origin : 'user';
 		const anchors = ['sw-step-4-saturation', 'method-saturation-models'];
 		if (method === 'dual_water' || method === 'waxman_smits') {
 			anchors.push('method-dual-water-waxman-smits');
@@ -164,7 +177,7 @@
 				n: electricalParams.n,
 				rw_mode: { value: sp.rwMode, origin: rwOrigin },
 				rw_pickett: { value: sp.rwPickett, origin: rwOrigin },
-				water_salinity_ppm: { value: sp.waterSalinity, origin: rwOrigin },
+				water_salinity_ppm: salinityProv,
 				...(method === 'waxman_smits'
 					? { cec_clay: { value: sp.cecClay, origin: 'user' } }
 					: method === 'dual_water'
@@ -575,27 +588,6 @@
 
 	let estimatedRwAtSurface = $derived.by(() => estimateTempAndRwAtDepth(0));
 	let estimatedRwAtRefDepth = $derived.by(() => estimateTempAndRwAtDepth(refDepth));
-	let bqvReferenceRw = $derived.by(() => {
-		const md = wellData.curves['DEPT'] ?? wellData.curves['DEPTH'] ?? [];
-		const tvd =
-			wellData.curves['TVDSS'] ?? wellData.curves['TVD'] ?? wellData.curves['DEPTH'] ?? md;
-		const fallbackTvd = wellData.curves['DEPTH'] ?? md;
-		return estimateBqvReferenceRw(
-			workbench.saturationParams,
-			md,
-			tvd,
-			fallbackTvd,
-			wellData.visibleIndices,
-			refDepth,
-			{
-				tops: wellData.tops,
-				fluidSystems: projectData.fluidSystems,
-				useFluidSystems: workbench.saturationParams.useFluidSystems ?? true,
-				fluidFallbackMode: workbench.saturationParams.fluidFallbackMode ?? 'default',
-				tempCurve: activeTempCurve
-			}
-		);
-	});
 	let bqvCalibrationSelection = $derived.by(() => {
 		const sp = workbench.saturationParams;
 		const dept = wellData.curves['DEPT'] ?? wellData.curves['DEPTH'] ?? [];
@@ -607,13 +599,61 @@
 			topDepthM: resolveDepthToMeters(sp.bqvTopDepth, depthDisplay.unit, dept),
 			bottomDepthM: resolveDepthToMeters(sp.bqvBottomDepth, depthDisplay.unit, dept),
 			depths: dept,
-			resolveZoneAtDepth: (d: number) => wellData.resolveZoneAtDepth(d)
+			resolveZoneAtDepth: (d: number) => wellData.resolveZoneAtDepth(d),
+			fwlM: sp.fwl > 0 ? sp.fwl : null,
+			belowFwlOnly: sp.bqvBelowFwlOnly ?? true
+		});
+	});
+	let bqvEffectiveRefDepth = $derived.by(() => {
+		const sp = workbench.saturationParams;
+		if (sp.bqvReferenceDepth !== null && Number.isFinite(sp.bqvReferenceDepth)) {
+			return sp.bqvReferenceDepth;
+		}
+		const dept = wellData.curves['DEPT'] ?? wellData.curves['DEPTH'] ?? [];
+		return computeCalibrationMedianDepth(bqvCalibrationSelection.indices, dept, defaultRefDepth);
+	});
+	let bqvReferenceRw = $derived.by(() => {
+		const md = wellData.curves['DEPT'] ?? wellData.curves['DEPTH'] ?? [];
+		const tvd =
+			wellData.curves['TVDSS'] ?? wellData.curves['TVD'] ?? wellData.curves['DEPTH'] ?? md;
+		const fallbackTvd = wellData.curves['DEPTH'] ?? md;
+		return estimateBqvReferenceRw(
+			workbench.saturationParams,
+			md,
+			tvd,
+			fallbackTvd,
+			wellData.visibleIndices,
+			bqvEffectiveRefDepth,
+			{
+				tops: wellData.tops,
+				fluidSystems: projectData.fluidSystems,
+				useFluidSystems: workbench.saturationParams.useFluidSystems ?? true,
+				fluidFallbackMode: workbench.saturationParams.fluidFallbackMode ?? 'default',
+				tempCurve: activeTempCurve
+			}
+		);
+	});
+	let bqvDryClay = $derived.by(() => {
+		const rawPhit = wellData.curves['PHIT'] ?? [];
+		const phitSand = wellData.curves['PHIT_SAND'];
+		const useTs =
+			workbench.lithoParams.model !== 'vsh_bulk' &&
+			workbench.tsParams.useInSaturation &&
+			Boolean(phitSand?.some((value) => Number.isFinite(value)));
+		const phiArr = useTs ? fillMissingCurve(phitSand, rawPhit) : rawPhit;
+		return buildBqvDryClayCurve({
+			vclay: wellData.curves['VCLAY'],
+			vshale: wellData.curves['VSHALE'],
+			phit: phiArr,
+			useTs,
+			vshDis: wellData.curves['VSH_DIS'],
+			vshLam: wellData.curves['VSH_LAM'],
+			phitSh: wellData.curves['PHIT_SH']
 		});
 	});
 	let bqvAutoFit = $derived.by(() => {
 		const rawRt = wellData.curves['RT'] ?? [];
 		const rawPhit = wellData.curves['PHIT'] ?? [];
-		const rawVclay = wellData.curves['VCLAY'] ?? wellData.curves['VSHALE'] ?? [];
 		const phitSand = wellData.curves['PHIT_SAND'];
 		const useTs =
 			workbench.lithoParams.model !== 'vsh_bulk' &&
@@ -623,7 +663,7 @@
 		const fit = fitBqvCrossplot(
 			useTs ? fillMissingCurve(wellData.curves['RSAND_TS'], rawRt) : rawRt,
 			useTs ? fillMissingCurve(phitSand, rawPhit) : rawPhit,
-			useTs ? fillMissingCurve(wellData.curves['VSH_DIS'], rawVclay) : rawVclay,
+			bqvDryClay.values,
 			wellData.curves['DEPT'] ?? wellData.curves['DEPTH'] ?? [],
 			bqvCalibrationSelection.indices,
 			workbench.saturationParams.m,
@@ -633,6 +673,30 @@
 		const intercept =
 			bqvReferenceRw.rw > 0 && sp.a > 0 ? 1 / (sp.a * bqvReferenceRw.rw) : Number.NaN;
 		return fitBqvCrossplotWithFixedIntercept(fit.points, intercept);
+	});
+	let bqvMStarDiagnostic = $derived.by(() => {
+		const rawRt = wellData.curves['RT'] ?? [];
+		const rawPhit = wellData.curves['PHIT'] ?? [];
+		const phitSand = wellData.curves['PHIT_SAND'];
+		const useTs =
+			workbench.lithoParams.model !== 'vsh_bulk' &&
+			workbench.tsParams.useInSaturation &&
+			Boolean(phitSand?.some((value) => Number.isFinite(value)));
+		const sp = workbench.saturationParams;
+		const targetIntercept =
+			bqvReferenceRw.rw > 0 && sp.a > 0 ? 1 / (sp.a * bqvReferenceRw.rw) : Number.NaN;
+		const sampleFlags = resolveSampleFlags(wellData.curves, workbench.lithoParams);
+		return diagnoseBqvMStarConsistency(
+			useTs ? fillMissingCurve(wellData.curves['RSAND_TS'], rawRt) : rawRt,
+			useTs ? fillMissingCurve(phitSand, rawPhit) : rawPhit,
+			bqvDryClay.values,
+			wellData.curves['DEPT'] ?? wellData.curves['DEPTH'] ?? [],
+			bqvCalibrationSelection.indices,
+			targetIntercept,
+			sp.m,
+			sp.a,
+			sampleFlags
+		);
 	});
 	let bqvFit = $derived.by(() =>
 		workbench.saturationParams.bqvFitMode === 'manual'
@@ -664,11 +728,11 @@
 		const sp = workbench.saturationParams;
 		const rw = sp.rwMode === 'pickett' ? sp.rwPickett : bqvReferenceRw.rw;
 		const tempC = bqvReferenceRw.tempC;
-		const b =
-			(-1.28 + 0.225 * tempC - 0.0004059 * tempC ** 2) /
-			(1 + (0.045 * tempC - 0.27) * Math.pow(rw, 1.23));
+		const b = estimateBWaxmanSmitsJuhasz(tempC, rw);
 		const cec = (fit.slope * sp.a) / (b * sp.rhoDryClay);
-		return Number.isFinite(b) && b > 0 && Number.isFinite(cec) && cec > 0 ? { b, cec } : null;
+		return Number.isFinite(b) && b > 0 && Number.isFinite(cec) && cec > 0
+			? { b, cec, tempC, rw, mineralogy: classifyClayMineralogyCec(cec) }
+			: null;
 	});
 	let isCrossplotCecInRange = $derived(
 		Boolean(
@@ -1022,7 +1086,7 @@
 			// Sync active crossplot calibration directly on Run — no separate Apply step required.
 			sp.cecClay = Number(crossplotCalibration.cec.toFixed(4));
 			sp.bqvAppliedSlope = bqvFit.slope;
-			sp.bqvAppliedRefDepth = refDepth;
+			sp.bqvAppliedRefDepth = bqvEffectiveRefDepth;
 			sp.bqvAppliedRhoClay = sp.rhoDryClay;
 		}
 		const selectionIndices = wellData.getBrushedCalculationIndices();
@@ -3777,8 +3841,10 @@
 							>,
 							<strong class="mono-num">n = {bqvFit.points.length}</strong>.
 							{#if crossplotCalibration}
-								At {refDepth.toFixed(1)} m, B = {crossplotCalibration.b.toFixed(3)} and
-								implied CEC = {crossplotCalibration.cec.toFixed(4)} meq/g.
+								At {bqvEffectiveRefDepth.toFixed(1)} m ({crossplotCalibration.tempC.toFixed(1)} °C),
+								B = {crossplotCalibration.b.toFixed(3)} and implied CEC =
+								<strong class="mono-num">{crossplotCalibration.cec.toFixed(4)} meq/g</strong>
+								({crossplotCalibration.mineralogy.label}, {crossplotCalibration.mineralogy.rangeHint}).
 							{:else}
 								A positive slope and valid reference-depth inputs are required for
 								CEC.
@@ -3788,6 +3854,95 @@
 							and a positive fitted slope.
 						{/if}
 					</div>
+					<!-- Guardrail 1: Dry-clay basis indicator / VSHALE fallback warning -->
+					{#if bqvDryClay.usedVshaleFallback}
+						<div class="rounded-xs border border-amber-300 bg-amber-50/80 px-1.5 py-1 text-[9.5px] text-amber-900">
+							Using <strong>VSHALE</strong> fallback (no E2 <code>VCLAY</code> curve). Run E2 lithology to avoid GR mica bias on the BQv slope.
+						</div>
+					{/if}
+					<!-- Guardrail 3a: FWL water-leg filter -->
+					{#if workbench.saturationParams.fwl > 0}
+						<label class="flex items-center justify-between gap-2 text-[9.5px]">
+							<span class="flex items-center gap-1.5">
+								<input
+									type="checkbox"
+									bind:checked={workbench.saturationParams.bqvBelowFwlOnly}
+									class="h-3 w-3 rounded-xs border-[var(--border-hairline)] accent-blue-600"
+								/>
+								<span>
+									Water-leg only below FWL ({depthFromMeters(workbench.saturationParams.fwl, depthDisplay.unit).toFixed(1)} {depthDisplay.unit})
+								</span>
+							</span>
+							{#if bqvCalibrationSelection.excludedAboveFwlCount > 0}
+								<span class="mono-num text-[var(--text-muted)]">
+									−{bqvCalibrationSelection.excludedAboveFwlCount} above FWL
+								</span>
+							{/if}
+						</label>
+					{:else if bqvCalibrationSelection.source === 'all'}
+						<div class="rounded-xs border border-amber-300 bg-amber-50/80 px-1.5 py-1 text-[9.5px] text-amber-900">
+							Fitting all visible depths with no FWL set. Pin a verified water-leg interval or set FWL to prevent oil-leg / transition-zone bias.
+						</div>
+					{/if}
+					<!-- Guardrail 3b: m* clean-sand & free-intercept consistency check -->
+					{#if bqvMStarDiagnostic.status !== 'insufficient' && bqvMStarDiagnostic.freeIntercept !== null && bqvMStarDiagnostic.targetIntercept !== null}
+						<div
+							class="rounded-xs border px-1.5 py-1 text-[9.5px] {bqvMStarDiagnostic.status === 'ok'
+								? 'border-emerald-200 bg-emerald-50/60 text-emerald-950'
+								: 'border-amber-300 bg-amber-50/80 text-amber-950'}"
+						>
+							<div class="flex flex-wrap items-center justify-between gap-1">
+								<span>
+									m* check (m = {workbench.saturationParams.m.toFixed(2)}): free intercept
+									<strong class="mono-num">{bqvMStarDiagnostic.freeIntercept.toFixed(2)}</strong>
+									vs 1/(a·Rw)
+									<strong class="mono-num">{bqvMStarDiagnostic.targetIntercept.toFixed(2)}</strong>
+									{#if bqvMStarDiagnostic.interceptPctDiff !== null}
+										(<span class="mono-num">{bqvMStarDiagnostic.interceptPctDiff >= 0 ? '+' : ''}{bqvMStarDiagnostic.interceptPctDiff.toFixed(0)}%</span>)
+									{/if}
+								</span>
+								{#if bqvMStarDiagnostic.status === 'warn' && bqvMStarDiagnostic.suggestedM !== null}
+									<button
+										type="button"
+										onclick={() => {
+											if (bqvMStarDiagnostic.suggestedM !== null) {
+												workbench.saturationParams.m = Number(
+													bqvMStarDiagnostic.suggestedM.toFixed(3)
+												);
+											}
+										}}
+										class="shrink-0 rounded-xs border border-amber-500 bg-white px-1.5 py-0.5 text-[9.5px] font-semibold text-amber-900 hover:bg-amber-100"
+										title="Set m* so the free-intercept Cwa line matches 1/(a·Rw)"
+									>
+										Set m* = {bqvMStarDiagnostic.suggestedM.toFixed(2)}
+									</button>
+								{/if}
+							</div>
+							{#if bqvMStarDiagnostic.cleanSandM !== null}
+								<div class="mt-0.5 flex items-center justify-between gap-1 opacity-90">
+									<span>
+										Clean-sand water-leg anchor (n = {bqvMStarDiagnostic.cleanSandCount}, Vcl,dry ≤ 0.10):
+										<strong class="mono-num">m* = {bqvMStarDiagnostic.cleanSandM.toFixed(2)}</strong>
+									</span>
+									{#if Math.abs(bqvMStarDiagnostic.cleanSandM - workbench.saturationParams.m) >= 0.03}
+										<button
+											type="button"
+											onclick={() => {
+												if (bqvMStarDiagnostic.cleanSandM !== null) {
+													workbench.saturationParams.m = Number(
+														bqvMStarDiagnostic.cleanSandM.toFixed(3)
+													);
+												}
+											}}
+											class="shrink-0 font-semibold text-blue-800 hover:underline"
+										>
+											Use clean m*
+										</button>
+									{/if}
+								</div>
+							{/if}
+						</div>
+					{/if}
 					<div class="flex items-start justify-between gap-2">
 						<span class="text-[9.5px]">
 							Autofit fixes the intercept at 1/(a·Rw) from the active Rw source and

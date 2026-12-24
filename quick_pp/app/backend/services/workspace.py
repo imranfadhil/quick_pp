@@ -43,11 +43,13 @@ from quick_pp.app.backend.services.database import (
     write_shared_well_cache,
 )
 from quick_pp.app.backend.services.electrical_zones import (
+    build_electrical_provenance_params,
     load_electrical_zone_map,
     resolve_electrical_params,
 )
 from quick_pp.app.backend.services.fluid_systems import (
     SCF_STB_TO_SM3_SM3,
+    build_fluid_salinity_provenance_params,
     group_rows_by_system,
     infer_hc_phase,
     load_fluid_system_rows,
@@ -20303,46 +20305,30 @@ def workspace_saturation(
 
         sat_primary_curve = primary_swe if effective_basis else primary_swt
         sat_qc = compute_qc_counts(sat_primary_curve, clip_min=0.0, clip_max=1.0)
-        sat_rw_origin = (
-            "fluid_system"
-            if fluid_salinity_meta
-            else ("calibrated" if use_pickett_rw else "user")
+        elec_prov_params = build_electrical_provenance_params(
+            zone_electrical_meta,
+            a_values=a_calc_s,
+            m_values=m_calc_s,
+            n_values=n_calc_s,
+            default_a=float(req.a),
+            default_m=float(req.m),
+            default_n=float(req.n),
+            apply_continuous_m=bool(req.apply_continuous_m),
         )
-        sat_elec_origin = (
-            "electrical_zone"
-            if zone_electrical_meta
-            else ("calibrated" if req.apply_continuous_m else "user")
+        sal_prov_params = build_fluid_salinity_provenance_params(
+            fluid_salinity_meta,
+            rw_values=rw_arr,
+            salinity_ppm=float(salinity_ppm),
+            default_salinity=float(salinity_default),
+            use_pickett_rw=bool(use_pickett_rw),
         )
         sat_params_used: Dict[str, Any] = {
             "method": {"value": sat_method_lower, "origin": "user"},
-            "a": {
-                "value": round(float(np.nanmedian(a_calc_s)), 3)
-                if a_calc_s.notna().any()
-                else float(req.a),
-                "origin": sat_elec_origin,
-            },
-            "m_p50": {
-                "value": round(float(np.nanmedian(m_calc_s)), 3)
-                if m_calc_s.notna().any()
-                else float(req.m),
-                "origin": sat_elec_origin,
-            },
-            "n": {
-                "value": round(float(np.nanmedian(n_calc_s)), 3)
-                if n_calc_s.notna().any()
-                else float(req.n),
-                "origin": sat_elec_origin,
-            },
-            "rw_p50": {
-                "value": round(float(np.nanmedian(rw_arr)), 4)
-                if len(rw_arr) > 0 and np.isfinite(rw_arr).any()
-                else None,
-                "origin": sat_rw_origin,
-            },
-            "water_salinity_ppm": {
-                "value": round(float(salinity_ppm), 0),
-                "origin": sat_rw_origin,
-            },
+            "a": elec_prov_params["a"],
+            "m_p50": elec_prov_params["m_p50"],
+            "n": elec_prov_params["n"],
+            "rw_p50": sal_prov_params["rw_p50"],
+            "water_salinity_ppm": sal_prov_params["water_salinity_ppm"],
             "temp_source": {
                 "value": temp_source,
                 "origin": "calibrated" if temp_source != "default" else "default",
@@ -29990,7 +29976,7 @@ class WorkspaceStickPlotRequest(BaseModel):
 
 
 _SECTION_PRESET_CURVES: Dict[str, set[str]] = {
-    "geological": {"gr", "vclay", "vcoal", "nphi", "rhob", "badhole"},
+    "geological": {"gr", "vclay", "vcoal", "nphi", "rhob", "rt", "badhole"},
     "qaqc": {"gr", "qaqc_raw", "qaqc_norm", "badhole"},
     "reservoir": {
         "gr",
@@ -31392,6 +31378,17 @@ def workspace_stick_plot(
                                 pd.to_numeric(
                                     sub[nphi_c_tmp], errors="coerce"
                                 ).to_numpy(dtype=float)
+                            )
+                        rt_c_geo = _first_present(
+                            sub,
+                            ("RT", "RD", "RDEP", "RDEEP", "LLD", "RILD", "RESD", "ILD"),
+                        )
+                        if rt_c_geo:
+                            rt_pos_geo = pd.to_numeric(
+                                sub[rt_c_geo], errors="coerce"
+                            ).clip(lower=1e-3)
+                            env_arrays.append(
+                                np.log10(rt_pos_geo.to_numpy(dtype=float))
                             )
                     elif preset_key == "fluid":
                         if "BVO" in sub.columns:

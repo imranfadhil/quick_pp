@@ -1367,3 +1367,303 @@ def test_complete_schema_roundtrip_handover_preserves_all_domain_fields(
     assert w2_perfs.iloc[0]["fluid_type"] == "GAS"
     assert w2_perfs.iloc[0]["q_gas"] == pytest.approx(9800.0)
     assert w2_perfs.iloc[0]["kh_reported"] == pytest.approx(420.0)
+
+
+def test_handover_roundtrip_preserves_well_names_with_spaces_slashes_module_params_and_provenance(
+    tmp_path,
+):
+    """Verify well names containing spaces/slashes keep their canonical name (no duplicate
+    empty well), preserve nested `module_params.saturation` (non-Archie), and round-trip
+    `CalcRun` + `ParameterSet` provenance ledgers including zonal/system parameters."""
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+
+    from quick_pp.app.backend.services.electrical_zones import (
+        build_electrical_provenance_params,
+    )
+    from quick_pp.app.backend.services.fluid_systems import (
+        build_fluid_salinity_provenance_params,
+    )
+    from quick_pp.database import models as db_models
+    from quick_pp.database.models import Base
+    from quick_pp.database.objects import Project, Well
+    from quick_pp.handover import (
+        build_handover_archive_bytes,
+        collect_well_handover_dict,
+        import_handover_archive,
+    )
+
+    src_engine = create_engine(f"sqlite:///{tmp_path / 'handover_prov.sqlite'}")
+    Base.metadata.create_all(src_engine)
+    SrcSession = sessionmaker(bind=src_engine)
+
+    canonical_well = "15/9-19 A"
+    sat_module_params = {
+        "saturation": {
+            "well": {
+                "label": "Whole well",
+                "saved_at": "2026-06-01T00:00:00Z",
+                "selection": {"zones": [], "minDepth": None, "maxDepth": None},
+                "params": {
+                    "method": "waxman_smits",
+                    "a": 1.0,
+                    "m": 1.92,
+                    "n": 2.05,
+                    "waterSalinity": 42000,
+                    "useFluidSystems": True,
+                    "useZoneElectrical": True,
+                },
+            },
+            "zones:Upper_Sand": {
+                "label": "Upper_Sand",
+                "saved_at": "2026-06-01T01:00:00Z",
+                "selection": {
+                    "zones": ["Upper_Sand"],
+                    "minDepth": None,
+                    "maxDepth": None,
+                },
+                "params": {"method": "dual_water", "m": 1.85, "n": 1.95},
+            },
+        }
+    }
+
+    zonal_elec_params = build_electrical_provenance_params(
+        {
+            "rows": 4,
+            "total_rows": 5,
+            "fallback_rows": 1,
+            "fallback_mode": "constant",
+            "fallback_m_mode": "constant",
+            "zones": {
+                "Upper_Sand": {"a": 1.0, "m_p50": 1.85, "n": 1.95, "rows": 2},
+                "Lower_Sand": {"a": 1.0, "m_p50": 2.08, "n": 2.15, "rows": 2},
+            },
+        },
+        a_values=[1.0, 1.0, 1.0, 1.0, 1.0],
+        m_values=[1.85, 1.85, 2.08, 2.08, 2.0],
+        n_values=[1.95, 1.95, 2.15, 2.15, 2.0],
+        default_a=1.0,
+        default_m=2.0,
+        default_n=2.0,
+    )
+    zonal_sal_params = build_fluid_salinity_provenance_params(
+        {
+            "rows": 4,
+            "total_rows": 5,
+            "propagated_rows": 0,
+            "fallback_rows": 1,
+            "fallback_mode": "default",
+            "systems": {
+                "Shallow_Aquifer": {"value": 18000.0, "rw_p50": 0.145, "rows": 2},
+                "Deep_HPHT": {"value": 95000.0, "rw_p50": 0.032, "rows": 2},
+            },
+        },
+        rw_values=[0.145, 0.145, 0.032, 0.032, 0.08],
+        salinity_ppm=42000.0,
+        default_salinity=35000.0,
+        use_pickett_rw=False,
+    )
+
+    assert zonal_elec_params["m_p50"]["value"]["zones"] == {
+        "Upper_Sand": 1.85,
+        "Lower_Sand": 2.08,
+    }
+    assert zonal_elec_params["m_p50"]["value"]["fallback"]["rows"] == 1
+    assert zonal_sal_params["water_salinity_ppm"]["value"]["systems"] == {
+        "Shallow_Aquifer": 18000.0,
+        "Deep_HPHT": 95000.0,
+    }
+    assert (
+        zonal_sal_params["water_salinity_ppm"]["value"]["fallback"]["value"] == 35000.0
+    )
+    assert zonal_sal_params["rw_p50"]["value"]["systems"] == {
+        "Shallow_Aquifer": 0.145,
+        "Deep_HPHT": 0.032,
+    }
+
+    sat_params_resolved = {
+        "method": {"value": "waxman_smits", "origin": "user"},
+        **zonal_elec_params,
+        **zonal_sal_params,
+    }
+
+    with SrcSession() as session:
+        proj = Project(session, name="Source_Handover_Prov")
+        proj.save()
+        session.flush()
+
+        w = Well(
+            session, project_id=proj.project_id, name=canonical_well, uwi="15/9-19 A"
+        )
+        w.update_data(
+            pd.DataFrame(
+                {
+                    "DEPTH": [2500.0, 2500.5, 2501.0, 2501.5, 2502.0],
+                    "GR": [40.0, 42.0, 85.0, 88.0, 45.0],
+                    "RT": [15.0, 20.0, 2.5, 2.0, 12.0],
+                    "PHIT": [0.22, 0.21, 0.12, 0.11, 0.19],
+                    "SWT": [0.25, 0.22, 0.95, 0.96, 0.35],
+                }
+            )
+        )
+        w.update_config(
+            {
+                "sw_model_key": "waxman_smits",
+                "sw_m": 1.92,
+                "sw_n": 2.05,
+                "module_params": sat_module_params,
+            }
+        )
+        w.save()
+        session.flush()
+
+        run_id = "run-sat-zonal-001"
+        session.add(
+            db_models.CalcRun(
+                run_id=run_id,
+                project_id=proj.project_id,
+                well_id=w.well_id,
+                triggered_by="ui",
+                module="saturation",
+                method="waxman_smits",
+                ssot_anchor="sw-step-4-saturation",
+                params_resolved=sat_params_resolved,
+                output_curve_names=["SWT"],
+                code_version="1.0.0",
+                qc_summary={"n_valid": 5, "n_clipped": 0},
+                warnings=[],
+            )
+        )
+        session.add(
+            db_models.ParameterSet(
+                project_id=proj.project_id,
+                well_id=w.well_id,
+                module="saturation",
+                version=1,
+                params_json=sat_params_resolved,
+                origin="user",
+                triggered_by="ui",
+                calc_run_id=run_id,
+            )
+        )
+        session.commit()
+
+        bundle = collect_well_handover_dict(w)
+        proj_cfg = {
+            "calc_runs": [
+                {
+                    "run_id": run_id,
+                    "well_name": canonical_well,
+                    "triggered_by": "ui",
+                    "ts_utc": "2026-06-01T00:00:00+00:00",
+                    "module": "saturation",
+                    "method": "waxman_smits",
+                    "ssot_anchor": "sw-step-4-saturation",
+                    "params_resolved": sat_params_resolved,
+                    "output_curve_names": ["SWT"],
+                    "code_version": "1.0.0",
+                    "qc_summary": {"n_valid": 5, "n_clipped": 0},
+                    "warnings": [],
+                }
+            ],
+            "parameter_sets": [
+                {
+                    "well_name": canonical_well,
+                    "module": "saturation",
+                    "version": 1,
+                    "params_json": sat_params_resolved,
+                    "origin": "user",
+                    "triggered_by": "ui",
+                    "calc_run_id": run_id,
+                    "ts_utc": "2026-06-01T00:00:00+00:00",
+                }
+            ],
+        }
+        zip_bytes = build_handover_archive_bytes(
+            project_name="Source_Handover_Prov",
+            project_description="Handover provenance round-trip",
+            wells_bundle=[bundle],
+            project_config=proj_cfg,
+            include_las=True,
+            include_excel=False,
+        )
+
+    # Import into a completely separate database (simulating a new instance)
+    dst_engine = create_engine(f"sqlite:///{tmp_path / 'handover_prov_dst.sqlite'}")
+    Base.metadata.create_all(dst_engine)
+    DstSession = sessionmaker(bind=dst_engine)
+    with DstSession() as dst_session:
+        res = import_handover_archive(
+            dst_session,
+            zip_bytes,
+            target_project_name="Imported_New_Instance",
+        )
+        assert res["success"] is True
+        assert res["well_names"] == [canonical_well]
+        assert res["counts"]["calc_runs"] == 1
+        assert res["counts"]["parameter_sets"] == 1
+
+        dst_proj = Project.load(dst_session, project_id=res["project_id"])
+        # Must NOT create a duplicate hyphenated well ('15-9-19-A')
+        assert dst_proj.get_well_names() == [canonical_well]
+        dst_well = dst_proj.get_well(canonical_well)
+        cfg = dst_well._orm_well.config_data or {}
+        assert cfg["sw_model_key"] == "waxman_smits"
+        assert (
+            cfg["module_params"]["saturation"]["well"]["params"]["method"]
+            == "waxman_smits"
+        )
+        assert (
+            cfg["module_params"]["saturation"]["zones:Upper_Sand"]["params"]["method"]
+            == "dual_water"
+        )
+        # Ensure calc_runs / parameter_sets did not leak into projects.config_data
+        assert "calc_runs" not in (dst_proj._orm_project.config_data or {})
+        assert "parameter_sets" not in (dst_proj._orm_project.config_data or {})
+
+        # Verify CalcRun & ParameterSet provenance survived with zonal breakdowns
+        runs = (
+            dst_session.query(db_models.CalcRun)
+            .filter(db_models.CalcRun.well_id == dst_well.well_id)
+            .all()
+        )
+        assert len(runs) == 1
+        assert runs[0].method == "waxman_smits"
+        assert runs[0].params_resolved["water_salinity_ppm"]["value"]["systems"] == {
+            "Shallow_Aquifer": 18000.0,
+            "Deep_HPHT": 95000.0,
+        }
+        assert runs[0].params_resolved["m_p50"]["value"]["zones"] == {
+            "Upper_Sand": 1.85,
+            "Lower_Sand": 2.08,
+        }
+        psets = (
+            dst_session.query(db_models.ParameterSet)
+            .filter(db_models.ParameterSet.well_id == dst_well.well_id)
+            .all()
+        )
+        assert len(psets) == 1
+        assert psets[0].calc_run_id == runs[0].run_id
+
+        # Second import into a different project on the same DB must not collide on run_id
+        res2 = import_handover_archive(
+            dst_session,
+            zip_bytes,
+            target_project_name="Imported_Second_Copy",
+        )
+        assert res2["counts"]["calc_runs"] == 1
+        assert res2["counts"]["parameter_sets"] == 1
+        runs2 = (
+            dst_session.query(db_models.CalcRun)
+            .filter(db_models.CalcRun.project_id == res2["project_id"])
+            .all()
+        )
+        psets2 = (
+            dst_session.query(db_models.ParameterSet)
+            .filter(db_models.ParameterSet.project_id == res2["project_id"])
+            .all()
+        )
+        assert len(runs2) == 1
+        assert runs2[0].run_id != runs[0].run_id
+        assert len(psets2) == 1
+        assert psets2[0].calc_run_id == runs2[0].run_id

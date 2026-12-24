@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+	buildFluidSalinityProvenance,
 	computeClippingQc,
 	detectDraftParamDiffs,
 	detectMixedScopeRuns,
@@ -153,4 +154,53 @@ test('extractActiveManualOverrides and detectMixedScopeRuns detect interval over
 		{ run_id: 'r3', method: 'archie', scope: { mode: 'zones', zones: ['SAND_A'] } }
 	]);
 	assert.equal(clean, null);
+});
+
+test('buildFluidSalinityProvenance and formatProvenanceValue preserve multi-system salinities', () => {
+	const fromApplied = buildFluidSalinityProvenance({
+		useFluidSystems: true,
+		defaultSalinity: 35000,
+		fallbackMode: 'default',
+		appliedMeta: {
+			fallback_rows: 14,
+			propagated_rows: 0,
+			fallback_mode: 'default',
+			systems: {
+				Shallow_Aquifer: { value: 18000, rw_p50: 0.145, rows: 120 },
+				Deep_HPHT: { value: 95000, rw_p50: 0.032, rows: 90 }
+			}
+		}
+	});
+	assert.equal(fromApplied.origin, 'fluid_system + fallback');
+	assert.deepEqual(fromApplied.value, {
+		systems: { Shallow_Aquifer: 18000, Deep_HPHT: 95000 },
+		fallback: { rows: 14, mode: 'default', value: 35000 }
+	});
+
+	const formatted = formatProvenanceValue(fromApplied.value);
+	assert.ok(formatted.includes('Shallow_Aquifer: 1.800e+4'));
+	assert.ok(formatted.includes('Deep_HPHT: 9.500e+4'));
+	assert.ok(formatted.includes('fallback (14 rows): default=3.500e+4'));
+
+	const fromProjectSystems = buildFluidSalinityProvenance({
+		useFluidSystems: true,
+		defaultSalinity: 30000,
+		fluidSystems: [
+			{ pressure_system: 'Sys_A', formation_water_salinity_ppm: 12000 },
+			{ pressure_system: 'Sys_B', formation_water_salinity_ppm: 58000 }
+		]
+	});
+	assert.equal(fromProjectSystems.origin, 'fluid_system');
+	assert.deepEqual(fromProjectSystems.value, {
+		systems: { Sys_A: 12000, Sys_B: 58000 },
+		fallback: { mode: 'default', value: 30000 }
+	});
+
+	const disabled = buildFluidSalinityProvenance({
+		useFluidSystems: false,
+		defaultSalinity: 35000,
+		fluidSystems: [{ pressure_system: 'Sys_A', formation_water_salinity_ppm: 12000 }]
+	});
+	assert.equal(disabled.origin, 'user');
+	assert.equal(disabled.value, 35000);
 });
