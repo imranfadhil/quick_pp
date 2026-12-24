@@ -28792,9 +28792,7 @@ def workspace_shf_compute(project_id: int, req: WorkspaceShfRequest) -> Dict[str
 
             max_pts = 6000
             if len(choo_diag_rows) > max_pts:
-                idx_sample = np.linspace(
-                    0, len(choo_diag_rows) - 1, max_pts, dtype=int
-                )
+                idx_sample = np.linspace(0, len(choo_diag_rows) - 1, max_pts, dtype=int)
                 plot_rows = [choo_diag_rows[int(i)] for i in idx_sample]
             else:
                 plot_rows = choo_diag_rows

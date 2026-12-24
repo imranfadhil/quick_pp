@@ -931,7 +931,9 @@ def vsh_phit_xplot(
             alpha=0.35,
             zorder=2,
         )
-        vlam_lbl = f"Vlam {int(round(t * 100))}%" if t == 0.2 else f"{int(round(t * 100))}%"
+        vlam_lbl = (
+            f"Vlam {int(round(t * 100))}%" if t == 0.2 else f"{int(round(t * 100))}%"
+        )
         ax.text(
             diag_x,
             diag_y,
@@ -1075,19 +1077,104 @@ def vsh_phit_xplot(
         )
 
     # Primary Thomas-Stieber envelope edges
-    ax.plot([A[0], B[0]], [A[1], B[1]], color="#2563EB", lw=2.0, label="Laminated Shale (A–B)", zorder=6)
-    ax.plot([A[0], C[0]], [A[1], C[1]], color="#0D9488", lw=2.0, label="Dispersed (A–C)", zorder=6)
-    ax.plot([A[0], D[0]], [A[1], D[1]], color="#DC2626", lw=2.0, label="Structural (A–D)", zorder=6)
-    ax.plot([D[0], B[0]], [D[1], B[1]], color="#DC2626", lw=1.4, linestyle="--", label="Structural Envelope (D–B)", zorder=6)
-    ax.plot([C[0], B[0]], [C[1], B[1]], color="#475569", lw=1.5, linestyle="--", label="Clay-Supported (C–B, Φe=0)", zorder=6)
-    ax.plot([0.0, C[0]], [0.0, C[1]], color="#94A3B8", lw=0.9, linestyle=":", alpha=0.6, zorder=2)
+    ax.plot(
+        [A[0], B[0]],
+        [A[1], B[1]],
+        color="#2563EB",
+        lw=2.0,
+        label="Laminated Shale (A–B)",
+        zorder=6,
+    )
+    ax.plot(
+        [A[0], C[0]],
+        [A[1], C[1]],
+        color="#0D9488",
+        lw=2.0,
+        label="Dispersed (A–C)",
+        zorder=6,
+    )
+    ax.plot(
+        [A[0], D[0]],
+        [A[1], D[1]],
+        color="#DC2626",
+        lw=2.0,
+        label="Structural (A–D)",
+        zorder=6,
+    )
+    ax.plot(
+        [D[0], B[0]],
+        [D[1], B[1]],
+        color="#DC2626",
+        lw=1.4,
+        linestyle="--",
+        label="Structural Envelope (D–B)",
+        zorder=6,
+    )
+    ax.plot(
+        [C[0], B[0]],
+        [C[1], B[1]],
+        color="#475569",
+        lw=1.5,
+        linestyle="--",
+        label="Clay-Supported (C–B, Φe=0)",
+        zorder=6,
+    )
+    ax.plot(
+        [0.0, C[0]],
+        [0.0, C[1]],
+        color="#94A3B8",
+        lw=0.9,
+        linestyle=":",
+        alpha=0.6,
+        zorder=2,
+    )
 
     # Vertices A, B, C, D with markers and badges
     vertex_specs = [
-        ("A", A, "#CA8A04", "#FEFCE8", "#92400E", f"A · Clean Sand (Φmax={phi_sd:.2f})", (-0.035, 0.0), "right", "center"),
-        ("B", B, "#475569", "#F8FAFC", "#0F172A", f"B · Pure Shale (Φsh={phi_sh:.2f})", (0.025, 0.0), "left", "center"),
-        ("C", C, "#0D9488", "#F0FDFA", "#0F766E", f"C · Dispersed ({C[0]:.2f}, {C[1]:.3f})", (0.0, -0.022), "center", "top"),
-        ("D", D, "#DC2626", "#FFF1F2", "#B91C1C", f"D · Structural ({D[0]:.2f}, {D[1]:.3f})", (0.0, 0.020), "center", "bottom"),
+        (
+            "A",
+            A,
+            "#CA8A04",
+            "#FEFCE8",
+            "#92400E",
+            f"A · Clean Sand (Φmax={phi_sd:.2f})",
+            (-0.035, 0.0),
+            "right",
+            "center",
+        ),
+        (
+            "B",
+            B,
+            "#475569",
+            "#F8FAFC",
+            "#0F172A",
+            f"B · Pure Shale (Φsh={phi_sh:.2f})",
+            (0.025, 0.0),
+            "left",
+            "center",
+        ),
+        (
+            "C",
+            C,
+            "#0D9488",
+            "#F0FDFA",
+            "#0F766E",
+            f"C · Dispersed ({C[0]:.2f}, {C[1]:.3f})",
+            (0.0, -0.022),
+            "center",
+            "top",
+        ),
+        (
+            "D",
+            D,
+            "#DC2626",
+            "#FFF1F2",
+            "#B91C1C",
+            f"D · Structural ({D[0]:.2f}, {D[1]:.3f})",
+            (0.0, 0.020),
+            "center",
+            "bottom",
+        ),
     ]
     for key, coord, col, bg, fg, lbl, offset, ha, va in vertex_specs:
         ax.scatter(
@@ -1110,7 +1197,12 @@ def vsh_phit_xplot(
             color=fg,
             ha=ha,
             va=va,
-            bbox={"boxstyle": "round,pad=0.2", "facecolor": bg, "edgecolor": col, "linewidth": 0.9},
+            bbox={
+                "boxstyle": "round,pad=0.2",
+                "facecolor": bg,
+                "edgecolor": col,
+                "linewidth": 0.9,
+            },
             zorder=8,
         )
 

@@ -28,5 +28,5 @@
 
 ### Verification
 - [ ] Test files and test functions are domain-named (no milestone `test_sprint*` / `test_phase<N>*` / `test_step<N>*` names)
-- [ ] `make check` (or `python scripts/qpp_dev.py check`) passes cleanly
-- [ ] Affected unit/regression tests pass (and `make sync-api` was run if backend routes/schemas changed)
+- [ ] `make check` (or `python scripts/qpp_dev.py check`) passes cleanly (Ruff lint/security + architecture/SSOT/audit guardrails + `svelte-check`)
+- [ ] Affected unit/regression tests pass, or `make test` (full CI parity) passes before merge (and `make sync-api` was run if backend routes/schemas changed)

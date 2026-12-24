@@ -346,6 +346,8 @@ METHOD_ALIASES: Dict[str, str] = {
     "fpt-remarks": "method-fpt-remarks-qc",
     "shf-scal": "method-shf-scal-models",
     "pseudo-j": "method-shf-pseudo-j",
+    "shf-choo": "method-shf-choo",
+    "choo-shf": "method-shf-choo",
     "fwl-optimizer": "method-fwl-contact-optimizer",
     # 12. Ressum, Upscaling & Volumetrics
     "ressum-cutoffs": "method-ressum-cutoffs",

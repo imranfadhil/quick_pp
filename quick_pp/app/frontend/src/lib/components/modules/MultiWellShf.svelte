@@ -736,6 +736,12 @@
 		if (backendEnv) return backendEnv;
 		const sp = projectData.shfParams;
 		const calSrc = sp.calibrationSource ?? 'scal';
+		const shfMethodAnchor =
+			calSrc === 'choo'
+				? 'method-shf-choo'
+				: calSrc === 'pseudo_j'
+					? 'method-shf-pseudo-j'
+					: 'method-shf-scal-models';
 		return {
 			module: 'shf',
 			method: `${calSrc === 'choo' ? 'choo' : sp.model}_${calSrc}`,
@@ -743,11 +749,7 @@
 			ssot_anchor: 'mw-step-5-shf',
 			ssot_anchors: [
 				'mw-step-5-shf',
-				calSrc === 'choo'
-					? 'method-shf-choo'
-					: calSrc === 'pseudo_j'
-						? 'method-shf-pseudo-j'
-						: 'method-shf-scal-models',
+				shfMethodAnchor,
 				'method-fwl-contact-optimizer'
 			],
 			triggered_by: 'ui',
