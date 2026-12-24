@@ -195,10 +195,17 @@
 	import {
 		buildPublicationPlotlySpec,
 		decodeSvgDataUrl,
+		downloadDataUrl,
 		downloadSvgString,
 		injectSvgPhysicalDimensions,
+		OKABE_ITO_CATEGORICAL,
+		OKABE_ITO_EXTENDED,
+		pngScaleForFormat,
+		QUANTILE_REF_STYLES,
 		type PublicationAspectRatio,
+		type PublicationExportFormat,
 		type PublicationNotationStyle,
+		type PublicationPaletteMode,
 		type PublicationWellNameStyle
 	} from '$lib/utils/crossplotExport';
 	import { getJson } from '$lib/api/client';
@@ -221,17 +228,19 @@
 	let PlotlyLib: any = $state(null);
 	let eventsBound = $state(false);
 
-	// Generic Publication SVG export state for single-panel Plotly crossplots
+	// Generic Publication SVG / high-DPI PNG export state for single-panel Plotly crossplots
 	let showPubExportPopover = $state<boolean>(false);
 	let pubExporting = $state<boolean>(false);
 	let pubExportError = $state<string | null>(null);
-	let pubWidthMm = $state<number>(120);
-	let pubAspect = $state<PublicationAspectRatio>('4:3');
+	let pubFormat = $state<PublicationExportFormat>('svg');
+	let pubWidthMm = $state<number>(170);
+	let pubAspect = $state<PublicationAspectRatio>('match');
 	let pubNotation = $state<PublicationNotationStyle>('publication');
 	let pubWellStyle = $state<PublicationWellNameStyle>('ukcs');
+	let pubPaletteMode = $state<PublicationPaletteMode>('colorblind');
 	let pubShowLegend = $state<boolean>(true);
 
-	async function exportCrossplotPublicationSvg() {
+	async function exportCrossplotPublicationFigure() {
 		if (!browser || !PlotlyLib || !plotEl || !canExportPlotlySvg) return;
 		const srcData = (plotEl as any).data;
 		const srcLayout = (plotEl as any).layout;
@@ -239,6 +248,10 @@
 			pubExportError = 'No rendered plot data to export.';
 			return;
 		}
+		const viewportAspect =
+			plotEl.clientWidth > 0 && plotEl.clientHeight > 0
+				? plotEl.clientWidth / plotEl.clientHeight
+				: null;
 		pubExporting = true;
 		pubExportError = null;
 		const tmpDiv = document.createElement('div');
@@ -251,8 +264,10 @@
 			const spec = buildPublicationPlotlySpec(srcData, srcLayout || {}, {
 				widthMm: pubWidthMm,
 				aspectRatio: pubAspect,
+				viewportAspect,
 				notationStyle: pubNotation,
 				wellNameStyle: pubWellStyle,
+				paletteMode: pubPaletteMode,
 				showLegend: pubShowLegend
 			});
 			await PlotlyLib.newPlot(tmpDiv, spec.data, spec.layout, {
@@ -260,19 +275,6 @@
 				displayModeBar: false,
 				responsive: false
 			});
-			const dataUrl: string = await PlotlyLib.toImage(tmpDiv, {
-				format: 'svg',
-				width: spec.widthPx,
-				height: spec.heightPx
-			});
-			const svgRaw = decodeSvgDataUrl(dataUrl);
-			const svgSized = injectSvgPhysicalDimensions(
-				svgRaw,
-				pubWidthMm,
-				spec.heightMm,
-				spec.widthPx,
-				spec.heightPx
-			);
 			const scopeSlug =
 				workbench.scope === 'single-well'
 					? workbench.wellId || 'well'
@@ -281,10 +283,35 @@
 				/[^a-zA-Z0-9_-]+/g,
 				'_'
 			);
-			downloadSvgString(`${cleanSlug}.svg`, svgSized);
+			if (pubFormat === 'svg') {
+				const dataUrl: string = await PlotlyLib.toImage(tmpDiv, {
+					format: 'svg',
+					width: spec.widthPx,
+					height: spec.heightPx
+				});
+				const svgRaw = decodeSvgDataUrl(dataUrl);
+				const svgSized = injectSvgPhysicalDimensions(
+					svgRaw,
+					pubWidthMm,
+					spec.heightMm,
+					spec.widthPx,
+					spec.heightPx
+				);
+				downloadSvgString(`${cleanSlug}.svg`, svgSized);
+			} else {
+				const scale = pngScaleForFormat(pubFormat);
+				const dpiTag = pubFormat === 'png-600' ? '600dpi' : '300dpi';
+				const pngUrl: string = await PlotlyLib.toImage(tmpDiv, {
+					format: 'png',
+					width: spec.widthPx,
+					height: spec.heightPx,
+					scale
+				});
+				downloadDataUrl(`${cleanSlug}_${dpiTag}.png`, pngUrl);
+			}
 			showPubExportPopover = false;
 		} catch (e: any) {
-			pubExportError = e?.message || 'Failed to export publication SVG';
+			pubExportError = e?.message || 'Failed to export publication figure';
 		} finally {
 			try {
 				PlotlyLib.purge(tmpDiv);
@@ -308,16 +335,7 @@
 	let showTsStructuralGrid = $state(true);
 	let plotResizeTick = $state(0);
 
-	const TS_ZONE_PALETTE = [
-		'#0D9488',
-		'#2563EB',
-		'#D97706',
-		'#7C3AED',
-		'#DC2626',
-		'#059669',
-		'#DB2777',
-		'#4F46E5'
-	];
+	const TS_ZONE_PALETTE = OKABE_ITO_CATEGORICAL;
 	let hingleYAxis = $state<HingleYAxis>('PHIT');
 	let hingleRhoMaOverride = $state<number | null>(null);
 	let hingleDtMaOverride = $state<number | null>(null);
@@ -1002,18 +1020,7 @@
 		return result;
 	});
 
-	const MW_PALETTE = [
-		'#2563EB',
-		'#0D9488',
-		'#D97706',
-		'#DC2626',
-		'#7C3AED',
-		'#DB2777',
-		'#059669',
-		'#4F46E5',
-		'#EA580C',
-		'#0284C7'
-	];
+	const MW_PALETTE = OKABE_ITO_EXTENDED;
 
 	$effect(() => {
 		if (!browser) return;
@@ -1068,29 +1075,30 @@
 			dragmode: 'lasso',
 			hovermode: 'closest',
 			showlegend: true,
+			font: { family: 'Inter, Arial, Helvetica, sans-serif', size: 10, color: '#0F172A' },
 			legend: {
 				orientation: 'h',
 				x: 0,
 				y: 1.02,
 				xanchor: 'left',
 				yanchor: 'bottom',
-				font: { family: 'Inter', size: 10, color: '#334155' }
+				font: { family: 'Inter, Arial, Helvetica, sans-serif', size: 10, color: '#334155' }
 			},
 			xaxis: {
 				showgrid: true,
 				gridcolor: '#E2E8F0',
 				zeroline: false,
 				automargin: true,
-				tickfont: { family: 'JetBrains Mono', size: 10, color: '#64748B' },
-				titlefont: { family: 'Inter', size: 11, color: '#0F172A' }
+				tickfont: { family: 'JetBrains Mono, Consolas, Menlo, monospace', size: 10, color: '#64748B' },
+				titlefont: { family: 'Inter, Arial, Helvetica, sans-serif', size: 11, color: '#0F172A' }
 			},
 			yaxis: {
 				showgrid: true,
 				gridcolor: '#E2E8F0',
 				zeroline: false,
 				automargin: true,
-				tickfont: { family: 'JetBrains Mono', size: 10, color: '#64748B' },
-				titlefont: { family: 'Inter', size: 11, color: '#0F172A' }
+				tickfont: { family: 'JetBrains Mono, Consolas, Menlo, monospace', size: 10, color: '#64748B' },
+				titlefont: { family: 'Inter, Arial, Helvetica, sans-serif', size: 11, color: '#0F172A' }
 			}
 		};
 
@@ -2147,12 +2155,12 @@
 					}
 				}
 
-				// Field P10 / P50 / P90 horizontal reference lines
+				// Field P10 / P50 / P90 horizontal reference lines (Okabe-Ito + distinct dashes)
 				if (fSt) {
-					for (const [val, col] of [
-						[fSt.p10, '#D97706'],
-						[fSt.p50, '#16A34A'],
-						[fSt.p90, '#DC2626']
+					for (const [val, refStyle] of [
+						[fSt.p10, QUANTILE_REF_STYLES.p10],
+						[fSt.p50, QUANTILE_REF_STYLES.p50],
+						[fSt.p90, QUANTILE_REF_STYLES.p90]
 					] as const) {
 						if (val !== null && val !== undefined && (!useLog || val > 0)) {
 							shapes.push({
@@ -2163,7 +2171,7 @@
 								x1: 1,
 								y0: val,
 								y1: val,
-								line: { color: col, width: 1.3, dash: 'dash' }
+								line: { color: refStyle.color, width: 1.4, dash: refStyle.dash }
 							});
 						}
 					}
@@ -2269,10 +2277,10 @@
 			}
 
 			if (fSt) {
-				for (const [val, col] of [
-					[fSt.p10, '#D97706'],
-					[fSt.p50, '#16A34A'],
-					[fSt.p90, '#DC2626']
+				for (const [val, refStyle] of [
+					[fSt.p10, QUANTILE_REF_STYLES.p10],
+					[fSt.p50, QUANTILE_REF_STYLES.p50],
+					[fSt.p90, QUANTILE_REF_STYLES.p90]
 				] as const) {
 					if (val !== null && val !== undefined && (!useLog || val > 0)) {
 						shapes.push({
@@ -2283,7 +2291,7 @@
 							x1: val,
 							y0: 0,
 							y1: 1,
-							line: { color: col, width: 1.3, dash: 'dash' }
+							line: { color: refStyle.color, width: 1.4, dash: refStyle.dash }
 						});
 					}
 				}
@@ -9424,7 +9432,7 @@
 			}
 
 			if (pickettSystemLines.length > 1) {
-				const sysPalette = ['#2563EB', '#0891B2', '#7C3AED', '#DB2777', '#EA580C', '#059669'];
+				const sysPalette = OKABE_ITO_CATEGORICAL;
 				pickettSystemLines.forEach((sys, sIdx) => {
 					const col = sysPalette[sIdx % sysPalette.length];
 					const rtLine = phiLine.map(
@@ -9847,24 +9855,7 @@
 				return { traces, layout: baseLayout };
 			}
 
-			const SAMPLE_PALETTE = [
-				'#2563EB',
-				'#16A34A',
-				'#D97706',
-				'#DC2626',
-				'#9333EA',
-				'#0891B2',
-				'#DB2777',
-				'#4F46E5',
-				'#059669',
-				'#EA580C',
-				'#7C3AED',
-				'#0284C7',
-				'#65A30D',
-				'#E11D48',
-				'#0D9488',
-				'#B45309'
-			];
+			const SAMPLE_PALETTE = OKABE_ITO_EXTENDED;
 			const SAMPLE_SYMBOLS = [
 				'circle',
 				'diamond',
@@ -13174,20 +13165,7 @@
 			const focusedPlugId = projectData.focusedScalPlugId
 				? projectData.normalizeScalPlugId(projectData.focusedScalPlugId)
 				: null;
-			const SAMPLE_PALETTE_PLUGS = [
-				'#2563EB',
-				'#16A34A',
-				'#D97706',
-				'#DC2626',
-				'#9333EA',
-				'#0891B2',
-				'#DB2777',
-				'#4F46E5',
-				'#059669',
-				'#EA580C',
-				'#7C3AED',
-				'#0284C7'
-			];
+			const SAMPLE_PALETTE_PLUGS = OKABE_ITO_EXTENDED;
 
 			if (tab === 'pore-throat') {
 				const sp = projectData.shfParams;
@@ -15304,7 +15282,11 @@
 					responsive: true,
 					displaylogo: false,
 					scrollZoom: depthPlot,
-					modeBarButtonsToAdd: ['lasso2d', 'select2d']
+					modeBarButtonsToAdd: ['lasso2d', 'select2d'],
+					toImageButtonOptions: {
+						format: 'png',
+						scale: 3
+					}
 				})
 			).then(() => {
 				if (cancelled || !plotEl) return;
@@ -15884,22 +15866,22 @@
 					<button
 						type="button"
 						onclick={() => (showPubExportPopover = !showPubExportPopover)}
-						title="Export publication-ready vector SVG (with journal width, notation, and well-name options)"
+						title="Export publication-ready vector SVG or 300/600 DPI PNG (with journal width, aspect, notation, well-name, and palette options)"
 						class="h-5 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 text-[10px] font-semibold text-[var(--text-secondary)] hover:bg-slate-100 hover:text-[var(--text-primary)]"
 					>
-						SVG
+						Export
 					</button>
 					{#if showPubExportPopover}
 						<div
-							class="absolute right-0 top-6 z-40 w-60 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-2.5 text-[11px] shadow-lg"
+							class="absolute right-0 top-6 z-40 w-64 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-2.5 text-[11px] shadow-lg"
 						>
 							<div class="mb-2 flex items-center justify-between">
 								<span class="font-semibold text-[var(--text-primary)]">
-									Publication Export (SVG)
+									Publication Export
 								</span>
 								<button
 									type="button"
-									aria-label="Close SVG export options"
+									aria-label="Close publication export options"
 									onclick={() => (showPubExportPopover = false)}
 									class="text-xs text-[var(--text-muted)] hover:text-[var(--text-primary)]"
 								>
@@ -15907,6 +15889,19 @@
 								</button>
 							</div>
 							<div class="space-y-2 text-[10.5px]">
+								<label class="block">
+									<span class="mb-0.5 block text-[10px] text-[var(--text-muted)]">
+										Format
+									</span>
+									<select
+										bind:value={pubFormat}
+										class="h-6 w-full rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] px-1.5 text-[10px]"
+									>
+										<option value="svg">SVG (Vector)</option>
+										<option value="png-300">PNG (300 DPI)</option>
+										<option value="png-600">PNG (600 DPI)</option>
+									</select>
+								</label>
 								<div class="grid grid-cols-2 gap-1.5">
 									<label class="block">
 										<span class="mb-0.5 block text-[10px] text-[var(--text-muted)]">
@@ -15919,6 +15914,7 @@
 											<option value={80}>80 mm (1-col)</option>
 											<option value={120}>120 mm (1.5-col)</option>
 											<option value={170}>170 mm (2-col)</option>
+											<option value={220}>220 mm (Wide / Slide)</option>
 										</select>
 									</label>
 									<label class="block">
@@ -15929,9 +15925,12 @@
 											bind:value={pubAspect}
 											class="h-6 w-full rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] px-1 text-[10px]"
 										>
+											<option value="match">Match view</option>
+											<option value="2:1">2 : 1 (Wide)</option>
+											<option value="16:9">16 : 9</option>
+											<option value="16:10">16 : 10</option>
 											<option value="4:3">4 : 3</option>
 											<option value="1:1">1 : 1</option>
-											<option value="16:10">16 : 10</option>
 										</select>
 									</label>
 								</div>
@@ -15959,6 +15958,19 @@
 										<option value="raw">As Stored (2-5-1)</option>
 									</select>
 								</label>
+								<label class="block">
+									<span class="mb-0.5 block text-[10px] text-[var(--text-muted)]">
+										Color Palette
+									</span>
+									<select
+										bind:value={pubPaletteMode}
+										class="h-6 w-full rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] px-1.5 text-[10px]"
+									>
+										<option value="colorblind">Colorblind-safe (Okabe-Ito)</option>
+										<option value="screen">Match screen</option>
+										<option value="grayscale">Grayscale (B&amp;W print)</option>
+									</select>
+								</label>
 								<label class="flex cursor-pointer items-center gap-1.5">
 									<input
 										type="checkbox"
@@ -15977,10 +15989,18 @@
 								<button
 									type="button"
 									disabled={pubExporting}
-									onclick={exportCrossplotPublicationSvg}
+									onclick={exportCrossplotPublicationFigure}
 									class="h-7 w-full rounded-xs bg-blue-600 font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
 								>
-									{pubExporting ? 'Exporting SVG…' : 'Download Publication SVG'}
+									{#if pubExporting}
+										Exporting {pubFormat === 'svg' ? 'SVG' : 'PNG'}…
+									{:else if pubFormat === 'png-600'}
+										Download 600 DPI PNG
+									{:else if pubFormat === 'png-300'}
+										Download 300 DPI PNG
+									{:else}
+										Download Publication SVG
+									{/if}
 								</button>
 							</div>
 						</div>

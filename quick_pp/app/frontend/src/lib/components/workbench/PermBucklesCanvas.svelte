@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { browser } from '$app/environment';
+	import { OKABE_ITO_CATEGORICAL } from '$lib/utils/crossplotExport';
 	import { onDestroy } from 'svelte';
 	import { api } from '$lib/api/client';
 	import { depthDisplay } from '$lib/state/depthDisplay.svelte';
@@ -151,16 +152,7 @@
 		}
 	}
 
-	const ZONE_PALETTE = [
-		'#2563eb',
-		'#16a34a',
-		'#ea580c',
-		'#9333ea',
-		'#0891b2',
-		'#be185d',
-		'#ca8a04',
-		'#475569'
-	];
+	const ZONE_PALETTE = OKABE_ITO_CATEGORICAL;
 
 	$effect(() => {
 		if (!plotEl || !plotly) return;

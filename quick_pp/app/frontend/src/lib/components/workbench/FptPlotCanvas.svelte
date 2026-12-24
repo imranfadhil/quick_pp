@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { onDestroy, untrack } from 'svelte';
 	import { browser } from '$app/environment';
+	import { OKABE_ITO_EXTENDED } from '$lib/utils/crossplotExport';
 	import {
 		densityToGradient,
 		fpt,
@@ -40,30 +41,8 @@
 	let PlotlyLib: any = $state(null);
 	let eventsBound = false;
 
-	const WELL_PALETTE = [
-		'#2563EB',
-		'#0D9488',
-		'#D97706',
-		'#DC2626',
-		'#7C3AED',
-		'#DB2777',
-		'#059669',
-		'#4F46E5',
-		'#EA580C',
-		'#0284C7'
-	];
-	const ZONE_PALETTE = [
-		'#6366F1',
-		'#EC4899',
-		'#14B8A6',
-		'#F59E0B',
-		'#8B5CF6',
-		'#06B6D4',
-		'#84CC16',
-		'#E11D48',
-		'#0EA5E9',
-		'#F97316'
-	];
+	const WELL_PALETTE = OKABE_ITO_EXTENDED;
+	const ZONE_PALETTE = OKABE_ITO_EXTENDED;
 	const SYMBOLS = ['circle', 'square', 'diamond', 'triangle-up', 'triangle-down', 'pentagon', 'hexagon', 'star', 'cross', 'x'];
 
 	$effect(() => {

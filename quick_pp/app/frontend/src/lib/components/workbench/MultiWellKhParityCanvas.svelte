@@ -11,17 +11,9 @@
 		khUnitLabel
 	} from '$lib/utils/depthUnits';
 	import { toFiniteOrNull } from '$lib/utils/numericGuards';
+	import { OKABE_ITO_CATEGORICAL } from '$lib/utils/crossplotExport';
 
-	const ZONE_PALETTE = [
-		'#2563eb',
-		'#0d9488',
-		'#d97706',
-		'#7c3aed',
-		'#db2777',
-		'#059669',
-		'#ea580c',
-		'#4f46e5'
-	];
+	const ZONE_PALETTE = OKABE_ITO_CATEGORICAL;
 
 	const CONF_COLORS: Record<string, string> = {
 		HIGH: '#16a34a',
