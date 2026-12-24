@@ -548,6 +548,7 @@
 
 	// Debounced Tier-2 adaptive viewport LOD refinement (fetches native resolution when zoomed in or zone-filtered)
 	let lodTimer: ReturnType<typeof setTimeout> | null = null;
+	let lastLodPlanSignature = '';
 	$effect(() => {
 		const pid = workbench.projectId;
 		const preset = activePreset;
@@ -557,15 +558,22 @@
 		const tvdMode = useTvd;
 		const baseWells = orderedWells;
 		const offsets = datumOffsets;
-		const existingSlices = projectData.sectionHighResSlices;
 		const expanded = workbench.expandedSectionWell;
+		const isLoadingBase = projectData.isLoadingStickPlot;
 
 		if (lodTimer) {
 			clearTimeout(lodTimer);
 			lodTimer = null;
 		}
-		if (!pid || expanded || baseWells.length === 0 || projectData.isLoadingStickPlot) {
+		if (!pid || expanded || baseWells.length === 0 || isLoadingBase) {
+			if (isLoadingBase) lastLodPlanSignature = '';
 			return;
+		}
+
+		// Read existingSlices untracked so storing a fetched slice cannot re-trigger this effect in a loop
+		const existingSlices = untrack(() => projectData.sectionHighResSlices);
+		if (existingSlices.size === 0) {
+			lastLodPlanSignature = '';
 		}
 
 		const plan = planHighResViewportSlice({
@@ -580,10 +588,16 @@
 		});
 		if (plan.wellNames.length === 0) return;
 
+		const planSig = `${bucketKey}|${plan.axis}|${plan.wellNames
+			.map((wn) => `${wn}:${plan.perWellWindows[wn]?.[0]},${plan.perWellWindows[wn]?.[1]}`)
+			.join(';')}`;
+		if (planSig === lastLodPlanSignature) return;
+
 		// Faster trigger when auto-zoomed by zone filter, smooth 200ms debounce during interactive wheel/pan
 		const delayMs = yRange === null ? 60 : 200;
 		lodTimer = setTimeout(() => {
 			lodTimer = null;
+			lastLodPlanSignature = planSig;
 			untrack(() => {
 				void projectData.loadWellSectionHighResSlice({
 					preset,

@@ -6319,6 +6319,7 @@ class ProjectDataState {
 			);
 			if (seq !== this.#sectionLodReqSeq) return;
 			const nextSlices = new Map(this.sectionHighResSlices);
+			let changed = false;
 			for (const w of data?.wells ?? []) {
 				const win = opts.perWellWindows[w.well_name];
 				if (!win) continue;
@@ -6328,8 +6329,11 @@ class ProjectDataState {
 					window: win,
 					well: w
 				});
+				changed = true;
 			}
-			this.sectionHighResSlices = nextSlices;
+			if (changed) {
+				this.sectionHighResSlices = nextSlices;
+			}
 		} catch (e: any) {
 			console.warn('High-res section slice warning:', e);
 		} finally {

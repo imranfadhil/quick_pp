@@ -565,6 +565,13 @@ export function describeApiEndpoint(method: string, rawUrl: string): EndpointSta
 			done: 'Multi-well stratigraphic normalization complete'
 		};
 	}
+	if (path.endsWith('/well_section') || path.endsWith('/stick_plot')) {
+		return {
+			active: 'Loading multi-well section...',
+			done: 'Multi-well section updated',
+			toast: false
+		};
+	}
 	if (path.endsWith('/multi_well_qaqc/distributions')) {
 		return {
 			active: 'Computing multi-well curve distributions & QAQC stats...',

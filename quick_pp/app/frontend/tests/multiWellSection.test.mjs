@@ -296,6 +296,86 @@ test('planHighResViewportSlice plans overscanned per-well windows and avoids red
 	assert.equal(merged.well.returned_row_count, 899);
 });
 
+test('planHighResViewportSlice does not loop when a cached Tier-2 slice remains downsampled with sparse visible samples', () => {
+	const wDown = {
+		well_name: '2-5-13',
+		has_tvd: true,
+		is_downsampled: true,
+		raw_row_count: 15000,
+		returned_row_count: 120,
+		min_tvd: 3575,
+		max_tvd: 4800,
+		top_reservoir_tvd: 3600,
+		cum_hcpv: 1.9,
+		contacts: [],
+		tops: [],
+		depths: Array.from({ length: 120 }, (_, i) => 3575 + i * 10),
+		tvd: Array.from({ length: 120 }, (_, i) => 3575 + i * 10),
+		zones: Array.from({ length: 120 }, () => 'Brent')
+	};
+	const offsets = new Map([['2-5-13', { offset: 0, missingDatum: false, reason: null }]]);
+	const bucketKey = '10|fluid|total||md';
+
+	// Initial viewport [3017.5, 3688.0] (span 670.5m, overscan ±167.625m -> [2849.88, 3855.63])
+	const firstPlan = planHighResViewportSlice({
+		orderedWells: [wDown],
+		datumOffsets: offsets,
+		yDomain: [3017.5, 3688.0],
+		useTvd: true,
+		bucketKey,
+		existingSlices: new Map(),
+		minTargetPoints: 750,
+		overscanFrac: 0.25
+	});
+	assert.deepEqual(firstPlan.wellNames, ['2-5-13']);
+	const fetchedWin = firstPlan.perWellWindows['2-5-13'];
+
+	// Backend returns a still-downsampled slice whose visible portion [3575..3688] has < 750 points
+	const downsampledSlice = new Map([
+		[
+			'2-5-13',
+			{
+				bucketKey,
+				axis: 'tvd',
+				window: fetchedWin,
+				well: {
+					...wDown,
+					is_downsampled: true,
+					returned_row_count: 400,
+					depths: Array.from({ length: 400 }, (_, i) => 3575 + i * 0.7),
+					tvd: Array.from({ length: 400 }, (_, i) => 3575 + i * 0.7)
+				}
+			}
+		]
+	]);
+
+	// Re-planning on the exact same viewport must NOT refetch (prevents infinite loop)
+	const sameViewportPlan = planHighResViewportSlice({
+		orderedWells: [wDown],
+		datumOffsets: offsets,
+		yDomain: [3017.5, 3688.0],
+		useTvd: true,
+		bucketKey,
+		existingSlices: downsampledSlice,
+		minTargetPoints: 750,
+		overscanFrac: 0.25
+	});
+	assert.deepEqual(sameViewportPlan.wellNames, []);
+
+	// Zooming IN significantly (>25% narrower) inside the cached downsampled slice DOES refine
+	const zoomedInPlan = planHighResViewportSlice({
+		orderedWells: [wDown],
+		datumOffsets: offsets,
+		yDomain: [3575, 3688],
+		useTvd: true,
+		bucketKey,
+		existingSlices: downsampledSlice,
+		minTargetPoints: 750,
+		overscanFrac: 0.25
+	});
+	assert.deepEqual(zoomedInPlan.wellNames, ['2-5-13']);
+});
+
 test('rhobScaleBounds switches cleanly between Limestone (1.95-2.95) and Sandstone (1.85-2.85) scales', () => {
 	const ls = rhobScaleBounds('1.95-2.95');
 	assert.equal(ls.min, 1.95);

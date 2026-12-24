@@ -880,6 +880,10 @@ export function planHighResViewportSlice(params: {
 		}
 		const fullSpan = wMin !== null && wMax !== null ? Math.max(1, wMax - wMin) : Infinity;
 
+		const targetLo = Math.round((visLo - overscanPad) * 100) / 100;
+		const targetHi = Math.round((visHi + overscanPad) * 100) / 100;
+		const targetSpan = Math.max(1e-6, targetHi - targetLo);
+
 		// Check if existing Tier-2 slice already covers this viewport at adequate resolution
 		const existing = existingSlices.get(w.well_name);
 		if (
@@ -891,6 +895,10 @@ export function planHighResViewportSlice(params: {
 			if (!existing.well.is_downsampled) continue;
 			const sliceAxis = useTvd ? existing.well.tvd : existing.well.depths;
 			if (countSamplesInWindow(sliceAxis, visLo, visHi) >= minTargetPoints) continue;
+			// Avoid infinite refetch loop: only re-fetch an already-covering downsampled slice
+			// when zooming in meaningfully narrows the requested window (so backend can yield higher density).
+			const existingSpan = Math.max(1e-6, existing.window[1] - existing.window[0]);
+			if (existingSpan <= targetSpan * 1.25) continue;
 		}
 
 		// Check if Tier-1 overview already has high enough density in this window
@@ -901,10 +909,7 @@ export function planHighResViewportSlice(params: {
 		}
 
 		wellNames.push(w.well_name);
-		perWellWindows[w.well_name] = [
-			Math.round((visLo - overscanPad) * 100) / 100,
-			Math.round((visHi + overscanPad) * 100) / 100
-		];
+		perWellWindows[w.well_name] = [targetLo, targetHi];
 	}
 
 	return { wellNames, perWellWindows, axis };
