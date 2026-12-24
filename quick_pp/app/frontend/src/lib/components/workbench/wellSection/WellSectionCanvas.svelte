@@ -36,7 +36,10 @@
 	const QAQC_CURVE_OPTIONS = ['GR', 'RHOB', 'NPHI', 'RT', 'DTC', 'PEF'];
 
 	let scrollContainerEl = $state<HTMLDivElement | null>(null);
-	let rendererRef = $state<{ exportSectionPng: (filename?: string) => void } | null>(null);
+	let rendererRef = $state<{
+		exportSectionPng: (filename?: string) => void;
+		exportSectionSvg: (filename?: string) => void;
+	} | null>(null);
 	let containerWidth = $state<number>(920);
 	let showWellPicker = $state<boolean>(false);
 
@@ -1310,9 +1313,23 @@
 							`well_section_${activePreset}_${workbench.sectionDatumMode}.png`
 						)}
 					title="Export Multi-Well Section as high-DPI PNG"
+					aria-label="Export Multi-Well Section as PNG"
 					class="h-5.5 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 text-[10px] font-medium text-[var(--text-secondary)] hover:bg-slate-100"
 				>
 					PNG
+				</button>
+
+				<button
+					type="button"
+					onclick={() =>
+						rendererRef?.exportSectionSvg(
+							`well_section_${activePreset}_${workbench.sectionDatumMode}.svg`
+						)}
+					title="Export Multi-Well Section as editable publication-grade vector SVG"
+					aria-label="Export Multi-Well Section as SVG"
+					class="h-5.5 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 text-[10px] font-medium text-[var(--text-secondary)] hover:bg-slate-100"
+				>
+					SVG
 				</button>
 			</div>
 		</div>

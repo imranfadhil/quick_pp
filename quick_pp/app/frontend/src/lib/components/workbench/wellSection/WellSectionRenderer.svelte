@@ -3,9 +3,15 @@
 	import { depthDisplay } from '$lib/state/depthDisplay.svelte';
 	import { projectData } from '$lib/state/projectData.svelte';
 	import { workbench } from '$lib/state/workbench.svelte';
+	import { downloadSvgString } from '$lib/utils/crossplotExport';
 	import { depthAxisTicks, depthFromMeters } from '$lib/utils/depthUnits';
 	import { fmtNum } from '$lib/utils/formatters';
 	import { satBasisCurves } from '$lib/utils/satBasis';
+	import {
+		composeWellSectionSvg,
+		SvgCanvasRecorder,
+		type Canvas2DLike
+	} from '$lib/utils/svgCanvasRecorder';
 	import {
 		grEarthFillColor,
 		isDepthInIntervals,
@@ -216,7 +222,7 @@
 	}
 
 	function drawPolyline(
-		ctx: CanvasRenderingContext2D,
+		ctx: Canvas2DLike,
 		xs: (number | null)[],
 		ys: number[],
 		color: string,
@@ -256,7 +262,7 @@
 	}
 
 	function drawToBaseFill(
-		ctx: CanvasRenderingContext2D,
+		ctx: Canvas2DLike,
 		xs: (number | null)[],
 		ys: number[],
 		baseX: number,
@@ -302,7 +308,7 @@
 	}
 
 	function drawWellCurvesInSubtracks(
-		ctx: CanvasRenderingContext2D,
+		ctx: Canvas2DLike,
 		col: WellColumnLayout,
 		datumOffset: number,
 		alpha: number
@@ -853,21 +859,7 @@
 		ctx.restore();
 	}
 
-	function renderCanvas() {
-		if (!browser || !canvasEl) return;
-		const dpr = Math.max(1, Math.min(2.5, window.devicePixelRatio || 1));
-		const wPx = Math.max(100, Math.floor(totalWidth));
-		const hPx = Math.max(120, Math.floor(viewportHeight));
-
-		if (canvasEl.width !== Math.floor(wPx * dpr) || canvasEl.height !== Math.floor(hPx * dpr)) {
-			canvasEl.width = Math.floor(wPx * dpr);
-			canvasEl.height = Math.floor(hPx * dpr);
-		}
-
-		const ctx = canvasEl.getContext('2d');
-		if (!ctx) return;
-
-		ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+	function drawSectionScene(ctx: Canvas2DLike, wPx: number, hPx: number) {
 		ctx.clearRect(0, 0, wPx, hPx);
 
 		// Clean daylight background
@@ -939,9 +931,12 @@
 				}
 			}
 
-			// Handle missing datum cleanly (hatched placeholder, never misaligned!)
+			// Handle missing datum cleanly (hatched placeholder, clipped strictly to column bounds)
 			if (!datumRes || datumRes.missingDatum || datumRes.offset === null) {
 				ctx.save();
+				ctx.beginPath();
+				ctx.rect(col.x, PAD_TOP, col.width, plotHeight);
+				ctx.clip();
 				ctx.fillStyle = 'rgba(254, 243, 199, 0.28)';
 				ctx.fillRect(col.x, PAD_TOP, col.width, plotHeight);
 				ctx.strokeStyle = 'rgba(217, 119, 6, 0.18)';
@@ -1008,6 +1003,24 @@
 				plotHeight - 1
 			);
 		}
+	}
+
+	function renderCanvas() {
+		if (!browser || !canvasEl) return;
+		const dpr = Math.max(1, Math.min(2.5, window.devicePixelRatio || 1));
+		const wPx = Math.max(100, Math.floor(totalWidth));
+		const hPx = Math.max(120, Math.floor(viewportHeight));
+
+		if (canvasEl.width !== Math.floor(wPx * dpr) || canvasEl.height !== Math.floor(hPx * dpr)) {
+			canvasEl.width = Math.floor(wPx * dpr);
+			canvasEl.height = Math.floor(hPx * dpr);
+		}
+
+		const ctx = canvasEl.getContext('2d');
+		if (!ctx) return;
+
+		ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+		drawSectionScene(ctx, wPx, hPx);
 	}
 
 	// Re-render Canvas2D reactively whenever layout, data, zoom, or overlays change
@@ -1204,11 +1217,135 @@
 		});
 	});
 
-	/** Export crisp high-DPI PNG composite (Canvas2D + SVG correlation overlay + well names) */
+	const EXPORT_HEADER_H = 54;
+
+	function datumAxisLabel(): string {
+		if (datumMode === 'md') return 'MD';
+		if (datumMode === 'flattened-top') return 'REL TOP';
+		if (datumMode === 'flattened-fwl') return 'HAFWL';
+		return 'TVDSS';
+	}
+
+	/** Draw crisp well/track header strip (shared by PNG and true-vector SVG export). */
+	function drawSectionHeader(ctx: Canvas2DLike, outW: number, headerH: number) {
+		ctx.fillStyle = '#F8FAFC';
+		ctx.fillRect(0, 0, outW, headerH);
+
+		// Bottom divider across header
+		ctx.strokeStyle = '#CBD5E1';
+		ctx.lineWidth = 1;
+		ctx.beginPath();
+		ctx.moveTo(0, headerH - 0.5);
+		ctx.lineTo(outW, headerH - 0.5);
+		ctx.stroke();
+
+		// Left axis cell border & labels (datum basis + UoM + porosity/saturation basis)
+		ctx.strokeStyle = '#CBD5E1';
+		ctx.beginPath();
+		ctx.moveTo(axisWidth - 0.5, 0);
+		ctx.lineTo(axisWidth - 0.5, headerH);
+		ctx.stroke();
+
+		ctx.fillStyle = '#334155';
+		ctx.font = '700 9px ui-sans-serif, system-ui, sans-serif';
+		ctx.textAlign = 'center';
+		ctx.fillText(datumAxisLabel(), axisWidth / 2, 16);
+
+		ctx.fillStyle = '#475569';
+		ctx.font = '600 8.5px ui-monospace, SFMono-Regular, Menlo, monospace';
+		ctx.fillText(`(${depthDisplay.unit})`, axisWidth / 2, 30);
+
+		ctx.fillStyle = '#64748B';
+		ctx.font = '500 7.5px ui-sans-serif, system-ui, sans-serif';
+		ctx.fillText(`${basisInfo.phi}/${basisInfo.sw}`, axisWidth / 2, 44);
+
+		// Per-well header cells with subtrack names, scale limits & legend strokes
+		for (const col of columns) {
+			const isActive = workbench.wellId === col.well.well_name;
+			ctx.fillStyle = isActive ? '#EFF6FF' : '#FFFFFF';
+			ctx.fillRect(col.x, 0, col.width, headerH - 1);
+
+			ctx.strokeStyle = isActive ? '#60A5FA' : '#CBD5E1';
+			ctx.lineWidth = 1;
+			ctx.strokeRect(col.x + 0.5, 0.5, col.width - 1, headerH - 1);
+
+			ctx.fillStyle = isActive ? '#1D4ED8' : '#0F172A';
+			ctx.font = '700 10.5px ui-sans-serif, system-ui, sans-serif';
+			ctx.textAlign = 'center';
+			ctx.fillText(col.well.well_name, col.x + col.width / 2, 15);
+
+			// Subtrack divider line
+			ctx.strokeStyle = '#E2E8F0';
+			ctx.lineWidth = 0.75;
+			ctx.beginPath();
+			ctx.moveTo(col.x + 1, 21.5);
+			ctx.lineTo(col.x + col.width - 1, 21.5);
+			ctx.stroke();
+
+			for (const st of col.subtracks) {
+				if (st.width <= 4) continue;
+				ctx.save();
+				ctx.beginPath();
+				ctx.rect(st.x, 22, st.width, headerH - 23);
+				ctx.clip();
+
+				// Vertical subtrack separator
+				if (st.x > col.x + 1) {
+					ctx.strokeStyle = '#E2E8F0';
+					ctx.lineWidth = 0.75;
+					ctx.beginPath();
+					ctx.moveTo(Math.round(st.x) + 0.5, 22);
+					ctx.lineTo(Math.round(st.x) + 0.5, headerH - 1);
+					ctx.stroke();
+				}
+
+				// Subtrack title
+				ctx.fillStyle = '#334155';
+				ctx.font = '600 7.5px ui-sans-serif, system-ui, sans-serif';
+				ctx.textAlign = 'center';
+				ctx.fillText(st.title, st.x + st.width / 2, 32);
+
+				// Left / right scale limits (if subtrack is wide enough)
+				if (st.width >= 34 && (st.leftScale || st.rightScale)) {
+					ctx.fillStyle = '#64748B';
+					ctx.font = '500 7px ui-monospace, SFMono-Regular, Menlo, monospace';
+					if (st.leftScale) {
+						ctx.textAlign = 'left';
+						ctx.fillText(st.leftScale, st.x + 2, 43);
+					}
+					if (st.rightScale) {
+						ctx.textAlign = 'right';
+						ctx.fillText(st.rightScale, st.x + st.width - 2, 43);
+					}
+				}
+
+				// Colored curve legend bars along bottom of subtrack header
+				const bars = st.legendBars ?? [];
+				if (bars.length > 0) {
+					const barY = headerH - 4.5;
+					const segW = (st.width - 4) / bars.length;
+					for (let bIdx = 0; bIdx < bars.length; bIdx++) {
+						const bar = bars[bIdx];
+						ctx.strokeStyle = bar.color;
+						ctx.lineWidth = 1.8;
+						ctx.setLineDash(bar.dashed ? [3, 2] : []);
+						ctx.beginPath();
+						ctx.moveTo(st.x + 2 + bIdx * segW, barY);
+						ctx.lineTo(st.x + 2 + (bIdx + 1) * segW - (bIdx < bars.length - 1 ? 2 : 0), barY);
+						ctx.stroke();
+					}
+					ctx.setLineDash([]);
+				}
+				ctx.restore();
+			}
+		}
+	}
+
+	/** Export crisp high-DPI PNG composite (Canvas2D + SVG correlation overlay + well headers) */
 	export function exportSectionPng(filename: string = 'multi_well_section.png') {
 		if (!browser || !canvasEl || !svgEl) return;
 		const dpr = 2;
-		const headerH = 44;
+		const headerH = EXPORT_HEADER_H;
 		const outW = Math.floor(totalWidth);
 		const outH = Math.floor(viewportHeight + headerH);
 		const outCanvas = document.createElement('canvas');
@@ -1221,34 +1358,7 @@
 		ctx.fillStyle = '#FFFFFF';
 		ctx.fillRect(0, 0, outW, outH);
 
-		// Draw crisp header strip
-		ctx.fillStyle = '#F8FAFC';
-		ctx.fillRect(0, 0, outW, headerH);
-		ctx.strokeStyle = '#CBD5E1';
-		ctx.beginPath();
-		ctx.moveTo(0, headerH - 0.5);
-		ctx.lineTo(outW, headerH - 0.5);
-		ctx.stroke();
-
-		ctx.fillStyle = '#334155';
-		ctx.font = '700 10px ui-sans-serif, system-ui, sans-serif';
-		ctx.textAlign = 'center';
-		ctx.fillText(
-			datumMode === 'md' ? `MD (${depthDisplay.unit})` : `TVDSS (${depthDisplay.unit})`,
-			axisWidth / 2,
-			26
-		);
-		for (const col of columns) {
-			ctx.strokeStyle = '#CBD5E1';
-			ctx.strokeRect(col.x + 0.5, 0.5, col.width - 1, headerH - 1);
-			ctx.fillStyle = '#0F172A';
-			ctx.font = '700 11px ui-sans-serif, system-ui, sans-serif';
-			ctx.fillText(col.well.well_name, col.x + col.width / 2, 18);
-			ctx.fillStyle = '#64748B';
-			ctx.font = '500 8.5px ui-sans-serif, system-ui, sans-serif';
-			const subtitle = col.subtracks.map((s) => s.title).join(' | ');
-			ctx.fillText(subtitle, col.x + col.width / 2, 34);
-		}
+		drawSectionHeader(ctx, outW, headerH);
 
 		// Draw Canvas2D curves below header
 		ctx.drawImage(canvasEl, 0, headerH, outW, viewportHeight);
@@ -1276,6 +1386,36 @@
 			link.click();
 		};
 		img.src = url;
+	}
+
+	/** Export true-vector publication SVG (vector header + vector curves/fills + vector correlation overlay) */
+	export function exportSectionSvg(filename: string = 'multi_well_section.svg') {
+		if (!browser || !svgEl) return;
+		const headerH = EXPORT_HEADER_H;
+		const outW = Math.max(100, Math.floor(totalWidth));
+		const plotH = Math.max(120, Math.floor(viewportHeight));
+
+		const headerRec = new SvgCanvasRecorder('mw-hdr');
+		drawSectionHeader(headerRec, outW, headerH);
+
+		const curvesRec = new SvgCanvasRecorder('mw-sec');
+		drawSectionScene(curvesRec, outW, plotH);
+
+		const svgClone = svgEl.cloneNode(true) as SVGSVGElement;
+		svgClone.setAttribute('xmlns', 'http://www.w3.org/2000/svg');
+		const overlayMarkup = new XMLSerializer().serializeToString(svgClone);
+
+		const title = `Multi-Well Section — ${preset} (${datumAxisLabel()}, ${depthDisplay.unit})`;
+		const svgText = composeWellSectionSvg({
+			width: outW,
+			headerHeight: headerH,
+			plotHeight: plotH,
+			headerFragment: headerRec.finalize(),
+			curvesFragment: curvesRec.finalize(),
+			overlaySvgMarkup: overlayMarkup,
+			title
+		});
+		downloadSvgString(filename, svgText);
 	}
 </script>
 
