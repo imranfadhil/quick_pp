@@ -139,9 +139,40 @@ black --check quick_pp tests
 
 ---
 
+## Branching, PR & Release Strategy
+
+`quick_pp` follows **GitHub Flow (Trunk-Based Development)** with a single always-releasable `main` branch and short-lived working branches:
+
+### 1. Branch Model & Naming
+- **`main` is protected and always releasable:** Never push directly to `main`. All changes enter via Pull Request with passing CI checks.
+- **No long-lived `develop` branch:** Because `quick_pp` ships a single active release line (PyPI + Docker Hub), keeping one trunk avoids merge conflicts on `openapi.generated.d.ts`, `uv.lock`, and `package-lock.json`.
+- **Short-lived, single-topic branches:** Keep each branch focused on one logical change (1–3 days max) so path-filtered CI skips unrelated heavy jobs, code reviews stay focused, and reverts stay safe.
+- **Branch naming conventions:**
+  - `feat/<short-topic>` — new feature or petrophysical method
+  - `fix/<short-topic>` — bug fix
+  - `docs/<short-topic>` — documentation or tutorial notebooks
+  - `refactor/<short-topic>` / `chore/<short-topic>` — internal cleanup, tooling, or dependencies
+  - `release/v<X.Y.Z>` — version bump and changelog preparation PR
+  - `hotfix/v<X.Y.Z>` — emergency patch branched from a prior release tag (only if `main` has unreleased work that cannot ship yet)
+
+### 2. Commit Messages, Merge Strategy & Cleanup
+- **PR titles & commits:** Use [Conventional Commits](https://www.conventionalcommits.org/) (`feat(saturation): ...`, `fix(export): ...`, `docs(workflows): ...`) for PR titles so changelog entries stay clear and consistent.
+- **Merge strategy:** Prefer **Squash and Merge** for feature, fix, and docs PRs to keep `main` history linear and easy to revert.
+- **Branch cleanup:** Delete head branches after merge (automatically on GitHub) and prune merged local branches (`git branch -d <branch>`).
+
+### 3. Releases & Hotfixes
+- **Standard release:** Branch `release/v<X.Y.Z>` from `main` → run `python scripts/release.py --bump <X.Y.Z>` and update `docs/community/changelog.md` → open a PR into `main` → merge once full CI passes → create and push the annotated tag `v<X.Y.Z>` on the merged `main` commit → publish to PyPI & Docker Hub. See [`scripts/README.md`](scripts/README.md) for the full release checklist.
+- **Hotfix:** Normally land a `fix/...` PR on `main` and cut the next patch release. Only if `main` has unreleased changes that cannot ship yet, branch `hotfix/v<X.Y.Z>` from the latest release tag, apply the fix, tag and publish, and cherry-pick/PR the fix back into `main`.
+
+---
+
 ## Submitting a Pull Request
 
-1. Create a descriptive branch (`feat/...`, `fix/...`, `docs/...`).
+1. Create a short-lived, single-topic branch from an up-to-date `main` (`feat/...`, `fix/...`, `docs/...`):
+   ```bash
+   git checkout main && git pull --ff-only
+   git checkout -b feat/your-topic
+   ```
 2. Run local checks (fast check or full CI parity):
    ```bash
    make check          # fast pre-PR check (~30s)
@@ -149,7 +180,7 @@ black --check quick_pp tests
    # Or full CI parity: make test
    ```
 3. If you touched backend routes/schemas, run `make sync-api` and commit the updated `openapi.generated.d.ts`.
-4. Open a PR against `main`, complete the PR checklist, reference related issues (`Closes #123`), and attach screenshots for UI/plot changes.
+4. Rebase or merge latest `main` if needed, push your branch, and open a PR against `main`. Use a Conventional Commit PR title, complete the PR checklist, reference related issues (`Closes #123`), and attach screenshots for UI/plot changes.
 
 ---
 
