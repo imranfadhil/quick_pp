@@ -46,6 +46,7 @@ NOISY_STDERR_SUBSTRINGS = (
     "pkg_resources is deprecated as an API",
     "Matplotlib created a temporary cache directory",
     "from pkg_resources import get_distribution",
+    "Plotly CPI export disabled: Chrome/Chromium is not installed",
 )
 
 
@@ -180,6 +181,8 @@ def audit_notebook(nb_path: Path, *, max_size_kb: float = DEFAULT_MAX_SIZE_KB) -
         issues.append(f"leaked local path ({', '.join(leaked_paths)})")
     if executed_cells > 0 and not sequential:
         issues.append("non-sequential execution counts")
+    if "Interactive Plotly Figure" in raw_text:
+        issues.append("contains non-rendering Plotly placeholder")
 
     return {
         "name": nb_path.name,

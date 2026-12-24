@@ -1340,13 +1340,16 @@
 			}
 		};
 		const isSwMode = (projectData.shfParams.jSatMode ?? 'swn') === 'sw';
+		const scalModel =
+			scalRes.model === 'choo' ? projectData.shfParams.model : scalRes.model;
 		projectData.scalFitResult = {
 			...scalRes,
+			model: scalModel,
 			fits: nextFits,
 			fits_swn: isSwMode ? scalRes.fits_swn : nextFits,
 			fits_sw: isSwMode ? nextFits : scalRes.fits_sw
 		};
-		if (projectData.shfParams.calibrationSource !== 'pseudo_j' && projectData.shfResult) {
+		if ((projectData.shfParams.calibrationSource ?? 'scal') === 'scal' && projectData.shfResult) {
 			projectData.shfResult = {
 				...projectData.shfResult,
 				fits: nextFits,
@@ -1405,14 +1408,17 @@
 			};
 		}
 		const isSwMode = (projectData.shfParams.jSatMode ?? 'swn') === 'sw';
+		const scalModel =
+			scalRes.model === 'choo' ? projectData.shfParams.model : scalRes.model;
 		projectData.scalFitResult = {
 			...scalRes,
+			model: scalModel,
 			fit_scope: projectData.shfParams.fitScope ?? 'per_rt',
 			fits: nextFits,
 			fits_swn: isSwMode ? scalRes.fits_swn : nextFits,
 			fits_sw: isSwMode ? nextFits : scalRes.fits_sw
 		};
-		if (projectData.shfParams.calibrationSource !== 'pseudo_j' && projectData.shfResult) {
+		if ((projectData.shfParams.calibrationSource ?? 'scal') === 'scal' && projectData.shfResult) {
 			projectData.shfResult = {
 				...projectData.shfResult,
 				fit_scope: projectData.shfParams.fitScope ?? 'per_rt',

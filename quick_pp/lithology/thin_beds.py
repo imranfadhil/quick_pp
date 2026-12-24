@@ -829,126 +829,401 @@ class ThinBeds:
         }
 
 
-def vsh_phit_xplot(vsh, phit, dry_sand_poro: float, dry_shale_poro: float, **kwargs):
-    """Generate a Vshale vs. Porosity crossplot for thin bed analysis.
+def vsh_phit_xplot(
+    vsh,
+    phit,
+    dry_sand_poro: float,
+    dry_shale_poro: float,
+    *,
+    color_by=None,
+    color_label: str = "GR (API)",
+    show_structural_grid: bool = True,
+    title: str = "Thomas-Stieber PHIT vs Vshale Crossplot",
+    ax: Optional[plt.Axes] = None,
+    **kwargs,
+):
+    """Generate a Thomas-Stieber Vshale vs. Total Porosity (PHIT) crossplot.
 
-    This plot helps visualize the distribution of data points relative to
-    laminated, dispersed, and structural shale models.
+    Visualizes log data against the full Thomas-Stieber quadrilateral ``A–C–B–D``
+    consistent with the frontend ``CrossplotCanvas`` Thomas-Stieber view:
+
+    - Vertex **A** ``(0, phi_sand)``: Clean Sand
+    - Vertex **B** ``(1, phi_shale)``: Pure Shale
+    - Vertex **C** ``(phi_sand, phi_sand * phi_shale)``: Dispersed (pore-filling) limit
+    - Vertex **D** ``(1 - phi_sand, phi_sand + (1 - phi_sand) * phi_shale)``: Structural limit
 
     Args:
-        vsh (np.ndarray): An array of shale volume fractions.
-        phit (np.ndarray): An array of total porosity values.
-        dry_sand_poro (float): The porosity endpoint for clean sand.
-        dry_shale_poro (float): The porosity endpoint for pure shale.
+        vsh (np.ndarray): Shale volume fractions in ``v/v``.
+        phit (np.ndarray): Total porosity values in ``v/v``.
+        dry_sand_poro (float): Clean sand maximum total porosity endpoint (``v/v``).
+        dry_shale_poro (float): Pure shale total porosity endpoint (``v/v``).
+        color_by (np.ndarray, optional): Optional array (e.g., ``GR``) used to color
+            scatter points with a ``viridis`` colorbar.
+        color_label (str, optional): Colorbar label when ``color_by`` is provided.
+        show_structural_grid (bool, optional): Whether to draw the upper structural
+            triangle (``A–B–D``) dual isolines and ``Phi_s`` labels. Defaults to ``True``.
+        title (str, optional): Plot title.
+        ax (matplotlib.axes.Axes, optional): Optional target axes; creates a new
+            ``Figure`` if omitted.
 
     Returns:
-        matplotlib.figure.Figure: The generated Vshale-PHIT crossplot figure.
+        matplotlib.figure.Figure: The generated Thomas-Stieber PHIT vs. Vshale figure.
+
+    References:
+        Thomas, E.C., and Stieber, S.J. (1975). The Distribution of Shale in
+        Sandstone Reservoirs and Its Effect upon Porosity. *SPE 4735 / SPWLA 16th
+        Annual Logging Symposium*.
+
+    Assumptions:
+        Inputs ``vsh``, ``phit``, ``dry_sand_poro``, and ``dry_shale_poro`` are in
+        fractional units (``v/v``), with ``0 < dry_sand_poro < 1`` and
+        ``0 <= dry_shale_poro < 1``.
     """
-    logger.info(f"Creating VSH-PHIT crossplot for {len(vsh)} data points")
+    vsh_arr = np.asarray(vsh, dtype=float)
+    phit_arr = np.asarray(phit, dtype=float)
+    logger.info(f"Creating VSH-PHIT crossplot for {len(vsh_arr)} data points")
 
-    A = (0, dry_sand_poro)
-    B = (1, dry_shale_poro)
-    lower_vertex_phit = round(dry_sand_poro * dry_shale_poro, 4)
-    lower_vertex_vshale = round(lower_vertex_phit / dry_shale_poro, 4)
-    C = (lower_vertex_vshale, lower_vertex_phit)
-    upper_vertex_vshale = round(1.0 - dry_sand_poro, 4)
-    upper_vertex_phit = round(dry_sand_poro + upper_vertex_vshale * dry_shale_poro, 4)
-    D_upper = (upper_vertex_vshale, upper_vertex_phit)
+    phi_sd = float(dry_sand_poro)
+    phi_sh = float(dry_shale_poro)
 
-    # Plotting the NPHI-RHOB crossplot
-    vsh_lam_from_pt = (A, B)
-    vsh_dis_from_pt = (A, C)
-    vsh_str_from_pt = (A, D_upper)
-    vsh_lower_envlope_from_pt = ((0, 0), B)
+    A = (0.0, phi_sd)
+    B = (1.0, phi_sh)
+    C = (round(phi_sd, 4), round(phi_sd * phi_sh, 4))
+    upper_vsh = round(1.0 - phi_sd, 4)
+    D = (upper_vsh, round(phi_sd + upper_vsh * phi_sh, 4))
 
-    fig = plt.Figure(figsize=(7, 7))
-    ax = fig.add_subplot(111)
-    ax.set_title("NPHI-RHOB Crossplot")
-    ax.scatter(vsh, phit, c=np.arange(0, len(vsh)), cmap="rainbow", marker=".")
+    if ax is None:
+        fig = plt.Figure(figsize=(8.6, 7.2))
+        ax = fig.add_subplot(111)
+    else:
+        fig = ax.figure
 
-    ax.plot(*zip(*vsh_lam_from_pt, strict=True), label="Laminated", color="blue")
-    ax.plot(
-        *zip(*vsh_dis_from_pt, strict=True),
-        label="Dispersed (pore filling)",
-        color="green",
+    # Shaded physical domains (matching CrossplotCanvas.svelte)
+    ax.fill(
+        [A[0], B[0], C[0]],
+        [A[1], B[1], C[1]],
+        color="#0D9488",
+        alpha=0.05,
+        zorder=1,
     )
-    ax.plot(
-        *zip(*vsh_str_from_pt, strict=True),
-        label="Structural (grain replacing)",
-        color="red",
-    )
-    ax.plot(
-        *zip(*vsh_lower_envlope_from_pt, strict=True),
-        label="Clay-supported envelope",
-        color="black",
+    ax.fill(
+        [A[0], B[0], D[0]],
+        [A[1], B[1], D[1]],
+        color="#DC2626",
+        alpha=0.05,
+        zorder=1,
     )
 
-    # Add isolines parallel to vsh_lam_from_pt
-    num_lines = 9
-    for i in range(1, num_lines + 1):
-        t = i / (num_lines + 1)
-        intermediate_line = [
-            (A[0] + t * (B[0] - A[0]), A[1] + t * (B[1] - A[1])),
-            (C[0] + t * (B[0] - C[0]), C[1] + t * (B[1] - C[1])),
-        ]
+    # Dual isolines at 20%, 40%, 60%, 80% matching frontend Thomas-Stieber grid
+    for t in (0.2, 0.4, 0.6, 0.8):
+        diag_x = A[0] + t * (B[0] - A[0])
+        diag_y = A[1] + t * (B[1] - A[1])
+
+        # Lower triangle (A-B-C): constant Vlam isoline from A-B to C-B
+        lam_lo_x = C[0] + t * (B[0] - C[0])
+        lam_lo_y = C[1] + t * (B[1] - C[1])
         ax.plot(
-            *zip(*intermediate_line, strict=True),
+            [diag_x, lam_lo_x],
+            [diag_y, lam_lo_y],
             linestyle="--",
-            color="blue",
-            alpha=0.75,
+            color="#2563EB",
+            linewidth=0.9,
+            alpha=0.35,
+            zorder=2,
+        )
+        vlam_lbl = (
+            f"Vlam {int(round(t * 100))}%" if t == 0.2 else f"{int(round(t * 100))}%"
         )
         ax.text(
-            intermediate_line[0][0],
-            intermediate_line[0][1] + 0.007,
-            f"{int(t * 100)}%",
-            fontsize=8,
-            color="blue",
+            diag_x,
+            diag_y,
+            vlam_lbl,
+            fontsize=7.5,
+            color="#1D4ED8",
             ha="center",
             va="center",
+            bbox={
+                "boxstyle": "round,pad=0.18",
+                "facecolor": "#EFF6FF",
+                "edgecolor": "#93C5FD",
+                "linewidth": 0.7,
+            },
+            zorder=5,
         )
 
-    # Add lines with different slopes originating from point B
-    num_lines = 9
-    for i in range(1, num_lines + 1):
-        t = i / (num_lines + 1)
-        intermediate_line = [
-            (A[0] + t * (C[0] - A[0]), A[1] + t * (C[1] - A[1])),
-            (B[0], B[1]),
-        ]
+        # Lower triangle (A-B-C): constant sand-lamina porosity isoline from A-C to B
+        dis_x0 = A[0] + t * (C[0] - A[0])
+        dis_y0 = A[1] + t * (C[1] - A[1])
         ax.plot(
-            *zip(*intermediate_line, strict=True),
+            [dis_x0, B[0]],
+            [dis_y0, B[1]],
             linestyle="--",
-            color="red",
-            alpha=0.75,
+            color="#0D9488",
+            linewidth=0.9,
+            alpha=0.38,
+            zorder=2,
         )
         ax.text(
-            intermediate_line[0][0] - 0.03,
-            intermediate_line[0][1],
-            f"{int((1 - t) * 100 * (A[1] - C[1]))}%",
-            fontsize=8,
-            color="red",
-            ha="center",
+            dis_x0 - 0.015,
+            dis_y0,
+            f"Φs {int(round(dis_y0 * 100))}%",
+            fontsize=7.5,
+            color="#0F766E",
+            ha="right",
             va="center",
+            bbox={
+                "boxstyle": "round,pad=0.15",
+                "facecolor": "#F0FDFA",
+                "edgecolor": "#5EEAD4",
+                "linewidth": 0.7,
+            },
+            zorder=5,
         )
 
-    ax.scatter(A[0], A[1], label=f"Clean Sand: ({A[0]}, {A[1]})", color="orange")
-    ax.scatter(B[0], B[1], label=f"Pure Shale: ({B[0]}, {B[1]})", color="black")
-    ax.scatter(C[0], C[1], label=f"Lower vertex: ({C[0]}, {C[1]})", color="blue")
-    ax.scatter(
-        D_upper[0],
-        D_upper[1],
-        label=f"Upper vertex: ({D_upper[0]}, {D_upper[1]})",
-        color="red",
+        # Upper structural triangle (A-B-D) dual isolines
+        if show_structural_grid:
+            lam_hi_x = D[0] + t * (B[0] - D[0])
+            lam_hi_y = D[1] + t * (B[1] - D[1])
+            ax.plot(
+                [diag_x, lam_hi_x],
+                [diag_y, lam_hi_y],
+                linestyle=":",
+                color="#2563EB",
+                linewidth=0.9,
+                alpha=0.30,
+                zorder=2,
+            )
+            str_x0 = A[0] + t * (D[0] - A[0])
+            str_y0 = A[1] + t * (D[1] - A[1])
+            ax.plot(
+                [str_x0, B[0]],
+                [str_y0, B[1]],
+                linestyle=":",
+                color="#DC2626",
+                linewidth=0.95,
+                alpha=0.35,
+                zorder=2,
+            )
+            ax.text(
+                str_x0,
+                str_y0 + 0.012,
+                f"Φs {int(round(str_y0 * 100))}%",
+                fontsize=7.5,
+                color="#B91C1C",
+                ha="center",
+                va="bottom",
+                bbox={
+                    "boxstyle": "round,pad=0.15",
+                    "facecolor": "#FFF1F2",
+                    "edgecolor": "#FCA5A5",
+                    "linewidth": 0.7,
+                },
+                zorder=5,
+            )
+
+    # Subtle domain watermarks
+    ax.text(
+        (A[0] + B[0] + C[0]) / 3.0,
+        (A[1] + B[1] + C[1]) / 3.0,
+        "Dispersed + Laminated",
+        fontsize=8.5,
+        color="#0F766E",
+        alpha=0.7,
+        ha="center",
+        va="center",
+        zorder=3,
+    )
+    ax.text(
+        (A[0] + B[0] + D[0]) / 3.0,
+        (A[1] + B[1] + D[1]) / 3.0,
+        "Structural + Laminated (or Gas/HC)",
+        fontsize=8.5,
+        color="#B91C1C",
+        alpha=0.65,
+        ha="center",
+        va="center",
+        zorder=3,
     )
 
-    ax.set_ylim(0, 0.5)
-    ax.set_ylabel("PHIT (v/v)")
-    ax.set_xlim(-0.05, 1)
+    # Scatter data points (color by GR/petrophysical curve if provided, else uniform teal)
+    finite_mask = np.isfinite(vsh_arr) & np.isfinite(phit_arr)
+    if color_by is not None:
+        c_arr = np.asarray(color_by, dtype=float)
+        finite_mask = finite_mask & np.isfinite(c_arr)
+        sc = ax.scatter(
+            vsh_arr[finite_mask],
+            phit_arr[finite_mask],
+            c=c_arr[finite_mask],
+            cmap="viridis",
+            s=14,
+            alpha=0.8,
+            edgecolors="none",
+            label=f"Log Data ({color_label})",
+            zorder=4,
+        )
+        cbar = fig.colorbar(sc, ax=ax, pad=0.02, fraction=0.04)
+        cbar.set_label(color_label, fontsize=8.5)
+        cbar.ax.tick_params(labelsize=8)
+    else:
+        ax.scatter(
+            vsh_arr[finite_mask],
+            phit_arr[finite_mask],
+            color="#2a9d8f",
+            s=14,
+            alpha=0.75,
+            edgecolors="none",
+            label="Log Data",
+            zorder=4,
+        )
+
+    # Primary Thomas-Stieber envelope edges
+    ax.plot(
+        [A[0], B[0]],
+        [A[1], B[1]],
+        color="#2563EB",
+        lw=2.0,
+        label="Laminated Shale (A–B)",
+        zorder=6,
+    )
+    ax.plot(
+        [A[0], C[0]],
+        [A[1], C[1]],
+        color="#0D9488",
+        lw=2.0,
+        label="Dispersed (A–C)",
+        zorder=6,
+    )
+    ax.plot(
+        [A[0], D[0]],
+        [A[1], D[1]],
+        color="#DC2626",
+        lw=2.0,
+        label="Structural (A–D)",
+        zorder=6,
+    )
+    ax.plot(
+        [D[0], B[0]],
+        [D[1], B[1]],
+        color="#DC2626",
+        lw=1.4,
+        linestyle="--",
+        label="Structural Envelope (D–B)",
+        zorder=6,
+    )
+    ax.plot(
+        [C[0], B[0]],
+        [C[1], B[1]],
+        color="#475569",
+        lw=1.5,
+        linestyle="--",
+        label="Clay-Supported (C–B, Φe=0)",
+        zorder=6,
+    )
+    ax.plot(
+        [0.0, C[0]],
+        [0.0, C[1]],
+        color="#94A3B8",
+        lw=0.9,
+        linestyle=":",
+        alpha=0.6,
+        zorder=2,
+    )
+
+    # Vertices A, B, C, D with markers and badges
+    vertex_specs = [
+        (
+            "A",
+            A,
+            "#CA8A04",
+            "#FEFCE8",
+            "#92400E",
+            f"A · Clean Sand (Φmax={phi_sd:.2f})",
+            (-0.035, 0.0),
+            "right",
+            "center",
+        ),
+        (
+            "B",
+            B,
+            "#475569",
+            "#F8FAFC",
+            "#0F172A",
+            f"B · Pure Shale (Φsh={phi_sh:.2f})",
+            (0.025, 0.0),
+            "left",
+            "center",
+        ),
+        (
+            "C",
+            C,
+            "#0D9488",
+            "#F0FDFA",
+            "#0F766E",
+            f"C · Dispersed ({C[0]:.2f}, {C[1]:.3f})",
+            (0.0, -0.022),
+            "center",
+            "top",
+        ),
+        (
+            "D",
+            D,
+            "#DC2626",
+            "#FFF1F2",
+            "#B91C1C",
+            f"D · Structural ({D[0]:.2f}, {D[1]:.3f})",
+            (0.0, 0.020),
+            "center",
+            "bottom",
+        ),
+    ]
+    for key, coord, col, bg, fg, lbl, offset, ha, va in vertex_specs:
+        ax.scatter(
+            coord[0],
+            coord[1],
+            marker="D",
+            s=46,
+            color=col,
+            edgecolors="white",
+            linewidths=0.8,
+            label=lbl,
+            zorder=7,
+        )
+        ax.text(
+            coord[0] + offset[0],
+            coord[1] + offset[1],
+            key,
+            fontsize=8.5,
+            fontweight="bold",
+            color=fg,
+            ha=ha,
+            va=va,
+            bbox={
+                "boxstyle": "round,pad=0.2",
+                "facecolor": bg,
+                "edgecolor": col,
+                "linewidth": 0.9,
+            },
+            zorder=8,
+        )
+
+    y_top = max(0.45, round(D[1] + 0.06, 2))
+    ax.set_xlim(-0.08, 1.07)
+    ax.set_ylim(0.0, y_top)
     ax.set_xlabel("Vshale (v/v)")
-    ax.legend(loc="upper left", prop={"size": 9})
+    ax.set_ylabel("Total Porosity PHIT (v/v)")
+    ax.set_title(title, fontweight="bold", pad=52)
     ax.minorticks_on()
-    ax.grid(True, which="major", linestyle="--", linewidth="0.5", color="gray")
-    ax.grid(True, which="minor", linestyle=":", linewidth="0.4", color="gray")
+    ax.grid(True, which="major", linestyle="--", linewidth=0.5, color="#CBD5E1")
+    ax.grid(True, which="minor", linestyle=":", linewidth=0.35, color="#E2E8F0")
+    ax.legend(
+        loc="lower center",
+        bbox_to_anchor=(0.5, 1.01),
+        ncol=3,
+        frameon=False,
+        fontsize=7.5,
+        columnspacing=1.0,
+        handlelength=1.8,
+    )
     fig.tight_layout()
 
     logger.debug("VSH-PHIT crossplot created successfully")

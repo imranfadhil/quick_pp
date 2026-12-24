@@ -12,7 +12,7 @@
 | :--- | :--- | :--- | :--- | :--- |
 | **FPT Compartment Grouping (`group_mode`)** | `tops`/`block_system` (primary), `pressure_system`, `fault_block`, `zone`, `custom`, `none` | Groups MDT/RFT stations into hydraulic compartments from Step 1 Formation Tops tags | `tops`/`block_system` so identical zone names in different fault blocks stay separate | Runs ANCOVA inter-zone offset check (alerts at $>20\,\text{psi}$ breaks); ignores points without true `TVDSS` |
 | **FPT Regression** | `ols` / `huber` / `ransac` | Linear hydrostatic gradient $P_p(z) = m_p z + c_p$ ($\rho_p = m_p / 0.433527$) | `huber`/`ransac` when supercharged or noisy stations exist | Propagates `gauge_uncertainty` and `depth_uncertainty` floor into covariance & Monte Carlo (`n = 2000`) contacts |
-| **SHF Calibration Source** | `scal` vs. `pseudo_j` | Lab SCAL $P_c$/$J$ (`Leverett J`, `Skelt-Harrison`, `Cuddy`) vs. log-calibrated `Pseudo-J` (`leverett_pc` or `height`) | `scal` when lab $P_c$ exists; `pseudo_j` when SCAL is sparse/absent | Strict `TVD`/`TVDSS` required (never substitutes `MD`); `pseudo_j` strips water-leg $S_w > 0.92$ pile-up |
+| **SHF Calibration Source** | `scal`, `pseudo_j`, or `choo` | Lab SCAL $P_c$/$J$ (`Leverett J`, `Skelt-Harrison`, `Cuddy`), log-calibrated `Pseudo-J`, or analytical `Choo (2010)` dual-water SHF | `scal` when lab $P_c$ exists; `pseudo_j` for log-calibrated J; `choo` for resistivity-independent dual-water SHF without SCAL | Strict `TVD`/`TVDSS` required (never substitutes `MD`); `pseudo_j` strips water-leg $S_w > 0.92$ pile-up; `choo` is locked to total basis (`PHIT`/`SWT`) |
 | **FWL Optimizer** | Global Grid + Brent + optional joint SHM (`L-BFGS-B`/`Nelder-Mead`) | Minimizes `rmse`/`mae`/`huber`/`bvw` against log $S_w$ across wells | Reconciling capillary height model with resistivity logs | Supports hard MDT bounds (`mdt_tolerance`), soft MDT penalty, and per-well tilt diagnostics |
 
 ---
@@ -62,6 +62,15 @@ When SCAL capillary pressure data is unavailable or sparse, `calc_pseudo_j` / `f
 | **`height`** | $J_{\text{pseudo}} = h \sqrt{\dfrac{k}{\phi}}$ | IFT-free single-fluid column where height above FWL dominates |
 
 - **Log quality gates & binning:** Filters out shale/tight/water-leg pile-up via `pseudo_j_vsh_max`, `pseudo_j_phi_min`, `pseudo_j_perm_min`, `pseudo_j_sw_min`, `pseudo_j_sw_max = 0.92`, and `pseudo_j_h_min`, with optional equal-count quantile binning in $\log(J_{\text{pseudo}})$ space (`pseudo_j_use_binning`, default `25` bins).
+
+---
+
+## Choo (2010) Dual-Water Analytical SHF (`calibration_source = 'choo'`) {#method-shf-choo}
+
+Analytical, resistivity-independent dual-water saturation-height function (`sw_shf_choo`, `choo_iso_swb_curves`, `estimate_choo_fwl_from_swt` in `quick_pp.core_analysis`, SPWLA-2010-68417 eqs. 16–23) requiring no lab SCAL $P_c$ calibration:
+
+- **Formulation:** Computes Leverett $J = 0.2166 \frac{P_c}{\sigma \cos\theta} \sqrt{k/\phi_t}$ and clay-bound-water saturation $S_{wb} = \text{clip}(1 - \phi_e/\phi_t,\ 0.001,\ 1)$, then derives entry $J_e$ and desaturation exponent $b$ from the clean-rock exponent $b_0$ (default `0.4`, clean clastic range `0.3–0.5`): $\log J_e = (2b_0 - 1)\log(1 + S_{wb}^{-1}) + \log(1 + S_{wb})$, $b = b_0 \frac{\log(1 + S_{wb}^{-1})}{3}$, and $S_{w,\text{cap}} = \min(1,\ J_e / J^b)$.
+- **Basis & validity envelope:** Locked to total porosity/saturation basis (`PHIT` + `PHIE` $\to$ `SWT`, CBW included; saves `SW_CHOO` by default with optional `SHF` write-through). Valid for primary drainage in water-wet clastics; carbonates, mixed/oil-wet rock, and imbibition are out of scope.
 
 ---
 

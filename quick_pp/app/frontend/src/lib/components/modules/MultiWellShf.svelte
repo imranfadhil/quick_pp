@@ -434,13 +434,13 @@
 		}
 	});
 
-	function selectCalibrationSource(src: 'scal' | 'pseudo_j') {
+	function selectCalibrationSource(src: 'scal' | 'pseudo_j' | 'choo') {
 		if (projectData.shfParams.calibrationSource === src) return;
 		projectData.shfParams.calibrationSource = src;
 		if (src === 'pseudo_j') {
 			projectData.shfParams.model = 'leverett_j';
 			projectData.shfParams.jSatMode = 'sw';
-		} else {
+		} else if (src === 'scal') {
 			if (projectData.swirrResult) {
 				projectData.recomputeScalFitsFromPlugs(!projectData.shfManualFitOverride);
 			}
@@ -516,7 +516,12 @@
 			const calSource = sp.calibrationSource ?? 'scal';
 			const pjForm = sp.pseudoJForm ?? 'leverett_pc';
 			const pjPair = sp.pseudoJPair ?? 'phie_swe';
-			const effModel = calSource === 'pseudo_j' ? 'leverett_j' : sp.model;
+			const effModel =
+				calSource === 'choo'
+					? 'choo'
+					: calSource === 'pseudo_j'
+						? 'leverett_j'
+						: sp.model;
 			const fitScope = sp.fitScope ?? 'per_rt';
 			const jSatMode = sp.jSatMode ?? (calSource === 'pseudo_j' ? 'sw' : 'swn');
 			// Prefer active in-memory fits only if calibration source, formulation, pair, scope, and sat mode all match
@@ -582,6 +587,8 @@
 					max_depth: workbench.depthFilter?.max ?? null,
 					model: effModel,
 					calibration_source: calSource,
+					choo_b0: sp.chooB0 ?? 0.4,
+					choo_save_as_shf: !!sp.chooSaveAsShf,
 					pseudo_j_form: pjForm,
 					pseudo_j_pair: pjPair,
 					pseudo_j_vsh_max: sp.pseudoJVshMax ?? 0.45,
@@ -651,9 +658,10 @@
 				fwl_by_zone: data.fwl_by_zone ?? sp.fwlByZone,
 				scal_data: data.scal_data,
 				pseudo_j_data: data.pseudo_j_data ?? null,
+				choo_data: data.choo_data ?? null,
 				...data.data
 			};
-			if ((data.calibration_source ?? calSource) !== 'pseudo_j') {
+			if ((data.calibration_source ?? calSource) === 'scal') {
 				projectData.scalFitResult = {
 					model: data.model ?? effModel,
 					fit_scope: data.fit_scope ?? fitScope,
@@ -696,10 +704,18 @@
 					}
 				}
 				if (wDepths.length > 0) {
-					wellData.mergeComputedCurves({
-						DEPTH: wDepths,
-						SHF: wShf
-					});
+					if ((data.calibration_source ?? calSource) === 'choo') {
+						wellData.mergeComputedCurves({
+							DEPTH: wDepths,
+							SW_CHOO: wShf,
+							...(sp.chooSaveAsShf ? { SHF: wShf } : {})
+						});
+					} else {
+						wellData.mergeComputedCurves({
+							DEPTH: wDepths,
+							SHF: wShf
+						});
+					}
 				}
 			}
 		} catch (e: any) {
@@ -720,27 +736,41 @@
 		if (backendEnv) return backendEnv;
 		const sp = projectData.shfParams;
 		const calSrc = sp.calibrationSource ?? 'scal';
+		const shfMethodAnchor =
+			calSrc === 'choo'
+				? 'method-shf-choo'
+				: calSrc === 'pseudo_j'
+					? 'method-shf-pseudo-j'
+					: 'method-shf-scal-models';
 		return {
 			module: 'shf',
-			method: `${sp.model}_${calSrc}`,
-			basis: projectData.poroSatBasis ?? 'total',
+			method: `${calSrc === 'choo' ? 'choo' : sp.model}_${calSrc}`,
+			basis: calSrc === 'choo' ? 'total' : (projectData.poroSatBasis ?? 'total'),
 			ssot_anchor: 'mw-step-5-shf',
 			ssot_anchors: [
 				'mw-step-5-shf',
-				calSrc === 'pseudo_j' ? 'method-shf-pseudo-j' : 'method-shf-scal-models',
+				shfMethodAnchor,
 				'method-fwl-contact-optimizer'
 			],
 			triggered_by: 'ui',
 			saved: null,
 			params_used: {
-				model: { value: sp.model, origin: 'user' },
+				model: { value: calSrc === 'choo' ? 'choo' : sp.model, origin: 'user' },
 				calibration_source: { value: calSrc, origin: 'user' },
-				fit_scope: { value: sp.fitScope ?? 'per_rt', origin: 'user' },
+				...(calSrc === 'choo'
+					? { choo_b0: { value: sp.chooB0 ?? 0.4, origin: 'user' } }
+					: { fit_scope: { value: sp.fitScope ?? 'per_rt', origin: 'user' } }),
 				fwl_tvdss: { value: sp.fwl, origin: 'user' },
 				ift: { value: sp.ift, origin: 'user' },
 				contact_angle: { value: sp.theta, origin: 'user' }
 			},
-			units: { fwl_tvdss: 'm TVDSS', ift: 'dyn/cm', contact_angle: 'deg', SW_SHF: 'v/v' },
+			units: {
+				fwl_tvdss: 'm TVDSS',
+				ift: 'dyn/cm',
+				contact_angle: 'deg',
+				SW_SHF: 'v/v',
+				SW_CHOO: 'v/v'
+			},
 			datum: { tvd_source: 'TVDSS (directional survey / TVD curve required)' }
 		};
 	});
@@ -803,8 +833,17 @@
 						workbench.selectedPressureSystems.length > 0
 							? workbench.selectedPressureSystems
 							: null,
-					model: sp.calibrationSource === 'pseudo_j' ? 'leverett_j' : sp.model,
-					shm_params: projectData.shfResult?.fits ?? null,
+					model:
+						sp.calibrationSource === 'choo'
+							? 'choo'
+							: sp.calibrationSource === 'pseudo_j'
+								? 'leverett_j'
+								: sp.model,
+					choo_b0: sp.calibrationSource === 'choo' ? (sp.chooB0 ?? 0.4) : null,
+					shm_params:
+						sp.calibrationSource === 'choo'
+							? { b0: sp.chooB0 ?? 0.4 }
+							: (projectData.shfResult?.fits ?? null),
 					loss: so.optLoss,
 					solve_per_zone: so.solvePerZone,
 					zone_groups: zoneGroupsPayload.length > 0 ? zoneGroupsPayload : null,
@@ -1411,30 +1450,35 @@
 			title="SHF Method & Multi-Well FWL Optimizer"
 			badge={fwlOptResult
 				? `FWL=${fmtDispDepth(fwlOptResult.fwl, 1)}${dUnit}`
-				: projectData.shfParams.calibrationSource === 'pseudo_j'
-					? 'Pseudo-J (Logs)'
-					: MODEL_META[projectData.shfParams.model].badge}
+				: projectData.shfParams.calibrationSource === 'choo'
+					? `Choo b0=${fmtNum(projectData.shfParams.chooB0 ?? 0.4, 2)}`
+					: projectData.shfParams.calibrationSource === 'pseudo_j'
+						? 'Pseudo-J (Logs)'
+						: MODEL_META[projectData.shfParams.model].badge}
 		>
-			<!-- Calibration Source Switcher: Lab SCAL vs Log-Derived Pseudo-J -->
+			<!-- Calibration Source Switcher: Lab SCAL vs Pseudo-J vs Choo Analytical -->
 			<div class="mb-2">
 				<div class="mb-1 flex items-center justify-between text-[10px]">
 					<span class="font-semibold tracking-wider text-[var(--text-muted)] uppercase">
 						Calibration Source
 					</span>
 					<span class="mono-num text-[9.5px] text-[var(--text-muted)]">
-						{projectData.shfParams.calibrationSource === 'pseudo_j'
-							? 'Open-Hole Logs (PERM_TRANS)'
-							: 'Laboratory Core Pc'}
+						{projectData.shfParams.calibrationSource === 'choo'
+							? 'Analytical Dual-Water (No SCAL)'
+							: projectData.shfParams.calibrationSource === 'pseudo_j'
+								? 'Open-Hole Logs (PERM_TRANS)'
+								: 'Laboratory Core Pc'}
 					</span>
 				</div>
 				<div
-					class="grid grid-cols-2 gap-1 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-0.5"
+					class="grid grid-cols-3 gap-1 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-0.5"
 				>
-					{#each [['scal', 'Lab SCAL (Core Pc)'], ['pseudo_j', 'Pseudo-J (Logs)']] as [srcKey, srcLbl]}
+					{#each [['scal', 'Lab SCAL'], ['pseudo_j', 'Pseudo-J'], ['choo', 'Choo (2010)']] as [srcKey, srcLbl]}
 						<button
 							type="button"
-							onclick={() => selectCalibrationSource(srcKey as 'scal' | 'pseudo_j')}
-							class="h-6 rounded-xs px-1.5 text-[10.5px] font-semibold transition-colors {(projectData
+							onclick={() =>
+								selectCalibrationSource(srcKey as 'scal' | 'pseudo_j' | 'choo')}
+							class="h-6 rounded-xs px-1 text-[10px] font-semibold transition-colors {(projectData
 								.shfParams.calibrationSource ?? 'scal') === srcKey
 								? 'bg-[var(--accent-primary)] text-white shadow-2xs'
 								: 'text-[var(--text-secondary)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]'}"
@@ -1473,6 +1517,61 @@
 							{lbl}
 						</button>
 					{/each}
+				</div>
+			{:else if (projectData.shfParams.calibrationSource ?? 'scal') === 'choo'}
+				<!-- Choo (2010) Analytical Dual-Water SHF Panel -->
+				<div
+					class="mb-2 space-y-2 rounded-sm border border-emerald-200 bg-emerald-50/40 p-2 text-[10px]"
+				>
+					<div class="flex items-center justify-between">
+						<span class="font-semibold text-[var(--text-primary)]">
+							Choo (2010) Dual-Water SHF
+						</span>
+						<span class="mono-num text-[9px] text-emerald-800">
+							Sw = Je(Swb) / J^b(Swb)
+						</span>
+					</div>
+
+					<NumericScrubber
+						label="Clean-Rock Exponent b0"
+						unit="dimless"
+						bind:value={projectData.shfParams.chooB0}
+						min={0.1}
+						max={0.9}
+						step={0.01}
+						decimals={2}
+					/>
+					<div class="text-[9px] text-[var(--text-muted)]">
+						SPWLA-2010-68417 eqs. 16–23 (clean clastic range 0.30–0.50; default 0.40).
+						Resistivity-independent when paired with Choo permeability.
+					</div>
+
+					<div
+						class="flex items-center justify-between rounded-sm border border-emerald-300/60 bg-emerald-50/80 px-2 py-1 text-[10px]"
+						title="Choo (2010) eqs. 16-23 include clay-bound water (Swb = 1 - PHIE/PHIT) and output total water saturation"
+					>
+						<span class="mono-num font-semibold text-emerald-900">
+							PHIT + PHIE → SWT (Total Basis Locked)
+						</span>
+						<span class="text-[9px] text-emerald-700">CBW Incl.</span>
+					</div>
+
+					<label class="flex cursor-pointer items-center gap-1.5 text-[10px]">
+						<input
+							type="checkbox"
+							bind:checked={projectData.shfParams.chooSaveAsShf}
+							class="h-3 w-3 accent-emerald-600"
+						/>
+						<span class="text-[var(--text-secondary)]">
+							Also write to <code class="mono-num font-semibold">SHF</code> on save
+							(default saves <code class="mono-num font-semibold">SW_CHOO</code> only)
+						</span>
+					</label>
+
+					<div class="rounded-xs border border-amber-200/80 bg-amber-50/60 px-1.5 py-1 text-[9px] text-amber-900">
+						Validity: water-wet clastics under primary drainage. Not valid for carbonates,
+						mixed/oil-wet rock, or imbibition.
+					</div>
 				</div>
 			{:else}
 				<!-- Pseudo-J Configuration Panel -->
@@ -2137,7 +2236,9 @@
 
 		<ParameterSection
 			title="Capillary Pressure & Fluid Parameters"
-			badge={MODEL_META[projectData.shfParams.model].label}
+			badge={projectData.shfParams.calibrationSource === 'choo'
+				? 'Choo (2010)'
+				: MODEL_META[projectData.shfParams.model].label}
 		>
 			<div class="mb-2">
 				<div class="mb-1 flex items-center justify-between text-[10px]">
@@ -2318,11 +2419,94 @@
 			{/if}
 		</ParameterSection>
 
-		{#if true}
+		{#if (projectData.shfParams.calibrationSource ?? 'scal') === 'choo'}
+			{@const chooData = projectData.shfResult?.choo_data}
+			{#if chooData}
+				<ParameterSection
+					title="Choo Multi-Well Parity (SW_CHOO vs SWT)"
+					badge={chooData.parity_overall.rmse !== null
+						? `RMSE ${fmtNum(chooData.parity_overall.rmse, 3)}`
+						: `b0=${fmtNum(chooData.b0, 2)}`}
+				>
+					<div class="mb-2 grid grid-cols-4 gap-1 text-center">
+						<div class="rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-1">
+							<div class="text-[8.5px] uppercase text-[var(--text-muted)]">RMSE</div>
+							<div class="mono-num text-[11px] font-bold text-[var(--text-primary)]">
+								{chooData.parity_overall.rmse !== null
+									? fmtNum(chooData.parity_overall.rmse, 3)
+									: '—'}
+							</div>
+						</div>
+						<div class="rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-1">
+							<div class="text-[8.5px] uppercase text-[var(--text-muted)]">Bias</div>
+							<div class="mono-num text-[11px] font-bold text-[var(--text-primary)]">
+								{chooData.parity_overall.bias !== null
+									? `${chooData.parity_overall.bias >= 0 ? '+' : ''}${fmtNum(chooData.parity_overall.bias, 3)}`
+									: '—'}
+							</div>
+						</div>
+						<div class="rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-1">
+							<div class="text-[8.5px] uppercase text-[var(--text-muted)]">R²</div>
+							<div class="mono-num text-[11px] font-bold text-[var(--text-primary)]">
+								{chooData.parity_overall.r2 !== null
+									? fmtNum(chooData.parity_overall.r2, 2)
+									: '—'}
+							</div>
+						</div>
+						<div class="rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-1">
+							<div class="text-[8.5px] uppercase text-[var(--text-muted)]">Samples</div>
+							<div class="mono-num text-[11px] font-bold text-[var(--text-primary)]">
+								{chooData.parity_overall.n}
+							</div>
+						</div>
+					</div>
+					{#if chooData.parity_by_well.length > 0}
+						<div class="max-h-40 overflow-y-auto rounded-xs border border-[var(--border-hairline)]">
+							<table class="w-full text-left text-[9.5px]">
+								<thead class="sticky top-0 bg-[var(--bg-subtle)] text-[8.5px] uppercase text-[var(--text-muted)]">
+									<tr>
+										<th class="px-1.5 py-1">Well</th>
+										<th class="px-1 py-1 text-right">N</th>
+										<th class="px-1 py-1 text-right">RMSE</th>
+										<th class="px-1 py-1 text-right">Bias</th>
+										<th class="px-1 py-1 text-right">Swb</th>
+									</tr>
+								</thead>
+								<tbody class="divide-y divide-[var(--border-hairline)]">
+									{#each chooData.parity_by_well as row}
+										<tr>
+											<td class="truncate px-1.5 py-0.5 font-medium text-[var(--text-primary)]">
+												{row.well}
+											</td>
+											<td class="mono-num px-1 py-0.5 text-right text-[var(--text-secondary)]">
+												{row.n}
+											</td>
+											<td class="mono-num px-1 py-0.5 text-right text-[var(--text-primary)]">
+												{row.rmse !== null ? fmtNum(row.rmse, 3) : '—'}
+											</td>
+											<td class="mono-num px-1 py-0.5 text-right text-[var(--text-secondary)]">
+												{row.bias !== null
+													? `${row.bias >= 0 ? '+' : ''}${fmtNum(row.bias, 3)}`
+													: '—'}
+											</td>
+											<td class="mono-num px-1 py-0.5 text-right text-[var(--text-secondary)]">
+												{row.mean_swb !== null ? fmtNum(row.mean_swb, 2) : '—'}
+											</td>
+										</tr>
+									{/each}
+								</tbody>
+							</table>
+						</div>
+					{/if}
+				</ParameterSection>
+			{/if}
+		{:else}
 			{@const isPseudoJ = (projectData.shfParams.calibrationSource ?? 'scal') === 'pseudo_j'}
 			{@const activeModel = isPseudoJ
 				? 'leverett_j'
-				: (projectData.shfResult?.model ?? projectData.shfParams.model)}
+				: ((projectData.shfResult?.model === 'choo'
+					? projectData.shfParams.model
+					: projectData.shfResult?.model) ?? projectData.shfParams.model)}
 			{@const meta = MODEL_META[activeModel]}
 			{@const isSwMode = (projectData.shfParams.jSatMode ?? (isPseudoJ ? 'sw' : 'swn')) === 'sw'}
 			{@const activeFormula = isPseudoJ

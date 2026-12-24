@@ -676,3 +676,48 @@ def test_workspace_reservoir_summary_thin_bed_laminated_pay_and_hcpv(
     assert tb["totals"]["ts_net_sand"] > 0.0
     assert tb["totals"]["ts_net_pay"] >= tb["totals"]["bulk_net_pay"] - 1e-6
     assert tb["totals"]["ts_hcpv"] >= tb["totals"]["bulk_hcpv"] - 1e-6
+
+
+def test_vsh_phit_xplot_frontend_parity_and_zero_shale_poro():
+    """vsh_phit_xplot must match frontend TS quadrilateral, Phi_s labels, and handle phi_sh=0."""
+    from quick_pp.lithology.thin_beds import vsh_phit_xplot
+
+    vsh = np.array([0.05, 0.25, 0.50, 0.85, np.nan])
+    phit = np.array([0.28, 0.20, 0.16, 0.14, 0.22])
+    gr = np.array([25.0, 55.0, 85.0, 120.0, 40.0])
+
+    fig = vsh_phit_xplot(
+        vsh,
+        phit,
+        dry_sand_poro=0.30,
+        dry_shale_poro=0.10,
+        color_by=gr,
+        show_structural_grid=True,
+    )
+    ax = fig.axes[0]
+    assert "Thomas-Stieber" in ax.get_title()
+    assert "NPHI-RHOB" not in ax.get_title()
+
+    texts = [t.get_text() for t in ax.texts]
+    # Must contain vertex badges A, B, C, D and frontend-consistent Phi_s / Vlam labels
+    for badge in ("A", "B", "C", "D"):
+        assert badge in texts
+    assert "Vlam 20%" in texts
+    assert "Dispersed + Laminated" in texts
+    assert "Structural + Laminated (or Gas/HC)" in texts
+    # At t=0.2 along A(0, 0.30) -> C(0.30, 0.03), dis_y0 = 0.246 -> "Φs 25%"
+    assert "Φs 25%" in texts
+
+    legend_labels = [t.get_text() for t in ax.get_legend().get_texts()]
+    assert "Structural Envelope (D–B)" in legend_labels
+    assert "Clay-Supported (C–B, Φe=0)" in legend_labels
+
+    # Edge case: dry_shale_poro=0.0 must not raise ZeroDivisionError
+    fig_zero = vsh_phit_xplot(
+        vsh[:4],
+        phit[:4],
+        dry_sand_poro=0.30,
+        dry_shale_poro=0.0,
+        show_structural_grid=False,
+    )
+    assert fig_zero.axes[0].get_ylabel() == "Total Porosity PHIT (v/v)"

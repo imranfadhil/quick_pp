@@ -180,9 +180,10 @@ def cmd_guardrails(_args: argparse.Namespace) -> int:
             "-q",
             "tests/test_repository_guardrails.py",
             "tests/test_mutation_audit_middleware.py",
+            "tests/test_ssot_reference.py",
         ],
         env_extra=_pytest_env(),
-        step="Static architecture guardrails & mutation audit middleware tests",
+        step="Static architecture guardrails, SSOT reference & mutation audit tests",
     )
 
 

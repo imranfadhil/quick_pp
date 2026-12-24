@@ -4324,12 +4324,15 @@ def _normalize_shm_params_map(shm_params, model: str = "leverett_j") -> dict:
     model_clean = model.strip().lower()
     is_skelt = model_clean in ("skelt_harrison", "skelt")
     is_cuddy = model_clean == "cuddy"
+    is_choo = model_clean in ("choo", "choo_shf")
 
     # Very poor rock parameters (tight / non-reservoir rock where Sw -> 1.0, BVO -> 0)
     if is_skelt:
         poor_p = {"a": 0.0, "b": 100.0, "c": 1.5, "d": 2.0, "swirr": 0.95}
     elif is_cuddy:
         poor_p = {"a": 0.50, "b": 0.05, "swirr": 0.95}
+    elif is_choo:
+        poor_p = {"b0": 0.4, "swirr": 0.95}
     else:
         poor_p = {"a": 2.50, "b": 0.80, "swirr": 0.90}
 
@@ -4340,7 +4343,11 @@ def _normalize_shm_params_map(shm_params, model: str = "leverett_j") -> dict:
             else (
                 {"a": 0.12, "b": 0.40, "swirr": 0.0}
                 if is_cuddy
-                else {"a": 0.15, "b": 1.5, "swirr": 0.0}
+                else (
+                    {"b0": 0.4, "swirr": 0.0}
+                    if is_choo
+                    else {"a": 0.15, "b": 1.5, "swirr": 0.0}
+                )
             )
         )
         return {"default": default_p, "poor_rock": poor_p, "by_rock": {}}
@@ -4364,8 +4371,10 @@ def _normalize_shm_params_map(shm_params, model: str = "leverett_j") -> dict:
 
     # Case 2: Dict
     if isinstance(shm_params, dict):
-        # Single global parameter dict: e.g. {"a": 0.15, "b": 1.5}
-        if "a" in shm_params and "b" in shm_params:
+        # Single global parameter dict: e.g. {"a": 0.15, "b": 1.5} or {"b0": 0.4} for Choo
+        if ("a" in shm_params and "b" in shm_params) or (
+            is_choo and "b0" in shm_params
+        ):
             return {"default": shm_params, "poor_rock": poor_p, "by_rock": {}}
 
         # Mapping of rock_flag -> dict or tuple
@@ -4756,12 +4765,34 @@ def predict_sw_shm(
             )
         if np.any(swirr_use > 0):
             sw_pred = np.maximum(sw_pred, swirr_use)
+    elif model_clean in ("choo", "choo_shf"):
+        from quick_pp.core_analysis import sw_shf_choo
+
+        norm_choo = _normalize_shm_params_map(shm_params, model="choo")
+        b0_val = float(norm_choo["default"].get("b0", 0.4))
+        pe_use = phie_arr if phie_arr is not None else phit_arr
+        sw_pred = np.asarray(
+            sw_shf_choo(
+                perm=perm_arr,
+                phit=phit_arr,
+                phie=pe_use,
+                depth=depth_arr,
+                fwl=fwl_arr,
+                ift=ift,
+                theta=theta,
+                gw=gw,
+                ghc=ghc,
+                b0=b0_val,
+                unit=unit,
+            ),
+            dtype=float,
+        )
     else:
         raise ValueError(
-            f"Unsupported SHM model '{model}'. Choose from 'leverett_j', 'skelt_harrison', or 'cuddy'."
+            f"Unsupported SHM model '{model}'. Choose from 'leverett_j', 'skelt_harrison', 'cuddy', or 'choo'."
         )
 
-    if phie_arr is not None:
+    if phie_arr is not None and model_clean not in ("choo", "choo_shf"):
         swb = np.clip(1.0 - (phie_arr / np.maximum(phit_arr, 1e-6)), 0.0, 1.0)
         sw_pred = sw_pred * (1.0 - swb) + swb
 
@@ -4863,6 +4894,32 @@ def analyze_transition_zone(
         j_top = a * (swn_top ** (-b))
         pc_top = (j_top * denom) / max(rqi_term, 1e-9)
         h_top = float(pc_top / delta_rho_grad)
+    elif model_clean in ("choo", "choo_shf"):
+        from quick_pp.core_analysis import CHOO_SWB_MIN
+
+        b0 = max(float(p.get("b0", 0.4)), 1e-3)
+        swb_rep = float(np.clip(p.get("swb_rep", 0.05), CHOO_SWB_MIN, 0.90))
+        log_inv = float(np.log10(1.0 + 1.0 / swb_rep))
+        je = float(10.0 ** ((2.0 * b0 - 1.0) * log_inv + np.log10(1.0 + swb_rep)))
+        b_exp = max(float(b0 * log_inv / 3.0), 1e-4)
+        denom = float(ift_rep) * max(abs(np.cos(np.radians(theta))), 1e-6)
+        rqi_term = Config.LEVERETT_J_CONST * np.sqrt(perm_rep / phi_rep)
+
+        # Entry J at Sw = 1.0 -> J_entry = Je^(1/b)
+        j_entry = float(je ** (1.0 / b_exp))
+        pce = (j_entry * denom) / max(rqi_term, 1e-9)
+        h_entry = float(max(pce / delta_rho_grad, 0.0))
+
+        sw_top = float(
+            np.clip(
+                swb_rep + float(np.clip(sw_ttz_tol, 0.02, 0.50)) * (1.0 - swb_rep),
+                swb_rep + 0.01,
+                0.95,
+            )
+        )
+        j_top = float((je / sw_top) ** (1.0 / b_exp))
+        pc_top = (j_top * denom) / max(rqi_term, 1e-9)
+        h_top = float(max(pc_top / delta_rho_grad, h_entry))
     else:
         a = float(np.clip(p.get("a", 0.85), 0.05, 0.999))
         b = max(float(p.get("b", 35.0)), 1e-3)
@@ -5525,6 +5582,7 @@ def optimize_fwl(
     # 3. Build valid reservoir mask for optimization
     model_clean = model.strip().lower()
     is_leverett = model_clean in ("leverett_j", "j")
+    is_choo = model_clean in ("choo", "choo_shf")
     _, _, _, _, _, is_non_res = _extract_rock_param_arrays(
         len(work_df),
         rock_flag_arr=rf_arr,
@@ -5540,8 +5598,15 @@ def optimize_fwl(
         & (phit_arr >= phit_cutoff)
         & (~is_non_res)
     )
-    if is_leverett:
+    if is_leverett or is_choo:
         res_mask = res_mask & np.isfinite(perm_arr) & (perm_arr >= perm_cutoff)
+    if is_choo and phie_arr is not None:
+        res_mask = (
+            res_mask
+            & np.isfinite(phie_arr)
+            & (phie_arr >= 0.0)
+            & (phie_arr <= phit_arr + 1e-6)
+        )
 
     for vcol in (vshale_col, "VCLAY", "VSH"):
         if vcol in work_df.columns:
@@ -5579,7 +5644,7 @@ def optimize_fwl(
     hc_sample_mask = (
         res_mask & (sw_log_arr < 0.75) & (phit_arr >= max(phit_cutoff, 0.05))
     )
-    if is_leverett:
+    if is_leverett or is_choo:
         hc_sample_mask = hc_sample_mask & (perm_arr >= max(perm_cutoff, 0.1))
 
     odt = (
