@@ -19,14 +19,17 @@
 		isDepthInIntervals,
 		planHighResViewportSlice,
 		PRESET_META,
+		qaqcDeltaToleranceForCurve,
 		resolveWellDatumOffset,
 		resolveWellZoneIntervals,
 		rhobScaleBounds,
+		WELL_SECTION_QAQC_LENSES,
 		wellHasUsableTvd,
 		type WellDatumResolution,
 		type WellDeviationBadge,
 		type WellSectionExportScale,
 		type WellSectionPreset,
+		type WellSectionQaqcLens,
 		type WellSectionWellData,
 		type WellZoneInterval
 	} from '$lib/utils/multiWellSection';
@@ -109,7 +112,7 @@
 		return intersected.length > 0 ? intersected : projectData.selectedWellNames.slice(0, 5);
 	});
 
-	// Trigger smart cached section load whenever project, displayed wells, preset, basis, or QAQC curve changes
+	// Trigger smart cached section load whenever project, displayed wells, preset, basis, QAQC curve/lens, or conditioning revision changes
 	let lastFetchSignature = '';
 	$effect(() => {
 		const pid = workbench.projectId;
@@ -117,8 +120,14 @@
 		const preset = activePreset;
 		const basis = projectData.poroSatBasis;
 		const qCurve = workbench.sectionQaqcCurve;
+		const qLens = workbench.sectionQaqcLens;
+		const condRev = workbench.conditioningRevision;
+		const stackSig =
+			preset === 'qaqc' && qLens === 'net_stack'
+				? `${workbench.lithoParams.useImputedLogs ? '1' : '0'}${workbench.envCorrParams.useEnvCorrected ? '1' : '0'}${workbench.lithoParams.badholeRhobUseQaqc ? '1' : '0'}${workbench.lithoParams.useNormalizedLogs ? '1' : '0'}`
+				: '';
 		if (!pid || wellsToLoad.length === 0 || workbench.expandedSectionWell) return;
-		const sig = `${pid}|${preset}|${basis}|${preset === 'qaqc' ? qCurve : ''}|${wellsToLoad.join(',')}`;
+		const sig = `${pid}|${preset}|${basis}|${preset === 'qaqc' ? `${qCurve}@${qLens}:${stackSig}` : ''}|r${condRev}|${wellsToLoad.join(',')}`;
 		if (sig === lastFetchSignature && projectData.stickPlotResult?.preset === preset) return;
 		lastFetchSignature = sig;
 		untrack(() => {
@@ -126,6 +135,7 @@
 				preset,
 				wellNames: wellsToLoad,
 				qaqcCurve: qCurve,
+				qaqcLens: qLens,
 				includeMdOnly: true
 			});
 		});
@@ -497,8 +507,59 @@
 
 	let activeYDomain = $derived<[number, number]>(yRange ?? defaultYDomain);
 
+	// Listen for click-to-zoom events from the Conditioning Audit Flagged Intervals table
+	$effect(() => {
+		if (!browser) return;
+		const handler = (ev: Event) => {
+			const detail = (
+				ev as CustomEvent<{
+					wellName?: string;
+					topMd?: number | null;
+					baseMd?: number | null;
+					topTvd?: number | null;
+					baseTvd?: number | null;
+				}>
+			).detail;
+			if (!detail?.wellName) return;
+			const dRes = datumOffsets.get(detail.wellName);
+			const offset = dRes && !dRes.missingDatum && dRes.offset !== null ? dRes.offset : 0;
+			const rawTop = useTvd && detail.topTvd !== null && detail.topTvd !== undefined
+				? detail.topTvd
+				: detail.topMd;
+			const rawBase = useTvd && detail.baseTvd !== null && detail.baseTvd !== undefined
+				? detail.baseTvd
+				: detail.baseMd;
+			if (
+				typeof rawTop !== 'number' ||
+				typeof rawBase !== 'number' ||
+				!Number.isFinite(rawTop) ||
+				!Number.isFinite(rawBase)
+			) {
+				return;
+			}
+			const lo = Math.min(rawTop, rawBase) - offset;
+			const hi = Math.max(rawTop, rawBase) - offset;
+			const span = Math.max(hi - lo, 6);
+			const pad = Math.max(span * 1.5, 18);
+			yRange = [lo - pad, hi + pad];
+			const mid = (lo + hi) * 0.5;
+			showInspectionLine = true;
+			isInspectionLocked = true;
+			lockedDepth = mid;
+			cursorDepth = mid;
+			hoveredWellName = detail.wellName;
+		};
+		window.addEventListener('quickpp:section-zoom-interval', handler);
+		return () => window.removeEventListener('quickpp:section-zoom-interval', handler);
+	});
+
 	let activeBucketKey = $derived(
-		projectData.sectionBucketKey(activePreset, workbench.sectionQaqcCurve, true)
+		projectData.sectionBucketKey(
+			activePreset,
+			workbench.sectionQaqcCurve,
+			true,
+			workbench.sectionQaqcLens
+		)
 	);
 
 	// Seamlessly overlay Tier-2 high-res viewport slices onto Tier-1 base wells (zero flicker, bounds preserved)
@@ -553,6 +614,7 @@
 		const pid = workbench.projectId;
 		const preset = activePreset;
 		const qCurve = workbench.sectionQaqcCurve;
+		const qLens = workbench.sectionQaqcLens;
 		const bucketKey = activeBucketKey;
 		const domain = activeYDomain;
 		const tvdMode = useTvd;
@@ -605,6 +667,7 @@
 					perWellWindows: plan.perWellWindows,
 					axis: plan.axis,
 					qaqcCurve: qCurve,
+					qaqcLens: qLens,
 					includeMdOnly: true,
 					maxPointsPerWell: 2000
 				});
@@ -766,31 +829,181 @@
 				addSubs(geoDefs);
 			} else if (activePreset === 'qaqc') {
 				const cName = (well.qaqc_curve ?? workbench.sectionQaqcCurve ?? 'GR').toUpperCase();
+				const qLens: WellSectionQaqcLens = well.qaqc_lens ?? workbench.sectionQaqcLens ?? 'norm';
 				const isRhob = cName.includes('RHOB');
 				const isNphi = cName.includes('NPHI');
 				const isRt = cName.includes('RT') || cName.includes('RES');
+				const isDt = cName.includes('DT');
+				const isPef = cName.includes('PEF');
+				const unitStr = isRhob
+					? 'g/cc'
+					: isNphi
+						? 'v/v'
+						: isRt
+							? 'Ω·m'
+							: isDt
+								? 'us/ft'
+								: isPef
+									? 'b/e'
+									: 'API';
+				const deltaSpec = qaqcDeltaToleranceForCurve(cName);
+
+				const ribbonMeta: Record<
+					WellSectionQaqcLens,
+					{ title: string; accentClass: string; legendBars: Array<{ color: string; title: string }> }
+				> = {
+					env_corr: {
+						title: 'QC',
+						accentClass: 'text-blue-700',
+						legendBars: [
+							{ color: '#2563EB', title: 'Corrected (QC_STATUS = 1)' },
+							{ color: '#DC2626', title: 'Unreliable (QC_STATUS = 2)' }
+						]
+					},
+					env_delta: {
+						title: 'QC',
+						accentClass: 'text-blue-700',
+						legendBars: [
+							{ color: '#2563EB', title: 'Corrected (QC_STATUS = 1)' },
+							{ color: '#DC2626', title: 'Unreliable (QC_STATUS = 2)' }
+						]
+					},
+					bh_recon: {
+						title: 'Rec',
+						accentClass: 'text-amber-700',
+						legendBars: [{ color: '#D97706', title: 'Badhole reconstructed interval' }]
+					},
+					imputation: {
+						title: 'Imp',
+						accentClass: 'text-sky-700',
+						legendBars: [{ color: '#0284C7', title: 'Imputed gap interval (*_IMP_FLAG)' }]
+					},
+					badhole_causes: {
+						title: 'Why',
+						accentClass: 'text-red-700',
+						legendBars: [
+							{ color: '#DC2626', title: 'CALI Washout' },
+							{ color: '#EA580C', title: 'High |DRHO|' },
+							{ color: '#9333EA', title: 'Rugosity' },
+							{ color: '#CA8A04', title: 'Standoff' }
+						]
+					},
+					net_stack: {
+						title: 'Mod',
+						accentClass: 'text-indigo-700',
+						legendBars: [{ color: '#4F46E5', title: 'Modified by active conditioning stack' }]
+					},
+					norm: {
+						title: 'BH',
+						accentClass: 'text-red-700',
+						legendBars: [{ color: '#DC2626', title: 'Badhole flag' }]
+					}
+				};
+
+				const curveMeta: Record<
+					WellSectionQaqcLens,
+					{ title: string; color: string; label: string; accentClass: string }
+				> = {
+					env_corr: {
+						title: `${cName} Env`,
+						color: '#0D9488',
+						label: `${cName}_ENV_CORR`,
+						accentClass: 'text-teal-700'
+					},
+					env_delta: {
+						title: `Δ${cName}`,
+						color: '#2563EB',
+						label: `${cName} Δ Shift`,
+						accentClass: 'text-blue-700'
+					},
+					bh_recon: {
+						title: `${cName} Recon`,
+						color: '#D97706',
+						label: `${cName} BH Recon`,
+						accentClass: 'text-amber-700'
+					},
+					imputation: {
+						title: `${cName} Imp`,
+						color: '#0284C7',
+						label: `${cName}_IMP`,
+						accentClass: 'text-sky-700'
+					},
+					badhole_causes: {
+						title: `${cName} Raw/BH`,
+						color: '#DC2626',
+						label: `${cName} + Badhole Causes`,
+						accentClass: 'text-red-700'
+					},
+					net_stack: {
+						title: `${cName} Stack`,
+						color: '#4F46E5',
+						label: `${cName} Active Stack`,
+						accentClass: 'text-indigo-700'
+					},
+					norm: {
+						title: `${cName} Raw/Norm`,
+						color: '#1D4ED8',
+						label: `${cName} Normalized`,
+						accentClass: 'text-blue-700'
+					}
+				};
+
+				const rm = ribbonMeta[qLens];
+				const cm = curveMeta[qLens];
 				addSubs([
 					{
 						id: 'badhole',
-						frac: 0.14,
-						title: 'BH',
+						frac: 0.16,
+						title: rm.title,
 						leftScale: '',
 						rightScale: '',
-						accentClass: 'text-red-700',
-						legendBars: [{ color: '#DC2626', title: 'Badhole flag' }]
+						accentClass: rm.accentClass,
+						legendBars: rm.legendBars
 					},
 					{
 						id: 'qaqc',
-						frac: 0.86,
-						title: `${cName} Raw/Norm`,
-						unit: isRhob ? 'g/cc' : isNphi ? 'v/v' : isRt ? 'Ω·m' : 'API',
-						leftScale: isRhob ? rhobSpec.leftText : isNphi ? '-0.05' : isRt ? '0.2' : '0',
-						rightScale: isRhob ? rhobSpec.rightText : isNphi ? '0.45' : isRt ? '2k' : '150',
-						accentClass: 'text-blue-700',
-						legendBars: [
-							{ color: '#64748B', dashed: true, title: `${cName} Raw / Original` },
-							{ color: '#1D4ED8', title: `${cName} Normalized` }
-						]
+						frac: 0.84,
+						title: cm.title,
+						unit: qLens === 'env_delta' ? deltaSpec.unit : unitStr,
+						leftScale:
+							qLens === 'env_delta'
+								? `-${deltaSpec.range}`
+								: isRhob
+									? rhobSpec.leftText
+									: isNphi
+										? '-0.05'
+										: isRt
+											? '0.2'
+											: isDt
+												? '40'
+												: isPef
+													? '0'
+													: '0',
+						rightScale:
+							qLens === 'env_delta'
+								? `+${deltaSpec.range}`
+								: isRhob
+									? rhobSpec.rightText
+									: isNphi
+										? '0.45'
+										: isRt
+											? '2k'
+											: isDt
+												? '140'
+												: isPef
+													? '10'
+													: '150',
+						accentClass: cm.accentClass,
+						legendBars:
+							qLens === 'env_delta'
+								? [
+										{ color: '#2563EB', title: `Positive Δ (${deltaSpec.unit})` },
+										{ color: '#D97706', dashed: true, title: `±${deltaSpec.tol} ${deltaSpec.unit} tol` }
+									]
+								: [
+										{ color: '#64748B', dashed: true, title: `${cName} Raw / Original` },
+										{ color: cm.color, title: cm.label }
+									]
 					}
 				]);
 			} else if (activePreset === 'reservoir') {
@@ -1168,16 +1381,30 @@
 					<WellPickerPopover open={showWellPicker} onclose={() => (showWellPicker = false)} />
 				</div>
 
-				<!-- QAQC Active Curve Selector (only in QAQC preset) -->
+				<!-- QAQC Active Curve & Conditioning Lens Selector (only in QAQC preset) -->
 				{#if activePreset === 'qaqc'}
 					<div class="flex shrink-0 items-center gap-1">
-						<span class="text-[var(--text-muted)]">Curve:</span>
+						<label class="text-[var(--text-muted)]" for="section-qaqc-curve">Curve:</label>
 						<select
+							id="section-qaqc-curve"
 							bind:value={workbench.sectionQaqcCurve}
 							class="h-5.5 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] py-0 pr-5 pl-1.5 text-[10px] font-semibold text-[var(--text-primary)]"
 						>
 							{#each QAQC_CURVE_OPTIONS as c (c)}
 								<option value={c}>{c}</option>
+							{/each}
+						</select>
+					</div>
+					<div class="flex shrink-0 items-center gap-1">
+						<label class="text-[var(--text-muted)]" for="section-qaqc-lens">Lens:</label>
+						<select
+							id="section-qaqc-lens"
+							bind:value={workbench.sectionQaqcLens}
+							title={WELL_SECTION_QAQC_LENSES.find((l) => l.id === workbench.sectionQaqcLens)?.description ?? ''}
+							class="h-5.5 rounded-xs border border-teal-300 bg-teal-50/70 py-0 pr-5 pl-1.5 text-[10px] font-semibold text-teal-900"
+						>
+							{#each WELL_SECTION_QAQC_LENSES as lens (lens.id)}
+								<option value={lens.id}>{lens.label}</option>
 							{/each}
 						</select>
 					</div>
@@ -1649,6 +1876,7 @@
 					{datumOffsets}
 					{wellKpis}
 					preset={activePreset}
+					qaqcLens={workbench.sectionQaqcLens}
 					axisWidth={AXIS_WIDTH}
 					totalWidth={layoutSpec.totalWidth}
 					{activeZoneLabel}
@@ -1673,6 +1901,7 @@
 						: PRESET_META[activePreset].label}
 					{activeZoneLabel}
 					qaqcCurve={workbench.sectionQaqcCurve}
+					qaqcLens={workbench.sectionQaqcLens}
 					rhobScale={workbench.sectionRhobScale}
 					zoneDisplayMode={workbench.sectionZoneDisplayMode}
 					contextPaddingM={workbench.sectionContextPaddingM}
@@ -1772,9 +2001,30 @@
 					<span class="inline-flex items-center gap-1"><span class="inline-block h-2 w-2 rounded-2xs bg-teal-700"></span>PERM_TRANS</span>
 					<span class="inline-flex items-center gap-1"><span class="inline-block h-2 w-2 rounded-full bg-slate-900"></span>Core</span>
 				{:else if activePreset === 'qaqc'}
-					<span class="inline-flex items-center gap-1"><span class="inline-block h-2 w-2 rounded-2xs bg-slate-500"></span>Raw</span>
-					<span class="inline-flex items-center gap-1"><span class="inline-block h-2 w-2 rounded-2xs bg-blue-700"></span>Normalized</span>
-					<span class="inline-flex items-center gap-1"><span class="inline-block h-2 w-2 rounded-2xs bg-red-600"></span>Badhole</span>
+					{#if workbench.sectionQaqcLens === 'env_corr' || workbench.sectionQaqcLens === 'env_delta'}
+						<span class="inline-flex items-center gap-1"><span class="inline-block h-2 w-2 rounded-2xs bg-slate-500"></span>Raw</span>
+						<span class="inline-flex items-center gap-1"><span class="inline-block h-2 w-2 rounded-2xs bg-teal-600"></span>Env Corr</span>
+						<span class="inline-flex items-center gap-1"><span class="inline-block h-2 w-2 rounded-2xs bg-blue-600"></span>Corrected</span>
+						<span class="inline-flex items-center gap-1"><span class="inline-block h-2 w-2 rounded-2xs bg-red-600"></span>Unreliable</span>
+					{:else if workbench.sectionQaqcLens === 'badhole_causes'}
+						<span class="inline-flex items-center gap-1"><span class="inline-block h-2 w-2 rounded-2xs bg-red-600"></span>CALI Washout</span>
+						<span class="inline-flex items-center gap-1"><span class="inline-block h-2 w-2 rounded-2xs bg-orange-600"></span>High |DRHO|</span>
+						<span class="inline-flex items-center gap-1"><span class="inline-block h-2 w-2 rounded-2xs bg-purple-600"></span>Rugosity</span>
+						<span class="inline-flex items-center gap-1"><span class="inline-block h-2 w-2 rounded-2xs bg-yellow-600"></span>Standoff</span>
+					{:else if workbench.sectionQaqcLens === 'bh_recon'}
+						<span class="inline-flex items-center gap-1"><span class="inline-block h-2 w-2 rounded-2xs bg-slate-500"></span>Raw</span>
+						<span class="inline-flex items-center gap-1"><span class="inline-block h-2 w-2 rounded-2xs bg-amber-600"></span>BH Recon</span>
+					{:else if workbench.sectionQaqcLens === 'imputation'}
+						<span class="inline-flex items-center gap-1"><span class="inline-block h-2 w-2 rounded-2xs bg-slate-500"></span>Raw</span>
+						<span class="inline-flex items-center gap-1"><span class="inline-block h-2 w-2 rounded-2xs bg-sky-600"></span>Imputed (*_IMP)</span>
+					{:else if workbench.sectionQaqcLens === 'net_stack'}
+						<span class="inline-flex items-center gap-1"><span class="inline-block h-2 w-2 rounded-2xs bg-slate-500"></span>Raw (*_ORI)</span>
+						<span class="inline-flex items-center gap-1"><span class="inline-block h-2 w-2 rounded-2xs bg-indigo-600"></span>Active Stack</span>
+					{:else}
+						<span class="inline-flex items-center gap-1"><span class="inline-block h-2 w-2 rounded-2xs bg-slate-500"></span>Raw</span>
+						<span class="inline-flex items-center gap-1"><span class="inline-block h-2 w-2 rounded-2xs bg-blue-700"></span>Normalized</span>
+						<span class="inline-flex items-center gap-1"><span class="inline-block h-2 w-2 rounded-2xs bg-red-600"></span>Badhole</span>
+					{/if}
 				{:else}
 					<span class="inline-flex items-center gap-1"><span class="inline-block h-2 w-2 rounded-2xs bg-red-500/50 border border-red-600"></span>Gas</span>
 					<span class="inline-flex items-center gap-1"><span class="inline-block h-2 w-2 rounded-2xs bg-emerald-500/45 border border-emerald-600"></span>Oil</span>

@@ -368,7 +368,14 @@
 				statusNotice = `Preview computed across ${new Set(response.summaries.map((s) => s.well_name)).size} well(s). Inspect triage table below before saving.`;
 			}
 
-			workbench.missingMatrixRevision++;
+			if (workbench.scope === 'multi-well') {
+				workbench.sectionQaqcLens = 'imputation';
+				workbench.mwQaqcCompareMode = 'imp';
+			}
+			projectData.notifyConditioningChanged({
+				refreshSummary: persist,
+				reloadActiveWell: false
+			});
 			if (persist) {
 				await projectData.refreshSummary(workbench.projectId);
 				if (workbench.wellId) {
@@ -430,7 +437,7 @@
 			workbench.imputationPreviewActive = false;
 			workbench.imputationSummaries = [];
 			workbench.lithoParams.useImputedLogs = false;
-			workbench.missingMatrixRevision++;
+			projectData.notifyConditioningChanged({ refreshSummary: true, reloadActiveWell: false });
 			statusNotice = 'Cleared *_IMP curves.';
 		} catch (e) {
 			error = e instanceof Error ? e.message : 'Failed to clear imputed curves';

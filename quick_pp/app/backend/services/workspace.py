@@ -10140,6 +10140,16 @@ def workspace_badhole_rhob_reconstruct(
             _update_in_memory_well_cache(
                 project_id, well_name, out_df.loc[valid_save, ["DEPTH"] + save_cols]
             )
+        _stamp_conditioning_provenance(
+            project_id,
+            well_name,
+            "bh_recon",
+            {
+                "origin_scope": "single-well",
+                "method": summary.get("method_used") or req.method,
+            },
+            persist=bool(req.save),
+        )
 
         _record_well_model_config(
             project_id,
@@ -30230,7 +30240,27 @@ class WorkspaceStickPlotRequest(BaseModel):
     )
     qaqc_curve: Optional[str] = Field(
         None,
-        description="Active curve mnemonic for QAQC raw vs normalized comparison (e.g. GR, RHOB, NPHI, RT)",
+        description="Active curve mnemonic for QAQC comparison (e.g. GR, RHOB, NPHI, RT, DTC)",
+    )
+    qaqc_lens: Optional[str] = Field(
+        None,
+        description="QAQC conditioning lens: 'norm' | 'env_corr' | 'env_delta' | 'bh_recon' | 'imputation' | 'badhole_causes' | 'net_stack'",
+    )
+    use_imputed_logs: bool = Field(
+        False,
+        description="Whether *_IMP is active when qaqc_lens == 'net_stack'",
+    )
+    use_env_corrected: bool = Field(
+        False,
+        description="Whether *_ENV_CORR is active when qaqc_lens == 'net_stack'",
+    )
+    use_bh_recon: bool = Field(
+        False,
+        description="Whether BH Recon curves are active when qaqc_lens == 'net_stack'",
+    )
+    use_normalized_logs: bool = Field(
+        False,
+        description="Whether *_NORM is active when qaqc_lens == 'net_stack'",
     )
     basis: Optional[str] = Field(
         None,
@@ -30790,6 +30820,7 @@ def workspace_stick_plot(
         global_min_md = float("inf")
         global_max_md = float("-inf")
         qaqc_target_curve = str(req.qaqc_curve or "GR").strip().upper() or "GR"
+        qaqc_lens_key = str(req.qaqc_lens or "norm").strip().lower() or "norm"
 
         def _clean_float_list(series_in: pd.Series, decimals: int = 4) -> list:
             s_num = pd.to_numeric(series_in, errors="coerce").replace(
@@ -31703,17 +31734,33 @@ def workspace_stick_plot(
                                 )
                             )
                     elif preset_key == "qaqc":
-                        norm_c_tmp = f"{qaqc_target_curve}_NORM"
+                        from quick_pp.app.backend.api.v1.routers.conditioning_audit import (
+                            resolve_overlay_curve_names,
+                        )
+
                         if qaqc_target_curve in sub.columns:
                             env_arrays.append(
                                 pd.to_numeric(
                                     sub[qaqc_target_curve], errors="coerce"
                                 ).to_numpy(dtype=float)
                             )
-                        if norm_c_tmp in sub.columns:
+                        ov_map = resolve_overlay_curve_names(
+                            qaqc_target_curve, list(sub.columns)
+                        )
+                        lens_col_map = {
+                            "norm": ov_map["norm_curve"],
+                            "env_corr": ov_map["corr_curve"],
+                            "env_delta": ov_map["corr_curve"],
+                            "bh_recon": ov_map["bh_recon_curve"],
+                            "imputation": ov_map["imp_curve"],
+                        }
+                        lens_c_tmp = (
+                            lens_col_map.get(qaqc_lens_key) or ov_map["norm_curve"]
+                        )
+                        if lens_c_tmp and lens_c_tmp in sub.columns:
                             env_arrays.append(
                                 pd.to_numeric(
-                                    sub[norm_c_tmp], errors="coerce"
+                                    sub[lens_c_tmp], errors="coerce"
                                 ).to_numpy(dtype=float)
                             )
                     else:
@@ -31882,33 +31929,20 @@ def workspace_stick_plot(
                         else [0] * len(sub)
                     )
                 if "qaqc_raw" in requested_curves or "qaqc_norm" in requested_curves:
-                    norm_cand = f"{qaqc_target_curve}_NORM"
-                    ori_cand = f"{qaqc_target_curve}_ORI"
-                    raw_col = (
-                        ori_cand
-                        if ori_cand in sub.columns and sub[ori_cand].notna().any()
-                        else (
-                            qaqc_target_curve
-                            if qaqc_target_curve in sub.columns
-                            else None
-                        )
+                    from quick_pp.app.backend.api.v1.routers.conditioning_audit import (
+                        extract_well_section_qaqc_lens,
                     )
-                    norm_col = (
-                        norm_cand
-                        if norm_cand in sub.columns and sub[norm_cand].notna().any()
-                        else None
+
+                    lens_payload = extract_well_section_qaqc_lens(
+                        sub,
+                        qaqc_target_curve,
+                        lens=qaqc_lens_key,
+                        use_imputed=bool(req.use_imputed_logs),
+                        use_env_corrected=bool(req.use_env_corrected),
+                        use_bh_recon=bool(req.use_bh_recon),
+                        use_normalized=bool(req.use_normalized_logs),
                     )
-                    well_entry["qaqc_curve"] = qaqc_target_curve
-                    well_entry["qaqc_raw"] = (
-                        _clean_float_list(sub[raw_col], 3)
-                        if raw_col
-                        else [None] * len(sub)
-                    )
-                    well_entry["qaqc_norm"] = (
-                        _clean_float_list(sub[norm_col], 3)
-                        if norm_col
-                        else [None] * len(sub)
-                    )
+                    well_entry.update(lens_payload)
                 if need_phi:
                     well_entry["phi"] = _clean_float_list(sub["PHI_BASIS"], 4)
                     well_entry["phit"] = _clean_float_list(sub["PHIT"], 4)
@@ -32788,6 +32822,17 @@ def workspace_environmental_corrections(
             saved_rows = _save_curves_to_well(project_id, well_name, out_df)
         elif out_cols:
             _update_in_memory_well_cache(project_id, well_name, out_df)
+        _stamp_conditioning_provenance(
+            project_id,
+            well_name,
+            "env_corr",
+            {
+                "origin_scope": "single-well",
+                "assumptions": list(meta.get("assumptions") or []),
+                "vendor_detected": dict(meta.get("vendor_corrected_detected") or {}),
+            },
+            persist=bool(req.save),
+        )
         stats = {col: _curve_summary_stats(out_df[col]) for col in out_cols}
         env_inputs: Dict[str, tuple[str, Any]] = {}
         for role, col in (
@@ -33212,18 +33257,27 @@ def workspace_multi_well_distributions(
         if not dfs:
             raise ValueError("No well data available for the selected filters.")
 
+        from quick_pp.app.backend.api.v1.routers.conditioning_audit import (
+            resolve_overlay_curve_names,
+        )
+
         combined = pd.concat(dfs, ignore_index=True)
         active_curve = req.active_curve.strip().upper() or "GR"
-        norm_curve = (
+        overlay_names = resolve_overlay_curve_names(
+            active_curve, list(combined.columns)
+        )
+        norm_curve = overlay_names["norm_curve"] or (
             f"{active_curve}_NORM"
             if not active_curve.endswith("_NORM")
             else active_curve
         )
-        corr_curve = (
-            f"{active_curve}_CORR"
+        corr_curve = overlay_names["corr_curve"] or (
+            f"{active_curve}_ENV_CORR"
             if not active_curve.endswith("_CORR")
             else active_curve
         )
+        imp_curve = overlay_names["imp_curve"]
+        bh_recon_curve = overlay_names["bh_recon_curve"]
 
         # Resolve BADHOLE column across combined dataframe
         bh_series = pd.Series(0, index=combined.index, dtype=int)
@@ -33567,6 +33621,14 @@ def workspace_multi_well_distributions(
             "active_curve": active_curve,
             "norm_curve": norm_curve if norm_curve in combined.columns else None,
             "corr_curve": corr_curve if corr_curve in combined.columns else None,
+            "imp_curve": imp_curve
+            if imp_curve and imp_curve in combined.columns
+            else None,
+            "bh_recon_curve": (
+                bh_recon_curve
+                if bh_recon_curve and bh_recon_curve in combined.columns
+                else None
+            ),
             "group_by": group_mode,
             "exclude_badhole": req.exclude_badhole,
             "available_curves": available_curves,
@@ -33596,6 +33658,20 @@ def workspace_multi_well_distributions(
                 "corr_values": (
                     _col_list(sampled_df, corr_curve)
                     if corr_curve in sampled_df.columns and corr_curve != active_curve
+                    else []
+                ),
+                "imp_values": (
+                    _col_list(sampled_df, imp_curve)
+                    if imp_curve
+                    and imp_curve in sampled_df.columns
+                    and imp_curve != active_curve
+                    else []
+                ),
+                "bh_recon_values": (
+                    _col_list(sampled_df, bh_recon_curve)
+                    if bh_recon_curve
+                    and bh_recon_curve in sampled_df.columns
+                    and bh_recon_curve != active_curve
                     else []
                 ),
                 "nphi": _col_list(sampled_df, "NPHI"),
@@ -33711,6 +33787,13 @@ def workspace_multi_well_badhole_flagging(
                     saved_wells += 1
                 else:
                     _update_in_memory_well_cache(project_id, wn, sub_df)
+                _stamp_conditioning_provenance(
+                    project_id,
+                    wn,
+                    "badhole",
+                    {"origin_scope": "multi-well"},
+                    persist=bool(req.save),
+                )
 
             n_s = int(summary.get("total_samples", len(bh_df)))
             n_f = int(summary.get("flagged_count", 0))
@@ -33791,7 +33874,28 @@ def workspace_multi_well_environmental_corrections(
                     saved_wells += 1
                 else:
                     _update_in_memory_well_cache(project_id, wn, sub_df)
+            _stamp_conditioning_provenance(
+                project_id,
+                wn,
+                "env_corr",
+                {
+                    "origin_scope": "multi-well",
+                    "assumptions": list(meta.get("assumptions") or []),
+                    "vendor_detected": dict(
+                        meta.get("vendor_corrected_detected") or {}
+                    ),
+                },
+                persist=bool(req.save),
+            )
 
+            from quick_pp.app.backend.api.v1.routers.conditioning_audit import (
+                audit_well_dataframe,
+            )
+
+            w_audit, _ = audit_well_dataframe(
+                wn, corr_df, stage="env_corr", max_intervals=5
+            )
+            env_audit = w_audit["stages"]["env_corr"]
             well_summaries.append(
                 {
                     "WELL_NAME": wn,
@@ -33799,12 +33903,30 @@ def workspace_multi_well_environmental_corrections(
                     "CURVES_CORRECTED": ", ".join(
                         c for c in corr_cols if c.endswith("_ENV_CORR")
                     ),
+                    "CORRECTED_PCT_MAX": env_audit["corrected_pct_max"],
+                    "UNRELIABLE_PCT_MAX": env_audit["unreliable_pct_max"],
+                    "WASHOUT_PCT": env_audit["washout_pct"],
+                    "DRHO_HIGH_PCT": env_audit["drho_high_pct"],
+                    "INVADED_PCT": env_audit["invaded_pct"],
+                    "DOMINANT_REASON": env_audit["dominant_reason"],
+                    "ASSUMPTIONS_LIST": list(meta["assumptions"]),
+                    "VENDOR_DETECTED": list(
+                        (meta.get("vendor_corrected_detected") or {}).keys()
+                    ),
+                    **{
+                        f"{log}_CORRECTED_PCT": s["corrected_pct"]
+                        for log, s in meta["qc_summary"].items()
+                    },
                     **{
                         f"{log}_UNRELIABLE_PCT": s["unreliable_pct"]
                         for log, s in meta["qc_summary"].items()
                     },
                     **{
                         f"{log}_MEAN_CONF": s["mean_conf"]
+                        for log, s in meta["qc_summary"].items()
+                    },
+                    **{
+                        f"{log}_P95_ABS_DELTA": s["p95_abs_delta"]
                         for log, s in meta["qc_summary"].items()
                     },
                     "ASSUMPTIONS": len(meta["assumptions"]),
@@ -36577,6 +36699,56 @@ class WorkspaceCurveEditRequest(WorkspaceFilterBase):
         None,
         description="Optional human-readable operation summary recorded in curve provenance",
     )
+
+
+def _stamp_conditioning_provenance(
+    project_id: int,
+    well_name: str,
+    stage: str,
+    payload: Dict[str, Any],
+    *,
+    persist: bool = False,
+) -> None:
+    """Record compact per-well conditioning origin & assumption metadata (ephemeral + optional DB header)."""
+    from datetime import datetime, timezone
+
+    entry = dict(payload)
+    entry["updated_at"] = datetime.now(timezone.utc).isoformat()
+
+    eph = dict(_ephemeral_well_headers.get((project_id, well_name)) or {})
+    cond_eph = (
+        dict(eph.get("conditioning_provenance") or {})
+        if isinstance(eph.get("conditioning_provenance"), dict)
+        else {}
+    )
+    cond_eph[stage] = entry
+    eph["conditioning_provenance"] = cond_eph
+    _ephemeral_well_headers[(project_id, well_name)] = eph
+
+    if not persist:
+        return
+
+    with get_db() as session:
+        well_orm = (
+            session.query(db_models.Well)
+            .filter(
+                db_models.Well.project_id == project_id,
+                db_models.Well.name == well_name,
+            )
+            .first()
+        )
+        if well_orm is not None:
+            hdr = dict(well_orm.header_data or {})
+            cond_db = (
+                dict(hdr.get("conditioning_provenance") or {})
+                if isinstance(hdr.get("conditioning_provenance"), dict)
+                else {}
+            )
+            cond_db[stage] = entry
+            hdr["conditioning_provenance"] = cond_db
+            well_orm.header_data = hdr
+            flag_modified(well_orm, "header_data")
+            session.flush()
 
 
 def _sync_well_curve_provenance_and_staleness(

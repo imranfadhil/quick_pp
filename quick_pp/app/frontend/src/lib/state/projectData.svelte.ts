@@ -35,6 +35,7 @@ import {
 	saveSectionWells,
 	type HighResSliceEntry,
 	type WellSectionPreset,
+	type WellSectionQaqcLens,
 	type WellSectionResult,
 	type WellSectionWellData
 } from '$lib/utils/multiWellSection';
@@ -1137,6 +1138,8 @@ class ProjectDataState {
 		active_curve: string;
 		norm_curve: string | null;
 		corr_curve: string | null;
+		imp_curve?: string | null;
+		bh_recon_curve?: string | null;
 		group_by: 'well' | 'zone' | 'well_zone';
 		exclude_badhole: boolean;
 		available_curves: string[];
@@ -1195,6 +1198,8 @@ class ProjectDataState {
 			values: (number | null)[];
 			norm_values: (number | null)[];
 			corr_values: (number | null)[];
+			imp_values?: (number | null)[];
+			bh_recon_values?: (number | null)[];
 			nphi: (number | null)[];
 			rhob: (number | null)[];
 			gr: (number | null)[];
@@ -2838,6 +2843,7 @@ class ProjectDataState {
 				save: opts.save ?? true
 			});
 			await this.refreshSummary(pid);
+			this.notifyConditioningChanged({ refreshSummary: false, reloadActiveWell: false });
 			if (workbench.wellId) {
 				await wellData.loadWellBundle(pid, workbench.wellId);
 			}
@@ -6273,14 +6279,40 @@ class ProjectDataState {
 		this.sectionLoadedPreset = null;
 	}
 
+	/**
+	 * Broadcast a conditioning mutation across Single-Well and Multi-Well scopes:
+	 * clears cached Well Section payloads, bumps reactive revision counters, and
+	 * optionally refreshes project curve metadata and the active Single-Well bundle.
+	 */
+	notifyConditioningChanged(opts?: {
+		refreshSummary?: boolean;
+		reloadActiveWell?: boolean;
+	}) {
+		this.invalidateWellSectionCache();
+		workbench.conditioningRevision += 1;
+		workbench.missingMatrixRevision += 1;
+		const pid = workbench.projectId;
+		if (opts?.refreshSummary !== false && pid) {
+			void this.refreshSummary(pid);
+		}
+		if (opts?.reloadActiveWell && pid && workbench.wellId) {
+			void wellData.loadWellBundle(pid, workbench.wellId);
+		}
+	}
+
 	sectionBucketKey(
 		preset: WellSectionPreset,
 		qaqcCurve: string,
-		includeMdOnly: boolean = true
+		includeMdOnly: boolean = true,
+		qaqcLens: WellSectionQaqcLens = workbench.sectionQaqcLens
 	): string {
 		const pid = workbench.projectId ?? '';
 		const basis = this.poroSatBasis;
-		return `${pid}|${preset}|${basis}|${preset === 'qaqc' ? qaqcCurve.toUpperCase() : ''}|${includeMdOnly ? 'md' : 'tvd'}`;
+		const stackSig =
+			preset === 'qaqc' && qaqcLens === 'net_stack'
+				? `:${workbench.lithoParams.useImputedLogs ? '1' : '0'}${workbench.envCorrParams.useEnvCorrected ? '1' : '0'}${workbench.lithoParams.badholeRhobUseQaqc ? '1' : '0'}${workbench.lithoParams.useNormalizedLogs ? '1' : '0'}`
+				: '';
+		return `${pid}|${preset}|${basis}|${preset === 'qaqc' ? `${qaqcCurve.toUpperCase()}@${qaqcLens}${stackSig}` : ''}|${includeMdOnly ? 'md' : 'tvd'}`;
 	}
 
 	async loadWellSectionHighResSlice(opts: {
@@ -6289,6 +6321,7 @@ class ProjectDataState {
 		perWellWindows: Record<string, [number, number]>;
 		axis: 'tvd' | 'md';
 		qaqcCurve?: string;
+		qaqcLens?: WellSectionQaqcLens;
 		includeMdOnly?: boolean;
 		maxPointsPerWell?: number;
 	}): Promise<void> {
@@ -6297,8 +6330,9 @@ class ProjectDataState {
 
 		const basis = this.poroSatBasis;
 		const qaqcCurve = (opts.qaqcCurve ?? workbench.sectionQaqcCurve ?? 'GR').toUpperCase();
+		const qaqcLens = opts.qaqcLens ?? workbench.sectionQaqcLens ?? 'norm';
 		const includeMdOnly = opts.includeMdOnly ?? true;
-		const bucketKey = this.sectionBucketKey(opts.preset, qaqcCurve, includeMdOnly);
+		const bucketKey = this.sectionBucketKey(opts.preset, qaqcCurve, includeMdOnly, qaqcLens);
 		const seq = ++this.#sectionLodReqSeq;
 
 		this.isRefiningSectionLod = true;
@@ -6309,6 +6343,23 @@ class ProjectDataState {
 					well_names: opts.wellNames,
 					preset: opts.preset,
 					qaqc_curve: opts.preset === 'qaqc' ? qaqcCurve : undefined,
+					qaqc_lens: opts.preset === 'qaqc' ? qaqcLens : undefined,
+					use_imputed_logs:
+						opts.preset === 'qaqc' && qaqcLens === 'net_stack'
+							? Boolean(workbench.lithoParams.useImputedLogs)
+							: false,
+					use_env_corrected:
+						opts.preset === 'qaqc' && qaqcLens === 'net_stack'
+							? Boolean(workbench.envCorrParams.useEnvCorrected)
+							: false,
+					use_bh_recon:
+						opts.preset === 'qaqc' && qaqcLens === 'net_stack'
+							? Boolean(workbench.lithoParams.badholeRhobUseQaqc)
+							: false,
+					use_normalized_logs:
+						opts.preset === 'qaqc' && qaqcLens === 'net_stack'
+							? Boolean(workbench.lithoParams.useNormalizedLogs)
+							: false,
 					basis,
 					include_md_only: includeMdOnly,
 					include_markers: false,
@@ -6381,6 +6432,7 @@ class ProjectDataState {
 		preset?: WellSectionPreset;
 		wellNames?: string[];
 		qaqcCurve?: string;
+		qaqcLens?: WellSectionQaqcLens;
 		force?: boolean;
 		includeMdOnly?: boolean;
 		maxPointsPerWell?: number;
@@ -6391,6 +6443,7 @@ class ProjectDataState {
 		const preset: WellSectionPreset = opts?.preset ?? workbench.effectiveSectionPreset;
 		const basis = this.poroSatBasis;
 		const qaqcCurve = (opts?.qaqcCurve ?? workbench.sectionQaqcCurve ?? 'GR').toUpperCase();
+		const qaqcLens: WellSectionQaqcLens = opts?.qaqcLens ?? workbench.sectionQaqcLens ?? 'norm';
 		const includeMdOnly = opts?.includeMdOnly ?? true;
 		const maxPts = opts?.maxPointsPerWell ?? 1200;
 
@@ -6405,7 +6458,7 @@ class ProjectDataState {
 			return null;
 		}
 
-		const cacheBucketKey = `${pid}|${preset}|${basis}|${preset === 'qaqc' ? qaqcCurve : ''}|${includeMdOnly ? 'md' : 'tvd'}`;
+		const cacheBucketKey = this.sectionBucketKey(preset, qaqcCurve, includeMdOnly, qaqcLens);
 		if (opts?.force) {
 			this.#sectionWellCache.delete(cacheBucketKey);
 			this.#sectionMetaCache.delete(cacheBucketKey);
@@ -6432,6 +6485,23 @@ class ProjectDataState {
 						well_names: missingWells,
 						preset,
 						qaqc_curve: preset === 'qaqc' ? qaqcCurve : undefined,
+						qaqc_lens: preset === 'qaqc' ? qaqcLens : undefined,
+						use_imputed_logs:
+							preset === 'qaqc' && qaqcLens === 'net_stack'
+								? Boolean(workbench.lithoParams.useImputedLogs)
+								: false,
+						use_env_corrected:
+							preset === 'qaqc' && qaqcLens === 'net_stack'
+								? Boolean(workbench.envCorrParams.useEnvCorrected)
+								: false,
+						use_bh_recon:
+							preset === 'qaqc' && qaqcLens === 'net_stack'
+								? Boolean(workbench.lithoParams.badholeRhobUseQaqc)
+								: false,
+						use_normalized_logs:
+							preset === 'qaqc' && qaqcLens === 'net_stack'
+								? Boolean(workbench.lithoParams.useNormalizedLogs)
+								: false,
 						basis,
 						include_md_only: includeMdOnly,
 						include_markers: true,
@@ -7027,3 +7097,12 @@ class ProjectDataState {
 }
 
 export const projectData = new ProjectDataState();
+
+if (typeof window !== 'undefined') {
+	window.addEventListener('quickpp:conditioning-changed', () => {
+		projectData.invalidateWellSectionCache();
+		if (workbench.projectId) {
+			void projectData.refreshSummary(workbench.projectId);
+		}
+	});
+}

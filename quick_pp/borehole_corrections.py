@@ -782,7 +782,7 @@ def detect_sonic_cycle_skip(
         # When RHOB is missing (NaN) outside confirmed mud arrivals, avoid falsely masking
         # multi-sample porous beds / lithology shifts as cycle skips: require short impulsive
         # spikes (<= 4 samples) unless washout mud-arrival threshold is reached.
-        cs_np = cs.fillna(False).to_numpy(dtype=bool)
+        cs_np = cs.fillna(False).to_numpy(dtype=bool, copy=True)
         missing_rho = ~np.isfinite(rho)
         if np.any(cs_np & missing_rho):
             n_dt = cs_np.size

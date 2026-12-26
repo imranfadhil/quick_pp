@@ -3508,6 +3508,17 @@ class WellDataState {
 					}
 				}
 				this.committedBaseCurves = nextCommitted;
+				if (moduleKey.startsWith('qaqc-')) {
+					workbench.conditioningRevision += 1;
+					workbench.missingMatrixRevision += 1;
+					if (typeof window !== 'undefined') {
+						window.dispatchEvent(
+							new CustomEvent('quickpp:conditioning-changed', {
+								detail: { scope: 'single-well', module: moduleKey, wellId: wid }
+							})
+						);
+					}
+				}
 			}
 
 			if (includeCoreShift) {
@@ -4698,6 +4709,16 @@ class WellDataState {
 				}
 			}
 
+			workbench.conditioningRevision += 1;
+			workbench.missingMatrixRevision += 1;
+			if (typeof window !== 'undefined') {
+				window.dispatchEvent(
+					new CustomEvent('quickpp:conditioning-changed', {
+						detail: { scope: 'single-well', action: 'clear', curves: targetCurves }
+					})
+				);
+			}
+
 			const msg = `Cleared ${targetCurves.length} calculated curve${targetCurves.length === 1 ? '' : 's'} (Top–Bottom) ✓`;
 			this.lastSavedMessage = msg;
 			appStatus.success(
@@ -4795,6 +4816,16 @@ class WellDataState {
 			} finally {
 				this.isCalculating = false;
 			}
+		}
+
+		workbench.conditioningRevision += 1;
+		workbench.missingMatrixRevision += 1;
+		if (typeof window !== 'undefined') {
+			window.dispatchEvent(
+				new CustomEvent('quickpp:conditioning-changed', {
+					detail: { scope: 'single-well', action: 'clear', curves: targetCurves }
+				})
+			);
 		}
 
 		const scopeDesc =

@@ -31,6 +31,7 @@ export type CrossplotId =
 	| 'mw-core-parity'
 	| 'mw-kh-parity'
 	| 'mw-missing-matrix'
+	| 'mw-conditioning-audit'
 	| 'swirr-fit'
 	| 'shf'
 	| 'relperm'
@@ -273,6 +274,11 @@ export const CROSSPLOTS: readonly CrossplotDefinition[] = [
 	{
 		id: 'mw-missing-matrix',
 		label: 'Multi-Well Missing Data Matrix (QAQC)',
+		multi: { group: 'Step 2 · Data & QAQC', steps: ['qaqc'] }
+	},
+	{
+		id: 'mw-conditioning-audit',
+		label: 'Multi-Well Conditioning Audit & Intervals (QAQC)',
 		multi: { group: 'Step 2 · Data & QAQC', steps: ['qaqc'] }
 	},
 	{

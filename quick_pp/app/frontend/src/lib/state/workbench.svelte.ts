@@ -24,6 +24,7 @@ import {
 	presetForMultiWellStep,
 	type WellSectionDatumMode,
 	type WellSectionPreset,
+	type WellSectionQaqcLens,
 	type WellSectionRhobScale,
 	type WellSectionSortMode,
 	type WellSectionSpacingMode,
@@ -1437,6 +1438,8 @@ class WorkbenchState {
 
 	// Right pane view mode
 	rightPaneTab = $state<'crossplot' | 'grid' | 'split'>('split');
+	/** Incremented after any Single-Well or Multi-Well conditioning write/reset so both scopes stay in sync. */
+	conditioningRevision = $state(0);
 	missingMatrixRevision = $state(0);
 
 	// Pane layout state — driven by auto-presets and collapse toggles
@@ -1649,7 +1652,7 @@ class WorkbenchState {
 		'well' | 'zone' | 'well_zone' | 'fault_block' | 'pressure_system' | 'block_system'
 	>('well');
 	mwQaqcPlotType = $state<'box' | 'violin' | 'histogram' | 'cdf' | 'nphi-rhob'>('box');
-	mwQaqcCompareMode = $state<'none' | 'norm' | 'corr'>('norm');
+	mwQaqcCompareMode = $state<'none' | 'norm' | 'corr' | 'imp' | 'bh_recon'>('norm');
 	mwQaqcExcludeBadhole = $state<boolean>(false);
 	mwQaqcLogScale = $state<boolean>(false);
 
@@ -1677,6 +1680,7 @@ class WorkbenchState {
 	sectionShowMarkers = $state<boolean>(true);
 	sectionBreakFaultBlocks = $state<boolean>(true);
 	sectionQaqcCurve = $state<string>('GR');
+	sectionQaqcLens = $state<WellSectionQaqcLens>('norm');
 
 	stickPlotSortMode = $state<'project' | 'crest-tvd' | 'chronological' | 'fault-block' | 'custom'>('crest-tvd');
 	stickPlotCustomOrder = $state<string[]>([]);

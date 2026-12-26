@@ -312,13 +312,14 @@
 		}
 	}
 
-	// Auto-refresh distributions when key parameters change (debounced + abortable)
+	// Auto-refresh distributions when key parameters or conditioning state change (debounced + abortable)
 	$effect(() => {
 		const pid = workbench.projectId;
 		const wellCount = projectData.wells.length;
 		void workbench.selectedQaqcCurve;
 		void workbench.mwQaqcGroupBy;
 		void workbench.mwQaqcExcludeBadhole;
+		void workbench.conditioningRevision;
 		void projectData.selectedWellNames;
 		void workbench.selectedZones;
 		void workbench.selectedBlocks;
@@ -450,6 +451,8 @@
 			);
 			projectData.stratNormReport = res.report || [];
 			workbench.mwQaqcCompareMode = 'norm';
+			workbench.sectionQaqcLens = 'norm';
+			projectData.notifyConditioningChanged({ refreshSummary: persist, reloadActiveWell: false });
 			await loadDistributions();
 			await refreshActiveWellIfPresent();
 			statusBanner = persist
@@ -513,6 +516,7 @@
 				}
 			);
 			projectData.mwConditioningChanges = res.changes || [];
+			projectData.notifyConditioningChanged({ refreshSummary: persist, reloadActiveWell: false });
 			await loadDistributions();
 			await refreshActiveWellIfPresent();
 			statusBanner = `${persist ? 'Saved' : 'Applied'} ${action.replace('_', ' ')} (${res.changes?.length ?? 0} curve updates across ${res.updated_wells} wells) ✓`;
@@ -631,6 +635,8 @@
 				}
 			);
 			projectData.mwBadholeSummaries = res.well_summaries || [];
+			workbench.sectionQaqcLens = 'badhole_causes';
+			projectData.notifyConditioningChanged({ refreshSummary: persist, reloadActiveWell: false });
 			await loadDistributions();
 			await refreshActiveWellIfPresent();
 			statusBanner = `${persist ? 'Saved' : 'Flagged'} BADHOLE: ${res.total_flagged.toLocaleString()} / ${res.total_samples.toLocaleString()} pts (${fmtNum(res.total_flagged_pct, 1)}%) across ${res.well_summaries.length} wells ✓`;
@@ -696,6 +702,8 @@
 			);
 			envSummaryRows = res.well_summaries || [];
 			workbench.mwQaqcCompareMode = 'corr';
+			workbench.sectionQaqcLens = 'env_corr';
+			projectData.notifyConditioningChanged({ refreshSummary: persist, reloadActiveWell: false });
 			await loadDistributions();
 			await refreshActiveWellIfPresent();
 			statusBanner = `${persist ? 'Saved' : 'Applied'} ${res.corrected_curves.join(', ')} across ${res.well_summaries.length} wells ✓`;
@@ -1476,9 +1484,15 @@
 					/>
 					<span>Log₁₀ Scale</span>
 				</label>
-				<div class="flex items-center gap-1">
+				<div class="flex flex-wrap items-center gap-1">
 					<span class="text-[10px] text-[var(--text-muted)]">Overlay:</span>
-					{#each [['none', 'Off'], ['norm', '*_NORM'], ['corr', '*_CORR']] as [mKey, mLbl]}
+					{#each [
+						['none', 'Off'],
+						['norm', '*_NORM'],
+						['corr', '*_ENV_CORR'],
+						['imp', '*_IMP'],
+						['bh_recon', 'BH Recon']
+					] as [mKey, mLbl]}
 						<button
 							type="button"
 							onclick={() => (workbench.mwQaqcCompareMode = mKey as any)}
@@ -2425,11 +2439,90 @@
 			</div>
 
 			{#if envSummaryRows.length > 0}
-				<div
-					class="mt-1.5 rounded-xs border border-emerald-200 bg-emerald-50 px-2 py-1 text-[10px] text-emerald-800"
-				>
-					Updated environmental corrections across <strong>{envSummaryRows.length}</strong
-					> wells.
+				<div class="mt-1.5 space-y-1">
+					<div
+						class="flex items-center justify-between rounded-xs border border-emerald-200 bg-emerald-50 px-2 py-1 text-[10px] text-emerald-800"
+					>
+						<span>
+							Updated environmental corrections across <strong>{envSummaryRows.length}</strong> wells.
+						</span>
+						<div class="flex items-center gap-1">
+							<button
+								type="button"
+								onclick={() => {
+									workbench.sectionPreset = 'qaqc';
+									workbench.sectionQaqcLens = 'env_corr';
+								}}
+								class="rounded-xs border border-emerald-300 bg-white px-1.5 py-0.5 text-[9.5px] font-semibold text-emerald-800 hover:bg-emerald-100"
+							>
+								Section
+							</button>
+							<button
+								type="button"
+								onclick={() => {
+									workbench.crossplotTemplateOverride = 'mw-conditioning-audit';
+									if (workbench.rightPaneTab === 'grid') {
+										workbench.rightPaneTab = 'split';
+									}
+								}}
+								class="rounded-xs border border-teal-400 bg-teal-600 px-1.5 py-0.5 text-[9.5px] font-semibold text-white hover:bg-teal-700"
+							>
+								Audit Matrix →
+							</button>
+						</div>
+					</div>
+					<div class="max-h-40 overflow-y-auto border border-[var(--border-hairline)]">
+						<table class="w-full border-collapse text-left text-[9.5px]">
+							<thead class="bg-[var(--bg-subtle)] text-[var(--text-secondary)]">
+								<tr class="h-5 border-b border-[var(--border-hairline)]">
+									<th class="px-1 font-semibold">Well</th>
+									<th class="px-1 text-right font-semibold" title="Max % corrected or unreliable across curves">Corr %</th>
+									<th class="px-1 text-right font-semibold" title="Max % unreliable across curves">Unrel %</th>
+									<th class="px-1 font-semibold">Dominant Cause</th>
+								</tr>
+							</thead>
+							<tbody class="divide-y divide-[var(--border-hairline)]">
+								{#each envSummaryRows as r (r.WELL_NAME)}
+									{@const unrel = Number(r.UNRELIABLE_PCT_MAX ?? 0)}
+									{@const corrPct = Number(r.CORRECTED_PCT_MAX ?? 0)}
+									{@const assumptionsText = Array.isArray(r.ASSUMPTIONS_LIST)
+										? r.ASSUMPTIONS_LIST.join(' • ')
+										: ''}
+									<tr
+										class="h-5 hover:bg-[var(--bg-subtle)]"
+										title={assumptionsText || `Washout: ${fmtNum(r.WASHOUT_PCT, 1)}%, High DRHO: ${fmtNum(r.DRHO_HIGH_PCT, 1)}%, Invaded: ${fmtNum(r.INVADED_PCT, 1)}%`}
+									>
+										<td class="mono-num px-1 font-medium text-[var(--text-primary)]">
+											{r.WELL_NAME}
+											{#if Array.isArray(r.VENDOR_DETECTED) && r.VENDOR_DETECTED.length > 0}
+												<span
+													class="ml-0.5 text-amber-600"
+													title={`Probable vendor-corrected source(s): ${r.VENDOR_DETECTED.join(', ')}`}
+												>
+													⚠
+												</span>
+											{/if}
+										</td>
+										<td class="mono-num px-1 text-right font-semibold text-blue-700">
+											{fmtNum(corrPct, 1)}%
+										</td>
+										<td
+											class="mono-num px-1 text-right font-semibold {unrel > 5
+												? 'text-red-700'
+												: unrel > 0
+													? 'text-amber-700'
+													: 'text-[var(--text-muted)]'}"
+										>
+											{fmtNum(unrel, 1)}%
+										</td>
+										<td class="max-w-[92px] truncate px-1 text-[var(--text-secondary)]">
+											{r.DOMINANT_REASON ?? 'Clean'}
+										</td>
+									</tr>
+								{/each}
+							</tbody>
+						</table>
+					</div>
 				</div>
 			{/if}
 		</ParameterSection>
