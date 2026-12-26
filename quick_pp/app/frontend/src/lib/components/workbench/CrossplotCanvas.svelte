@@ -15575,6 +15575,10 @@
 					t.mode === 'markers' &&
 					!t.fill &&
 					Array.isArray(t.x) &&
+					t.x.length > 2000
+					? { ...t, type: 'scattergl' }
+					: t;
+			});
 			untrack(() =>
 				PlotlyLib.react(plotEl, renderTraces, layout, {
 					responsive: true,
