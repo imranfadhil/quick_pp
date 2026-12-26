@@ -29,7 +29,96 @@ function matchesBlockSystem(
 }
 
 export type WellSectionPreset = 'geological' | 'qaqc' | 'reservoir' | 'fluid' | 'composite';
+export type WellSectionQaqcLens =
+	| 'norm'
+	| 'env_corr'
+	| 'env_delta'
+	| 'bh_recon'
+	| 'imputation'
+	| 'badhole_causes'
+	| 'net_stack';
 export type WellSectionDatumMode = 'structural' | 'flattened-top' | 'flattened-fwl' | 'md';
+
+export const WELL_SECTION_QAQC_LENSES: ReadonlyArray<{
+	id: WellSectionQaqcLens;
+	label: string;
+	shortLabel: string;
+	description: string;
+}> = [
+	{
+		id: 'env_corr',
+		label: 'Env Corr',
+		shortLabel: 'Env',
+		description: 'Raw vs *_ENV_CORR with QC_STATUS / ENV_QC_REASON cause ribbon'
+	},
+	{
+		id: 'env_delta',
+		label: 'Env Δ Shift',
+		shortLabel: 'Δ Env',
+		description: 'Zero-centered *_CORR_DELTA shift with tolerance bands and QC_STATUS ribbon'
+	},
+	{
+		id: 'norm',
+		label: 'Normalized',
+		shortLabel: 'Norm',
+		description: 'Raw vs *_NORM stratigraphic normalization overlay'
+	},
+	{
+		id: 'bh_recon',
+		label: 'BH Recon',
+		shortLabel: 'Recon',
+		description: 'Raw vs badhole-reconstructed RHOB_DEN_CORR / NPHI_NEU_CORR / DTC_CORR'
+	},
+	{
+		id: 'imputation',
+		label: 'Imputation',
+		shortLabel: 'Imp',
+		description: 'Raw vs gap-filled *_IMP with cyan *_IMP_FLAG ribbon'
+	},
+	{
+		id: 'badhole_causes',
+		label: 'BH Causes',
+		shortLabel: 'BH Why',
+		description: 'Multi-cause badhole ribbon (CALI Washout, High |DRHO|, Rugosity, Standoff)'
+	},
+	{
+		id: 'net_stack',
+		label: 'Net Stack',
+		shortLabel: 'Stack',
+		description: 'Raw *_ORI vs active Upstream Log Inputs conditioning stack'
+	}
+];
+
+export const BADHOLE_CAUSE_BITS: ReadonlyArray<{ bit: number; label: string; color: string }> = [
+	{ bit: 1, label: 'CALI Washout', color: '#DC2626' },
+	{ bit: 2, label: 'High |DRHO|', color: '#EA580C' },
+	{ bit: 4, label: 'Rugosity', color: '#9333EA' },
+	{ bit: 8, label: 'RHOB/NPHI Standoff', color: '#CA8A04' }
+];
+
+export function decodeBadholeCauses(mask: number | null | undefined): string {
+	if (typeof mask !== 'number' || !Number.isFinite(mask) || mask <= 0) return 'Clean';
+	const intMask = Math.trunc(mask);
+	const labels: string[] = [];
+	for (const item of BADHOLE_CAUSE_BITS) {
+		if ((intMask & item.bit) !== 0) labels.push(item.label);
+	}
+	return labels.length > 0 ? labels.join(', ') : 'Badhole';
+}
+
+export function qaqcDeltaToleranceForCurve(curveName: string): {
+	tol: number;
+	range: number;
+	unit: string;
+} {
+	const c = curveName.toUpperCase();
+	if (c.includes('RHOB') || c.includes('DEN')) return { tol: 0.06, range: 0.2, unit: 'g/cc' };
+	if (c.includes('NPHI') || c.includes('NEU')) return { tol: 0.04, range: 0.15, unit: 'v/v' };
+	if (c.includes('RT') || c.includes('RES')) return { tol: 0.25, range: 1.0, unit: 'dec' };
+	if (c.includes('DT')) return { tol: 10.0, range: 35.0, unit: 'us/ft' };
+	if (c.includes('PEF')) return { tol: 0.5, range: 2.0, unit: 'b/e' };
+	return { tol: 15.0, range: 50.0, unit: 'gAPI' };
+}
 export type WellSectionZoneDisplayMode = 'context' | 'isolated';
 export type WellSectionRhobScale = '1.95-2.95' | '1.85-2.85';
 export type WellSectionSpacingMode = 'equal' | 'proportional';
@@ -129,8 +218,16 @@ export interface WellSectionWellData {
 	rt?: (number | null)[];
 	badhole?: number[];
 	qaqc_curve?: string;
+	qaqc_lens?: WellSectionQaqcLens;
+	qaqc_cond_curve?: string | null;
 	qaqc_raw?: (number | null)[];
 	qaqc_norm?: (number | null)[];
+	qaqc_cond?: (number | null)[];
+	qaqc_delta?: (number | null)[];
+	qaqc_status?: number[];
+	qaqc_reason_mask?: number[];
+	qaqc_conf?: (number | null)[];
+	qaqc_sigma?: (number | null)[];
 	phi?: (number | null)[];
 	phit?: (number | null)[];
 	sw?: (number | null)[];

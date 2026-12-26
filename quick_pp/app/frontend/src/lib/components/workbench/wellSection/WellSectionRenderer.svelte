@@ -5,6 +5,7 @@
 	import { workbench } from '$lib/state/workbench.svelte';
 	import { downloadSvgString } from '$lib/utils/crossplotExport';
 	import { depthAxisTicks, depthFromMeters } from '$lib/utils/depthUnits';
+	import { decodeEnvQcReason, decodeEnvQcStatus } from '$lib/utils/envCorrQc';
 	import { fmtNum } from '$lib/utils/formatters';
 	import { satBasisCurves } from '$lib/utils/satBasis';
 	import {
@@ -15,12 +16,14 @@
 	import {
 		buildFluidContactSpans,
 		buildSectionIndexMapGeometry,
+		decodeBadholeCauses,
 		formatDistanceLabel,
 		grEarthFillColor,
 		isDepthInIntervals,
 		layoutDeconflictedTopLabels,
 		mapLinearX,
 		mapLogX,
+		qaqcDeltaToleranceForCurve,
 		resolveExportPlotHeight,
 		rhobScaleBounds,
 		rockTypeColor,
@@ -33,6 +36,7 @@
 		type WellSectionDatumMode,
 		type WellSectionExportScale,
 		type WellSectionPreset,
+		type WellSectionQaqcLens,
 		type WellSectionRhobScale,
 		type WellSectionSpacingMode,
 		type WellSectionWellData,
@@ -60,6 +64,7 @@
 		presetLabel?: string;
 		activeZoneLabel?: string;
 		qaqcCurve: string;
+		qaqcLens?: WellSectionQaqcLens;
 		rhobScale?: WellSectionRhobScale;
 		zoneDisplayMode: WellSectionZoneDisplayMode;
 		contextPaddingM?: number;
@@ -116,6 +121,7 @@
 		presetLabel = '',
 		activeZoneLabel = 'All Zones',
 		qaqcCurve,
+		qaqcLens = 'norm',
 		rhobScale = '1.95-2.95',
 		zoneDisplayMode,
 		contextPaddingM = 0,
@@ -632,57 +638,186 @@
 				drawPolyline(ctx, nphiXs, visY, '#2563EB', 1.15, [3, 2], gapPx);
 				drawPolyline(ctx, rhobXs, visY, '#DC2626', 1.25, null, gapPx);
 			} else if (st.id === 'badhole') {
+				const activeLens: WellSectionQaqcLens =
+					preset === 'qaqc' ? (w.qaqc_lens ?? qaqcLens ?? 'norm') : 'norm';
 				const bhArr = w.badhole ?? [];
+				const stArr = w.qaqc_status ?? [];
+				const reasonArr = w.qaqc_reason_mask ?? [];
+
 				for (let k = 0; k < visIdx.length; k++) {
 					const idx = visIdx[k];
-					if (bhArr[idx] !== 1) continue;
 					const y0 = visY[k];
 					const y1 = k + 1 < visIdx.length ? visY[k + 1] : y0 + 2;
 					const dh = Math.min(gapPx, Math.max(1.5, Math.abs(y1 - y0) + 0.6));
-					ctx.fillStyle = 'rgba(220, 38, 38, 0.78)';
-					ctx.fillRect(sx + 1, Math.min(y0, y1), Math.max(2, sw - 2), dh);
+					const yTop = Math.min(y0, y1);
+					const rx = sx + 1;
+					const rw = Math.max(2, sw - 2);
+
+					if (preset === 'qaqc' && (activeLens === 'env_corr' || activeLens === 'env_delta')) {
+						const qSt = stArr[idx] ?? 0;
+						if (qSt === 2) {
+							ctx.fillStyle = 'rgba(220, 38, 38, 0.85)';
+							ctx.fillRect(rx, yTop, rw, dh);
+						} else if (qSt === 1) {
+							ctx.fillStyle = 'rgba(37, 99, 235, 0.72)';
+							ctx.fillRect(rx, yTop, rw, dh);
+						}
+					} else if (preset === 'qaqc' && activeLens === 'badhole_causes') {
+						const mask = reasonArr[idx] ?? stArr[idx] ?? 0;
+						if (mask <= 0) continue;
+						const activeColors: string[] = [];
+						if ((mask & 1) !== 0) activeColors.push('#DC2626'); // CALI Washout
+						if ((mask & 2) !== 0) activeColors.push('#EA580C'); // High DRHO
+						if ((mask & 4) !== 0) activeColors.push('#9333EA'); // Rugosity
+						if ((mask & 8) !== 0) activeColors.push('#CA8A04'); // Standoff
+						if (activeColors.length === 0) activeColors.push('#DC2626');
+						const sliceW = rw / activeColors.length;
+						for (let cIdx = 0; cIdx < activeColors.length; cIdx++) {
+							ctx.fillStyle = activeColors[cIdx];
+							ctx.fillRect(rx + cIdx * sliceW, yTop, Math.max(1.5, sliceW), dh);
+						}
+					} else if (preset === 'qaqc' && activeLens === 'bh_recon') {
+						if ((stArr[idx] ?? 0) >= 1) {
+							ctx.fillStyle = 'rgba(217, 119, 6, 0.85)';
+							ctx.fillRect(rx, yTop, rw, dh);
+						} else if (bhArr[idx] === 1) {
+							ctx.fillStyle = 'rgba(220, 38, 38, 0.25)';
+							ctx.fillRect(rx, yTop, rw, dh);
+						}
+					} else if (preset === 'qaqc' && activeLens === 'imputation') {
+						if ((stArr[idx] ?? 0) >= 1) {
+							ctx.fillStyle = 'rgba(2, 132, 199, 0.88)';
+							ctx.fillRect(rx, yTop, rw, dh);
+						}
+					} else if (preset === 'qaqc' && activeLens === 'net_stack') {
+						if ((stArr[idx] ?? 0) >= 1) {
+							ctx.fillStyle = 'rgba(79, 70, 229, 0.78)';
+							ctx.fillRect(rx, yTop, rw, dh);
+						}
+					} else {
+						if (bhArr[idx] !== 1) continue;
+						ctx.fillStyle = 'rgba(220, 38, 38, 0.78)';
+						ctx.fillRect(rx, yTop, rw, dh);
+					}
 				}
 			} else if (st.id === 'qaqc') {
-				const rawArr = w.qaqc_raw ?? w.gr ?? [];
-				const normArr = w.qaqc_norm ?? [];
-				const sc = qaqcScaleForCurve(w.qaqc_curve ?? qaqcCurve);
-				const mapFn = sc.log ? mapLogX : mapLinearX;
-				const rawXs = visIdx.map((idx) => {
-					const v = rawArr[idx];
-					return v !== null && v !== undefined && Number.isFinite(v)
-						? mapFn(v, sc.min, sc.max, sx, sw)
-						: null;
-				});
-				const normXs = visIdx.map((idx) => {
-					const v = normArr[idx];
-					return v !== null && v !== undefined && Number.isFinite(v)
-						? mapFn(v, sc.min, sc.max, sx, sw)
-						: null;
-				});
-				// Smooth trapezoidal drift shading between raw and normalized
-				for (let k = 0; k < visIdx.length - 1; k++) {
-					const xr0 = rawXs[k];
-					const xn0 = normXs[k];
-					const xr1 = rawXs[k + 1];
-					const xn1 = normXs[k + 1];
-					if (xr0 === null || xn0 === null || xr1 === null || xn1 === null) continue;
-					const y0 = visY[k];
-					const y1 = visY[k + 1];
-					if (Math.abs(y1 - y0) > gapPx) continue;
-					ctx.fillStyle =
-						xn0 + xn1 >= xr0 + xr1
-							? 'rgba(37, 99, 235, 0.16)'
-							: 'rgba(245, 158, 11, 0.18)';
+				const activeLens: WellSectionQaqcLens = w.qaqc_lens ?? qaqcLens ?? 'norm';
+				const activeCurveName = w.qaqc_curve ?? qaqcCurve;
+
+				if (activeLens === 'env_delta') {
+					const deltaArr = w.qaqc_delta ?? [];
+					const dSpec = qaqcDeltaToleranceForCurve(activeCurveName);
+					const zeroX = mapLinearX(0, -dSpec.range, dSpec.range, sx, sw);
+					const posTolX = mapLinearX(dSpec.tol, -dSpec.range, dSpec.range, sx, sw);
+					const negTolX = mapLinearX(-dSpec.tol, -dSpec.range, dSpec.range, sx, sw);
+
+					// Zero reference line & tolerance bands
+					ctx.save();
+					ctx.strokeStyle = 'rgba(100, 116, 139, 0.55)';
+					ctx.lineWidth = 0.8;
 					ctx.beginPath();
-					ctx.moveTo(xr0, y0);
-					ctx.lineTo(xn0, y0);
-					ctx.lineTo(xn1, y1);
-					ctx.lineTo(xr1, y1);
-					ctx.closePath();
-					ctx.fill();
+					ctx.moveTo(zeroX, PAD_TOP);
+					ctx.lineTo(zeroX, PAD_TOP + pH);
+					ctx.stroke();
+
+					ctx.strokeStyle = 'rgba(217, 119, 6, 0.55)';
+					ctx.setLineDash([2, 2]);
+					ctx.beginPath();
+					ctx.moveTo(posTolX, PAD_TOP);
+					ctx.lineTo(posTolX, PAD_TOP + pH);
+					ctx.moveTo(negTolX, PAD_TOP);
+					ctx.lineTo(negTolX, PAD_TOP + pH);
+					ctx.stroke();
+					ctx.restore();
+
+					const deltaXs = visIdx.map((idx) => {
+						const v = deltaArr[idx];
+						return v !== null && v !== undefined && Number.isFinite(v)
+							? mapLinearX(v, -dSpec.range, dSpec.range, sx, sw)
+							: null;
+					});
+
+					for (let k = 0; k < visIdx.length - 1; k++) {
+						const x0 = deltaXs[k];
+						const x1 = deltaXs[k + 1];
+						if (x0 === null || x1 === null) continue;
+						const y0 = visY[k];
+						const y1 = visY[k + 1];
+						if (Math.abs(y1 - y0) > gapPx) continue;
+						ctx.fillStyle =
+							x0 + x1 >= zeroX * 2
+								? 'rgba(37, 99, 235, 0.24)'
+								: 'rgba(217, 119, 6, 0.24)';
+						ctx.beginPath();
+						ctx.moveTo(zeroX, y0);
+						ctx.lineTo(x0, y0);
+						ctx.lineTo(x1, y1);
+						ctx.lineTo(zeroX, y1);
+						ctx.closePath();
+						ctx.fill();
+					}
+					drawPolyline(ctx, deltaXs, visY, '#1D4ED8', 1.35, null, gapPx);
+				} else {
+					const rawArr = w.qaqc_raw ?? w.gr ?? [];
+					const condArr = w.qaqc_cond ?? w.qaqc_norm ?? [];
+					const sc = qaqcScaleForCurve(activeCurveName);
+					const mapFn = sc.log ? mapLogX : mapLinearX;
+					const rawXs = visIdx.map((idx) => {
+						const v = rawArr[idx];
+						return v !== null && v !== undefined && Number.isFinite(v)
+							? mapFn(v, sc.min, sc.max, sx, sw)
+							: null;
+					});
+					const condXs = visIdx.map((idx) => {
+						const v = condArr[idx];
+						return v !== null && v !== undefined && Number.isFinite(v)
+							? mapFn(v, sc.min, sc.max, sx, sw)
+							: null;
+					});
+					const condColor =
+						activeLens === 'env_corr'
+							? '#0D9488'
+							: activeLens === 'bh_recon'
+								? '#D97706'
+								: activeLens === 'imputation'
+									? '#0284C7'
+									: activeLens === 'net_stack'
+										? '#4F46E5'
+										: '#1D4ED8';
+					const posFill =
+						activeLens === 'env_corr'
+							? 'rgba(13, 148, 136, 0.20)'
+							: activeLens === 'bh_recon'
+								? 'rgba(217, 119, 6, 0.22)'
+								: activeLens === 'imputation'
+									? 'rgba(2, 132, 199, 0.22)'
+									: activeLens === 'net_stack'
+										? 'rgba(79, 70, 229, 0.18)'
+										: 'rgba(37, 99, 235, 0.16)';
+
+					// Smooth trapezoidal drift/delta shading between raw and conditioned
+					for (let k = 0; k < visIdx.length - 1; k++) {
+						const xr0 = rawXs[k];
+						const xn0 = condXs[k];
+						const xr1 = rawXs[k + 1];
+						const xn1 = condXs[k + 1];
+						if (xr0 === null || xn0 === null || xr1 === null || xn1 === null) continue;
+						const y0 = visY[k];
+						const y1 = visY[k + 1];
+						if (Math.abs(y1 - y0) > gapPx) continue;
+						ctx.fillStyle =
+							xn0 + xn1 >= xr0 + xr1 ? posFill : 'rgba(245, 158, 11, 0.20)';
+						ctx.beginPath();
+						ctx.moveTo(xr0, y0);
+						ctx.lineTo(xn0, y0);
+						ctx.lineTo(xn1, y1);
+						ctx.lineTo(xr1, y1);
+						ctx.closePath();
+						ctx.fill();
+					}
+					drawPolyline(ctx, rawXs, visY, '#64748B', 1.15, [3, 2], gapPx);
+					drawPolyline(ctx, condXs, visY, condColor, 1.5, null, gapPx);
 				}
-				drawPolyline(ctx, rawXs, visY, '#64748B', 1.15, [3, 2], gapPx);
-				drawPolyline(ctx, normXs, visY, '#1D4ED8', 1.5, null, gapPx);
 			} else if (st.id === 'phi_core') {
 				const vclArr = w.vclay ?? [];
 				const phiXs = visIdx.map((idx) => {
@@ -1153,6 +1288,7 @@
 		void useTvd;
 		void preset;
 		void qaqcCurve;
+		void qaqcLens;
 		void rhobScale;
 		void zoneDisplayMode;
 		void contextPaddingM;
@@ -1315,6 +1451,34 @@
 				(w.gas_flag?.[bestIdx] ?? 0) === 1 ||
 				(w.bvg?.[bestIdx] !== null && Number(w.bvg?.[bestIdx]) > 0.005);
 
+			const activeLens: WellSectionQaqcLens = w.qaqc_lens ?? qaqcLens ?? 'norm';
+			const qRaw = w.qaqc_raw?.[bestIdx] ?? null;
+			const qCond = (w.qaqc_cond ?? w.qaqc_norm)?.[bestIdx] ?? null;
+			const qDelta = w.qaqc_delta?.[bestIdx] ?? null;
+			const qStatus = w.qaqc_status?.[bestIdx] ?? null;
+			const qReasonMask = w.qaqc_reason_mask?.[bestIdx] ?? null;
+			const qConf = w.qaqc_conf?.[bestIdx] ?? null;
+			const qSigma = w.qaqc_sigma?.[bestIdx] ?? null;
+			let qStatusLabel: string | null = null;
+			let qReasonText: string | null = null;
+			if (preset === 'qaqc') {
+				if (activeLens === 'env_corr' || activeLens === 'env_delta') {
+					qStatusLabel = decodeEnvQcStatus(qStatus);
+					qReasonText = decodeEnvQcReason(qReasonMask);
+				} else if (activeLens === 'badhole_causes') {
+					qStatusLabel = (qReasonMask ?? qStatus ?? 0) > 0 ? 'Badhole' : 'Clean';
+					qReasonText = decodeBadholeCauses(qReasonMask ?? qStatus);
+				} else if (activeLens === 'bh_recon') {
+					qStatusLabel = (qStatus ?? 0) >= 1 ? 'Reconstructed' : 'Original';
+				} else if (activeLens === 'imputation') {
+					qStatusLabel = (qStatus ?? 0) >= 1 ? 'Imputed Gap' : 'Observed';
+				} else if (activeLens === 'net_stack') {
+					qStatusLabel = (qStatus ?? 0) >= 1 ? 'Modified' : 'Unchanged';
+				} else if (qCond !== null) {
+					qStatusLabel = 'Normalized';
+				}
+			}
+
 			return {
 				col,
 				isHovered: hoveredWellName === w.well_name,
@@ -1332,7 +1496,18 @@
 					perm: permVal,
 					drt: drtVal,
 					hafwl,
-					isGas
+					isGas,
+					qaqcCurve: w.qaqc_curve ?? qaqcCurve,
+					qaqcLens: activeLens,
+					qaqcCondCurve: w.qaqc_cond_curve ?? null,
+					qaqcRaw: qRaw,
+					qaqcCond: qCond,
+					qaqcDelta: qDelta,
+					qaqcStatus: qStatus,
+					qaqcStatusLabel: qStatusLabel,
+					qaqcReasonText: qReasonText,
+					qaqcConf: qConf,
+					qaqcSigma: qSigma
 				}
 			};
 		});
@@ -2041,11 +2216,42 @@
 				{ kind: 'dot', color: '#0F172A', label: 'RCA Core' }
 			);
 		} else if (preset === 'qaqc') {
-			items.push(
-				{ kind: 'dash', color: '#64748B', label: `${qaqcCurve} Raw` },
-				{ kind: 'line', color: '#1D4ED8', label: `${qaqcCurve} Normalized` },
-				{ kind: 'swatch', color: '#DC2626', label: 'Badhole' }
-			);
+			if (qaqcLens === 'env_corr' || qaqcLens === 'env_delta') {
+				items.push(
+					{ kind: 'dash', color: '#64748B', label: `${qaqcCurve} Raw` },
+					{ kind: 'line', color: '#0D9488', label: `${qaqcCurve} Env Corr` },
+					{ kind: 'swatch', color: '#2563EB', label: 'Corrected' },
+					{ kind: 'swatch', color: '#DC2626', label: 'Unreliable' }
+				);
+			} else if (qaqcLens === 'badhole_causes') {
+				items.push(
+					{ kind: 'swatch', color: '#DC2626', label: 'CALI Washout' },
+					{ kind: 'swatch', color: '#EA580C', label: 'High |DRHO|' },
+					{ kind: 'swatch', color: '#9333EA', label: 'Rugosity' },
+					{ kind: 'swatch', color: '#CA8A04', label: 'Standoff' }
+				);
+			} else if (qaqcLens === 'bh_recon') {
+				items.push(
+					{ kind: 'dash', color: '#64748B', label: `${qaqcCurve} Raw` },
+					{ kind: 'line', color: '#D97706', label: `${qaqcCurve} BH Recon` }
+				);
+			} else if (qaqcLens === 'imputation') {
+				items.push(
+					{ kind: 'dash', color: '#64748B', label: `${qaqcCurve} Raw` },
+					{ kind: 'line', color: '#0284C7', label: `${qaqcCurve} Imputed` }
+				);
+			} else if (qaqcLens === 'net_stack') {
+				items.push(
+					{ kind: 'dash', color: '#64748B', label: `${qaqcCurve} Raw` },
+					{ kind: 'line', color: '#4F46E5', label: `${qaqcCurve} Active Stack` }
+				);
+			} else {
+				items.push(
+					{ kind: 'dash', color: '#64748B', label: `${qaqcCurve} Raw` },
+					{ kind: 'line', color: '#1D4ED8', label: `${qaqcCurve} Normalized` },
+					{ kind: 'swatch', color: '#DC2626', label: 'Badhole' }
+				);
+			}
 		} else {
 			items.push(
 				{ kind: 'swatch', color: '#16A34A', label: 'Oil (BVO)' },
@@ -2664,53 +2870,100 @@
 										Zone: {r.zone}
 									</div>
 								{/if}
-								{#if r.gr !== null}
-									<div class="flex justify-between">
-										<span class="font-bold text-emerald-800">GR</span>
-										<span>{fmtNum(r.gr, 1)}</span>
-									</div>
-								{/if}
-								{#if r.rt !== null}
-									<div class="flex justify-between">
-										<span class="font-bold text-red-600">RT</span>
-										<span>{fmtNum(r.rt, 1)}</span>
-									</div>
-								{/if}
-								{#if r.phi !== null}
-									<div class="flex justify-between">
-										<span class="font-bold text-blue-700">{basisInfo.phi}</span>
-										<span>{fmtNum(r.phi, 3)}</span>
-									</div>
-								{/if}
-								{#if r.sw !== null}
-									<div class="flex justify-between">
-										<span class="font-bold text-slate-600">{basisInfo.sw}</span>
-										<span>{fmtNum(r.sw, 3)}</span>
-									</div>
-								{/if}
-								{#if r.bvo !== null}
-									<div class="flex justify-between">
-										<span class="font-bold text-emerald-700">{r.isGas ? 'BVG' : 'BVO'}</span>
-										<span>{fmtNum(r.bvo, 3)}</span>
-									</div>
-								{/if}
-								{#if r.shf !== null}
-									<div class="flex justify-between">
-										<span class="font-bold text-red-700">SHF</span>
-										<span>{fmtNum(r.shf, 3)}</span>
-									</div>
-								{/if}
-								{#if r.perm !== null}
-									<div class="flex justify-between">
-										<span class="font-bold text-teal-700">K</span>
-										<span>{fmtNum(r.perm, 1)}</span>
-									</div>
-								{/if}
-								{#if r.drt !== null}
-									<div class="flex justify-between">
-										<span class="font-bold text-indigo-700">DRT</span>
-										<span>{r.drt}</span>
-									</div>
+								{#if preset === 'qaqc'}
+									{#if r.qaqcRaw !== null}
+										<div class="flex justify-between">
+											<span class="font-bold text-slate-600">{r.qaqcCurve}</span>
+											<span>{fmtNum(r.qaqcRaw, 2)}</span>
+										</div>
+									{/if}
+									{#if r.qaqcCond !== null}
+										<div class="flex justify-between">
+											<span class="font-bold text-teal-700">Cond</span>
+											<span>{fmtNum(r.qaqcCond, 2)}</span>
+										</div>
+									{/if}
+									{#if r.qaqcDelta !== null}
+										<div class="flex justify-between">
+											<span class="font-bold text-blue-700">Δ</span>
+											<span>{r.qaqcDelta >= 0 ? '+' : ''}{fmtNum(r.qaqcDelta, 3)}</span>
+										</div>
+									{/if}
+									{#if r.qaqcConf !== null}
+										<div class="flex justify-between">
+											<span class="font-bold text-indigo-700">Conf</span>
+											<span>{fmtNum(r.qaqcConf, 2)}</span>
+										</div>
+									{/if}
+									{#if r.qaqcSigma !== null}
+										<div class="col-span-2 flex justify-between">
+											<span class="font-bold text-slate-600">±1σ</span>
+											<span>{fmtNum(r.qaqcSigma, 3)}</span>
+										</div>
+									{/if}
+									{#if r.qaqcStatusLabel}
+										<div
+											class="col-span-2 truncate border-t border-slate-100 pt-0.5 font-sans text-[7px] font-semibold {r.qaqcStatus === 2 || r.qaqcStatusLabel === 'Badhole'
+												? 'text-red-700'
+												: r.qaqcStatus === 1 || r.qaqcStatusLabel === 'Reconstructed' || r.qaqcStatusLabel === 'Imputed Gap'
+													? 'text-blue-700'
+													: 'text-emerald-700'}"
+										>
+											{r.qaqcStatusLabel}
+											{#if r.qaqcReasonText && r.qaqcReasonText !== 'Clean'}
+												· {r.qaqcReasonText}
+											{/if}
+										</div>
+									{/if}
+								{:else}
+									{#if r.gr !== null}
+										<div class="flex justify-between">
+											<span class="font-bold text-emerald-800">GR</span>
+											<span>{fmtNum(r.gr, 1)}</span>
+										</div>
+									{/if}
+									{#if r.rt !== null}
+										<div class="flex justify-between">
+											<span class="font-bold text-red-600">RT</span>
+											<span>{fmtNum(r.rt, 1)}</span>
+										</div>
+									{/if}
+									{#if r.phi !== null}
+										<div class="flex justify-between">
+											<span class="font-bold text-blue-700">{basisInfo.phi}</span>
+											<span>{fmtNum(r.phi, 3)}</span>
+										</div>
+									{/if}
+									{#if r.sw !== null}
+										<div class="flex justify-between">
+											<span class="font-bold text-slate-600">{basisInfo.sw}</span>
+											<span>{fmtNum(r.sw, 3)}</span>
+										</div>
+									{/if}
+									{#if r.bvo !== null}
+										<div class="flex justify-between">
+											<span class="font-bold text-emerald-700">{r.isGas ? 'BVG' : 'BVO'}</span>
+											<span>{fmtNum(r.bvo, 3)}</span>
+										</div>
+									{/if}
+									{#if r.shf !== null}
+										<div class="flex justify-between">
+											<span class="font-bold text-red-700">SHF</span>
+											<span>{fmtNum(r.shf, 3)}</span>
+										</div>
+									{/if}
+									{#if r.perm !== null}
+										<div class="flex justify-between">
+											<span class="font-bold text-teal-700">K</span>
+											<span>{fmtNum(r.perm, 1)}</span>
+										</div>
+									{/if}
+									{#if r.drt !== null}
+										<div class="flex justify-between">
+											<span class="font-bold text-indigo-700">DRT</span>
+											<span>{r.drt}</span>
+										</div>
+									{/if}
 								{/if}
 								{#if r.hafwl !== null}
 									<div class="col-span-2 flex justify-between border-t border-slate-100 pt-0.5">

@@ -148,7 +148,13 @@ export const FAMILIES: readonly FamilyDefinition[] = [
 		label: 'Multi-Well QAQC',
 		scope: 'multi-well',
 		group: 'Step 2 · Data & QAQC',
-		views: ['mw-distribution', 'mw-core-parity', 'mw-kh-parity', 'mw-missing-matrix']
+		views: [
+			'mw-distribution',
+			'mw-conditioning-audit',
+			'mw-core-parity',
+			'mw-kh-parity',
+			'mw-missing-matrix'
+		]
 	},
 	{
 		id: 'rock-typing-perm',
@@ -395,6 +401,11 @@ export const VIEW_META: Readonly<Record<CrossplotId, ViewMeta>> = {
 	'mw-missing-matrix': {
 		shortLabel: 'Missing Mtx',
 		description: 'Multi-well depth missingness matrix showing internal gaps, unlogged tails, and imputed runs.',
+		brush: 'none'
+	},
+	'mw-conditioning-audit': {
+		shortLabel: 'Audit',
+		description: 'Field-wide Conditioning Audit matrix and flagged depth intervals across Env Corr, Badhole, BH Recon, Imputation, Normalization, and Edits.',
 		brush: 'none'
 	},
 	'swirr-fit': {

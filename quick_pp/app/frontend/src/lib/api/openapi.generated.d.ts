@@ -1055,6 +1055,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/qaqc/projects/{project_id}/conditioning-audit": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Audit borehole environmental corrections, badhole causes, reconstruction, imputation, normalization, and edits across wells
+         * @description Return a unified curve-derived conditioning audit across project wells.
+         */
+        post: operations["audit_multi_well_conditioning_v1"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/qaqc/projects/{project_id}/kh-parity": {
         parameters: {
             query?: never;
@@ -8225,6 +8245,50 @@ export interface components {
             mfa_policy?: ("inherit" | "required" | "optional") | null;
             /** Name */
             name?: string | null;
+        };
+        /**
+         * ConditioningAuditRequest
+         * @description Request payload for unified multi-well conditioning audit.
+         */
+        ConditioningAuditRequest: {
+            /**
+             * Curves
+             * @description Canonical petrophysical curve set to audit.
+             */
+            curves?: string[];
+            /**
+             * Max Depth
+             * @description Optional maximum measured depth filter [m].
+             */
+            max_depth?: number | null;
+            /**
+             * Max Intervals Per Well
+             * @description Maximum contiguous flagged intervals returned per well.
+             * @default 60
+             */
+            max_intervals_per_well: number;
+            /**
+             * Min Depth
+             * @description Optional minimum measured depth filter [m].
+             */
+            min_depth?: number | null;
+            /**
+             * Stage
+             * @description Conditioning stage filter for interval extraction.
+             * @default all
+             * @enum {string}
+             */
+            stage: "all" | "env_corr" | "badhole" | "bh_recon" | "imputation" | "norm" | "edits";
+            /**
+             * Well Names
+             * @description Optional subset of well names; defaults to all wells in the project.
+             */
+            well_names?: string[] | null;
+            /**
+             * Zones
+             * @description Optional zone filter (matches ZONES curve values).
+             */
+            zones?: string[] | null;
         };
         /**
          * CoreBasisSummary
@@ -21356,9 +21420,38 @@ export interface components {
             pressure_systems?: string[] | null;
             /**
              * Qaqc Curve
-             * @description Active curve mnemonic for QAQC raw vs normalized comparison (e.g. GR, RHOB, NPHI, RT)
+             * @description Active curve mnemonic for QAQC comparison (e.g. GR, RHOB, NPHI, RT, DTC)
              */
             qaqc_curve?: string | null;
+            /**
+             * Qaqc Lens
+             * @description QAQC conditioning lens: 'norm' | 'env_corr' | 'env_delta' | 'bh_recon' | 'imputation' | 'badhole_causes' | 'net_stack'
+             */
+            qaqc_lens?: string | null;
+            /**
+             * Use Bh Recon
+             * @description Whether BH Recon curves are active when qaqc_lens == 'net_stack'
+             * @default false
+             */
+            use_bh_recon: boolean;
+            /**
+             * Use Env Corrected
+             * @description Whether *_ENV_CORR is active when qaqc_lens == 'net_stack'
+             * @default false
+             */
+            use_env_corrected: boolean;
+            /**
+             * Use Imputed Logs
+             * @description Whether *_IMP is active when qaqc_lens == 'net_stack'
+             * @default false
+             */
+            use_imputed_logs: boolean;
+            /**
+             * Use Normalized Logs
+             * @description Whether *_NORM is active when qaqc_lens == 'net_stack'
+             * @default false
+             */
+            use_normalized_logs: boolean;
             /** Well Names */
             well_names?: string[] | null;
             /**
@@ -25059,6 +25152,44 @@ export interface operations {
             cookie?: never;
         };
         requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    audit_multi_well_conditioning_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Target project ID */
+                project_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ConditioningAuditRequest"];
+            };
+        };
         responses: {
             /** @description Successful Response */
             200: {

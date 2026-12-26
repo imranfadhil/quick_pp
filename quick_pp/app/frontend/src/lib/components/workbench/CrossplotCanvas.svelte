@@ -103,6 +103,7 @@
 		type ImputationGapWindow
 	} from '$lib/utils/imputationQc';
 	import MissingDataMatrix from './MissingDataMatrix.svelte';
+	import MultiWellConditioningAuditPanel from './MultiWellConditioningAuditPanel.svelte';
 	import {
 		buildBulkVolumesQcPlot,
 		type BulkVolQcColorBy,
@@ -504,6 +505,7 @@
 			effectiveMode !== 'perm-buckles' &&
 			effectiveMode !== 'mw-core-parity' &&
 			effectiveMode !== 'mw-missing-matrix' &&
+			effectiveMode !== 'mw-conditioning-audit' &&
 			!(effectiveMode === 'imputation-qc' && workbench.imputationQcViewMode === 'matrix') &&
 			!isRtExplainView
 	);
@@ -2027,13 +2029,22 @@
 					? pd.norm_values
 					: cmpMode === 'corr' && pd.corr_values?.length === pd.values.length
 						? pd.corr_values
-						: null;
+						: cmpMode === 'imp' && pd.imp_values?.length === pd.values.length
+							? pd.imp_values
+							: cmpMode === 'bh_recon' &&
+								  pd.bh_recon_values?.length === pd.values.length
+								? pd.bh_recon_values
+								: null;
 			const overlayName =
 				cmpMode === 'norm'
 					? qaqc?.norm_curve || `${curveName}_NORM`
 					: cmpMode === 'corr'
-						? qaqc?.corr_curve || `${curveName}_CORR`
-						: null;
+						? qaqc?.corr_curve || `${curveName}_ENV_CORR`
+						: cmpMode === 'imp'
+							? qaqc?.imp_curve || `${curveName}_IMP`
+							: cmpMode === 'bh_recon'
+								? qaqc?.bh_recon_curve || `${curveName} (BH Recon)`
+								: null;
 
 			const fSt = qaqc?.field_stats?.[curveName];
 
@@ -14563,7 +14574,8 @@
 			mode === 'permeability-comparison' ||
 			mode === 'perm-buckles' ||
 			mode === 'mw-core-parity' ||
-			mode === 'mw-missing-matrix'
+			mode === 'mw-missing-matrix' ||
+			mode === 'mw-conditioning-audit'
 		)
 			return;
 		void wellData.visibleIndices;
@@ -15557,16 +15569,12 @@
 			// Promote dense marker-only scatter clouds (>2,000 points) to WebGL scattergl
 			// so student laptops stay responsive on 5k-30k sample crossplots while keeping
 			// small traces, lines, fills, text labels, and publication SVG export unchanged.
-			const renderTraces = traces.map((t: any) =>{
+			const renderTraces = traces.map((t: any) => {
 				return t &&
 					t.type === 'scatter' &&
 					t.mode === 'markers' &&
 					!t.fill &&
 					Array.isArray(t.x) &&
-					t.x.length > 2000
-					? { ...t, type: 'scattergl' }
-					: t;
-			});
 			untrack(() =>
 				PlotlyLib.react(plotEl, renderTraces, layout, {
 					responsive: true,
@@ -19159,6 +19167,7 @@
 		effectiveMode === 'perm-buckles' ||
 		effectiveMode === 'mw-core-parity' ||
 		effectiveMode === 'mw-missing-matrix' ||
+		effectiveMode === 'mw-conditioning-audit' ||
 		(effectiveMode === 'imputation-qc' && workbench.imputationQcViewMode === 'matrix') ||
 		isRtExplainView
 			? 'none'
@@ -19205,6 +19214,8 @@
 		<div class="min-h-0 flex-1"><RtExplainabilityCanvas /></div>
 	{:else if effectiveMode === 'mw-core-parity'}
 		<div class="min-h-0 flex-1 overflow-hidden"><MultiWellCoreParityRightPanel /></div>
+	{:else if effectiveMode === 'mw-conditioning-audit'}
+		<div class="min-h-0 flex-1 overflow-hidden"><MultiWellConditioningAuditPanel /></div>
 	{/if}
 
 	{#if projectData.selectedScalPointIds.length > 0}

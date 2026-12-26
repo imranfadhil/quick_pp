@@ -10,6 +10,7 @@
 		type WellDatumResolution,
 		type WellDeviationBadge,
 		type WellSectionPreset,
+		type WellSectionQaqcLens,
 		type WellSectionWellData
 	} from '$lib/utils/multiWellSection';
 
@@ -56,6 +57,7 @@
 			}
 		>;
 		preset: WellSectionPreset;
+		qaqcLens?: WellSectionQaqcLens;
 		axisWidth: number;
 		totalWidth: number;
 		activeZoneLabel: string;
@@ -73,6 +75,7 @@
 		datumOffsets,
 		wellKpis,
 		preset,
+		qaqcLens = 'norm',
 		axisWidth,
 		totalWidth,
 		activeZoneLabel,
@@ -296,12 +299,81 @@
 							kh:{kpi?.kh !== null && kpi?.kh !== undefined ? (kpi.kh >= 1000 ? `${(kpi.kh / 1000).toFixed(1)}k` : kpi.kh.toFixed(0)) : '—'}
 						</span>
 					{:else if preset === 'qaqc'}
-						<span title="Badhole fraction">
-							BH:{kpi?.badholePct !== null && kpi?.badholePct !== undefined ? `${kpi.badholePct.toFixed(1)}%` : '—'}
-						</span>
-						<span class="font-semibold text-blue-700">
-							{w.qaqc_norm?.some((v) => v !== null) ? 'Norm ✓' : 'Raw'}
-						</span>
+						{@const activeLens = w.qaqc_lens ?? qaqcLens}
+						{@const stArr = w.qaqc_status ?? []}
+						{@const nSt = stArr.length}
+						{#if activeLens === 'env_corr' || activeLens === 'env_delta'}
+							{@const corrN = stArr.filter((s) => s === 1 || s === 2).length}
+							{@const unrelN = stArr.filter((s) => s === 2).length}
+							<span
+								class="font-semibold text-teal-700"
+								title="Fraction of samples modified or flagged by environmental correction"
+							>
+								Corr:{nSt > 0 ? `${((corrN * 100) / nSt).toFixed(0)}%` : '—'}
+							</span>
+							<span
+								class="font-semibold {unrelN > 0 ? 'text-red-700' : w.qaqc_cond_curve ? 'text-emerald-700' : 'text-[var(--text-muted)]'}"
+								title={w.qaqc_cond_curve ? `${w.qaqc_cond_curve} — Unreliable sample fraction` : 'No *_ENV_CORR curve on this well'}
+							>
+								{!w.qaqc_cond_curve
+									? 'No Env'
+									: unrelN > 0
+										? `Unrel:${((unrelN * 100) / nSt).toFixed(0)}%`
+										: 'Env ✓'}
+							</span>
+						{:else if activeLens === 'bh_recon'}
+							{@const recN = stArr.filter((s) => s >= 1).length}
+							<span title="Badhole fraction">
+								BH:{kpi?.badholePct !== null && kpi?.badholePct !== undefined ? `${kpi.badholePct.toFixed(1)}%` : '—'}
+							</span>
+							<span class="font-semibold {w.qaqc_cond_curve ? 'text-amber-700' : 'text-[var(--text-muted)]'}">
+								{w.qaqc_cond_curve ? `Rec:${nSt > 0 ? ((recN * 100) / nSt).toFixed(0) : 0}%` : 'No Rec'}
+							</span>
+						{:else if activeLens === 'imputation'}
+							{@const impN = stArr.filter((s) => s >= 1).length}
+							<span title="Imputed gap sample fraction">
+								Imp:{nSt > 0 ? `${((impN * 100) / nSt).toFixed(1)}%` : '—'}
+							</span>
+							<span class="font-semibold {w.qaqc_cond_curve ? 'text-sky-700' : 'text-[var(--text-muted)]'}">
+								{w.qaqc_cond_curve ? 'IMP ✓' : 'No IMP'}
+							</span>
+						{:else if activeLens === 'badhole_causes'}
+							{@const caliN = stArr.filter((s) => (s & 1) !== 0).length}
+							{@const drhoN = stArr.filter((s) => (s & 2) !== 0).length}
+							{@const rugN = stArr.filter((s) => (s & 4) !== 0).length}
+							{@const stndN = stArr.filter((s) => (s & 8) !== 0).length}
+							{@const topCause =
+								caliN + drhoN + rugN + stndN === 0
+									? 'Clean'
+									: caliN >= drhoN && caliN >= rugN && caliN >= stndN
+										? 'CALI'
+										: drhoN >= rugN && drhoN >= stndN
+											? 'DRHO'
+											: rugN >= stndN
+												? 'RUG'
+												: 'STND'}
+							<span title="Badhole fraction">
+								BH:{kpi?.badholePct !== null && kpi?.badholePct !== undefined ? `${kpi.badholePct.toFixed(1)}%` : '—'}
+							</span>
+							<span class="font-semibold {topCause === 'Clean' ? 'text-emerald-700' : 'text-red-700'}">
+								{topCause}
+							</span>
+						{:else if activeLens === 'net_stack'}
+							{@const modN = stArr.filter((s) => s >= 1).length}
+							<span title="Samples modified by active conditioning stack">
+								Mod:{nSt > 0 ? `${((modN * 100) / nSt).toFixed(0)}%` : '—'}
+							</span>
+							<span class="font-semibold {w.qaqc_cond_curve ? 'text-indigo-700' : 'text-[var(--text-muted)]'}">
+								{w.qaqc_cond_curve ? 'Stack ✓' : 'Raw'}
+							</span>
+						{:else}
+							<span title="Badhole fraction">
+								BH:{kpi?.badholePct !== null && kpi?.badholePct !== undefined ? `${kpi.badholePct.toFixed(1)}%` : '—'}
+							</span>
+							<span class="font-semibold text-blue-700">
+								{w.qaqc_norm?.some((v) => v !== null) ? 'Norm ✓' : 'Raw'}
+							</span>
+						{/if}
 					{:else if preset === 'geological'}
 						<span title="Shallowest Top">
 							Top:{kpi?.topDepth !== null && kpi?.topDepth !== undefined ? `${depthFromMeters(kpi.topDepth, depthDisplay.unit).toFixed(0)}${depthDisplay.unit}` : '—'}
