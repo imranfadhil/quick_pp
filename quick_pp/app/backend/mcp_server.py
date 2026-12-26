@@ -49,9 +49,11 @@ from quick_pp.machine_learning.feature_engineering import (
     apparent_matrix_density,
     coal_flagging,
     coal_flagging_from_df,
+    evaluate_tight_streak_flagging,
     gas_xover,
     mn_lithology_parameters,
     tight_streak_flagging,
+    tight_streak_flagging_from_df,
 )
 from quick_pp.machine_learning.feature_engineering import (
     density_porosity as fe_density_porosity,
@@ -921,10 +923,6 @@ def tool_run_well_qaqc(
     coal_count = 0
     if "RHOB" in df.columns:
         rhob_s = pd.to_numeric(df["RHOB"], errors="coerce")
-        t_flag = tight_streak_flagging(rhob_s, df.get("RT"))
-        out_df["TIGHT_FLAG"] = t_flag
-        save_cols.append("TIGHT_FLAG")
-        tight_count = int((t_flag >= 1.0).sum())
         if "NPHI" in df.columns:
             c_mask, _ = coal_flagging_from_df(
                 df,
@@ -938,6 +936,20 @@ def tool_run_well_qaqc(
             out_df["COAL_FLAG"] = c_flag
             save_cols.append("COAL_FLAG")
             coal_count = int((c_flag >= 1.0).sum())
+            has_dtc = any(c in df.columns for c in ("DTC", "DT", "DTCO", "DT4P"))
+            t_mask, _, _ = tight_streak_flagging_from_df(
+                df,
+                dtc_max=62.0 if has_dtc else None,
+                sonic_candidate=has_dtc,
+                gr_shale_nphi_min=0.12,
+                coal_mask=c_mask,
+            )
+            t_flag = t_mask.astype(float)
+        else:
+            t_flag = tight_streak_flagging(rhob_s, df.get("RT"))
+        out_df["TIGHT_FLAG"] = t_flag
+        save_cols.append("TIGHT_FLAG")
+        tight_count = int((t_flag >= 1.0).sum())
 
     # 3. Hydrocarbon Correction on NPHI/RHOB crossplot
     hc_summary: Dict[str, Any] = {"applied": False}
@@ -1344,6 +1356,18 @@ def tool_evaluate_with_conformal_bounds(
     depths_v = pd.to_numeric(sub["DEPTH"], errors="coerce").to_numpy(dtype=float)
 
     # 1. Physics Feature Engineering
+    coal_feat = coal_flagging(nphi_v, rhob_v, gr=gr_v, rt=rt_v, dtc=dtc_v)
+    tight_mask_feat, _, _ = evaluate_tight_streak_flagging(
+        nphi=nphi_v,
+        rhob=rhob_v,
+        gr=gr_v,
+        gr_shale_nphi_min=0.12,
+        rt=rt_v,
+        dtc=dtc_v,
+        dtc_max=62.0 if dtc_v is not None else None,
+        sonic_candidate=dtc_v is not None,
+        coal_mask=np.asarray(coal_feat, dtype=float) >= 0.5,
+    )
     feat_df = pd.DataFrame(
         {
             "GR": gr_v,
@@ -1354,8 +1378,8 @@ def tool_evaluate_with_conformal_bounds(
             "GAS_XOVER": gas_xover(rhob_v, nphi_v),
             "RHOMA_APP": apparent_matrix_density(rhob_v, nphi_v),
             "AI": acoustic_impedance_feature(rhob_v, dtc_v),
-            "TIGHT_FLAG": tight_streak_flagging(rhob_v, rt_v),
-            "COAL_FLAG": coal_flagging(nphi_v, rhob_v, gr=gr_v, rt=rt_v, dtc=dtc_v),
+            "TIGHT_FLAG": tight_mask_feat.astype(float),
+            "COAL_FLAG": coal_feat,
         }
     )
     m_lith, n_lith = mn_lithology_parameters(rhob_v, nphi_v, dtc_v)

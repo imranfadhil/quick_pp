@@ -323,6 +323,9 @@
 
 	let tightSummary = $state<{
 		candidates: number;
+		sonic_candidates?: number;
+		rescued_badhole_tight?: number;
+		barite_pef_inferred?: boolean;
 		rejected_badhole: number;
 		rejected_gr: number;
 		rejected_pef: number;
@@ -330,13 +333,17 @@
 		rejected_dtc: number;
 		base_count: number;
 		final_count: number;
+		litho_mode?: string;
+		mean_cement_fraction?: number | null;
 		mineral_counts?: Record<string, number>;
 		guards_active?: {
 			badhole?: boolean;
 			gr?: boolean;
+			gr_shale_nphi?: boolean;
 			pef?: boolean;
 			rt?: boolean;
 			dtc?: boolean;
+			sonic_candidate?: boolean;
 		};
 	} | null>(null);
 
@@ -858,12 +865,25 @@
 	});
 
 	function toggleMineral(m: string) {
+		workbench.lithoParams.mineralPreset = 'standard';
 		if (workbench.lithoParams.minerals.includes(m)) {
 			if (workbench.lithoParams.minerals.length <= 1) return;
 			workbench.lithoParams.minerals = workbench.lithoParams.minerals.filter((x) => x !== m);
 		} else {
 			workbench.lithoParams.minerals = [...workbench.lithoParams.minerals, m];
 		}
+	}
+
+	function applyMultiMineralPreset(preset: 'standard' | 'brent_subarkose_calcite_4log') {
+		workbench.lithoParams.mineralPreset = preset;
+		if (preset === 'brent_subarkose_calcite_4log') {
+			workbench.lithoParams.minerals = ['QUARTZ', 'CALCITE', 'SHALE'];
+			const logs4 = ['GR', 'NPHI', 'RHOB', 'DTC'].filter((k) => inputLogLoaded(k));
+			workbench.lithoParams.inputLogs = logs4.length > 0 ? logs4 : ['GR', 'NPHI', 'RHOB', 'DTC'];
+			workbench.lithoParams.drySandRhob = 2.64;
+			workbench.lithoParams.drySandNphi = -0.02;
+		}
+		executeLithoPoro(false);
 	}
 
 	/** Mirrors the backend alias resolution: raw, hydrocarbon-corrected, or enhanced curve. */
@@ -885,6 +905,7 @@
 	});
 
 	function toggleInputLog(mnemonic: string) {
+		workbench.lithoParams.mineralPreset = 'standard';
 		const current = workbench.lithoParams.inputLogs;
 		workbench.lithoParams.inputLogs = current.includes(mnemonic)
 			? current.filter((x) => x !== mnemonic)
@@ -1301,16 +1322,25 @@
 			coal_dtc_min: lp.coalDtcMin ?? 105,
 			enable_tight_flagging: lp.enableTightFlagging ?? false,
 			tight_mineral: lp.tightMineral ?? 'CALCITE',
+			tight_litho_mode: lp.tightLithoMode ?? 'replace_matrix',
+			tight_cement_fraction: lp.tightCementFraction ?? 0.35,
+			tight_cement_max_fraction: lp.tightCementMaxFraction ?? 0.45,
 			tight_rhob_min: lp.tightRhobMin ?? 2.66,
 			tight_nphi_max: lp.tightNphiMax ?? 0.1,
 			tight_rhomaa_min: lp.tightRhomaaMin ?? 2.68,
 			tight_exclude_badhole: lp.tightExcludeBadhole ?? true,
 			tight_gr_max: lp.tightUseGrGuard ? (lp.tightGrMax ?? 75) : null,
+			tight_gr_shale_nphi_min:
+				lp.tightUseGrGuard && lp.tightUseGrShaleNphi ? (lp.tightGrShaleNphiMin ?? 0.12) : null,
 			tight_pef_min: lp.tightUsePefGuard ? (lp.tightPefMin ?? 2.6) : null,
 			tight_rt_min: lp.tightUseRtGuard ? (lp.tightRtMin ?? 5.0) : null,
-			tight_dtc_max: lp.tightUseDtcGuard ? (lp.tightDtcMax ?? 65) : null,
+			tight_dtc_max:
+				lp.tightUseDtcGuard || lp.tightSonicCandidate ? (lp.tightDtcMax ?? 62) : null,
+			tight_sonic_candidate: lp.tightSonicCandidate ?? false,
+			tight_rhob_sonic_min: lp.tightRhobSonicMin ?? 2.52,
 			tight_bridge_gap: Math.round(lp.tightBridgeGap ?? 1),
 			tight_force_zero_phi: lp.tightForceZeroPhi ?? false,
+			tight_sonic_poro_cap: lp.tightSonicPoroCap ?? false,
 			badhole_treatment: lp.badholeTreatment,
 			badhole_rhob_method: workbench.badholeRhobParams.method,
 			badhole_rhob_include_nphi:
@@ -1470,6 +1500,8 @@
 						gr_clean: lp.grClean,
 						gr_clay: lp.grClay,
 						minerals: lp.minerals,
+						mineral_preset:
+							lp.model === 'multi_mineral' ? (lp.mineralPreset ?? 'standard') : 'standard',
 						input_logs: lp.model === 'multi_mineral' ? lp.inputLogs : undefined,
 						phi_max: lp.model === 'multi_mineral' ? lp.phiMax : undefined,
 						linearize_pef: lp.model === 'multi_mineral' ? lp.linearizePef : undefined,
@@ -3240,6 +3272,37 @@
 
 		<ParameterSection title="Endpoint Parameters (NPHI / RHOB / Vsh)" badge="Live Crossplot & Tracks">
 			{#if workbench.lithoParams.model === 'multi_mineral'}
+				<div class="mb-2 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] p-1.5">
+					<div class="mb-1 flex items-center justify-between text-[10.5px] font-medium text-[var(--text-secondary)]">
+						<label for="mm-preset-select">Mineral Preset</label>
+						<span class="mono-num text-[9.5px] text-[var(--text-muted)]">
+							{workbench.lithoParams.mineralPreset === 'brent_subarkose_calcite_4log'
+								? '5 eqs / 4 unknowns'
+								: 'Config defaults'}
+						</span>
+					</div>
+					<select
+						id="mm-preset-select"
+						value={workbench.lithoParams.mineralPreset ?? 'standard'}
+						onchange={(e) =>
+							applyMultiMineralPreset(
+								(e.currentTarget as HTMLSelectElement).value as
+									| 'standard'
+									| 'brent_subarkose_calcite_4log'
+							)}
+						class="h-6.5 w-full rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 py-0 text-[11px] font-medium text-[var(--text-primary)]"
+					>
+						<option value="standard">Standard (Custom Minerals &amp; Logs)</option>
+						<option value="brent_subarkose_calcite_4log">
+							4-Log Sub-Arkose + Calcite (GR/NPHI/RHOB/DTC, No PEF)
+						</option>
+					</select>
+					{#if workbench.lithoParams.mineralPreset === 'brent_subarkose_calcite_4log'}
+						<p class="mt-1 text-[9.5px] leading-snug text-[var(--text-secondary)]">
+							Parsimonious 3-solid + fluid model: Sub-Arkose host (2.64 g/cc, 57.5 µs/ft), Calcite (2.71 g/cc, 47.5 µs/ft), Shale. Excludes barite-prone PEF.
+						</p>
+					{/if}
+				</div>
 				<div class="mb-1.5 flex items-center justify-between text-[11px] font-medium text-[var(--text-secondary)]">
 					<span>Active Minerals:</span>
 					<span class="mono-num text-[10px] text-[var(--text-muted)]">
@@ -4047,8 +4110,9 @@
 
 				{#if workbench.lithoParams.enableTightFlagging}
 					<div class="mt-1 grid grid-cols-[1fr_132px] items-center gap-x-2 py-0.5">
-						<span class="text-xs font-medium text-[var(--text-primary)]">Cement Mineral</span>
+						<label for="tight-mineral-select" class="text-xs font-medium text-[var(--text-primary)]">Cement Mineral</label>
 						<select
+							id="tight-mineral-select"
 							bind:value={workbench.lithoParams.tightMineral}
 							onchange={() => executeLithoPoro(false)}
 							class="h-6.5 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 py-0 text-[11px] font-medium text-[var(--text-primary)]"
@@ -4062,6 +4126,46 @@
 							<option value="AUTO">Auto (RHOMAA + PEF)</option>
 						</select>
 					</div>
+					<div class="mt-1 grid grid-cols-[1fr_132px] items-center gap-x-2 py-0.5">
+						<label for="tight-litho-mode-select" class="text-xs font-medium text-[var(--text-primary)]">Matrix Partition</label>
+						<select
+							id="tight-litho-mode-select"
+							bind:value={workbench.lithoParams.tightLithoMode}
+							onchange={() => executeLithoPoro(false)}
+							class="h-6.5 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 py-0 text-[11px] font-medium text-[var(--text-primary)]"
+						>
+							<option value="replace_matrix">Replace Matrix (100%)</option>
+							<option value="pore_filling_fixed">Pore-Fill (Fixed IGV)</option>
+							<option value="pore_filling_sonic_density">Pore-Fill (Sonic-Density)</option>
+							<option value="keep">Flag Only (Keep Litho)</option>
+						</select>
+					</div>
+					{#if workbench.lithoParams.tightLithoMode === 'pore_filling_fixed' || workbench.lithoParams.tightLithoMode === 'pore_filling_sonic_density'}
+						<NumericScrubber
+							label={workbench.lithoParams.tightLithoMode === 'pore_filling_sonic_density'
+								? 'Fallback IGV Cement Frac'
+								: 'Fixed IGV Cement Frac'}
+							bind:value={workbench.lithoParams.tightCementFraction}
+							unit="v/v"
+							min={0.05}
+							max={1.0}
+							step={0.05}
+							decimals={2}
+							onrun={() => executeLithoPoro(false)}
+						/>
+					{/if}
+					{#if workbench.lithoParams.tightLithoMode === 'pore_filling_sonic_density'}
+						<NumericScrubber
+							label="Max Cement Frac (IGV Cap)"
+							bind:value={workbench.lithoParams.tightCementMaxFraction}
+							unit="v/v"
+							min={0.15}
+							max={1.0}
+							step={0.05}
+							decimals={2}
+							onrun={() => executeLithoPoro(false)}
+						/>
+					{/if}
 					<NumericScrubber
 						label="Min Bulk Density (RHOB)"
 						bind:value={workbench.lithoParams.tightRhobMin}
@@ -4133,6 +4237,30 @@
 								decimals={0}
 								onrun={() => executeLithoPoro(false)}
 							/>
+							<label
+								class="ml-4 flex items-center gap-2 py-0.5 text-[11px] font-medium cursor-pointer text-[var(--text-secondary)]"
+								title="Reject high-GR rows only when NPHI confirms shale hydrogen content, preserving low-NPHI micaceous/arkosic cemented sandstones"
+							>
+								<input
+									type="checkbox"
+									bind:checked={workbench.lithoParams.tightUseGrShaleNphi}
+									onchange={() => executeLithoPoro(false)}
+									class="h-3.5 w-3.5 rounded-xs border-[var(--border-hairline)] text-sky-700"
+								/>
+								<span>Confirm Shale via NPHI (Micaceous-Safe)</span>
+							</label>
+							{#if workbench.lithoParams.tightUseGrShaleNphi}
+								<NumericScrubber
+									label="Min Shale NPHI for GR Guard"
+									bind:value={workbench.lithoParams.tightGrShaleNphiMin}
+									unit="v/v"
+									min={0.05}
+									max={0.3}
+									step={0.01}
+									decimals={2}
+									onrun={() => executeLithoPoro(false)}
+								/>
+							{/if}
 						{/if}
 						<label class="flex items-center gap-2 py-0.5 text-xs font-medium cursor-pointer">
 							<input
@@ -4185,7 +4313,19 @@
 							/>
 							<span>Require Fast Sonic (Max DTC Guard)</span>
 						</label>
-						{#if workbench.lithoParams.tightUseDtcGuard}
+						<label
+							class="flex items-center gap-2 py-0.5 text-xs font-medium cursor-pointer"
+							title="Also promote fast-sonic dense beds (DTC ≤ Max DTC, NPHI ≤ Max NPHI, RHOB ≥ Min Sonic RHOB) to catch K-feldspar-bearing calcite doggers with RHOB < 2.66 g/cc"
+						>
+							<input
+								type="checkbox"
+								bind:checked={workbench.lithoParams.tightSonicCandidate}
+								onchange={() => executeLithoPoro(false)}
+								class="h-3.5 w-3.5 rounded-xs border-[var(--border-hairline)] text-sky-700"
+							/>
+							<span>Sonic-Density Cement Candidate (DTC + RHOB)</span>
+						</label>
+						{#if workbench.lithoParams.tightUseDtcGuard || workbench.lithoParams.tightSonicCandidate}
 							<NumericScrubber
 								label="Max DTC"
 								bind:value={workbench.lithoParams.tightDtcMax}
@@ -4194,6 +4334,18 @@
 								max={90}
 								step={1}
 								decimals={0}
+								onrun={() => executeLithoPoro(false)}
+							/>
+						{/if}
+						{#if workbench.lithoParams.tightSonicCandidate}
+							<NumericScrubber
+								label="Min RHOB (Sonic Candidate)"
+								bind:value={workbench.lithoParams.tightRhobSonicMin}
+								unit="g/cc"
+								min={2.3}
+								max={2.8}
+								step={0.01}
+								decimals={2}
 								onrun={() => executeLithoPoro(false)}
 							/>
 						{/if}
@@ -4209,6 +4361,20 @@
 							/>
 							<span>Force Φ = 0 in Tight Streaks</span>
 						</label>
+						{#if !workbench.lithoParams.tightForceZeroPhi}
+							<label
+								class="flex items-center gap-2 py-0.5 text-xs font-medium cursor-pointer"
+								title="Cap tight-streak PHIT/PHIE by Raymer-Hunt-Gardner sonic porosity when DTC is available to prevent shoulder-averaged RHOB phantom porosity"
+							>
+								<input
+									type="checkbox"
+									bind:checked={workbench.lithoParams.tightSonicPoroCap}
+									onchange={() => executeLithoPoro(false)}
+									class="h-3.5 w-3.5 rounded-xs border-[var(--border-hairline)] text-sky-700"
+								/>
+								<span>Cap Tight Φ by Sonic Porosity (RHG)</span>
+							</label>
+						{/if}
 					</div>
 				{/if}
 
@@ -4223,6 +4389,15 @@
 						<div class="mono-num mt-0.5 flex flex-wrap gap-x-2 gap-y-0.5 text-[9.5px] text-sky-900">
 							{#if tightSummary.candidates > 0}
 								<span>Cand: {tightSummary.candidates}</span>
+							{/if}
+							{#if (tightSummary.sonic_candidates ?? 0) > 0}
+								<span class="text-emerald-700">+{tightSummary.sonic_candidates} sonic</span>
+							{/if}
+							{#if (tightSummary.rescued_badhole_tight ?? 0) > 0}
+								<span class="text-emerald-700">+{tightSummary.rescued_badhole_tight} rescued BH</span>
+							{/if}
+							{#if tightSummary.barite_pef_inferred}
+								<span class="text-amber-700">barite PEF skipped</span>
 							{/if}
 							{#if tightSummary.rejected_badhole > 0}
 								<span class="text-amber-700">-{tightSummary.rejected_badhole} badhole</span>
@@ -4240,11 +4415,16 @@
 								<span class="text-amber-700">-{tightSummary.rejected_dtc} slow-DTC</span>
 							{/if}
 						</div>
-						{#if tightSummary.mineral_counts && Object.keys(tightSummary.mineral_counts).length > 0}
+						{#if (tightSummary.mineral_counts && Object.keys(tightSummary.mineral_counts).length > 0) || tightSummary.mean_cement_fraction != null}
 							<div class="mono-num mt-0.5 flex flex-wrap gap-x-2 text-[9px] text-sky-800">
-								{#each Object.entries(tightSummary.mineral_counts) as [mName, mCnt]}
-									<span>{mName}: {mCnt}</span>
-								{/each}
+								{#if tightSummary.mineral_counts}
+									{#each Object.entries(tightSummary.mineral_counts) as [mName, mCnt]}
+										<span>{mName}: {mCnt}</span>
+									{/each}
+								{/if}
+								{#if tightSummary.mean_cement_fraction != null}
+									<span>mean f_cem: {(tightSummary.mean_cement_fraction * 100).toFixed(0)}%</span>
+								{/if}
 							</div>
 						{/if}
 					</div>

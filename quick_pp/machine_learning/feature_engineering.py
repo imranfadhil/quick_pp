@@ -15,6 +15,13 @@ try:
 except ImportError:
     SMOTE = None  # type: ignore[assignment,misc]
 
+from quick_pp.constants import (
+    KFELD_MATRIX_DTC_US_FT,
+    KFELD_MATRIX_RHOB_GCC,
+    QUARTZ_MATRIX_DTC_US_FT,
+    QUARTZ_MATRIX_RHOB_GCC,
+    TIGHT_CEMENT_DTC_US_FT,
+)
 from quick_pp.rock_type import estimate_vsh_gr, find_cutoffs, rock_typing
 
 
@@ -796,6 +803,13 @@ TIGHT_CEMENT_MINERALS = (
     "AUTO",
 )
 
+TIGHT_LITHO_MODES = (
+    "replace_matrix",
+    "pore_filling_fixed",
+    "pore_filling_sonic_density",
+    "keep",
+)
+
 
 def _normalize_tight_mineral(mineral: Optional[str], default: str = "CALCITE") -> str:
     """Normalize tight-streak cement mineral selector into canonical uppercase token."""
@@ -825,6 +839,256 @@ def _normalize_tight_mineral(mineral: Optional[str], default: str = "CALCITE") -
     return default if default in TIGHT_CEMENT_MINERALS else "CALCITE"
 
 
+def _normalize_tight_litho_mode(
+    mode: Optional[str], default: str = "replace_matrix"
+) -> str:
+    """Normalize tight-streak lithology partitioning mode into canonical token."""
+    raw = str(mode or "").strip().lower()
+    aliases = {
+        "replace": "replace_matrix",
+        "full": "replace_matrix",
+        "binary": "replace_matrix",
+        "fixed": "pore_filling_fixed",
+        "igv": "pore_filling_fixed",
+        "pore_filling": "pore_filling_fixed",
+        "sonic_density": "pore_filling_sonic_density",
+        "rhob_dtc": "pore_filling_sonic_density",
+        "none": "keep",
+        "keep_litho": "keep",
+    }
+    raw = aliases.get(raw, raw)
+    if raw in TIGHT_LITHO_MODES:
+        return raw
+    return default if default in TIGHT_LITHO_MODES else "replace_matrix"
+
+
+def estimate_pore_filling_cement_fraction(
+    rhob,
+    dtc=None,
+    vclay=None,
+    mineral: str = "CALCITE",
+    mode: str = "pore_filling_fixed",
+    fixed_fraction: float = 0.35,
+    min_fraction: float = 0.10,
+    max_fraction: float = 0.45,
+    host_rhob: float = 2.65,
+    host_dtc: Optional[float] = None,
+    clay_rhob: float = 2.70,
+    clay_dtc: float = 120.0,
+    fluid_rhob: float = 1.0,
+    fluid_dtc: float = 189.0,
+) -> np.ndarray:
+    """Estimate non-clay solid cement fraction ``f_cem`` in flagged tight-cement streaks.
+
+    Supports three partitioning modes for the non-clay solid matrix ``(1 - VCLAY)``:
+
+    - ``replace_matrix``: Full replacement ``f_cem = 1.0`` (pure limestone/evaporite
+      streaks or extreme quartz-replacement layers).
+    - ``pore_filling_fixed``: Fixed pre-compactional intergranular cement fraction
+      ``fixed_fraction`` (default ``0.35``, matching typical 30–40% intergranular
+      volume in eogenetic/recrystallized calcite-cemented Brent sandstones).
+    - ``pore_filling_sonic_density``: Closed-form 2×2 bulk-density and Wyllie
+      (1956) time-average slowness solution for ``(x = (1 - phi) * f_cem, phi)`` at
+      fixed ``VCLAY``, clipped to ``[min_fraction, max_fraction]``, with automatic
+      fallback to ``fixed_fraction`` where ``DTC`` is absent, non-finite, or the
+      cement mineral lacks acoustic-density separation from the host sandstone.
+
+    Args:
+        rhob (array-like): Bulk density log [g/cc].
+        dtc (array-like, optional): Compressional slowness log [us/ft].
+        vclay (array-like, optional): Dry-clay solid fraction [v/v of solid matrix].
+        mineral (str, optional): Target cement mineral token (e.g. ``'CALCITE'``).
+        mode (str, optional): Partition mode (``'replace_matrix'``,
+            ``'pore_filling_fixed'``, ``'pore_filling_sonic_density'``, ``'keep'``).
+        fixed_fraction (float, optional): Fixed IGV cement fraction [v/v] used for
+            fixed-IGV mode and as the sonic-density fallback. Defaults to ``0.35``.
+        min_fraction (float, optional): Lower bound [v/v] for sonic-density cement
+            fraction. Defaults to ``0.10``.
+        max_fraction (float, optional): Upper bound [v/v] for sonic-density cement
+            fraction (default ``0.45`` per Beard & Weyl 1973 initial sand IGV; raise
+            up to ``1.0`` for grain-replacive carbonate beds).
+        host_rhob (float, optional): Host sandstone dry matrix density [g/cc].
+            Defaults to ``2.65`` (set ``2.64`` for sub-arkosic Brent sandstones).
+        host_dtc (float, optional): Host sandstone matrix slowness [us/ft]. When
+            omitted, inferred from ``host_rhob`` along the quartz–K-feldspar mixing
+            line (``55.5 us/ft`` at ``2.65 g/cc``, ``~57.0 us/ft`` at ``2.64 g/cc``).
+        clay_rhob (float, optional): Dry clay matrix density [g/cc]. Defaults to ``2.70``.
+        clay_dtc (float, optional): Clay/shale matrix slowness [us/ft]. Defaults to ``120.0``.
+        fluid_rhob (float, optional): Pore fluid density [g/cc]. Defaults to ``1.0``.
+        fluid_dtc (float, optional): Pore fluid slowness [us/ft]. Defaults to ``189.0``.
+
+    Returns:
+        np.ndarray: Estimated cement share ``f_cem`` of the non-clay solid matrix
+        ``[0, 1]`` (``NaN`` where ``rhob`` is non-finite).
+
+    Assumptions:
+        - Applies to low-porosity cemented sandstones (typically ``phi < 0.12 v/v``)
+          where linear Wyllie (1956) slowness mixing and linear density mixing hold
+          to first order.
+        - ``VCLAY`` is anchored independently (e.g., ``min(VCLAY_ND, VSH_GR)``) so
+          only two unknowns ``(f_cem, phi)`` remain for ``(RHOB, DTC)``.
+        - Input units: ``rhob`` in ``g/cc``, ``dtc`` in ``us/ft``, ``vclay`` in ``v/v``.
+
+    References:
+        - Wyllie, M.R.J., Gregory, A.R., & Gardner, L.W. (1956). Elastic wave
+          velocities in heterogeneous and porous media. Geophysics, 21(1), 41-70.
+        - Beard, D.C., & Weyl, P.K. (1973). Influence of texture on porosity and
+          permeability of unconsolidated sand. AAPG Bulletin, 57(2), 349-369.
+        - Houseknecht, D.W. (1987). Assessing the relative importance of compaction
+          processes and cementation to reduction of porosity in sandstones. AAPG
+          Bulletin, 71(6), 633-642.
+        - Schlumberger (1989). Log Interpretation Principles/Applications.
+        - Worden, R.H., Morrall, G.T., Kelly, S., McArdle, P., & Barshep, D.V.
+          (2019). A renewed look at calcite cement in marine-deltaic sandstones:
+          the Brent Reservoir, Heather Field, northern North Sea, UK. Geological
+          Society, London, Special Publications, 484, 305-335.
+    """
+    from quick_pp.config import Config
+
+    rhob_arr = np.asarray(rhob, dtype=float)
+    n = rhob_arr.size
+    valid_r = np.isfinite(rhob_arr)
+    out = np.full(rhob_arr.shape, np.nan, dtype=float)
+    if n == 0 or not np.any(valid_r):
+        return out
+
+    norm_mode = _normalize_tight_litho_mode(mode, default="pore_filling_fixed")
+    min_key = _normalize_tight_mineral(mineral, default="CALCITE")
+
+    if norm_mode == "keep" or min_key == "KEEP":
+        out[valid_r] = 0.0
+        return out
+    if norm_mode == "replace_matrix":
+        out[valid_r] = 1.0
+        return out
+
+    f_fix = float(np.clip(fixed_fraction, 0.0, 1.0))
+    if norm_mode == "pore_filling_fixed":
+        out[valid_r] = f_fix
+        return out
+
+    # Mode: pore_filling_sonic_density, with fixed-IGV fallback where DTC is missing
+    f_lo = float(np.clip(min_fraction, 0.0, 1.0))
+    f_hi = float(np.clip(max_fraction, f_lo, 1.0))
+    f_fallback = float(np.clip(f_fix, f_lo, f_hi))
+    out[valid_r] = f_fallback
+
+    if dtc is None:
+        return out
+    dtc_arr = np.asarray(dtc, dtype=float)
+    if dtc_arr.shape != rhob_arr.shape:
+        return out
+
+    if vclay is None:
+        vcl_arr = np.zeros_like(rhob_arr, dtype=float)
+    else:
+        vcl_arr = np.clip(
+            np.nan_to_num(np.asarray(vclay, dtype=float), nan=0.0), 0.0, 0.99
+        )
+        if vcl_arr.shape != rhob_arr.shape:
+            vcl_arr = np.zeros_like(rhob_arr, dtype=float)
+
+    min_props = Config.MINERALS_LOG_VALUE.get(min_key)
+    if not min_props or min_key not in TIGHT_CEMENT_DTC_US_FT:
+        return out
+
+    rho_c = float(min_props["RHOB"])
+    dt_c = float(TIGHT_CEMENT_DTC_US_FT[min_key])
+    rho_h = float(host_rhob) if np.isfinite(host_rhob) else QUARTZ_MATRIX_RHOB_GCC
+    if host_dtc is not None and np.isfinite(host_dtc):
+        dt_h = float(host_dtc)
+    else:
+        # Sub-arkosic interpolation along quartz (2.65, 55.5) -> K-feldspar (2.56, 68.0)
+        kf_share = float(
+            np.clip(
+                (QUARTZ_MATRIX_RHOB_GCC - rho_h)
+                / (QUARTZ_MATRIX_RHOB_GCC - KFELD_MATRIX_RHOB_GCC),
+                0.0,
+                0.5,
+            )
+        )
+        dt_h = QUARTZ_MATRIX_DTC_US_FT + kf_share * (
+            KFELD_MATRIX_DTC_US_FT - QUARTZ_MATRIX_DTC_US_FT
+        )
+
+    rho_cl = float(clay_rhob)
+    dt_cl = float(clay_dtc)
+    rho_fl = float(fluid_rhob)
+    dt_fl = float(fluid_dtc)
+
+    valid_sd = valid_r & np.isfinite(dtc_arr) & (dtc_arr > 30.0) & (dtc_arr < 180.0)
+    if not np.any(valid_sd):
+        return out
+
+    r_v = rhob_arr[valid_sd]
+    t_v = dtc_arr[valid_sd]
+    vc_v = vcl_arr[valid_sd]
+    one_m_vc = np.clip(1.0 - vc_v, 1e-4, 1.0)
+
+    # Zero-cement matrix baseline (host sand + clay)
+    rho_0 = vc_v * rho_cl + one_m_vc * rho_h
+    dt_0 = vc_v * dt_cl + one_m_vc * dt_h
+
+    # Linear system in unknowns x = (1 - phi) * f_cem and phi:
+    #   a11 * x + a12 * phi = b1
+    #   a21 * x + a22 * phi = b2
+    a11 = one_m_vc * (rho_c - rho_h)
+    a12 = rho_fl - rho_0
+    a21 = one_m_vc * (dt_c - dt_h)
+    a22 = dt_fl - dt_0
+    b1 = r_v - rho_0
+    b2 = t_v - dt_0
+
+    det = a11 * a22 - a21 * a12
+    good_det = np.isfinite(det) & (np.abs(det) > 0.5)
+
+    x_sol = np.where(
+        good_det, (b1 * a22 - b2 * a12) / np.where(good_det, det, 1.0), np.nan
+    )
+    phi_sol = np.where(
+        good_det, (a11 * b2 - a21 * b1) / np.where(good_det, det, 1.0), np.nan
+    )
+    solid_frac = np.clip(1.0 - np.clip(phi_sol, 0.0, 0.35), 0.40, 1.0)
+    f_raw = np.where(good_det, x_sol / solid_frac, np.nan)
+    f_est = np.where(np.isfinite(f_raw), np.clip(f_raw, f_lo, f_hi), f_fallback)
+    out[valid_sd] = f_est
+    return out
+
+
+def _detect_moderate_barite_pef(
+    pef_arr: Optional[np.ndarray],
+    nphi_arr: np.ndarray,
+    rhob_arr: np.ndarray,
+    gr_arr: Optional[np.ndarray] = None,
+    min_clean_pts: int = 5,
+    clean_sand_pef_threshold: float = 3.5,
+) -> bool:
+    """Detect interval-wide moderate barite mudcake elevation on PEF.
+
+    Clean porous quartz/sub-arkosic sandstones (``NPHI >= 0.14``, ``RHOB <= 2.52``)
+    physically exhibit ``PEF ~ 1.5–2.3 b/e``. When median ``PEF`` across porous
+    clean-sand intervals exceeds ``3.5 b/e`` (e.g., Heather 2/5-13 reading 4.2–6.0 b/e
+    in porous Etive/Tarbert sands), moderate barite weighting is distorting the PEF
+    pad even though readings stay below the 10 b/e heavy-barite ceiling.
+    """
+    if pef_arr is None:
+        return False
+    porous_clean = (
+        np.isfinite(pef_arr)
+        & np.isfinite(nphi_arr)
+        & np.isfinite(rhob_arr)
+        & (nphi_arr >= 0.14)
+        & (rhob_arr <= 2.52)
+    )
+    if gr_arr is not None:
+        porous_clean = porous_clean & ((~np.isfinite(gr_arr)) | (gr_arr <= 65.0))
+    if int(np.sum(porous_clean)) < int(min_clean_pts):
+        return False
+    return bool(
+        float(np.nanmedian(pef_arr[porous_clean])) > float(clean_sand_pef_threshold)
+    )
+
+
 def evaluate_tight_streak_flagging(
     nphi,
     rhob,
@@ -834,13 +1098,17 @@ def evaluate_tight_streak_flagging(
     rho_fluid: float = 1.0,
     gr=None,
     gr_max: Optional[float] = 75.0,
+    gr_shale_nphi_min: Optional[float] = None,
     pef=None,
     pef_min: Optional[float] = None,
     pef_barite_mask=None,
+    detect_moderate_barite: bool = True,
     rt=None,
     rt_min: Optional[float] = None,
     dtc=None,
     dtc_max: Optional[float] = None,
+    sonic_candidate: bool = False,
+    rhob_sonic_min: float = 2.52,
     badhole_mask=None,
     coal_mask=None,
     exclude_badhole: bool = True,
@@ -854,12 +1122,32 @@ def evaluate_tight_streak_flagging(
     against badhole washouts, high-GR dense shales, barite-corrupted PEF, and
     conductive pyrite spikes.
 
+    Optionally activates a sonic-density cement candidate branch
+    (``sonic_candidate=True``, requiring ``DTC <= dtc_max``, ``NPHI <= nphi_max``,
+    and ``RHOB >= rhob_sonic_min``) to capture sub-arkosic/micaceous calcite-cemented
+    sandstones whose K-feldspar content suppresses bulk density below ``2.66 g/cc``
+    (e.g., Brent Group Broom/Rannoch horizons in Worden et al., 2019, Figs. 4–6).
+
     Returns:
         Tuple[np.ndarray, np.ndarray, Dict[str, Any]]:
             - Boolean mask of flagged tight streak samples.
             - Array of resolved mineral labels per sample ('' where unflagged, else
               one of 'CALCITE', 'DOLOMITE', 'ANHYDRITE', 'ANKERITE', 'SIDERITE', 'KEEP').
             - Diagnostic summary dict with candidate/rejection/mineral counts.
+
+    Assumptions:
+        - Input units: ``rhob`` in ``g/cc``, ``nphi`` in ``v/v``, ``gr`` in ``gAPI``,
+          ``pef`` in ``b/e``, ``rt`` in ``ohm.m``, ``dtc`` in ``us/ft``.
+        - Setting ``gr_shale_nphi_min`` (e.g., ``0.12 v/v``) restricts the ``GR``
+          guard to samples that also exhibit elevated shale neutron response,
+          preventing false rejection of micaceous/arkosic cemented sandstones.
+
+    References:
+        - Worden, R.H., Morrall, G.T., Kelly, S., McArdle, P., & Barshep, D.V.
+          (2019). A renewed look at calcite cement in marine-deltaic sandstones:
+          the Brent Reservoir, Heather Field, northern North Sea, UK. Geological
+          Society, London, Special Publications, 484, Figs. 4–6, pp. 305-335.
+        - Schlumberger (1989). Log Interpretation Principles/Applications.
     """
     nphi_arr = np.asarray(nphi, dtype=float)
     rhob_arr = np.asarray(rhob, dtype=float)
@@ -872,6 +1160,9 @@ def evaluate_tight_streak_flagging(
             np.full(n, "", dtype=object),
             {
                 "candidates": 0,
+                "sonic_candidates": 0,
+                "rescued_badhole_tight": 0,
+                "barite_pef_inferred": False,
                 "rejected_badhole": 0,
                 "rejected_gr": 0,
                 "rejected_pef": 0,
@@ -883,9 +1174,11 @@ def evaluate_tight_streak_flagging(
                 "guards_active": {
                     "badhole": False,
                     "gr": False,
+                    "gr_shale_nphi": False,
                     "pef": False,
                     "rt": False,
                     "dtc": False,
+                    "sonic_candidate": False,
                 },
             },
         )
@@ -913,29 +1206,95 @@ def evaluate_tight_streak_flagging(
         else np.zeros(n, dtype=bool)
     )
 
-    cand = (
+    dtc_arr = (
+        np.asarray(dtc, dtype=float) if dtc is not None and len(dtc) == n else None
+    )
+
+    cand_dense = (
         valid
         & (~coal_b)
         & (nphi_arr <= float(nphi_max))
         & ((rhob_arr >= float(rhob_min)) | (rhomaa_arr >= float(rhomaa_min)))
     )
+
+    sonic_cand_active = bool(
+        sonic_candidate
+        and dtc_arr is not None
+        and dtc_max is not None
+        and float(dtc_max) > 0.0
+        and np.any(np.isfinite(dtc_arr) & (dtc_arr > 0.0))
+    )
+    if sonic_cand_active and dtc_arr is not None:
+        cand_sonic = (
+            valid
+            & (~coal_b)
+            & np.isfinite(dtc_arr)
+            & (dtc_arr > 0.0)
+            & (dtc_arr <= float(dtc_max))
+            & (nphi_arr <= float(nphi_max))
+            & (rhob_arr >= float(rhob_sonic_min))
+        )
+        sonic_added_count = int(np.sum(cand_sonic & (~cand_dense)))
+        cand = cand_dense | cand_sonic
+    else:
+        sonic_added_count = 0
+        cand = cand_dense
+
     cand_count = int(np.sum(cand))
     keep = cand.copy()
 
+    rt_arr = np.asarray(rt, dtype=float) if rt is not None and len(rt) == n else None
+
     rejected_badhole = 0
+    rescued_badhole_tight = 0
     badhole_guard_active = bool(exclude_badhole and np.any(bh_b))
     if exclude_badhole and np.any(bh_b):
-        rej = keep & bh_b
-        rejected_badhole = int(np.sum(rej))
-        keep &= ~bh_b
+        # Borehole washouts push RHOB down and NPHI up; when sonic_candidate=True,
+        # non-pad fast sonic (DTC <= dtc_max) + elevated deep RT (>= max(15, rt_min))
+        # with dense/zero-neutron response confirms a genuine tight cemented bed
+        # inside an enlarged hole (e.g., Heather 2/5-H1 Broom with CALI ~ 15-16 in).
+        if sonic_cand_active and dtc_arr is not None and rt_arr is not None:
+            rt_rescue_floor = max(15.0, float(rt_min or 0.0))
+            rescue_bh = (
+                keep
+                & bh_b
+                & np.isfinite(dtc_arr)
+                & (dtc_arr > 0.0)
+                & (dtc_arr <= float(dtc_max or 0.0))
+                & np.isfinite(rt_arr)
+                & (rt_arr >= rt_rescue_floor)
+                & (rhob_arr >= float(rhob_sonic_min))
+                & (nphi_arr <= float(nphi_max))
+            )
+            rescued_badhole_tight = int(np.sum(rescue_bh))
+            rej = keep & bh_b & (~rescue_bh)
+            rejected_badhole = int(np.sum(rej))
+            keep &= ~(bh_b & (~rescue_bh))
+        else:
+            rej = keep & bh_b
+            rejected_badhole = int(np.sum(rej))
+            keep &= ~bh_b
 
     gr_arr = np.asarray(gr, dtype=float) if gr is not None and len(gr) == n else None
     rejected_gr = 0
     gr_guard_active = bool(
         gr_arr is not None and gr_max is not None and np.any(np.isfinite(gr_arr))
     )
-    if gr_guard_active:
-        rej = keep & np.isfinite(gr_arr) & (gr_arr > float(gr_max))
+    gr_shale_nphi_active = bool(
+        gr_guard_active
+        and gr_shale_nphi_min is not None
+        and np.isfinite(gr_shale_nphi_min)
+    )
+    if gr_guard_active and gr_arr is not None:
+        if gr_shale_nphi_active and gr_shale_nphi_min is not None:
+            # Only reject high-GR rows when NPHI confirms shale hydrogen content,
+            # preserving low-NPHI micaceous/sub-arkosic cemented sandstones.
+            shale_nphi_b = (~np.isfinite(nphi_arr)) | (
+                nphi_arr >= float(gr_shale_nphi_min)
+            )
+            rej = keep & np.isfinite(gr_arr) & (gr_arr > float(gr_max)) & shale_nphi_b
+        else:
+            rej = keep & np.isfinite(gr_arr) & (gr_arr > float(gr_max))
         rejected_gr = int(np.sum(rej))
         keep &= ~rej
 
@@ -947,11 +1306,18 @@ def evaluate_tight_streak_flagging(
         if pef_barite_mask is not None and len(pef_barite_mask) == n
         else np.zeros(n, dtype=bool)
     )
+    barite_pef_inferred = False
     if pef_arr is not None:
+        if detect_moderate_barite:
+            barite_pef_inferred = _detect_moderate_barite_pef(
+                pef_arr, nphi_arr, rhob_arr, gr_arr
+            )
         # Barite mud drives PEF > 10 on ordinary-density rocks (RHOMAA < 3.05);
         # ultra-dense iron carbonates/sulfides (siderite/pyrite, RHOMAA >= 3.05) naturally have PEF 10-17.
-        barite_b = explicit_barite_b | (
-            np.isfinite(pef_arr) & (pef_arr > 10.0) & (rhomaa_arr < 3.05)
+        barite_b = (
+            explicit_barite_b
+            | barite_pef_inferred
+            | (np.isfinite(pef_arr) & (pef_arr > 10.0) & (rhomaa_arr < 3.05))
         )
         pef_clean = np.where(barite_b, np.nan, pef_arr)
     else:
@@ -969,7 +1335,6 @@ def evaluate_tight_streak_flagging(
         rejected_pef = int(np.sum(rej))
         keep &= ~rej
 
-    rt_arr = np.asarray(rt, dtype=float) if rt is not None and len(rt) == n else None
     rejected_rt = 0
     rt_guard_active = bool(
         rt_arr is not None
@@ -982,9 +1347,6 @@ def evaluate_tight_streak_flagging(
         rejected_rt = int(np.sum(rej))
         keep &= ~rej
 
-    dtc_arr = (
-        np.asarray(dtc, dtype=float) if dtc is not None and len(dtc) == n else None
-    )
     rejected_dtc = 0
     dtc_guard_active = bool(
         dtc_arr is not None
@@ -992,7 +1354,7 @@ def evaluate_tight_streak_flagging(
         and float(dtc_max) > 0.0
         and np.any(np.isfinite(dtc_arr) & (dtc_arr > 0.0))
     )
-    if dtc_guard_active:
+    if dtc_guard_active and dtc_arr is not None:
         rej = keep & np.isfinite(dtc_arr) & (dtc_arr > float(dtc_max))
         rejected_dtc = int(np.sum(rej))
         keep &= ~rej
@@ -1053,7 +1415,16 @@ def evaluate_tight_streak_flagging(
                     elif rm >= 2.68:
                         minerals_arr[i] = "CALCITE"
                     else:
-                        minerals_arr[i] = "KEEP"
+                        minerals_arr[i] = (
+                            "CALCITE"
+                            if (
+                                sonic_cand_active
+                                and dtc_arr is not None
+                                and np.isfinite(dtc_arr[i])
+                                and dtc_arr[i] <= float(dtc_max or 0.0)
+                            )
+                            else "KEEP"
+                        )
 
     mineral_counts: Dict[str, int] = {}
     if np.any(keep):
@@ -1064,6 +1435,9 @@ def evaluate_tight_streak_flagging(
 
     diag = {
         "candidates": cand_count,
+        "sonic_candidates": sonic_added_count,
+        "rescued_badhole_tight": rescued_badhole_tight,
+        "barite_pef_inferred": barite_pef_inferred,
         "rejected_badhole": rejected_badhole,
         "rejected_gr": rejected_gr,
         "rejected_pef": rejected_pef,
@@ -1075,9 +1449,11 @@ def evaluate_tight_streak_flagging(
         "guards_active": {
             "badhole": badhole_guard_active,
             "gr": gr_guard_active,
+            "gr_shale_nphi": gr_shale_nphi_active,
             "pef": pef_guard_active,
             "rt": rt_guard_active,
             "dtc": dtc_guard_active,
+            "sonic_candidate": sonic_cand_active,
         },
     }
     return keep, minerals_arr, diag
@@ -1090,9 +1466,13 @@ def tight_streak_flagging_from_df(
     rhomaa_min: float = 2.68,
     rho_fluid: float = 1.0,
     gr_max: Optional[float] = 75.0,
+    gr_shale_nphi_min: Optional[float] = None,
     pef_min: Optional[float] = None,
     rt_min: Optional[float] = None,
     dtc_max: Optional[float] = None,
+    sonic_candidate: bool = False,
+    rhob_sonic_min: float = 2.52,
+    detect_moderate_barite: bool = True,
     exclude_badhole: bool = True,
     bridge_gap: int = 1,
     mineral_mode: str = "CALCITE",
@@ -1122,6 +1502,9 @@ def tight_streak_flagging_from_df(
             pd.Series("", index=df.index, dtype=object),
             {
                 "candidates": 0,
+                "sonic_candidates": 0,
+                "rescued_badhole_tight": 0,
+                "barite_pef_inferred": False,
                 "rejected_badhole": 0,
                 "rejected_gr": 0,
                 "rejected_pef": 0,
@@ -1133,9 +1516,11 @@ def tight_streak_flagging_from_df(
                 "guards_active": {
                     "badhole": False,
                     "gr": False,
+                    "gr_shale_nphi": False,
                     "pef": False,
                     "rt": False,
                     "dtc": False,
+                    "sonic_candidate": False,
                 },
             },
         )
@@ -1199,13 +1584,17 @@ def tight_streak_flagging_from_df(
         rho_fluid=rho_fluid,
         gr=gr_s,
         gr_max=gr_max,
+        gr_shale_nphi_min=gr_shale_nphi_min,
         pef=pef_s,
         pef_min=pef_min,
         pef_barite_mask=barite_s,
+        detect_moderate_barite=detect_moderate_barite,
         rt=rt_s,
         rt_min=rt_min,
         dtc=dtc_s,
         dtc_max=dtc_max,
+        sonic_candidate=sonic_candidate,
+        rhob_sonic_min=rhob_sonic_min,
         badhole_mask=bh_s,
         coal_mask=coal_s,
         exclude_badhole=exclude_badhole,

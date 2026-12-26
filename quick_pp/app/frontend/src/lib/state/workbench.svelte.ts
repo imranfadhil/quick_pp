@@ -329,20 +329,29 @@ export interface LithoEndpointParams {
 	coalDtcMin: number;
 	enableTightFlagging: boolean;
 	tightMineral: TightCementMineral;
+	tightLithoMode: TightLithoMode;
+	tightCementFraction: number;
+	tightCementMaxFraction: number;
 	tightRhobMin: number;
 	tightNphiMax: number;
 	tightRhomaaMin: number;
 	tightExcludeBadhole: boolean;
 	tightUseGrGuard: boolean;
 	tightGrMax: number;
+	tightUseGrShaleNphi: boolean;
+	tightGrShaleNphiMin: number;
 	tightUsePefGuard: boolean;
 	tightPefMin: number;
 	tightUseRtGuard: boolean;
 	tightRtMin: number;
 	tightUseDtcGuard: boolean;
 	tightDtcMax: number;
+	tightSonicCandidate: boolean;
+	tightRhobSonicMin: number;
 	tightBridgeGap: number;
 	tightForceZeroPhi: boolean;
+	tightSonicPoroCap: boolean;
+	mineralPreset: MultiMineralPreset;
 	badholeTreatment: BadholeTreatmentMode;
 	badholeRhobMethod: BadholeRhobReconstructMethod;
 	badholeRhobIncludeNphi: boolean;
@@ -388,6 +397,14 @@ export type TightCementMineral =
 	| 'SIDERITE'
 	| 'KEEP'
 	| 'AUTO';
+
+export type TightLithoMode =
+	| 'replace_matrix'
+	| 'pore_filling_fixed'
+	| 'pore_filling_sonic_density'
+	| 'keep';
+
+export type MultiMineralPreset = 'standard' | 'brent_subarkose_calcite_4log';
 
 export type ManualTightMineral = Exclude<TightCementMineral, 'AUTO'>;
 
@@ -1896,20 +1913,29 @@ class WorkbenchState {
 		coalDtcMin: 105,
 		enableTightFlagging: false,
 		tightMineral: 'CALCITE',
+		tightLithoMode: 'replace_matrix',
+		tightCementFraction: 0.35,
+		tightCementMaxFraction: 0.45,
 		tightRhobMin: 2.66,
 		tightNphiMax: 0.1,
 		tightRhomaaMin: 2.68,
 		tightExcludeBadhole: true,
 		tightUseGrGuard: true,
 		tightGrMax: 75,
+		tightUseGrShaleNphi: false,
+		tightGrShaleNphiMin: 0.12,
 		tightUsePefGuard: false,
 		tightPefMin: 2.6,
 		tightUseRtGuard: false,
 		tightRtMin: 5.0,
 		tightUseDtcGuard: false,
-		tightDtcMax: 65,
+		tightDtcMax: 62,
+		tightSonicCandidate: false,
+		tightRhobSonicMin: 2.52,
 		tightBridgeGap: 1,
 		tightForceZeroPhi: false,
+		tightSonicPoroCap: false,
+		mineralPreset: 'standard',
 		badholeTreatment: 'reconstruct',
 		badholeRhobMethod: 'auto',
 		badholeRhobIncludeNphi: false,

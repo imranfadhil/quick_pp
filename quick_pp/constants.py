@@ -152,6 +152,27 @@ CARB_DEN_PEF_ENDPOINTS: Dict[str, Any] = {
 }
 
 # ---------------------------------------------------------------------------
+# Tight-Cement Sonic Matrix Constants & Sub-Arkose Preset Endpoints
+# (Wyllie et al., 1956; Schlumberger, 1989; Worden et al., 2019)
+# ---------------------------------------------------------------------------
+TIGHT_CEMENT_DTC_US_FT: Dict[str, float] = {
+    "CALCITE": 47.5,
+    "DOLOMITE": 43.5,
+    "ANHYDRITE": 50.0,
+    "ANKERITE": 43.0,
+    "SIDERITE": 43.5,
+}
+QUARTZ_MATRIX_RHOB_GCC: float = 2.65
+QUARTZ_MATRIX_DTC_US_FT: float = 55.5
+KFELD_MATRIX_RHOB_GCC: float = 2.56
+KFELD_MATRIX_DTC_US_FT: float = 68.0
+BRENT_SUBARKOSE_HOST_DEFAULTS: Dict[str, float] = {
+    "RHOB": 2.64,
+    "NPHI": -0.02,
+    "DTC": 57.5,
+}
+
+# ---------------------------------------------------------------------------
 # Physical Bounding Boxes for QC & Reconstruction Guards
 # ---------------------------------------------------------------------------
 PHYSICAL_BOUNDS: Dict[str, Dict[str, float]] = {
@@ -186,6 +207,11 @@ CITATIONS: Dict[str, str] = {
     "leverett_j": "Leverett, M.C. (1941). Capillary Behavior in Porous Solids. Trans. AIME, 142, 152-169.",
     "choo_2010": "Choo, C.F. (2010). State-of-the-Art Permeability Determination from Well Logs to Predict Drainage Capillary Water Saturation in Clastic Rocks. SPWLA 51st Annual Logging Symposium, Perth, Australia, paper SPWLA-2010-68417.",
     "minimum_curvature": "Sawaryn, S.J. & Thorogood, J.L. (2005). A Compendium of Directional Calculations Based on the Minimum Curvature Method. SPE Drilling & Completion, 20(1), 24-36.",
+    "wyllie_1956": "Wyllie, M.R.J., Gregory, A.R. & Gardner, L.W. (1956). Elastic Wave Velocities in Heterogeneous and Porous Media. Geophysics, 21(1), 41-70.",
+    "raymer_hunt_gardner_1980": "Raymer, L.L., Hunt, E.R. & Gardner, J.S. (1980). An Improved Sonic Transit Time-to-Porosity Transform. SPWLA 21st Annual Logging Symposium, Paper P.",
+    "beard_weyl_1973": "Beard, D.C. & Weyl, P.K. (1973). Influence of Texture on Porosity and Permeability of Unconsolidated Sand. AAPG Bulletin, 57(2), 349-369.",
+    "houseknecht_1987": "Houseknecht, D.W. (1987). Assessing the Relative Importance of Compaction Processes and Cementation to Reduction of Porosity in Sandstones. AAPG Bulletin, 71(6), 633-642.",
+    "worden_2019": "Worden, R.H., Morrall, G.T., Kelly, S., McArdle, P. & Barshep, D.V. (2019). A Renewed Look at Calcite Cement in Marine-Deltaic Sandstones: the Brent Reservoir, Heather Field, Northern North Sea, UK. Geological Society, London, Special Publications, 484, 305-335.",
 }
 
 
@@ -263,6 +289,8 @@ def get_constants_payload() -> Dict[str, Any]:
                 k: list(v) if isinstance(v, tuple) else v
                 for k, v in CARB_DEN_PEF_ENDPOINTS.items()
             },
+            "tight_cement_dtc_us_ft": dict(TIGHT_CEMENT_DTC_US_FT),
+            "brent_subarkose_host": dict(BRENT_SUBARKOSE_HOST_DEFAULTS),
         },
         "physical_bounds": {k: dict(v) for k, v in PHYSICAL_BOUNDS.items()},
         "citations": dict(CITATIONS),
@@ -316,6 +344,12 @@ __all__ = [
     "TS_ENDPOINTS",
     "CARB_NEU_DEN_ENDPOINTS",
     "CARB_DEN_PEF_ENDPOINTS",
+    "TIGHT_CEMENT_DTC_US_FT",
+    "QUARTZ_MATRIX_RHOB_GCC",
+    "QUARTZ_MATRIX_DTC_US_FT",
+    "KFELD_MATRIX_RHOB_GCC",
+    "KFELD_MATRIX_DTC_US_FT",
+    "BRENT_SUBARKOSE_HOST_DEFAULTS",
     "PHYSICAL_BOUNDS",
     "CITATIONS",
     "get_constants_payload",

@@ -79,6 +79,10 @@ from quick_pp.basis import (
 )
 from quick_pp.conditioning import DEFAULT_NOISE_CAP_MULT, harmonize_nuclear_logs
 from quick_pp.config import Config
+from quick_pp.constants import (
+    BRENT_SUBARKOSE_HOST_DEFAULTS,
+    TIGHT_CEMENT_DTC_US_FT,
+)
 from quick_pp.core_analysis import (
     CHOO_SWB_MIN,
     MULTIVARIATE_PREDICTOR_ORDER,
@@ -138,8 +142,11 @@ from quick_pp.lithology.sand_shale import SandShale
 from quick_pp.lithology.sand_silt_clay import SandSiltClay
 from quick_pp.lithology.thin_beds import ThinBeds
 from quick_pp.machine_learning.feature_engineering import (
+    _detect_moderate_barite_pef,
+    _normalize_tight_litho_mode,
     _normalize_tight_mineral,
     coal_flagging_from_df,
+    estimate_pore_filling_cement_fraction,
     tight_streak_flagging_from_df,
 )
 from quick_pp.permeability import (
@@ -2501,9 +2508,12 @@ def _tight_kwargs_from_req(req: Any) -> Dict[str, Any]:
         "rhomaa_min": float(getattr(req, "tight_rhomaa_min", 2.68)),
         "rho_fluid": rho_fl,
         "gr_max": getattr(req, "tight_gr_max", 75.0),
+        "gr_shale_nphi_min": getattr(req, "tight_gr_shale_nphi_min", None),
         "pef_min": getattr(req, "tight_pef_min", None),
         "rt_min": getattr(req, "tight_rt_min", None),
         "dtc_max": getattr(req, "tight_dtc_max", None),
+        "sonic_candidate": bool(getattr(req, "tight_sonic_candidate", False)),
+        "rhob_sonic_min": float(getattr(req, "tight_rhob_sonic_min", 2.52)),
         "exclude_badhole": bool(getattr(req, "tight_exclude_badhole", True)),
         "bridge_gap": int(getattr(req, "tight_bridge_gap", 1)),
         "mineral_mode": _normalize_tight_mineral(
@@ -3968,6 +3978,16 @@ class TightStreakParameters(BaseModel):
         le=300.0,
         description="Optional max Gamma Ray / CGR (gAPI) guard to avoid flagging dense shales",
     )
+    tight_gr_shale_nphi_min: Optional[float] = Field(
+        None,
+        ge=0.0,
+        le=0.40,
+        description=(
+            "Optional shale-neutron confirmation (v/v) for the GR guard: when set (e.g. 0.12), "
+            "GR > tight_gr_max only rejects rows with NPHI >= tight_gr_shale_nphi_min, preserving "
+            "low-NPHI micaceous/sub-arkosic calcite-cemented sandstones"
+        ),
+    )
     tight_pef_min: Optional[float] = Field(
         None,
         ge=0.0,
@@ -3984,7 +4004,20 @@ class TightStreakParameters(BaseModel):
         None,
         gt=30.0,
         le=150.0,
-        description="Optional max compressional slowness DTC (us/ft) guard for tight streaks",
+        description="Optional max compressional slowness DTC (us/ft) guard or sonic-cement threshold for tight streaks",
+    )
+    tight_sonic_candidate: bool = Field(
+        False,
+        description=(
+            "Promote fast-sonic dense beds (DTC <= tight_dtc_max, NPHI <= tight_nphi_max, "
+            "RHOB >= tight_rhob_sonic_min) as tight-cement candidates even when K-feldspar suppresses RHOB below tight_rhob_min"
+        ),
+    )
+    tight_rhob_sonic_min: float = Field(
+        2.52,
+        ge=2.2,
+        le=3.5,
+        description="Min bulk density RHOB (g/cc) floor for the sonic-cement candidate path",
     )
     tight_bridge_gap: int = Field(
         1,
@@ -3992,9 +4025,39 @@ class TightStreakParameters(BaseModel):
         le=10,
         description="Maximum interior sample gap to bridge between adjacent tight streak samples",
     )
+    tight_litho_mode: Literal[
+        "replace_matrix",
+        "pore_filling_fixed",
+        "pore_filling_sonic_density",
+        "keep",
+    ] = Field(
+        "replace_matrix",
+        description=(
+            "How flagged tight streaks update matrix volumes: 'replace_matrix' (legacy 100% non-clay cement), "
+            "'pore_filling_fixed' (fixed pre-compactional IGV cement fraction preserving VSAND), "
+            "'pore_filling_sonic_density' (closed-form RHOB+DTC cement fraction with fixed-IGV fallback), "
+            "or 'keep' (flag only)"
+        ),
+    )
+    tight_cement_fraction: float = Field(
+        0.35,
+        ge=0.05,
+        le=1.0,
+        description="Fixed pre-compactional IGV cement fraction (v/v of non-clay matrix) for fixed-IGV mode and sonic-density fallback",
+    )
+    tight_cement_max_fraction: float = Field(
+        0.45,
+        ge=0.15,
+        le=1.0,
+        description="Upper cement fraction bound (v/v of non-clay matrix) for sonic-density pore-fill partitioning (raise up to 1.0 for grain-replacive carbonate)",
+    )
     tight_force_zero_phi: bool = Field(
         False,
         description="Optionally force PHIT/PHIE/PHID = 0 in flagged tight streaks (default computes porosity naturally from updated RHOM)",
+    )
+    tight_sonic_poro_cap: bool = Field(
+        False,
+        description="Cap PHIT/PHIE in flagged tight streaks by Raymer-Hunt-Gardner sonic porosity when DTC is available (prevents shoulder-averaged RHOB phantom porosity)",
     )
 
 
@@ -4595,6 +4658,15 @@ class WorkspaceLithologyRequest(
     silt_line_angle: float = Field(119.0)
     minerals: List[str] = Field(
         default_factory=lambda: ["QUARTZ", "CALCITE", "DOLOMITE", "SHALE"]
+    )
+    mineral_preset: Literal["standard", "brent_subarkose_calcite_4log"] = Field(
+        "standard",
+        description=(
+            "Multi-mineral parameterization preset: 'standard' uses Config.MINERALS_LOG_VALUE; "
+            "'brent_subarkose_calcite_4log' configures a parsimonious 3-solid + fluid model "
+            "(sub-arkose host QUARTZ [2.64 g/cc, 57.5 us/ft], CALCITE [2.71 g/cc, 47.5 us/ft], SHALE) "
+            "over GR/NPHI/RHOB/DTC (5 equations, 4 unknowns, no PEF required)."
+        ),
     )
     input_logs: Optional[List[str]] = Field(
         None,
@@ -12660,10 +12732,29 @@ def workspace_lithology(
             }
 
         elif model == "multi_mineral":
+            mm_preset = (
+                str(getattr(req, "mineral_preset", "standard") or "standard")
+                .strip()
+                .lower()
+            )
             requested_logs = [
                 str(name).strip().upper() for name in (req.input_logs or []) if name
             ]
-            if not requested_logs:
+            if mm_preset == "brent_subarkose_calcite_4log" and not requested_logs:
+                # Parsimonious 4-log suite (excludes barite-prone PEF)
+                requested_logs = [
+                    name
+                    for name in ("GR", "NPHI", "RHOB", "DTC")
+                    if _resolve_log_column(
+                        df,
+                        name,
+                        use_hc_corrected=req.use_hc_corrected,
+                        use_enhanced=req.use_enhanced_logs,
+                        use_imputed=bool(req.use_imputed_logs),
+                    )
+                    is not None
+                ]
+            elif not requested_logs:
                 requested_logs = [
                     name
                     for name in MULTI_MINERAL_DEFAULT_INPUT_LOGS
@@ -12689,7 +12780,8 @@ def workspace_lithology(
                 use_enhanced=req.use_enhanced_logs,
                 use_imputed=bool(req.use_imputed_logs),
             )
-            # Exclude barite-corrupted PEF (>10 b/e- or barite flag) from multi-mineral inversion
+            # Exclude barite-corrupted PEF (>10 b/e-, barite flag, or moderate mudcake
+            # elevation where porous clean sands read median PEF > 3.5 b/e) from inversion.
             if "PEF" in input_logs:
                 pef_s = input_logs["PEF"]
                 pef_barite_mask = pd.Series(False, index=df.index, dtype=bool)
@@ -12714,15 +12806,34 @@ def workspace_lithology(
                             except (TypeError, ValueError):
                                 continue
                 pef_barite_mask |= pef_s.notna() & (pef_s > 10.0)
+                # Moderate barite mudcake check on clean porous sand baseline
+                mod_barite = False
+                if "NPHI" in input_logs and "RHOB" in input_logs:
+                    mod_barite = _detect_moderate_barite_pef(
+                        pef_s.to_numpy(dtype=float),
+                        input_logs["NPHI"].to_numpy(dtype=float),
+                        input_logs["RHOB"].to_numpy(dtype=float),
+                        input_logs["GR"].to_numpy(dtype=float)
+                        if "GR" in input_logs
+                        else None,
+                    )
+                if mod_barite:
+                    pef_barite_mask |= pef_s.notna()
                 pef_barite_rows = int((pef_barite_mask & pef_s.notna()).sum())
                 if pef_barite_mask.any():
                     masked_pef = pef_s.where(~pef_barite_mask, np.nan)
                     if not masked_pef.notna().any() and len(input_logs) > 2:
                         input_logs.pop("PEF", None)
-                        mm_warnings.append(
-                            "PEF dropped from the inversion: every sample is barite-affected "
-                            "(PEF > 10 b/e, barite flag, or barite hole section)."
-                        )
+                        if mod_barite:
+                            mm_warnings.append(
+                                "PEF dropped from the inversion: porous clean-sand median PEF "
+                                "exceeds 3.5 b/e, indicating moderate barite-weighted mudcake."
+                            )
+                        else:
+                            mm_warnings.append(
+                                "PEF dropped from the inversion: every sample is barite-affected "
+                                "(PEF > 10 b/e, barite flag, or barite hole section)."
+                            )
                     else:
                         input_logs["PEF"] = masked_pef
                     finite_counts = sum(s.notna() for s in input_logs.values())
@@ -12747,9 +12858,17 @@ def workspace_lithology(
                     f"inversion using logs: {', '.join(requested_logs)}"
                 )
 
-            selected_minerals = [m.upper() for m in (req.minerals or []) if m]
-            if not selected_minerals:
-                selected_minerals = ["QUARTZ", "CALCITE", "DOLOMITE", "SHALE"]
+            if mm_preset == "brent_subarkose_calcite_4log":
+                selected_minerals = ["QUARTZ", "CALCITE", "SHALE"]
+                if "DTC" not in input_logs:
+                    mm_warnings.append(
+                        "4-Log Sub-Arkose + Calcite preset active without DTC: "
+                        "system has 0 redundant QC degrees of freedom (3 logs + closure = 4 unknowns)."
+                    )
+            else:
+                selected_minerals = [m.upper() for m in (req.minerals or []) if m]
+                if not selected_minerals:
+                    selected_minerals = ["QUARTZ", "CALCITE", "DOLOMITE", "SHALE"]
 
             mm_model = MultiMineral(
                 minerals=selected_minerals,
@@ -12760,6 +12879,31 @@ def workspace_lithology(
             mm_model.responses = {
                 k: dict(v) for k, v in Config.MINERALS_LOG_VALUE.items()
             }
+            if mm_preset == "brent_subarkose_calcite_4log":
+                # Sub-arkosic Brent host sand (e.g. ~80% quartz + ~20% K-feldspar):
+                # defaults anchored in quick_pp.constants.BRENT_SUBARKOSE_HOST_DEFAULTS.
+                sand_rho = (
+                    float(req.dry_sand_point[1])
+                    if "dry_sand_point" in req.model_fields_set
+                    else float(BRENT_SUBARKOSE_HOST_DEFAULTS["RHOB"])
+                )
+                sand_nphi = (
+                    float(req.dry_sand_point[0])
+                    if "dry_sand_point" in req.model_fields_set
+                    else float(BRENT_SUBARKOSE_HOST_DEFAULTS["NPHI"])
+                )
+                mm_model.responses["QUARTZ"]["RHOB"] = sand_rho
+                mm_model.responses["QUARTZ"]["NPHI"] = sand_nphi
+                mm_model.responses["QUARTZ"]["DTC"] = float(
+                    BRENT_SUBARKOSE_HOST_DEFAULTS["DTC"]
+                )
+                mm_model.responses["CALCITE"]["DTC"] = float(
+                    TIGHT_CEMENT_DTC_US_FT["CALCITE"]
+                )
+                if req.dry_clay_point and req.dry_clay_point[1] is not None:
+                    mm_model.responses["SHALE"]["RHOB"] = float(req.dry_clay_point[1])
+                if req.dry_clay_point and req.dry_clay_point[0] is not None:
+                    mm_model.responses["SHALE"]["NPHI"] = float(req.dry_clay_point[0])
             if req.gr_clean is not None:
                 for clean_min in (
                     "QUARTZ",
@@ -13195,7 +13339,40 @@ def workspace_lithology(
             save_cols.append("TIGHT_FLAG_BASE")
 
         active_tight = valid_mask & tight_mask & (~coal_mask)
-        if active_tight.any():
+        tight_litho_mode = _normalize_tight_litho_mode(
+            getattr(req, "tight_litho_mode", "replace_matrix"),
+            default="replace_matrix",
+        )
+        tight_cement_fracs_applied: List[float] = []
+        if active_tight.any() and tight_litho_mode != "keep":
+            dtc_tight_col = next(
+                (c for c in ("DTC", "DT", "DTCO", "DT4P") if c in df.columns), None
+            )
+            rhob_for_tight_s = (
+                pd.to_numeric(df[rhob_tight_col], errors="coerce")
+                if rhob_tight_col is not None and rhob_tight_col in df.columns
+                else None
+            )
+            dtc_for_tight_s = (
+                pd.to_numeric(df[dtc_tight_col], errors="coerce")
+                if dtc_tight_col is not None
+                else None
+            )
+            host_rho_tight = (
+                float(req.dry_sand_point[1])
+                if req.dry_sand_point and req.dry_sand_point[1] is not None
+                else 2.65
+            )
+            clay_rho_tight = (
+                float(req.dry_clay_point[1])
+                if req.dry_clay_point and req.dry_clay_point[1] is not None
+                else 2.70
+            )
+            fluid_rho_tight = (
+                float(req.fluid_point[1])
+                if req.fluid_point and req.fluid_point[1] is not None
+                else 1.0
+            )
             for m_key, m_col in _TIGHT_MINERAL_TO_COL.items():
                 sub_mask = active_tight & (tight_minerals == m_key)
                 if not sub_mask.any():
@@ -13229,15 +13406,81 @@ def workspace_lithology(
                             ~has_gr_v, np.minimum(vcl_sub, vsh_gr_sub)
                         )
                         out_df.loc[sub_mask, "VCLAY"] = vcl_sub
-                for other_col in ALL_LITHOLOGY_VOL_COLS:
-                    if other_col in ("VCLAY", m_col, "VSHALE"):
-                        continue
-                    if other_col in out_df.columns:
-                        out_df.loc[sub_mask, other_col] = 0.0
-                out_df.loc[sub_mask, m_col] = (1.0 - vcl_sub).clip(0.0, 1.0)
+
+                use_pore_filling = tight_litho_mode in (
+                    "pore_filling_fixed",
+                    "pore_filling_sonic_density",
+                ) and model in ("ssc", "sand_shale", "vsh_nd", "vsh_gr")
+
+                if use_pore_filling:
+                    if "VSAND" not in out_df.columns:
+                        sand_s = pd.Series(np.nan, index=df.index, dtype=float)
+                        sand_s.loc[valid_mask] = 0.0
+                        out_df["VSAND"] = sand_s
+                    if "VSAND" not in save_cols:
+                        save_cols.append("VSAND")
+                    rhob_sub_arr = (
+                        rhob_for_tight_s.loc[sub_mask].to_numpy(dtype=float)
+                        if rhob_for_tight_s is not None
+                        else np.full(int(sub_mask.sum()), host_rho_tight, dtype=float)
+                    )
+                    dtc_sub_arr = (
+                        dtc_for_tight_s.loc[sub_mask].to_numpy(dtype=float)
+                        if dtc_for_tight_s is not None
+                        else None
+                    )
+                    f_cem_arr = estimate_pore_filling_cement_fraction(
+                        rhob=rhob_sub_arr,
+                        dtc=dtc_sub_arr,
+                        vclay=vcl_sub.to_numpy(dtype=float),
+                        mineral=m_key,
+                        mode=tight_litho_mode,
+                        fixed_fraction=float(
+                            getattr(req, "tight_cement_fraction", 0.35)
+                        ),
+                        max_fraction=float(
+                            getattr(req, "tight_cement_max_fraction", 0.45)
+                        ),
+                        host_rhob=host_rho_tight,
+                        clay_rhob=clay_rho_tight,
+                        fluid_rhob=fluid_rho_tight,
+                    )
+                    f_cem_s = pd.Series(
+                        np.where(
+                            np.isfinite(f_cem_arr),
+                            f_cem_arr,
+                            float(getattr(req, "tight_cement_fraction", 0.35)),
+                        ),
+                        index=df.index[sub_mask],
+                        dtype=float,
+                    ).clip(0.0, 1.0)
+                    tight_cement_fracs_applied.extend(f_cem_s.tolist())
+                    for other_col in ALL_LITHOLOGY_VOL_COLS:
+                        if other_col in ("VCLAY", "VSAND", m_col, "VSHALE"):
+                            continue
+                        if other_col in out_df.columns:
+                            out_df.loc[sub_mask, other_col] = 0.0
+                    non_clay = (1.0 - vcl_sub).clip(0.0, 1.0)
+                    out_df.loc[sub_mask, m_col] = (non_clay * f_cem_s).clip(0.0, 1.0)
+                    out_df.loc[sub_mask, "VSAND"] = (non_clay * (1.0 - f_cem_s)).clip(
+                        0.0, 1.0
+                    )
+                else:
+                    tight_cement_fracs_applied.extend([1.0] * int(sub_mask.sum()))
+                    for other_col in ALL_LITHOLOGY_VOL_COLS:
+                        if other_col in ("VCLAY", m_col, "VSHALE"):
+                            continue
+                        if other_col in out_df.columns:
+                            out_df.loc[sub_mask, other_col] = 0.0
+                    out_df.loc[sub_mask, m_col] = (1.0 - vcl_sub).clip(0.0, 1.0)
 
         # Refresh post-override tight diagnostics summary
         final_tight_cnt = int(active_tight.sum())
+        mean_tight_cem_frac = (
+            round(float(np.mean(tight_cement_fracs_applied)), 3)
+            if tight_cement_fracs_applied
+            else None
+        )
         if tight_summary is not None or final_tight_cnt > 0:
             post_min_counts: Dict[str, int] = {}
             if final_tight_cnt > 0:
@@ -13248,6 +13491,8 @@ def workspace_lithology(
             if tight_summary is None:
                 tight_summary = {
                     "candidates": 0,
+                    "sonic_candidates": 0,
+                    "barite_pef_inferred": False,
                     "rejected_badhole": 0,
                     "rejected_gr": 0,
                     "rejected_pef": 0,
@@ -13256,12 +13501,16 @@ def workspace_lithology(
                     "base_count": int((valid_mask & baseline_tight).sum()),
                     "final_count": final_tight_cnt,
                     "mineral_counts": post_min_counts,
+                    "litho_mode": tight_litho_mode,
+                    "mean_cement_fraction": mean_tight_cem_frac,
                     "guards_active": {
                         "badhole": False,
                         "gr": False,
+                        "gr_shale_nphi": False,
                         "pef": False,
                         "rt": False,
                         "dtc": False,
+                        "sonic_candidate": False,
                     },
                 }
             else:
@@ -13269,6 +13518,8 @@ def workspace_lithology(
                     **tight_summary,
                     "final_count": final_tight_cnt,
                     "mineral_counts": post_min_counts,
+                    "litho_mode": tight_litho_mode,
+                    "mean_cement_fraction": mean_tight_cem_frac,
                 }
 
         out_df["BADHOLE"] = np.where(badhole_mask, 1.0, 0.0)
@@ -13744,6 +13995,8 @@ def workspace_lithology(
             litho_anchors.insert(1, "method-multi-mineral-solver")
         elif model in ("carb", "carbonate", "ss_carb", "dolo_lime"):
             litho_anchors.insert(1, "method-carbonate-and-vugs")
+        if bool(req.enable_tight_flagging) or active_tight.any():
+            litho_anchors.append("method-coal-flagging")
         litho_inputs: Dict[str, tuple[str, Any]] = {}
         for role, col in (
             (
@@ -13778,9 +14031,29 @@ def workspace_lithology(
         ):
             if col and col in df.columns:
                 litho_inputs[role] = (col, df[col])
+        if (
+            bool(getattr(req, "tight_sonic_candidate", False))
+            or tight_litho_mode == "pore_filling_sonic_density"
+            or model == "multi_mineral"
+        ):
+            dtc_prov_col = next(
+                (
+                    c
+                    for c in ("DTC_CORR", "DTC", "DT", "DTCO", "DT4P")
+                    if c in df.columns
+                ),
+                None,
+            )
+            if dtc_prov_col is not None:
+                litho_inputs["sonic"] = (dtc_prov_col, df[dtc_prov_col])
         litho_warnings: List[str] = []
         if mm_summary and isinstance(mm_summary.get("warnings"), list):
             litho_warnings.extend(str(w) for w in mm_summary["warnings"][:5])
+        if tight_summary and tight_summary.get("barite_pef_inferred"):
+            litho_warnings.append(
+                "Moderate barite mudcake inferred on PEF (clean-sand median > 3.5 b/e); "
+                "PEF skipped for tight-streak flagging and mineral ID."
+            )
         if active_badhole.any() and bh_mode == "none":
             litho_warnings.append(
                 f"{int(active_badhole.sum())} bad-hole samples present with badhole_treatment='none'."
@@ -13842,6 +14115,38 @@ def workspace_lithology(
                 "coal_rows": {"value": int(coal_mask.sum()), "origin": "calibrated"},
                 **(
                     {
+                        "tight_rows": {
+                            "value": int(active_tight.sum()),
+                            "origin": "calibrated",
+                        },
+                        "tight_sonic_candidates": {
+                            "value": int(
+                                (tight_summary or {}).get("sonic_candidates", 0)
+                            ),
+                            "origin": "calibrated",
+                        },
+                        "tight_rescued_badhole": {
+                            "value": int(
+                                (tight_summary or {}).get("rescued_badhole_tight", 0)
+                            ),
+                            "origin": "calibrated",
+                        },
+                        **(
+                            {
+                                "tight_mean_cement_fraction": {
+                                    "value": mean_tight_cem_frac,
+                                    "origin": "calibrated",
+                                }
+                            }
+                            if mean_tight_cem_frac is not None
+                            else {}
+                        ),
+                    }
+                    if (bool(req.enable_tight_flagging) or active_tight.any())
+                    else {}
+                ),
+                **(
+                    {
                         "mm_misfit_rms_p50": {
                             "value": mm_summary.get("misfit_rms_p50"),
                             "origin": "calibrated",
@@ -13863,6 +14168,18 @@ def workspace_lithology(
                 "gr_clean": "gAPI",
                 "gr_clay": "gAPI",
                 "silt_line_angle": "deg",
+                "tight_rhob_min": "g/cm3",
+                "tight_rhob_sonic_min": "g/cm3",
+                "tight_rhomaa_min": "g/cm3",
+                "tight_nphi_max": "v/v",
+                "tight_gr_max": "gAPI",
+                "tight_gr_shale_nphi_min": "v/v",
+                "tight_pef_min": "b/e",
+                "tight_rt_min": "ohm.m",
+                "tight_dtc_max": "us/ft",
+                "tight_cement_fraction": "v/v",
+                "tight_cement_max_fraction": "v/v",
+                "tight_mean_cement_fraction": "v/v",
             },
             qc=litho_qc,
             warnings=litho_warnings,
@@ -15182,6 +15499,17 @@ def workspace_porosity(
             )
         else:
             rho_ma = np.asarray(rho_matrix(**norm_kwargs), dtype=float)
+            # Honor user-tuned dry_sand_point RHOB (e.g. 2.64 g/cc for sub-arkosic
+            # Brent sandstones) when vsand is present in the matrix mixture.
+            if (
+                req.dry_sand_point
+                and req.dry_sand_point[1] is not None
+                and "vsand" in norm_kwargs
+            ):
+                rho_qtz_cfg = float(Config.MINERALS_LOG_VALUE["QUARTZ"]["RHOB"])
+                rho_sand_u = float(req.dry_sand_point[1])
+                if np.isfinite(rho_sand_u) and abs(rho_sand_u - rho_qtz_cfg) > 1e-6:
+                    rho_ma = rho_ma + norm_kwargs["vsand"] * (rho_sand_u - rho_qtz_cfg)
             rho_ma = np.where((rho_ma > 1.2) & np.isfinite(rho_ma), rho_ma, 2.65)
         rho_ma_mineral = rho_ma.copy()
 
@@ -15819,10 +16147,69 @@ def workspace_porosity(
             phid_s.loc[active_coal] = 0.0
 
         active_tight = valid_mask & tight_mask & (~coal_mask)
+        tight_sonic_poro_capped_rows = 0
+        tight_sonic_cap_col: Optional[str] = None
         if bool(getattr(req, "tight_force_zero_phi", False)) and active_tight.any():
             phit_s.loc[active_tight] = 0.0
             phie_s.loc[active_tight] = 0.0
             phid_s.loc[active_tight] = 0.0
+        elif bool(getattr(req, "tight_sonic_poro_cap", False)) and active_tight.any():
+            # Cap tight-streak porosity by Raymer-Hunt-Gardner (1980) sonic porosity
+            # when DTC is present, preventing thin-bed / pad-standoff RHOB dips from
+            # inflating porosity in acoustically tight cemented beds.
+            dt_tight_col = next(
+                (c for c in ("DTC_CORR", "DTC", "DT", "DTCO", "AC") if c in df.columns),
+                None,
+            )
+            if dt_tight_col is not None:
+                tight_sonic_cap_col = dt_tight_col
+                dt_all = pd.to_numeric(
+                    df.loc[valid_mask, dt_tight_col], errors="coerce"
+                ).to_numpy(dtype=float)
+                tight_in_valid = active_tight.loc[valid_mask].to_numpy(dtype=bool)
+                mineral_dt_t = {
+                    volume.lower(): float(Config.MINERALS_LOG_VALUE[mineral]["DTC"])
+                    for mineral, volume in Config.MINERALS_NAME_MAPPING.items()
+                }
+                mineral_dt_t["vsilt"] = float(
+                    Config.MINERALS_LOG_VALUE["QUARTZ"]["DTC"]
+                )
+                mineral_dt_t["vcalc"] = float(TIGHT_CEMENT_DTC_US_FT["CALCITE"])
+                dt_ma_t = sum(
+                    vol * mineral_dt_t.get(name, 55.5)
+                    for name, vol in norm_kwargs.items()
+                )
+                valid_dt_t = (
+                    tight_in_valid
+                    & np.isfinite(dt_all)
+                    & (dt_all > 30.0)
+                    & np.isfinite(dt_ma_t)
+                    & (dt_ma_t > 30.0)
+                    & (float(req.sonic_fluid_dt) > dt_ma_t)
+                )
+                if np.any(valid_dt_t):
+                    with np.errstate(invalid="ignore", divide="ignore"):
+                        phi_s_cap = np.clip(
+                            sonic_porosity_hunt_raymer(
+                                dt_all[valid_dt_t],
+                                dt_ma_t[valid_dt_t],
+                                float(req.sonic_fluid_dt),
+                            ),
+                            0.0,
+                            0.60,
+                        )
+                    tight_idx = df.index[valid_mask][valid_dt_t]
+                    prev_phit = phit_s.loc[tight_idx].to_numpy(dtype=float)
+                    capped_phit = np.minimum(prev_phit, phi_s_cap)
+                    tight_sonic_poro_capped_rows = int(
+                        np.sum(
+                            np.isfinite(prev_phit) & (capped_phit < prev_phit - 1e-6)
+                        )
+                    )
+                    phit_s.loc[tight_idx] = capped_phit
+                    phie_s.loc[tight_idx] = np.minimum(
+                        phie_s.loc[tight_idx].to_numpy(dtype=float), capped_phit
+                    )
 
         if bh_mode not in ("none", "reconstruct") and active_badhole.any():
             if bh_mode in ("vsh_gr", "gr"):
@@ -16352,6 +16739,8 @@ def workspace_porosity(
         ]
         if req.use_hc_corrected:
             poro_anchors.append("method-hc-correction-modes")
+        if bool(req.enable_tight_flagging) or active_tight.any():
+            poro_anchors.append("method-coal-flagging")
         poro_rhob_name = (
             "RHOB_DEN_CORR"
             if "RHOB_DEN_CORR" in bh_recon_curves
@@ -16386,6 +16775,8 @@ def workspace_porosity(
             poro_inputs["clay_volume"] = ("VCLAY", df["VCLAY"])
         elif "VSHALE" in df.columns:
             poro_inputs["shale_volume"] = ("VSHALE", df["VSHALE"])
+        if tight_sonic_cap_col is not None and tight_sonic_cap_col in df.columns:
+            poro_inputs["sonic"] = (tight_sonic_cap_col, df[tight_sonic_cap_col])
         poro_closure: List[Dict[str, Any]] = []
         both_phi = phit_s.notna() & phie_s.notna()
         if both_phi.any():
@@ -16466,11 +16857,38 @@ def workspace_porosity(
                     if (kerogen_summary and kerogen_summary.get("applied"))
                     else "default",
                 },
+                **(
+                    {
+                        "tight_rows": {
+                            "value": int(active_tight.sum()),
+                            "origin": "calibrated",
+                        },
+                        "tight_sonic_poro_capped_rows": {
+                            "value": int(tight_sonic_poro_capped_rows),
+                            "origin": "calibrated",
+                        },
+                    }
+                    if (bool(req.enable_tight_flagging) or active_tight.any())
+                    else {}
+                ),
             },
             input_series=poro_inputs,
             output_series={"PHIT": phit_s, "PHIE": phie_s, "PHID": phid_s},
             output_curve_names=poro_out_names,
-            units={"rho_fl_default": "g/cm3", "PHIT": "v/v", "PHIE": "v/v"},
+            units={
+                "rho_fl_default": "g/cm3",
+                "PHIT": "v/v",
+                "PHIE": "v/v",
+                "tight_rhob_min": "g/cm3",
+                "tight_rhob_sonic_min": "g/cm3",
+                "tight_rhomaa_min": "g/cm3",
+                "tight_nphi_max": "v/v",
+                "tight_gr_max": "gAPI",
+                "tight_gr_shale_nphi_min": "v/v",
+                "tight_dtc_max": "us/ft",
+                "tight_cement_fraction": "v/v",
+                "tight_cement_max_fraction": "v/v",
+            },
             qc=compute_qc_counts(phit_s, clip_min=0.0, clip_max=0.50),
             warnings=poro_warnings,
             basis=get_project_poro_sat_basis(project_id),
