@@ -87,6 +87,24 @@
 	import { computeDepthAlignmentQcSummary } from '$lib/utils/depthAlignmentQc';
 	import { gammaLabel } from '$lib/utils/lithology';
 	import { buildTempPressurePlot } from '$lib/utils/tempPressureProfile';
+	import {
+		scrollAffordance,
+		type ScrollOverflowState
+	} from '$lib/utils/scrollAffordance';
+
+	let inspectorScrollState = $state<ScrollOverflowState>({
+		canScrollTop: false,
+		canScrollBottom: false,
+		canScrollLeft: false,
+		canScrollRight: false,
+		scrollTarget: null
+	});
+
+	function scrollInspectorDown() {
+		const el = inspectorScrollState.scrollTarget;
+		if (!el) return;
+		el.scrollBy({ top: Math.max(180, Math.round(el.clientHeight * 0.55)), behavior: 'smooth' });
+	}
 
 	// Remember the chosen view per family, including views set directly by inspector buttons.
 	$effect(() => {
@@ -1859,10 +1877,12 @@
 				onCollapse={() => (workbench.leftPaneCollapsed = true)}
 				onExpand={() => (workbench.leftPaneCollapsed = false)}
 			>
-				<div class="flex h-full flex-col overflow-hidden bg-[var(--bg-surface)]">
+				<div class="flex h-full flex-col overflow-hidden bg-[var(--bg-inspector)]">
 					{#if workbench.scope === 'multi-well' || workbench.singleWellStep !== 'ancillary'}
 						<div
-							class="flex h-7 shrink-0 items-center justify-between border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2.5 text-[10px] select-none"
+							class="z-10 flex h-7 shrink-0 items-center justify-between border-b border-[var(--border-strong)] bg-[var(--bg-subtle)] px-2.5 text-[10px] transition-shadow select-none {inspectorScrollState.canScrollTop
+								? 'shadow-[0_2px_6px_-1px_rgba(15,23,42,0.12)]'
+								: ''}"
 						>
 							<span
 								class="font-bold tracking-wider text-[var(--text-muted)] uppercase"
@@ -1874,7 +1894,7 @@
 									type="button"
 									onclick={() => workbench.expandAllSections()}
 									title="Expand all parameter sections"
-									class="h-5 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 font-medium text-[var(--text-secondary)] transition-colors hover:bg-slate-100 hover:text-[var(--text-primary)]"
+									class="h-5 rounded-xs border border-[var(--border-strong)] bg-[var(--bg-surface)] px-1.5 font-medium text-[var(--text-secondary)] transition-colors hover:bg-slate-100 hover:text-[var(--text-primary)]"
 								>
 									Show All
 								</button>
@@ -1882,7 +1902,7 @@
 									type="button"
 									onclick={() => workbench.collapseAllSections()}
 									title="Collapse all parameter sections"
-									class="h-5 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 font-medium text-[var(--text-secondary)] transition-colors hover:bg-slate-100 hover:text-[var(--text-primary)]"
+									class="h-5 rounded-xs border border-[var(--border-strong)] bg-[var(--bg-surface)] px-1.5 font-medium text-[var(--text-secondary)] transition-colors hover:bg-slate-100 hover:text-[var(--text-primary)]"
 								>
 									Collapse All
 								</button>
@@ -1891,15 +1911,27 @@
 									onclick={() => workbench.toggleFocusMode()}
 									title="Show One: only keep the selected section open and automatically close others"
 									class="h-5 rounded-xs border px-1.5 font-medium transition-colors {workbench.sectionFocusMode
-										? 'border-[var(--accent-primary)] bg-blue-600 font-semibold text-white'
-										: 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-slate-100 hover:text-[var(--text-primary)]'}"
+										? 'border-[var(--scope-accent)] bg-[var(--scope-accent)] font-semibold text-white'
+										: 'border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-slate-100 hover:text-[var(--text-primary)]'}"
 								>
 									Show One
 								</button>
 							</div>
 						</div>
 					{/if}
-					<div class="min-h-0 flex-1 overflow-hidden">
+					<div
+						use:scrollAffordance={{
+							targetSelector: '.overflow-y-auto',
+							onChange: (s) => (inspectorScrollState = s)
+						}}
+						class="relative min-h-0 flex-1 overflow-hidden"
+					>
+						{#if inspectorScrollState.canScrollTop}
+							<div
+								aria-hidden="true"
+								class="pointer-events-none absolute top-0 right-2 left-0 z-10 h-3 bg-gradient-to-b from-slate-900/10 to-transparent"
+							></div>
+						{/if}
 						{#if workbench.scope === 'single-well'}
 							{#if workbench.singleWellStep === 'qaqc'}
 								<InspectorQaqc />
@@ -1943,6 +1975,22 @@
 						{:else}
 							<MultiWellShf />
 						{/if}
+						{#if inspectorScrollState.canScrollBottom}
+							<div
+								aria-hidden="true"
+								class="pointer-events-none absolute right-2 bottom-9 left-0 z-10 h-7 bg-gradient-to-t from-slate-900/12 via-slate-900/5 to-transparent"
+							></div>
+							<button
+								type="button"
+								onclick={scrollInspectorDown}
+								aria-label="Scroll down to see more inspector options"
+								title="More options below — click to scroll down"
+								class="absolute right-4 bottom-10.5 z-20 flex items-center gap-1 rounded-full border border-[var(--border-strong)] bg-[var(--bg-chrome)]/90 px-2 py-0.5 text-[10px] font-semibold text-white shadow-md backdrop-blur-xs transition-transform hover:scale-105 hover:bg-[var(--scope-accent)]"
+							>
+								<span>More options</span>
+								<span aria-hidden="true">↓</span>
+							</button>
+						{/if}
 					</div>
 				</div>
 			</Pane>
@@ -1950,7 +1998,7 @@
 			<PaneResizer
 				title="Drag to resize · Double-click to reset layout"
 				ondblclick={() => applyLayoutPreset('__reset')}
-				class="relative w-[3px] cursor-col-resize bg-[var(--border-hairline)] transition-colors hover:bg-[var(--accent-primary)] active:bg-[var(--accent-primary)]"
+				class="relative w-[4px] cursor-col-resize bg-[var(--border-strong)] transition-colors hover:bg-[var(--scope-accent)] active:bg-[var(--scope-accent)]"
 			>
 				<!-- Left-pane collapse/expand chevron -->
 				<button
@@ -2038,7 +2086,7 @@
 				<PaneResizer
 					title="Drag to resize · Double-click to reset layout"
 					ondblclick={() => applyLayoutPreset('__reset')}
-					class="relative w-[3px] cursor-col-resize bg-[var(--border-hairline)] transition-colors hover:bg-[var(--accent-primary)] active:bg-[var(--accent-primary)]"
+					class="relative w-[4px] cursor-col-resize bg-[var(--border-strong)] transition-colors hover:bg-[var(--scope-accent)] active:bg-[var(--scope-accent)]"
 				>
 					<!-- Right-pane collapse/expand chevron -->
 					<button
@@ -2163,7 +2211,7 @@
 							</Pane>
 
 							<PaneResizer
-								class="h-[3px] cursor-row-resize bg-[var(--border-hairline)] transition-colors hover:bg-[var(--accent-primary)] active:bg-[var(--accent-primary)]"
+								class="h-[4px] cursor-row-resize bg-[var(--border-strong)] transition-colors hover:bg-[var(--scope-accent)] active:bg-[var(--scope-accent)]"
 							/>
 
 							<Pane defaultSize={42} minSize={20} class="w-full overflow-hidden">

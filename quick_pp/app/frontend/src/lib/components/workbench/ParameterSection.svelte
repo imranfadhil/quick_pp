@@ -61,21 +61,34 @@
 	}
 </script>
 
-<div class="border-b border-[var(--border-hairline)] bg-[var(--bg-surface)]">
+<div
+	class="border-b border-[var(--border-strong)] bg-[var(--bg-surface)] transition-colors {open
+		? 'border-l-[3px] border-l-[var(--scope-accent)]'
+		: 'border-l-[3px] border-l-transparent'}"
+>
 	<button
 		type="button"
 		onclick={handleToggle}
-		class="flex h-7 w-full items-center justify-between bg-[var(--bg-subtle)] px-2.5 text-left text-[11px] font-semibold tracking-wide text-[var(--text-primary)] uppercase hover:bg-slate-200/70 transition-colors"
+		aria-expanded={open}
+		class="flex h-7 w-full items-center justify-between px-2.5 text-left text-[11px] font-semibold tracking-wide uppercase transition-colors {open
+			? 'bg-[var(--scope-accent-soft)] text-[var(--text-primary)] hover:brightness-97'
+			: 'bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:bg-[#dce5f0] hover:text-[var(--text-primary)]'}"
 	>
 		<span class="flex items-center gap-1.5 truncate">
-			<span class="inline-block w-3 text-[10px] text-[var(--text-muted)]">
+			<span
+				class="inline-block w-3 text-[10px] {open
+					? 'text-[var(--scope-accent)]'
+					: 'text-[var(--text-muted)]'}"
+			>
 				{open ? '▾' : '▸'}
 			</span>
 			<span class="truncate">{title}</span>
 		</span>
 		{#if badge}
 			<span
-				class="mono-num shrink-0 whitespace-nowrap rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 py-0.2 text-[10px] font-medium text-[var(--text-secondary)]"
+				class="mono-num shrink-0 whitespace-nowrap rounded-sm border px-1.5 py-0.2 text-[10px] font-medium {open
+					? 'border-[var(--scope-accent)]/35 bg-[var(--bg-surface)] text-[var(--scope-accent)]'
+					: 'border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--text-secondary)]'}"
 			>
 				{badge}
 			</span>
@@ -91,7 +104,7 @@
 			onfocusin={() => {
 				workbench.focusedSectionTitle = title;
 			}}
-			class="space-y-1 px-2.5 py-2"
+			class="space-y-1 border-t border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 py-2"
 		>
 			{@render children()}
 		</div>
