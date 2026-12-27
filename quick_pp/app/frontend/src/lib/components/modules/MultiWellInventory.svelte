@@ -6,6 +6,15 @@
 	import { depthFromMeters } from '$lib/utils/depthUnits';
 	import { fmtDepth } from '$lib/utils/formatters';
 	import {
+		CURVE_GROUPS,
+		INSPECTOR_CURVE_TABS,
+		coverageTierGlyph,
+		formatCurveHeaderTitle,
+		getCurveCellStatus,
+		type CurveGroupId,
+		type InspectorCurveTab
+	} from '$lib/utils/curveAvailability';
+	import {
 		UNASSIGNED_ZONE_KEY,
 		buildZoneAncillaryTooltip,
 		buildZoneMatrixCsv,
@@ -19,22 +28,6 @@
 		type ZoneSortOrder
 	} from '$lib/utils/zoneInventory';
 
-	const KEY_CURVES = [
-		'TVD',
-		'TVDSS',
-		'GR',
-		'RT',
-		'NPHI',
-		'RHOB',
-		'VCLAY',
-		'PHIT',
-		'PERM',
-		'SWT',
-		'ROCK_FLAG',
-		'PERM_TRANS',
-		'SHF'
-	];
-
 	const COMPUTED_CURVES = [
 		'VCLAY',
 		'PHIT',
@@ -47,21 +40,43 @@
 
 	const CORE_PETRO_CURVES = ['VCLAY', 'PHIT', 'PERM', 'SWT'] as const;
 
-	const CURVE_HEADER_TITLES: Record<string, string> = {
-		TVD: 'True Vertical Depth (from TVD curve or computed from directional survey — never assumed equal to MD)',
-		TVDSS: 'True Vertical Depth Sub-Sea (TVDSS = TVD − DF elevation from well header)',
-		GR: 'Gamma Ray',
-		RT: 'Deep Resistivity',
-		NPHI: 'Neutron Porosity',
-		RHOB: 'Bulk Density',
-		VCLAY: 'Shale / Clay Volume (VCLAY / VSH)',
-		PHIT: 'Total Porosity',
-		PERM: 'Permeability',
-		SWT: 'Total Water Saturation',
-		ROCK_FLAG: 'Discrete Rock Type Flag (DRT)',
-		PERM_TRANS: 'Rock-Type Permeability Transform',
-		SHF: 'Saturation Height Function (Sw from Pc / HAFWL)'
-	};
+	let inspectorCurveTab = $state<InspectorCurveTab>('core_qc');
+	let hideEmptyCurves = $state(false);
+
+	let activeTabCurves = $derived.by(() => {
+		const tab = INSPECTOR_CURVE_TABS.find((t) => t.id === inspectorCurveTab);
+		if (!tab || tab.id === 'summary') return [] as string[];
+		const base = [...tab.curves];
+		if (!hideEmptyCurves || projectData.wells.length === 0) return base;
+		const z = projectData.inventorySelectedZone;
+		return base.filter((kc) =>
+			projectData.wells.some((w) => {
+				if (z && !hasWellZone(w, z)) return false;
+				return projectData.wellHasCurveInZone(w, kc, z);
+			})
+		);
+	});
+
+	let fieldCurveCounts = $derived.by(() => {
+		const z = projectData.inventorySelectedZone;
+		const eligibleWells = projectData.wells.filter((w) => (!z ? true : hasWellZone(w, z)));
+		const total = eligibleWells.length;
+		const counts: Record<string, { present: number; total: number }> = {};
+		for (const kc of activeTabCurves) {
+			let present = 0;
+			for (const w of eligibleWells) {
+				if (projectData.wellHasCurveInZone(w, kc, z)) present++;
+			}
+			counts[kc] = { present, total };
+		}
+		return counts;
+	});
+
+	function groupIdToInspectorTab(gid: CurveGroupId): InspectorCurveTab {
+		if (gid === 'depth' || gid === 'core_logs' || gid === 'qc_lith') return 'core_qc';
+		if (gid === 'sgr' || gid === 'aux_logs') return 'sgr_aux';
+		return 'computed';
+	}
 
 	type StratMatrixFilter = 'all' | 'evaluated' | 'missing';
 
@@ -1047,31 +1062,111 @@
 				</div>
 			{/if}
 
+			<div class="mb-1.5 flex flex-wrap items-center justify-between gap-1">
+				<div
+					class="inline-flex rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] p-0.5"
+					role="tablist"
+					aria-label="Curve availability groups"
+				>
+					{#each INSPECTOR_CURVE_TABS as tab (tab.id)}
+						<button
+							type="button"
+							role="tab"
+							aria-selected={inspectorCurveTab === tab.id}
+							onclick={() => (inspectorCurveTab = tab.id)}
+							class="h-5 rounded-xs px-1.5 text-[9.5px] font-semibold transition-colors {inspectorCurveTab ===
+							tab.id
+								? 'bg-[var(--accent-primary)] text-white'
+								: 'text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]'}"
+						>
+							{tab.label}
+						</button>
+					{/each}
+				</div>
+				<div class="flex items-center gap-1">
+					{#if inspectorCurveTab !== 'summary'}
+						<button
+							type="button"
+							aria-pressed={hideEmptyCurves}
+							onclick={() => (hideEmptyCurves = !hideEmptyCurves)}
+							title="Hide curves that are missing in all wells for the current scope"
+							class="h-5.5 rounded-xs border px-1.5 text-[9px] font-medium transition-colors {hideEmptyCurves
+								? 'border-blue-300 bg-blue-50 text-blue-800'
+								: 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]'}"
+						>
+							{hideEmptyCurves ? 'Empty Hidden' : 'Hide Empty'}
+						</button>
+					{/if}
+					<button
+						type="button"
+						aria-pressed={workbench.mwInventoryCenterView === 'coverage'}
+						onclick={() =>
+							(workbench.mwInventoryCenterView =
+								workbench.mwInventoryCenterView === 'coverage'
+									? 'well-section'
+									: 'coverage')}
+						title="Toggle Full-Width Curve Coverage Heatmap & Depth Span Audit in the main canvas"
+						class="h-5.5 rounded-xs border px-1.5 text-[9px] font-semibold transition-colors {workbench.mwInventoryCenterView ===
+						'coverage'
+							? 'border-[var(--accent-primary)] bg-[var(--accent-primary)] text-white'
+							: 'border-blue-300 bg-blue-50 text-blue-800 hover:bg-blue-100'}"
+					>
+						{workbench.mwInventoryCenterView === 'coverage'
+							? '✓ Full Matrix'
+							: '⊞ Full Matrix'}
+					</button>
+				</div>
+			</div>
+
 			<div class="overflow-x-auto border border-[var(--border-hairline)]">
 				<table class="w-full border-collapse text-left text-[11px]">
 					<thead class="bg-[var(--bg-subtle)] text-[var(--text-secondary)]">
 						<tr class="h-6 border-b border-[var(--border-hairline)]">
-							<th class="px-1.5 font-semibold">Well</th>
+							<th
+								class="sticky left-0 z-10 bg-[var(--bg-subtle)] px-1.5 font-semibold shadow-[1px_0_0_var(--border-hairline)]"
+							>
+								Well
+							</th>
 							<th class="px-1 text-right font-semibold">
 								{projectData.inventorySelectedZone
 									? `Top (${depthDisplay.unit})`
 									: 'Rows'}
 							</th>
-							{#each KEY_CURVES as kc}
-								<th
-									class="px-1 text-center text-[9px] font-semibold"
-									title={CURVE_HEADER_TITLES[kc] ?? kc}
-								>
-									{kc}
-								</th>
-							{/each}
+							{#if inspectorCurveTab === 'summary'}
+								{#each CURVE_GROUPS as grp (grp.id)}
+									<th
+										class="px-1 text-center text-[9px] font-semibold"
+										title={`${grp.label}: ${grp.curves.join(', ')} (click to inspect individual curves)`}
+									>
+										<button
+											type="button"
+											onclick={() =>
+												(inspectorCurveTab = groupIdToInspectorTab(grp.id))}
+											class="hover:text-[var(--accent-primary)] hover:underline"
+										>
+											{grp.shortLabel}
+										</button>
+									</th>
+								{/each}
+							{:else}
+								{#each activeTabCurves as kc (kc)}
+									<th
+										class="px-1 text-center text-[9px] font-semibold"
+										title={formatCurveHeaderTitle(kc)}
+									>
+										{kc}
+									</th>
+								{/each}
+							{/if}
 						</tr>
 					</thead>
 					<tbody class="divide-y divide-[var(--border-hairline)]">
 						{#if projectData.wells.length === 0}
 							<tr>
 								<td
-									colspan={KEY_CURVES.length + 2}
+									colspan={(inspectorCurveTab === 'summary'
+										? CURVE_GROUPS.length
+										: activeTabCurves.length) + 2}
 									class="p-3 text-center text-xs text-[var(--text-muted)]"
 								>
 									No wells in project. Click Batch Import above.
@@ -1095,7 +1190,10 @@
 										: ''} {!zonePenetrated ? 'opacity-45' : ''}"
 								>
 									<td
-										class="mono-num px-1.5 font-semibold text-[var(--accent-primary)]"
+										class="mono-num sticky left-0 z-10 px-1.5 font-semibold text-[var(--accent-primary)] shadow-[1px_0_0_var(--border-hairline)] {workbench.wellId ===
+										w.name
+											? 'bg-blue-50'
+											: 'bg-[var(--bg-surface)]'}"
 									>
 										{#if editingWellName === w.name}
 											<!-- svelte-ignore a11y_click_events_have_key_events -->
@@ -1203,50 +1301,197 @@
 											{w.depth_count ?? (w as any).row_count ?? 0}
 										{/if}
 									</td>
-									{#each KEY_CURVES as kc}
-										{@const has = projectData.wellHasCurveInZone(
-											w,
-											kc,
-											activeZone
-										)}
-										{@const isTvdFromSurvey =
-											(kc === 'TVD' || kc === 'TVDSS') &&
-											(w.survey_count ?? 0) >= 2}
-										<td
-											class="px-1 text-center"
-											title={!zonePenetrated
-												? `${w.name}: Formation '${activeZone}' not present in this well`
-												: kc === 'TVD'
-													? has
-														? isTvdFromSurvey
-															? `${w.name}${activeZone ? ` [${activeZone}]` : ''}: TVD available (computed from ${w.survey_count} directional survey stations)`
-															: `${w.name}${activeZone ? ` [${activeZone}]` : ''}: TVD curve available`
-														: `${w.name}${activeZone ? ` [${activeZone}]` : ''}: No TVD curve or directional survey — SHF & Stick Plot disabled for this well`
-													: kc === 'TVDSS'
+									{#if inspectorCurveTab === 'summary'}
+										{#each CURVE_GROUPS as grp (grp.id)}
+											{@const presentList = zonePenetrated
+												? grp.curves.filter((c) =>
+														projectData.wellHasCurveInZone(
+															w,
+															c,
+															activeZone
+														)
+													)
+												: []}
+											{@const missingList = zonePenetrated
+												? grp.curves.filter(
+														(c) => !presentList.includes(c)
+													)
+												: [...grp.curves]}
+											{@const hit = presentList.length}
+											{@const tot = grp.curves.length}
+											<td
+												class="px-1 text-center"
+												title={!zonePenetrated
+													? `${w.name}: Formation '${activeZone}' not present in this well`
+													: `${w.name} · ${grp.label}: ${hit}/${tot}${presentList.length ? `\nPresent: ${presentList.join(', ')}` : ''}${missingList.length ? `\nMissing: ${missingList.join(', ')}` : ''}`}
+											>
+												{#if !zonePenetrated}
+													<span class="text-[9px] text-[var(--text-muted)]"
+														>—</span
+													>
+												{:else}
+													<span
+														class="mono-num inline-flex items-center gap-0.5 rounded-xs px-1 py-0.5 text-[9px] font-semibold {hit ===
+														tot
+															? 'bg-emerald-50 text-emerald-700'
+															: hit > 0
+																? 'bg-amber-50 text-amber-800'
+																: 'bg-slate-100 text-slate-400'}"
+													>
+														<span>{hit === tot ? '●' : hit > 0 ? '◐' : '○'}</span>
+														<span>{hit}/{tot}</span>
+													</span>
+												{/if}
+											</td>
+										{/each}
+									{:else}
+										{#each activeTabCurves as kc (kc)}
+											{@const has = projectData.wellHasCurveInZone(
+												w,
+												kc,
+												activeZone
+											)}
+											{@const status = getCurveCellStatus(
+												w,
+												kc,
+												has,
+												activeZone
+											)}
+											{@const isTvdFromSurvey =
+												(kc === 'TVD' || kc === 'TVDSS') &&
+												(w.survey_count ?? 0) >= 2}
+											{@const spanText =
+												status.minDepth !== null && status.maxDepth !== null
+													? ` · ${depthFromMeters(status.minDepth, depthDisplay.unit).toFixed(0)}–${depthFromMeters(status.maxDepth, depthDisplay.unit).toFixed(0)} ${depthDisplay.unit}`
+													: ''}
+											{@const pctText =
+												status.coveragePct !== null
+													? ` (${status.coveragePct.toFixed(0)}%)`
+													: ''}
+											{@const srcText =
+												status.source &&
+												status.source.toUpperCase() !== kc.toUpperCase()
+													? ` [src: ${status.source}]`
+													: ''}
+											<td
+												class="px-1 text-center"
+												title={!zonePenetrated
+													? `${w.name}: Formation '${activeZone}' not present in this well`
+													: kc === 'TVD'
 														? has
-															? `${w.name}${activeZone ? ` [${activeZone}]` : ''}: TVDSS available (TVD − DF elevation${w.df_elev != null ? ` [${depthFromMeters(Number(w.df_elev), depthDisplay.unit).toFixed(1)}${depthDisplay.unit}]` : ''})`
-															: `${w.name}${activeZone ? ` [${activeZone}]` : ''}: No TVDSS / TVD curve or directional survey`
-														: `${w.name}${activeZone ? ` [${activeZone}]` : ''}: ${kc} ${has ? 'available' : 'missing'}`}
-										>
-											{#if !zonePenetrated}
-												<span class="text-[9px] text-[var(--text-muted)]"
-													>—</span
-												>
-											{:else}
-												<span
-													class="inline-block h-2 w-2 rounded-full {has
-														? 'bg-emerald-500'
-														: 'bg-slate-200'}"
-												></span>
-											{/if}
-										</td>
-									{/each}
+															? isTvdFromSurvey
+																? `${w.name}${activeZone ? ` [${activeZone}]` : ''}: TVD available (computed from ${w.survey_count} directional survey stations)`
+																: `${w.name}${activeZone ? ` [${activeZone}]` : ''}: TVD available${pctText}${spanText}`
+															: `${w.name}${activeZone ? ` [${activeZone}]` : ''}: No TVD curve or directional survey — SHF & Stick Plot disabled for this well`
+														: kc === 'TVDSS'
+															? has
+																? `${w.name}${activeZone ? ` [${activeZone}]` : ''}: TVDSS available (TVD − DF elevation${w.df_elev != null ? ` [${depthFromMeters(Number(w.df_elev), depthDisplay.unit).toFixed(1)}${depthDisplay.unit}]` : ''})`
+																: `${w.name}${activeZone ? ` [${activeZone}]` : ''}: No TVDSS / TVD curve or directional survey`
+															: has
+																? `${w.name}${activeZone ? ` [${activeZone}]` : ''}: ${kc} available${pctText}${spanText}${srcText}`
+																: `${w.name}${activeZone ? ` [${activeZone}]` : ''}: ${kc} missing`}
+											>
+												{#if !zonePenetrated}
+													<span class="text-[9px] text-[var(--text-muted)]"
+														>—</span
+													>
+												{:else if status.tier === 'full'}
+													<span
+														class="inline-block text-[10px] leading-none text-emerald-600"
+														aria-label={`${kc} full coverage`}
+													>
+														{coverageTierGlyph('full')}
+													</span>
+												{:else if status.tier === 'partial'}
+													<span
+														class="inline-block text-[10px] leading-none text-amber-600"
+														aria-label={`${kc} partial coverage`}
+													>
+														{coverageTierGlyph('partial')}
+													</span>
+												{:else if status.tier === 'sparse'}
+													<span
+														class="inline-block text-[10px] leading-none text-rose-600"
+														aria-label={`${kc} sparse coverage`}
+													>
+														{coverageTierGlyph('sparse')}
+													</span>
+												{:else}
+													<span
+														class="inline-block text-[10px] leading-none text-slate-300"
+														aria-label={`${kc} missing`}
+													>
+														{coverageTierGlyph('missing')}
+													</span>
+												{/if}
+											</td>
+										{/each}
+									{/if}
 								</tr>
 							{/each}
 						{/if}
 					</tbody>
+					{#if projectData.wells.length > 0 && inspectorCurveTab !== 'summary' && activeTabCurves.length > 0}
+						<tfoot class="border-t border-[var(--border-hairline)] bg-[var(--bg-app)]">
+							<tr class="h-6">
+								<th
+									scope="row"
+									class="sticky left-0 z-10 bg-[var(--bg-app)] px-1.5 text-[9.5px] font-semibold text-[var(--text-secondary)] shadow-[1px_0_0_var(--border-hairline)]"
+								>
+									Coverage
+								</th>
+								<td class="mono-num px-1 text-right text-[9px] text-[var(--text-muted)]">
+									{projectData.wells.length}w
+								</td>
+								{#each activeTabCurves as kc (kc)}
+									{@const stat = fieldCurveCounts[kc] ?? { present: 0, total: 0 }}
+									{@const pct = stat.total > 0 ? Math.round((stat.present / stat.total) * 100) : 0}
+									<td
+										class="px-0.5 text-center"
+										title={`${kc}: ${stat.present}/${stat.total} wells (${pct}%)`}
+									>
+										<div class="flex flex-col items-center gap-0.5">
+											<span
+												class="mono-num text-[8.5px] font-semibold {stat.present ===
+													stat.total && stat.total > 0
+													? 'text-emerald-700'
+													: stat.present > 0
+														? 'text-amber-700'
+														: 'text-[var(--text-muted)]'}"
+											>
+												{stat.present}/{stat.total}
+											</span>
+											<div class="h-1 w-5 overflow-hidden rounded-full bg-slate-200">
+												<div
+													class="h-full {pct === 100
+														? 'bg-emerald-500'
+														: pct > 0
+															? 'bg-amber-500'
+															: 'bg-slate-300'}"
+													style={`width: ${pct}%`}
+												></div>
+											</div>
+										</div>
+									</td>
+								{/each}
+							</tr>
+						</tfoot>
+					{/if}
 				</table>
 			</div>
+			{#if inspectorCurveTab !== 'summary'}
+				<div
+					class="mt-1 flex flex-wrap items-center justify-between gap-1 text-[9px] text-[var(--text-muted)]"
+				>
+					<span class="flex items-center gap-2">
+						<span><span class="text-emerald-600">●</span> ≥90%</span>
+						<span><span class="text-amber-600">◐</span> 50–89%</span>
+						<span><span class="text-rose-600">◔</span> &lt;50%</span>
+						<span><span class="text-slate-300">○</span> Missing</span>
+					</span>
+					<span>Click any well row to open</span>
+				</div>
+			{/if}
 		</ParameterSection>
 
 		<ParameterSection

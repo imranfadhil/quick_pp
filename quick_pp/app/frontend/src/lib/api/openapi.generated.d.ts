@@ -10721,6 +10721,72 @@ export interface components {
              */
             rhob: number;
         };
+        /** MultiMineralZoneConfig */
+        MultiMineralZoneConfig: {
+            /**
+             * Gate Coal Flag
+             * @description Zone-specific coal sub-model toggle
+             */
+            gate_coal_flag?: boolean | null;
+            /**
+             * Gate Tight Flag
+             * @description Zone-specific tight calcite gating toggle
+             */
+            gate_tight_flag?: boolean | null;
+            /**
+             * Input Logs
+             * @description Zone-specific input log subset overriding well-wide input_logs
+             */
+            input_logs?: string[] | null;
+            /**
+             * Mineral Bounds
+             * @description Zone-specific per-mineral (min, max) volume bounds in [0, 1]
+             */
+            mineral_bounds?: {
+                [key: string]: [
+                    number,
+                    number
+                ];
+            } | null;
+            /**
+             * Mineral Endpoints
+             * @description Zone-specific per-mineral log response overrides (RHOB, NPHI, DTC, GR)
+             */
+            mineral_endpoints?: {
+                [key: string]: {
+                    [key: string]: number;
+                };
+            } | null;
+            /**
+             * Mineral Gates
+             * @description Zone-specific per-mineral flag gates ('always', 'tight_only', 'coal_only')
+             */
+            mineral_gates?: {
+                [key: string]: "always" | "tight_only" | "coal_only";
+            } | null;
+            /**
+             * Minerals
+             * @description Zone-specific active mineral list overriding well-wide minerals
+             */
+            minerals?: string[] | null;
+            /**
+             * Phi Max
+             * @description Zone-specific maximum total porosity ceiling (v/v)
+             */
+            phi_max?: number | null;
+            /**
+             * Sonic Model
+             * @description Zone-specific sonic forward model ('wyllie' or 'rhg')
+             */
+            sonic_model?: ("wyllie" | "rhg") | null;
+            /**
+             * Tool Uncertainties
+             * @description Zone-specific tool uncertainty overrides (sigma_k)
+             */
+            tool_uncertainties?: {
+                [key: string]: number;
+            } | null;
+        };
         /**
          * MultiWellComputeJobRequest
          * @description Request wrapper for launching heavy multi-well compute asynchronously.
@@ -15890,8 +15956,20 @@ export interface components {
              */
             tight_bridge_gap: number;
             /**
+             * Tight Cement Fraction
+             * @description Fixed pre-compactional IGV cement fraction (v/v of non-clay matrix) for fixed-IGV mode and sonic-density fallback
+             * @default 0.35
+             */
+            tight_cement_fraction: number;
+            /**
+             * Tight Cement Max Fraction
+             * @description Upper cement fraction bound (v/v of non-clay matrix) for sonic-density pore-fill partitioning (raise up to 1.0 for grain-replacive carbonate)
+             * @default 0.45
+             */
+            tight_cement_max_fraction: number;
+            /**
              * Tight Dtc Max
-             * @description Optional max compressional slowness DTC (us/ft) guard for tight streaks
+             * @description Optional max compressional slowness DTC (us/ft) guard or sonic-cement threshold for tight streaks
              */
             tight_dtc_max?: number | null;
             /**
@@ -15912,6 +15990,18 @@ export interface components {
              * @default 75
              */
             tight_gr_max: number | null;
+            /**
+             * Tight Gr Shale Nphi Min
+             * @description Optional shale-neutron confirmation (v/v) for the GR guard: when set (e.g. 0.12), GR > tight_gr_max only rejects rows with NPHI >= tight_gr_shale_nphi_min, preserving low-NPHI micaceous/sub-arkosic calcite-cemented sandstones
+             */
+            tight_gr_shale_nphi_min?: number | null;
+            /**
+             * Tight Litho Mode
+             * @description How flagged tight streaks update matrix volumes: 'replace_matrix' (legacy 100% non-clay cement), 'pore_filling_fixed' (fixed pre-compactional IGV cement fraction preserving VSAND), 'pore_filling_sonic_density' (closed-form RHOB+DTC cement fraction with fixed-IGV fallback), or 'keep' (flag only)
+             * @default replace_matrix
+             * @enum {string}
+             */
+            tight_litho_mode: "replace_matrix" | "pore_filling_fixed" | "pore_filling_sonic_density" | "keep";
             /**
              * Tight Mineral
              * @description Default cement mineral for flagged tight streaks: CALCITE, DOLOMITE, ANHYDRITE, ANKERITE, SIDERITE, KEEP, or AUTO
@@ -15936,6 +16026,12 @@ export interface components {
              */
             tight_rhob_min: number;
             /**
+             * Tight Rhob Sonic Min
+             * @description Min bulk density RHOB (g/cc) floor for the sonic-cement candidate path
+             * @default 2.52
+             */
+            tight_rhob_sonic_min: number;
+            /**
              * Tight Rhomaa Min
              * @description Min apparent matrix density RHOMAA (g/cc) for tight streaks
              * @default 2.68
@@ -15946,6 +16042,18 @@ export interface components {
              * @description Optional min deep RT (ohm-m) guard to prevent conductive pyrite false positives
              */
             tight_rt_min?: number | null;
+            /**
+             * Tight Sonic Candidate
+             * @description Promote fast-sonic dense beds (DTC <= tight_dtc_max, NPHI <= tight_nphi_max, RHOB >= tight_rhob_sonic_min) as tight-cement candidates even when K-feldspar suppresses RHOB below tight_rhob_min
+             * @default false
+             */
+            tight_sonic_candidate: boolean;
+            /**
+             * Tight Sonic Poro Cap
+             * @description Cap PHIT/PHIE in flagged tight streaks by Raymer-Hunt-Gardner sonic porosity when DTC is available (prevents shoulder-averaged RHOB phantom porosity)
+             * @default false
+             */
+            tight_sonic_poro_cap: boolean;
             /**
              * Use Apparent Elec Density
              * @description Use apparent electron density when deriving correction angles
@@ -16523,6 +16631,18 @@ export interface components {
              */
             gamma_source: string;
             /**
+             * Gate Coal Flag
+             * @description When True, run a dedicated low-porosity coal sub-model (COAL/SHALE/QUARTZ, phi_max<=0.02) on COAL_FLAG rows
+             * @default false
+             */
+            gate_coal_flag: boolean;
+            /**
+             * Gate Tight Flag
+             * @description When True, restrict CALCITE (and any tight_only minerals) to TIGHT_FLAG rows so porous sand keeps higher degrees of freedom
+             * @default false
+             */
+            gate_tight_flag: boolean;
+            /**
              * Gr Clay
              * @description Shale GR endpoint (API)
              */
@@ -16570,6 +16690,39 @@ export interface components {
              * @description Minimum depth filter
              */
             min_depth?: number | null;
+            /**
+             * Mineral Bounds
+             * @description Optional per-mineral (min, max) volume fraction bounds in [0, 1], e.g. {'KFELD': (0.0, 0.35)}
+             */
+            mineral_bounds?: {
+                [key: string]: [
+                    number,
+                    number
+                ];
+            } | null;
+            /**
+             * Mineral Endpoints
+             * @description Optional per-mineral log response overrides (e.g. {'SHALE': {'RHOB': 2.68, 'NPHI': 0.34}})
+             */
+            mineral_endpoints?: {
+                [key: string]: {
+                    [key: string]: number;
+                };
+            } | null;
+            /**
+             * Mineral Gates
+             * @description Optional per-mineral flag gate: 'always', 'tight_only' (active only where TIGHT_FLAG=1), or 'coal_only' (active only where COAL_FLAG=1)
+             */
+            mineral_gates?: {
+                [key: string]: "always" | "tight_only" | "coal_only";
+            } | null;
+            /**
+             * Mineral Preset
+             * @description Multi-mineral parameterization preset: 'standard' uses Config.MINERALS_LOG_VALUE; 'brent_subarkose_calcite_4log' configures a parsimonious 3-solid + fluid model (sub-arkose host QUARTZ [2.64 g/cc, 57.5 us/ft], CALCITE [2.71 g/cc, 47.5 us/ft], SHALE) over GR/NPHI/RHOB/DTC (5 equations, 4 unknowns, no PEF required).
+             * @default standard
+             * @enum {string}
+             */
+            mineral_preset: "standard" | "brent_subarkose_calcite_4log";
             /** Minerals */
             minerals?: string[];
             /**
@@ -16647,6 +16800,13 @@ export interface components {
              */
             silt_line_angle: number;
             /**
+             * Sonic Model
+             * @description Compressional slowness forward model for multi-mineral inversion: 'wyllie' (linear time-average) or 'rhg' (Raymer-Hunt-Gardner 1980)
+             * @default wyllie
+             * @enum {string}
+             */
+            sonic_model: "wyllie" | "rhg";
+            /**
              * Sp Clean
              * @description Clean-sand SP endpoint (SSP) in mV
              */
@@ -16687,8 +16847,20 @@ export interface components {
              */
             tight_bridge_gap: number;
             /**
+             * Tight Cement Fraction
+             * @description Fixed pre-compactional IGV cement fraction (v/v of non-clay matrix) for fixed-IGV mode and sonic-density fallback
+             * @default 0.35
+             */
+            tight_cement_fraction: number;
+            /**
+             * Tight Cement Max Fraction
+             * @description Upper cement fraction bound (v/v of non-clay matrix) for sonic-density pore-fill partitioning (raise up to 1.0 for grain-replacive carbonate)
+             * @default 0.45
+             */
+            tight_cement_max_fraction: number;
+            /**
              * Tight Dtc Max
-             * @description Optional max compressional slowness DTC (us/ft) guard for tight streaks
+             * @description Optional max compressional slowness DTC (us/ft) guard or sonic-cement threshold for tight streaks
              */
             tight_dtc_max?: number | null;
             /**
@@ -16709,6 +16881,18 @@ export interface components {
              * @default 75
              */
             tight_gr_max: number | null;
+            /**
+             * Tight Gr Shale Nphi Min
+             * @description Optional shale-neutron confirmation (v/v) for the GR guard: when set (e.g. 0.12), GR > tight_gr_max only rejects rows with NPHI >= tight_gr_shale_nphi_min, preserving low-NPHI micaceous/sub-arkosic calcite-cemented sandstones
+             */
+            tight_gr_shale_nphi_min?: number | null;
+            /**
+             * Tight Litho Mode
+             * @description How flagged tight streaks update matrix volumes: 'replace_matrix' (legacy 100% non-clay cement), 'pore_filling_fixed' (fixed pre-compactional IGV cement fraction preserving VSAND), 'pore_filling_sonic_density' (closed-form RHOB+DTC cement fraction with fixed-IGV fallback), or 'keep' (flag only)
+             * @default replace_matrix
+             * @enum {string}
+             */
+            tight_litho_mode: "replace_matrix" | "pore_filling_fixed" | "pore_filling_sonic_density" | "keep";
             /**
              * Tight Mineral
              * @description Default cement mineral for flagged tight streaks: CALCITE, DOLOMITE, ANHYDRITE, ANKERITE, SIDERITE, KEEP, or AUTO
@@ -16733,6 +16917,12 @@ export interface components {
              */
             tight_rhob_min: number;
             /**
+             * Tight Rhob Sonic Min
+             * @description Min bulk density RHOB (g/cc) floor for the sonic-cement candidate path
+             * @default 2.52
+             */
+            tight_rhob_sonic_min: number;
+            /**
              * Tight Rhomaa Min
              * @description Min apparent matrix density RHOMAA (g/cc) for tight streaks
              * @default 2.68
@@ -16743,6 +16933,25 @@ export interface components {
              * @description Optional min deep RT (ohm-m) guard to prevent conductive pyrite false positives
              */
             tight_rt_min?: number | null;
+            /**
+             * Tight Sonic Candidate
+             * @description Promote fast-sonic dense beds (DTC <= tight_dtc_max, NPHI <= tight_nphi_max, RHOB >= tight_rhob_sonic_min) as tight-cement candidates even when K-feldspar suppresses RHOB below tight_rhob_min
+             * @default false
+             */
+            tight_sonic_candidate: boolean;
+            /**
+             * Tight Sonic Poro Cap
+             * @description Cap PHIT/PHIE in flagged tight streaks by Raymer-Hunt-Gardner sonic porosity when DTC is available (prevents shoulder-averaged RHOB phantom porosity)
+             * @default false
+             */
+            tight_sonic_poro_cap: boolean;
+            /**
+             * Tool Uncertainties
+             * @description Optional per-log measurement uncertainty overrides (sigma_k) for chi-squared weighting
+             */
+            tool_uncertainties?: {
+                [key: string]: number;
+            } | null;
             /**
              * Use Enhanced Logs
              * @description Use resolution-enhanced GR_ENH/NPHI_ENH/RHOB_ENH curves when present
@@ -16834,6 +17043,13 @@ export interface components {
                 number | null,
                 number | null
             ];
+            /**
+             * Zone Configs
+             * @description Optional per-zone multi-mineral overrides keyed by formation zone name (e.g. {'Ness': {...}, 'Rannoch': {...}}). Unspecified fields inherit from the well-wide request.
+             */
+            zone_configs?: {
+                [key: string]: components["schemas"]["MultiMineralZoneConfig"];
+            } | null;
             /**
              * Zones
              * @description List of zone names to filter
@@ -19542,8 +19758,20 @@ export interface components {
              */
             tight_bridge_gap: number;
             /**
+             * Tight Cement Fraction
+             * @description Fixed pre-compactional IGV cement fraction (v/v of non-clay matrix) for fixed-IGV mode and sonic-density fallback
+             * @default 0.35
+             */
+            tight_cement_fraction: number;
+            /**
+             * Tight Cement Max Fraction
+             * @description Upper cement fraction bound (v/v of non-clay matrix) for sonic-density pore-fill partitioning (raise up to 1.0 for grain-replacive carbonate)
+             * @default 0.45
+             */
+            tight_cement_max_fraction: number;
+            /**
              * Tight Dtc Max
-             * @description Optional max compressional slowness DTC (us/ft) guard for tight streaks
+             * @description Optional max compressional slowness DTC (us/ft) guard or sonic-cement threshold for tight streaks
              */
             tight_dtc_max?: number | null;
             /**
@@ -19564,6 +19792,18 @@ export interface components {
              * @default 75
              */
             tight_gr_max: number | null;
+            /**
+             * Tight Gr Shale Nphi Min
+             * @description Optional shale-neutron confirmation (v/v) for the GR guard: when set (e.g. 0.12), GR > tight_gr_max only rejects rows with NPHI >= tight_gr_shale_nphi_min, preserving low-NPHI micaceous/sub-arkosic calcite-cemented sandstones
+             */
+            tight_gr_shale_nphi_min?: number | null;
+            /**
+             * Tight Litho Mode
+             * @description How flagged tight streaks update matrix volumes: 'replace_matrix' (legacy 100% non-clay cement), 'pore_filling_fixed' (fixed pre-compactional IGV cement fraction preserving VSAND), 'pore_filling_sonic_density' (closed-form RHOB+DTC cement fraction with fixed-IGV fallback), or 'keep' (flag only)
+             * @default replace_matrix
+             * @enum {string}
+             */
+            tight_litho_mode: "replace_matrix" | "pore_filling_fixed" | "pore_filling_sonic_density" | "keep";
             /**
              * Tight Mineral
              * @description Default cement mineral for flagged tight streaks: CALCITE, DOLOMITE, ANHYDRITE, ANKERITE, SIDERITE, KEEP, or AUTO
@@ -19588,6 +19828,12 @@ export interface components {
              */
             tight_rhob_min: number;
             /**
+             * Tight Rhob Sonic Min
+             * @description Min bulk density RHOB (g/cc) floor for the sonic-cement candidate path
+             * @default 2.52
+             */
+            tight_rhob_sonic_min: number;
+            /**
              * Tight Rhomaa Min
              * @description Min apparent matrix density RHOMAA (g/cc) for tight streaks
              * @default 2.68
@@ -19598,6 +19844,18 @@ export interface components {
              * @description Optional min deep RT (ohm-m) guard to prevent conductive pyrite false positives
              */
             tight_rt_min?: number | null;
+            /**
+             * Tight Sonic Candidate
+             * @description Promote fast-sonic dense beds (DTC <= tight_dtc_max, NPHI <= tight_nphi_max, RHOB >= tight_rhob_sonic_min) as tight-cement candidates even when K-feldspar suppresses RHOB below tight_rhob_min
+             * @default false
+             */
+            tight_sonic_candidate: boolean;
+            /**
+             * Tight Sonic Poro Cap
+             * @description Cap PHIT/PHIE in flagged tight streaks by Raymer-Hunt-Gardner sonic porosity when DTC is available (prevents shoulder-averaged RHOB phantom porosity)
+             * @default false
+             */
+            tight_sonic_poro_cap: boolean;
             /**
              * Use Enhanced Logs
              * @description Use resolution-enhanced GR_ENH/NPHI_ENH/RHOB_ENH curves when present

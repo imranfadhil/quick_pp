@@ -6,7 +6,7 @@ export interface MatchedCore {
 	logDepth?: number;
 }
 
-function sampleCurveAtDepth(
+export function sampleCurveAtDepth(
 	depths: number[],
 	values: Array<number | null>,
 	targetDepth: number,

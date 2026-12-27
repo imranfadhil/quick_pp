@@ -62,6 +62,12 @@ class Config:
             "min": 0,
             "max": 1,
         },
+        "CGR": {
+            "name": "Computed (Uranium-Free) Gamma Ray",
+            "unit": "GAPI",
+            "min": 0,
+            "max": 200,
+        },
         "POTA": {"name": "Potassium Concentration", "unit": "%", "min": 0, "max": 20},
         "THOR": {"name": "Thorium Concentration", "unit": "ppm", "min": 0, "max": 100},
         "URAN": {"name": "Uranium Concentration", "unit": "ppm", "min": 0, "max": 100},
@@ -1313,6 +1319,10 @@ class Config:
         "TVD": ("TVD", "DEPT_TVD", "DEPTH_TVD", "TVD_SCS", "TVDSCS"),
         "TVDSS": ("TVDSS", "DEPT_TVDSS", "DEPTH_TVDSS", "TVD_SS", "Z"),
         "GR": ("GR", "GAMMA", "CGR", "SGR", "GR_EDTC", "GR_ARC", "HCGR", "GRC", "GRD"),
+        "CGR": ("CGR", "HCGR", "CGR_EDTC", "CGR_ARC", "GR_CGR", "ECGR", "KTH"),
+        "POTA": ("POTA", "HFK", "K", "POT", "POTASSIUM", "POTA_EDTC", "FK", "K_WT"),
+        "THOR": ("THOR", "HTHO", "TH", "THORIUM", "THOR_EDTC", "FTH"),
+        "URAN": ("URAN", "HURA", "U", "URANIUM", "URAN_EDTC", "FU"),
         "RT": (
             "RT",
             "RD",

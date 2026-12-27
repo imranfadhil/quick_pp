@@ -5,7 +5,7 @@
 	import { wellData } from '$lib/state/wellData.svelte';
 	import { workbench } from '$lib/state/workbench.svelte';
 	import { depthFromMeters } from '$lib/utils/depthUnits';
-	import { comparisonMetrics } from '$lib/utils/porosityComparison';
+	import { comparisonMetrics, sampleCurveAtDepth } from '$lib/utils/porosityComparison';
 	import { comparisonKey } from '$lib/utils/methodComparison';
 	import { comparisonPlotConfig, POROSITY_RANGE } from '$lib/utils/comparisonPlot';
 	import { GR_EARTH_SHADE_BANDS, PETRO_COLORS } from '$lib/utils/petrophysicsColors';
@@ -29,7 +29,7 @@
 		label: string;
 		title?: string;
 		color: string;
-		kind: 'solid' | 'dashed' | 'dotted' | 'marker';
+		kind: 'solid' | 'dashed' | 'dotted' | 'marker' | 'diamond';
 		emphasized?: boolean;
 	}
 
@@ -62,6 +62,17 @@
 				sample: row.SAMPLE,
 				shiftM: row.SHIFT_M,
 				overburdenCorrected: row.OVERBURDEN_CORRECTED
+			}))
+	);
+	const coreGrainDensity = $derived(
+		wellData.coreComparison.rows
+			.filter((row) => row.CGD !== null)
+			.map((row) => ({
+				depth: row.PLUG_DEPTH ?? wellData.deptCurve[row.logIndex],
+				logDepth: wellData.deptCurve[row.logIndex],
+				grainDensity: row.CGD!,
+				sample: row.SAMPLE,
+				shiftM: row.SHIFT_M
 			}))
 	);
 	const coreStatus = $derived.by(() => {
@@ -520,8 +531,56 @@
 			});
 		}
 
+		const minResultDepth = depthM.length > 0 ? depthM[0] : Infinity;
+		const maxResultDepth = depthM.length > 0 ? depthM[depthM.length - 1] : -Infinity;
+		const matchedCgd = coreGrainDensity.filter(
+			(sample) =>
+				sample.depth >= minResultDepth - 0.5 &&
+				sample.depth <= maxResultDepth + 0.5 &&
+				!coalDepthSet.has(sample.logDepth) &&
+				!coalDepthSet.has(sample.depth)
+		);
+		if (matchedCgd.length > 0) {
+			traces.push({
+				type: 'scatter',
+				mode: 'markers',
+				name: 'CGD',
+				xaxis: densityAxisRef,
+				yaxis: 'y',
+				x: matchedCgd.map((sample) => sample.grainDensity),
+				y: matchedCgd.map((sample) => depthFromMeters(sample.depth, unit)),
+				customdata: matchedCgd.map((sample) => {
+					const rhomAtPlug =
+						rhomFinite.length > 0
+							? sampleCurveAtDepth(depthM, rhomX, sample.depth, coalDepthSet, 0.5)
+							: null;
+					const rhomTxt =
+						rhomAtPlug !== null
+							? `RHOM: ${rhomAtPlug.toFixed(3)} g/cc (Δ ${rhomAtPlug - sample.grainDensity >= 0 ? '+' : ''}${(rhomAtPlug - sample.grainDensity).toFixed(3)})`
+							: 'RHOM: —';
+					const shiftTxt =
+						Math.abs(sample.shiftM) > 1e-3
+							? `Shift ${sample.shiftM >= 0 ? '+' : ''}${depthFromMeters(sample.shiftM, unit).toFixed(2)} ${unit}`
+							: 'Unshifted';
+					return [sample.sample, rhomTxt, shiftTxt];
+				}),
+				marker: {
+					color: '#f59e0b',
+					symbol: 'diamond',
+					size: 6.5,
+					line: { color: '#0f172a', width: 0.9 }
+				},
+				hovertemplate: `Depth: %{y:.2f} ${unit} (%{customdata[0]})<br>CGD (dry RCA): %{x:.3f} g/cc<br>%{customdata[1]} • %{customdata[2]}<extra></extra>`
+			});
+		}
+
 		// Standard petrophysical bulk/matrix density range [1.95, 2.95], gently expanded if data falls outside
-		const allDensity = [...rhobRawFinite, ...rhobUsedFinite, ...rhomFinite];
+		const allDensity = [
+			...rhobRawFinite,
+			...rhobUsedFinite,
+			...rhomFinite,
+			...matchedCgd.map((sample) => sample.grainDensity)
+		];
 		let denRangeMin = 1.95;
 		let denRangeMax = 2.95;
 		if (allDensity.length > 0) {
@@ -591,8 +650,6 @@
 			});
 		}
 
-		const minResultDepth = depthM.length > 0 ? depthM[0] : Infinity;
-		const maxResultDepth = depthM.length > 0 ? depthM[depthM.length - 1] : -Infinity;
 		const matched = core.filter(
 			(sample) =>
 				sample.depth >= minResultDepth - 0.5 &&
@@ -695,6 +752,9 @@
 					: []),
 				...(rhomFinite.length > 0
 					? [{ traceName: 'RHOM', label: 'RHOM', title: 'Matrix grain density (RHOM)', color: '#0f766e', kind: 'solid' as const }]
+					: []),
+				...(matchedCgd.length > 0
+					? [{ traceName: 'CGD', label: 'CGD', title: 'RCA core grain density (CGD, dry helium pycnometry)', color: '#f59e0b', kind: 'diamond' as const }]
 					: [])
 			]
 		});
@@ -897,6 +957,11 @@
 												class="inline-block h-1.5 w-1.5 shrink-0 rounded-full"
 												style="background: {item.color};"
 											></span>
+										{:else if item.kind === 'diamond'}
+											<span
+												class="inline-block h-1.5 w-1.5 shrink-0 rotate-45 border border-slate-900/80"
+												style="background: {item.color};"
+											></span>
 										{:else if item.kind === 'dashed'}
 											<span
 												class="inline-block w-2.5 shrink-0 border-t-[1.5px] border-dashed"
@@ -947,8 +1012,9 @@
 		{/each}
 		<p class="mt-1 text-[10px] text-[var(--text-secondary)]">
 			* Active method. Core markers reflect depth-matched &amp; overburden-corrected plugs when applied
-			(interpolated onto log depths within 0.5 m). Coal intervals are excluded from plot tracks;
-			metrics exclude flagged coal and badhole samples; bias = PHIT − CPORE.
+			(interpolated onto log depths within 0.5 m); CGD markers show dry RCA grain density on the
+			density track when available. Coal intervals are excluded from plot tracks; metrics exclude
+			flagged coal and badhole samples; bias = PHIT − CPORE.
 		</p>
 	{/if}
 </div>

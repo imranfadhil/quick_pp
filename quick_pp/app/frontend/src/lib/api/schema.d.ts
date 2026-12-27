@@ -105,6 +105,16 @@ export interface WellSummaryItem {
 	depth_count: number;
 	curves: string[];
 	curve_count: number;
+	curve_coverage?: Record<
+		string,
+		{
+			coverage_pct: number;
+			min_depth: number | null;
+			max_depth: number | null;
+			valid_count: number;
+			source?: string;
+		}
+	>;
 	zones: string[];
 	formation_tops_count: number;
 	fluid_contacts_count: number;

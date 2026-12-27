@@ -1208,7 +1208,8 @@ def get_project_summary(project_id: int) -> Dict[str, Any]:
                     MAX(cd.depth) AS max_depth,
                     COUNT(cd.depth) AS row_count,
                     MIN(CASE WHEN cd.value_numeric IS NOT NULL THEN cd.depth END) AS num_min_d,
-                    MAX(CASE WHEN cd.value_numeric IS NOT NULL THEN cd.depth END) AS num_max_d
+                    MAX(CASE WHEN cd.value_numeric IS NOT NULL THEN cd.depth END) AS num_max_d,
+                    COUNT(cd.value_numeric) AS num_valid_cnt
                 FROM curve_data cd
                 JOIN curves c ON cd.curve_id = c.curve_id
                 WHERE c.well_id IN :well_ids
@@ -1217,7 +1218,17 @@ def get_project_summary(project_id: int) -> Dict[str, Any]:
             depth_rows = session.execute(depth_stmt, {"well_ids": well_ids}).fetchall()
             depth_by_well: Dict[int, Dict[str, Any]] = {}
             curve_minmax_map: Dict[int, Tuple[float, float]] = {}
-            for wid_val, cid_val, c_min, c_max, c_cnt, num_min, num_max in depth_rows:
+            curve_stats_map: Dict[int, Dict[str, Any]] = {}
+            for (
+                wid_val,
+                cid_val,
+                c_min,
+                c_max,
+                c_cnt,
+                num_min,
+                num_max,
+                num_valid_cnt,
+            ) in depth_rows:
                 entry = depth_by_well.setdefault(
                     wid_val, {"min_depth": None, "max_depth": None, "row_count": 0}
                 )
@@ -1232,8 +1243,16 @@ def get_project_summary(project_id: int) -> Dict[str, Any]:
                 cnt_i = int(c_cnt or 0)
                 if cnt_i > entry["row_count"]:
                     entry["row_count"] = cnt_i
+                valid_i = int(num_valid_cnt or 0)
                 if num_min is not None and num_max is not None:
-                    curve_minmax_map[int(cid_val)] = (float(num_min), float(num_max))
+                    f_nmin = float(num_min)
+                    f_nmax = float(num_max)
+                    curve_minmax_map[int(cid_val)] = (f_nmin, f_nmax)
+                    curve_stats_map[int(cid_val)] = {
+                        "min_depth": round(f_nmin, 2),
+                        "max_depth": round(f_nmax, 2),
+                        "valid_count": valid_i,
+                    }
 
             # 3. Formation tops (zones) per well
             tops_stmt = text(
@@ -2027,6 +2046,85 @@ def get_project_summary(project_id: int) -> Dict[str, Any]:
                 scal_info = scal_pc_counts.get(wid, {"points": 0, "samples": 0})
                 rp_info = relperm_counts.get(wid, {"points": 0, "samples": 0})
 
+                # Build per-canonical-curve coverage % and valid depth span
+                curve_coverage_map: Dict[str, Dict[str, Any]] = {}
+                eff_total_rows = (
+                    len(live_df)
+                    if (live_df is not None and len(live_df) > 0)
+                    else row_count
+                )
+                live_col_lookup: Dict[str, str] = (
+                    {str(c).upper(): str(c) for c in live_df.columns}
+                    if live_df is not None
+                    else {}
+                )
+                for can_key, aliases in canonical_zone_curve_aliases.items():
+                    if can_key == "DEPTH":
+                        continue
+                    cov_entry: Optional[Dict[str, Any]] = None
+                    if (
+                        live_df is not None
+                        and live_depth_np is not None
+                        and eff_total_rows > 0
+                    ):
+                        for a in aliases:
+                            orig_col = live_col_lookup.get(a)
+                            if orig_col is None:
+                                continue
+                            s_col = pd.to_numeric(
+                                live_df[orig_col], errors="coerce"
+                            ).to_numpy(dtype=float)
+                            valid_mask = np.isfinite(s_col) & np.isfinite(live_depth_np)
+                            v_cnt = int(valid_mask.sum())
+                            if v_cnt > 0:
+                                v_depths = live_depth_np[valid_mask]
+                                cov_entry = {
+                                    "coverage_pct": round(
+                                        min(100.0, (v_cnt / eff_total_rows) * 100.0), 1
+                                    ),
+                                    "min_depth": round(float(v_depths.min()), 2),
+                                    "max_depth": round(float(v_depths.max()), 2),
+                                    "valid_count": v_cnt,
+                                    "source": orig_col,
+                                }
+                                break
+                    if cov_entry is None and row_count > 0:
+                        for a in aliases:
+                            cid = w_cid_map.get(a)
+                            if cid is not None and cid in curve_stats_map:
+                                st = curve_stats_map[cid]
+                                v_cnt = int(st["valid_count"])
+                                if v_cnt > 0:
+                                    cov_entry = {
+                                        "coverage_pct": round(
+                                            min(100.0, (v_cnt / row_count) * 100.0), 1
+                                        ),
+                                        "min_depth": st["min_depth"],
+                                        "max_depth": st["max_depth"],
+                                        "valid_count": v_cnt,
+                                        "source": a,
+                                    }
+                                    break
+                    if (
+                        cov_entry is None
+                        and can_key in ("TVD", "TVDSS")
+                        and has_tvd_for_well
+                        and min_d is not None
+                        and max_d is not None
+                        and row_count > 0
+                    ):
+                        cov_entry = {
+                            "coverage_pct": 100.0,
+                            "min_depth": round(float(min_d), 2),
+                            "max_depth": round(float(max_d), 2),
+                            "valid_count": row_count,
+                            "source": "SURVEY"
+                            if survey_counts.get(wid, 0) >= 2
+                            else can_key,
+                        }
+                    if cov_entry is not None:
+                        curve_coverage_map[can_key] = cov_entry
+
                 wells_summary.append(
                     {
                         "id": str(wid),
@@ -2044,6 +2142,7 @@ def get_project_summary(project_id: int) -> Dict[str, Any]:
                         "depth_count": row_count,
                         "available_curves": well_curves_sorted,
                         "curves": well_curves_sorted,
+                        "curve_coverage": curve_coverage_map,
                         "zones": zones_by_well.get(wid, []),
                         "formation_tops": tops_list_by_well.get(wid, []),
                         "zone_curves": zone_curves_map,

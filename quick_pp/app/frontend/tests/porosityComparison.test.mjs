@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { comparisonMetrics } from '../src/lib/utils/porosityComparison.ts';
+import { comparisonMetrics, sampleCurveAtDepth } from '../src/lib/utils/porosityComparison.ts';
 
 test('matches core at log depths and excludes badhole and missing method values', () => {
 	const metrics = comparisonMetrics(
@@ -46,4 +46,20 @@ test('excludes core plug when its matched logDepth is flagged as coal/badhole', 
 	const metrics = comparisonMetrics(depths, values, core, new Set([1000.0]));
 	assert.equal(metrics.count, 1);
 	assert.ok(Math.abs(metrics.bias - (0.29 - 0.25)) < 1e-12);
+});
+
+test('sampleCurveAtDepth interpolates RHOM at depth-shifted CGD plug depths and returns null across exclusions/gaps', () => {
+	const depths = [2000.0, 2000.5, 2001.0, 2001.5];
+	const rhom = [2.65, 2.69, null, 2.71];
+	const coalExcluded = new Set([2001.5]);
+
+	// Midpoint between 2000.0 (2.65) and 2000.5 (2.69) -> 2.67 g/cc
+	const mid = sampleCurveAtDepth(depths, rhom, 2000.25, coalExcluded, 0.5);
+	assert.ok(mid !== null && Math.abs(mid - 2.67) < 1e-12);
+
+	// Excluded coal depth -> null
+	assert.equal(sampleCurveAtDepth(depths, rhom, 2001.5, coalExcluded, 0.5), null);
+
+	// Outside 0.5 m tolerance -> null
+	assert.equal(sampleCurveAtDepth(depths, rhom, 2005.0, coalExcluded, 0.5), null);
 });

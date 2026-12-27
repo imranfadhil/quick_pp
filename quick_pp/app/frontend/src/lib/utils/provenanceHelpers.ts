@@ -761,7 +761,12 @@ function classifyParamGroup(key: string): string {
 	if (k.startsWith('carbonate_') || k.startsWith('vug_')) {
 		return 'carbonate';
 	}
-	if (k.startsWith('mm_') || k.startsWith('kerogen_') || k === 'apply_kerogen_correction') {
+	if (
+		k.startsWith('mm_') ||
+		k === 'mineral_preset' ||
+		k.startsWith('kerogen_') ||
+		k === 'apply_kerogen_correction'
+	) {
 		return 'multi_mineral';
 	}
 	return 'other';
@@ -778,6 +783,32 @@ function isParamActiveInContext(
 	const k = key.toLowerCase();
 	const tightEnabled = valueMap.get('enable_tight_flagging');
 	if (k.startsWith('tight_') && tightEnabled === false) return false;
+	if (tightEnabled !== false && k.startsWith('tight_')) {
+		const tightModeRaw = valueMap.get('tight_litho_mode');
+		const tightMode =
+			typeof tightModeRaw === 'string' ? tightModeRaw.trim().toLowerCase() : null;
+		if (
+			k === 'tight_cement_fraction' &&
+			tightMode !== null &&
+			tightMode !== 'pore_filling_fixed' &&
+			tightMode !== 'pore_filling_sonic_density'
+		) {
+			return false;
+		}
+		if (
+			k === 'tight_cement_max_fraction' &&
+			tightMode !== null &&
+			tightMode !== 'pore_filling_sonic_density'
+		) {
+			return false;
+		}
+		if (k === 'tight_rhob_sonic_min' && valueMap.get('tight_sonic_candidate') === false) {
+			return false;
+		}
+		if (k === 'tight_gr_shale_nphi_min' && valueMap.get('tight_gr_max') == null) {
+			return false;
+		}
+	}
 
 	const coalEnabled = valueMap.get('enable_coal_flagging');
 	if (k.startsWith('coal_') && coalEnabled === false) return false;
@@ -806,7 +837,7 @@ function isParamActiveInContext(
 		if ((k.startsWith('carbonate_') || k.startsWith('vug_')) && model !== 'carbonate') {
 			return false;
 		}
-		if (k.startsWith('mm_') && model !== 'multi_mineral') {
+		if ((k.startsWith('mm_') || k === 'mineral_preset') && model !== 'multi_mineral') {
 			return false;
 		}
 		if (
