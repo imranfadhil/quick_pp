@@ -4610,6 +4610,53 @@ class WorkspaceBadholeRhobReconstructRequest(
     )
 
 
+class MultiMineralZoneConfig(BaseModel):
+    minerals: Optional[List[str]] = Field(
+        None,
+        description="Zone-specific active mineral list overriding well-wide minerals",
+    )
+    mineral_bounds: Optional[Dict[str, Tuple[float, float]]] = Field(
+        None,
+        description="Zone-specific per-mineral (min, max) volume bounds in [0, 1]",
+    )
+    mineral_gates: Optional[Dict[str, Literal["always", "tight_only", "coal_only"]]] = (
+        Field(
+            None,
+            description="Zone-specific per-mineral flag gates ('always', 'tight_only', 'coal_only')",
+        )
+    )
+    mineral_endpoints: Optional[Dict[str, Dict[str, float]]] = Field(
+        None,
+        description="Zone-specific per-mineral log response overrides (RHOB, NPHI, DTC, GR)",
+    )
+    input_logs: Optional[List[str]] = Field(
+        None,
+        description="Zone-specific input log subset overriding well-wide input_logs",
+    )
+    tool_uncertainties: Optional[Dict[str, float]] = Field(
+        None,
+        description="Zone-specific tool uncertainty overrides (sigma_k)",
+    )
+    sonic_model: Optional[Literal["wyllie", "rhg"]] = Field(
+        None,
+        description="Zone-specific sonic forward model ('wyllie' or 'rhg')",
+    )
+    phi_max: Optional[float] = Field(
+        None,
+        ge=0.01,
+        le=0.60,
+        description="Zone-specific maximum total porosity ceiling (v/v)",
+    )
+    gate_coal_flag: Optional[bool] = Field(
+        None,
+        description="Zone-specific coal sub-model toggle",
+    )
+    gate_tight_flag: Optional[bool] = Field(
+        None,
+        description="Zone-specific tight calcite gating toggle",
+    )
+
+
 class WorkspaceLithologyRequest(
     WorkspaceFilterBase, GammaParameters, TightStreakParameters, QcWeightedInputsMixin
 ):
@@ -4711,6 +4758,10 @@ class WorkspaceLithologyRequest(
     gate_tight_flag: bool = Field(
         False,
         description="When True, restrict CALCITE (and any tight_only minerals) to TIGHT_FLAG rows so porous sand keeps higher degrees of freedom",
+    )
+    zone_configs: Optional[Dict[str, MultiMineralZoneConfig]] = Field(
+        None,
+        description="Optional per-zone multi-mineral overrides keyed by formation zone name (e.g. {'Ness': {...}, 'Rannoch': {...}}). Unspecified fields inherit from the well-wide request.",
     )
     linearize_pef: bool = Field(
         False,
@@ -13000,39 +13051,44 @@ def workspace_lithology(
             ):
                 gates_norm["CALCITE"] = "tight_only"
 
-            coal_only_mins = [
-                m
-                for m in selected_minerals
-                if gates_norm.get(m, "always") == "coal_only"
-            ]
-            tight_only_mins = [
-                m
-                for m in selected_minerals
-                if gates_norm.get(m, "always") == "tight_only"
-            ]
-            base_minerals = [
-                m for m in selected_minerals if gates_norm.get(m, "always") == "always"
-            ]
-            if not base_minerals:
-                base_minerals = list(selected_minerals)
-                tight_only_mins = []
-            tight_minerals = list(dict.fromkeys(base_minerals + tight_only_mins))
-            use_coal_sub = bool(getattr(req, "gate_coal_flag", False) or coal_only_mins)
-            coal_sub_minerals = list(
-                dict.fromkeys(["COAL", "SHALE", "QUARTZ"] + coal_only_mins)
+            # Resolve per-row formation zone names (ZONES column with formation-tops fallback)
+            mm_zone_s = (
+                df["ZONES"].fillna("").astype(str).str.strip()
+                if "ZONES" in df.columns
+                else pd.Series("", index=df.index, dtype=str)
             )
-            coal_sub_mask = (
-                (valid_mask & coal_mask)
-                if use_coal_sub
-                else pd.Series(False, index=df.index, dtype=bool)
-            )
-            use_tight_split = bool(len(tight_only_mins) > 0 and len(base_minerals) >= 1)
-            tight_sub_mask = (
-                (valid_mask & (~coal_sub_mask) & tight_mask)
-                if use_tight_split
-                else pd.Series(False, index=df.index, dtype=bool)
-            )
-            main_sub_mask = valid_mask & (~coal_sub_mask) & (~tight_sub_mask)
+            if not (mm_zone_s != "").any() and "DEPTH" in df.columns:
+                try:
+                    db_name_mm = resolve_db_well_name(project_id, well_name)
+                    with get_db() as session_mm:
+                        proj_mm = db_objects.Project.load(session_mm, project_id)
+                        well_mm = proj_mm.get_well(db_name_mm)
+                        tops_mm = well_mm.get_formation_tops()
+                        if tops_mm is not None and not tops_mm.empty:
+                            tops_sorted_mm = tops_mm.sort_values("depth").reset_index(
+                                drop=True
+                            )
+                            d_num_mm = pd.to_numeric(df["DEPTH"], errors="coerce")
+                            for idx_t, trow in tops_sorted_mm.iterrows():
+                                tname = str(trow.get("name") or "").strip()
+                                if not tname:
+                                    continue
+                                top_d = float(trow["depth"])
+                                bot_d = (
+                                    float(tops_sorted_mm.iloc[idx_t + 1]["depth"])
+                                    if idx_t + 1 < len(tops_sorted_mm)
+                                    else float("inf")
+                                )
+                                in_top = (
+                                    d_num_mm.notna()
+                                    & (d_num_mm >= top_d)
+                                    & (d_num_mm < bot_d)
+                                )
+                                mm_zone_s.loc[in_top] = tname
+                except Exception as exc_z:
+                    logger.debug(
+                        f"Multi-mineral formation-top fallback skipped: {exc_z}"
+                    )
 
             # Resolve deep resistivity (RT) log for Stage 2 non-linear fluid saturation and HC partitioning
             rt_candidates = ("RT", "RD", "RDEP", "RDEEP", "LLD", "RILD", "RESD", "ILD")
@@ -13077,15 +13133,20 @@ def workspace_lithology(
                 slice_mask: pd.Series,
                 slice_minerals: List[str],
                 slice_phi_max: float,
+                slice_responses: Dict[str, Dict[str, float]],
+                slice_bounds: Dict[str, Tuple[float, float]],
+                slice_uncertainties: Dict[str, float],
+                slice_sonic: str,
+                slice_logs_dict: Dict[str, pd.Series],
             ) -> Tuple[pd.DataFrame, Dict[str, Any]]:
                 slice_model = MultiMineral(
                     minerals=slice_minerals,
                     phi_max=slice_phi_max,
                     linearize_pef=req.linearize_pef,
-                    responses=mm_responses,
-                    mineral_bounds=mm_bounds or None,
-                    tool_uncertainties=mm_uncertainties or None,
-                    sonic_model=mm_sonic_model,
+                    responses=slice_responses,
+                    mineral_bounds=slice_bounds or None,
+                    tool_uncertainties=slice_uncertainties or None,
+                    sonic_model=slice_sonic,
                 )
                 slice_bh = (
                     active_badhole.loc[slice_mask].to_numpy(dtype=bool)
@@ -13100,7 +13161,7 @@ def workspace_lithology(
                 slice_res = slice_model.estimate_lithology(
                     logs={
                         name: series[slice_mask].to_numpy(dtype=float)
-                        for name, series in input_logs.items()
+                        for name, series in slice_logs_dict.items()
                     },
                     rt=slice_rt,
                     auto_scale=req.auto_scale,
@@ -13108,10 +13169,10 @@ def workspace_lithology(
                     linearize_pef=req.linearize_pef,
                     bad_hole_mask=slice_bh,
                     bad_hole_channel_weights=mm_bh_weights or None,
-                    sonic_model=mm_sonic_model,
+                    sonic_model=slice_sonic,
                 )
                 slice_diag = dict(getattr(slice_model, "last_diagnostics", {}) or {})
-                s_n_lin = len(slice_diag.get("linear_logs") or input_logs)
+                s_n_lin = len(slice_diag.get("linear_logs") or slice_logs_dict)
                 s_n_unk = int(slice_diag.get("n_unknowns") or (len(slice_minerals) + 1))
                 if "N_LOGS_USED" in slice_res.columns:
                     n_used_s = pd.to_numeric(slice_res["N_LOGS_USED"], errors="coerce")
@@ -13122,28 +13183,227 @@ def workspace_lithology(
                 slice_res = slice_res.rename(columns=MULTI_MINERAL_FLUID_QC_RENAME)
                 return slice_res, slice_diag
 
+            def _run_mm_for_scope(
+                scope_mask: pd.Series,
+                z_cfg: Optional[MultiMineralZoneConfig] = None,
+            ) -> Tuple[
+                List[Tuple[pd.Series, pd.DataFrame]],
+                Dict[str, Any],
+                pd.Series,
+                pd.Series,
+                List[str],
+            ]:
+                s_minerals = (
+                    [m.upper() for m in z_cfg.minerals if m]
+                    if (z_cfg and z_cfg.minerals)
+                    else list(selected_minerals)
+                )
+                if not s_minerals:
+                    s_minerals = list(selected_minerals)
+                s_responses = {k: dict(v) for k, v in mm_responses.items()}
+                if z_cfg and z_cfg.mineral_endpoints:
+                    for m_raw, props in z_cfg.mineral_endpoints.items():
+                        m_key = str(m_raw).strip().upper()
+                        if m_key not in s_responses or not isinstance(props, dict):
+                            continue
+                        for prop_k, prop_v in props.items():
+                            try:
+                                f_val = float(prop_v)
+                            except (TypeError, ValueError):
+                                continue
+                            if np.isfinite(f_val):
+                                s_responses[m_key][str(prop_k).strip().upper()] = f_val
+                s_bounds = dict(mm_bounds)
+                if z_cfg and z_cfg.mineral_bounds is not None:
+                    for m_raw, b_pair in z_cfg.mineral_bounds.items():
+                        m_key = str(m_raw).strip().upper()
+                        if len(b_pair) == 2:
+                            lo = float(np.clip(float(b_pair[0]), 0.0, 1.0))
+                            hi = float(np.clip(float(b_pair[1]), lo, 1.0))
+                            s_bounds[m_key] = (lo, hi)
+                s_unc = dict(mm_uncertainties)
+                if z_cfg and z_cfg.tool_uncertainties:
+                    for l_raw, sig_v in z_cfg.tool_uncertainties.items():
+                        try:
+                            s_val = float(sig_v)
+                        except (TypeError, ValueError):
+                            continue
+                        if np.isfinite(s_val) and s_val > 1e-6:
+                            s_unc[str(l_raw).strip().upper()] = s_val
+                s_sonic = (
+                    z_cfg.sonic_model
+                    if (z_cfg and z_cfg.sonic_model in ("wyllie", "rhg"))
+                    else mm_sonic_model
+                )
+                s_phi_max = (
+                    float(z_cfg.phi_max)
+                    if (z_cfg and z_cfg.phi_max is not None)
+                    else float(req.phi_max)
+                )
+                s_gate_coal = (
+                    bool(z_cfg.gate_coal_flag)
+                    if (z_cfg and z_cfg.gate_coal_flag is not None)
+                    else bool(getattr(req, "gate_coal_flag", False))
+                )
+                s_gate_tight = (
+                    bool(z_cfg.gate_tight_flag)
+                    if (z_cfg and z_cfg.gate_tight_flag is not None)
+                    else bool(getattr(req, "gate_tight_flag", False))
+                )
+                s_gates: Dict[str, str] = dict(gates_norm)
+                if z_cfg and z_cfg.mineral_gates is not None:
+                    s_gates = {
+                        str(k).strip().upper(): str(v).strip().lower()
+                        for k, v in z_cfg.mineral_gates.items()
+                    }
+                if (
+                    s_gate_tight
+                    and "CALCITE" in s_minerals
+                    and "CALCITE" not in s_gates
+                ):
+                    s_gates["CALCITE"] = "tight_only"
+
+                s_logs = dict(input_logs)
+                if z_cfg and z_cfg.input_logs:
+                    wanted = {
+                        str(x).strip().upper()
+                        for x in z_cfg.input_logs
+                        if x and str(x).strip().upper() != "RT"
+                    }
+                    filtered_logs = {k: v for k, v in input_logs.items() if k in wanted}
+                    if filtered_logs:
+                        s_logs = filtered_logs
+
+                s_coal_only = [
+                    m for m in s_minerals if s_gates.get(m, "always") == "coal_only"
+                ]
+                s_tight_only = [
+                    m for m in s_minerals if s_gates.get(m, "always") == "tight_only"
+                ]
+                s_base = [m for m in s_minerals if s_gates.get(m, "always") == "always"]
+                if not s_base:
+                    s_base = list(s_minerals)
+                    s_tight_only = []
+                s_tight_mins = list(dict.fromkeys(s_base + s_tight_only))
+                s_use_coal = bool(s_gate_coal or s_coal_only)
+                s_coal_mins = list(
+                    dict.fromkeys(["COAL", "SHALE", "QUARTZ"] + s_coal_only)
+                )
+                s_coal_mask = (
+                    (scope_mask & coal_mask)
+                    if s_use_coal
+                    else pd.Series(False, index=df.index, dtype=bool)
+                )
+                s_use_tight = bool(len(s_tight_only) > 0 and len(s_base) >= 1)
+                s_tight_mask = (
+                    (scope_mask & (~s_coal_mask) & tight_mask)
+                    if s_use_tight
+                    else pd.Series(False, index=df.index, dtype=bool)
+                )
+                s_main_mask = scope_mask & (~s_coal_mask) & (~s_tight_mask)
+
+                out_slices: List[Tuple[pd.Series, pd.DataFrame]] = []
+                scope_diag: Dict[str, Any] = {}
+                if s_main_mask.any():
+                    r_m, d_m = _run_mm_slice(
+                        s_main_mask,
+                        s_base,
+                        s_phi_max,
+                        s_responses,
+                        s_bounds,
+                        s_unc,
+                        s_sonic,
+                        s_logs,
+                    )
+                    out_slices.append((s_main_mask, r_m))
+                    scope_diag = d_m
+                if s_tight_mask.any():
+                    r_t, d_t = _run_mm_slice(
+                        s_tight_mask,
+                        s_tight_mins,
+                        s_phi_max,
+                        s_responses,
+                        s_bounds,
+                        s_unc,
+                        s_sonic,
+                        s_logs,
+                    )
+                    out_slices.append((s_tight_mask, r_t))
+                    if not scope_diag:
+                        scope_diag = d_t
+                if s_coal_mask.any():
+                    r_c, d_c = _run_mm_slice(
+                        s_coal_mask,
+                        s_coal_mins,
+                        min(s_phi_max, 0.02),
+                        s_responses,
+                        s_bounds,
+                        s_unc,
+                        s_sonic,
+                        s_logs,
+                    )
+                    out_slices.append((s_coal_mask, r_c))
+                    if not scope_diag:
+                        scope_diag = d_c
+                coal_solved_here = scope_mask if ("COAL" in s_base) else s_coal_mask
+                return out_slices, scope_diag, coal_solved_here, s_tight_mask, s_base
+
             mm_diagnostics: Dict[str, Any] = {}
             slice_outputs: List[Tuple[pd.Series, pd.DataFrame]] = []
-            if main_sub_mask.any():
-                main_res, main_diag = _run_mm_slice(
-                    main_sub_mask, base_minerals, req.phi_max
+            coal_sub_mask = pd.Series(False, index=df.index, dtype=bool)
+            tight_sub_mask = pd.Series(False, index=df.index, dtype=bool)
+            mm_coal_solved_mask = pd.Series(False, index=df.index, dtype=bool)
+            mm_zone_diagnostics: Dict[str, Dict[str, Any]] = {}
+            mm_custom_zones_applied: List[str] = []
+
+            zone_cfg_map = req.zone_configs or {}
+            if zone_cfg_map and (mm_zone_s != "").any():
+                z_lookup = {
+                    str(k).strip().lower(): (str(k).strip(), v)
+                    for k, v in zone_cfg_map.items()
+                    if str(k).strip()
+                }
+                z_lower = mm_zone_s.str.lower()
+                matched_any = pd.Series(False, index=df.index, dtype=bool)
+                for z_key_l, (z_label, z_cfg) in z_lookup.items():
+                    z_mask = valid_mask & (z_lower == z_key_l)
+                    if not z_mask.any():
+                        continue
+                    matched_any |= z_mask
+                    mm_custom_zones_applied.append(z_label)
+                    z_slices, z_diag, z_coal_solved, z_tight_m, _ = _run_mm_for_scope(
+                        z_mask, z_cfg=z_cfg
+                    )
+                    slice_outputs.extend(z_slices)
+                    mm_coal_solved_mask |= z_coal_solved
+                    coal_sub_mask |= z_coal_solved & coal_mask
+                    tight_sub_mask |= z_tight_m
+                    mm_zone_diagnostics[z_label] = z_diag
+                    if not mm_diagnostics:
+                        mm_diagnostics = z_diag
+                unmatched_mask = valid_mask & (~matched_any)
+                if unmatched_mask.any():
+                    u_slices, u_diag, u_coal_solved, u_tight_m, u_base = (
+                        _run_mm_for_scope(unmatched_mask, z_cfg=None)
+                    )
+                    slice_outputs.extend(u_slices)
+                    mm_coal_solved_mask |= u_coal_solved
+                    coal_sub_mask |= u_coal_solved & coal_mask
+                    tight_sub_mask |= u_tight_m
+                    mm_diagnostics = u_diag
+                    base_minerals = u_base
+                else:
+                    base_minerals = list(selected_minerals)
+            else:
+                all_slices, all_diag, all_coal_solved, all_tight_m, all_base = (
+                    _run_mm_for_scope(valid_mask, z_cfg=None)
                 )
-                slice_outputs.append((main_sub_mask, main_res))
-                mm_diagnostics = main_diag
-            if tight_sub_mask.any():
-                tight_res, tight_diag = _run_mm_slice(
-                    tight_sub_mask, tight_minerals, req.phi_max
-                )
-                slice_outputs.append((tight_sub_mask, tight_res))
-                if not mm_diagnostics:
-                    mm_diagnostics = tight_diag
-            if coal_sub_mask.any():
-                coal_res, coal_diag = _run_mm_slice(
-                    coal_sub_mask, coal_sub_minerals, min(req.phi_max, 0.02)
-                )
-                slice_outputs.append((coal_sub_mask, coal_res))
-                if not mm_diagnostics:
-                    mm_diagnostics = coal_diag
+                slice_outputs.extend(all_slices)
+                mm_coal_solved_mask |= all_coal_solved
+                coal_sub_mask |= all_coal_solved & coal_mask
+                tight_sub_mask |= all_tight_m
+                mm_diagnostics = all_diag
+                base_minerals = all_base
 
             all_res_cols: List[str] = []
             for _, s_df in slice_outputs:
@@ -13429,17 +13689,9 @@ def workspace_lithology(
             save_cols.append("COAL_FLAG_BASE")
 
         active_coal = valid_mask & coal_mask
-        mm_solved_coal = bool(
-            model == "multi_mineral"
-            and (
-                getattr(req, "gate_coal_flag", False)
-                or any(
-                    str(v).strip().lower() == "coal_only"
-                    for v in (req.mineral_gates or {}).values()
-                )
-            )
-        )
-        if active_coal.any() and not mm_solved_coal:
+        if model == "multi_mineral" and "mm_coal_solved_mask" in locals():
+            active_coal = active_coal & (~mm_coal_solved_mask)
+        if active_coal.any():
             if "VCOAL" not in out_df.columns:
                 vcoal_s = pd.Series(np.nan, index=df.index, dtype=float)
                 vcoal_s.loc[valid_mask] = 0.0
@@ -14145,6 +14397,74 @@ def workspace_lithology(
                     ),
                 }
             )
+            # Per-zone Inversion Quality QC breakdown
+            if "mm_zone_s" in locals() and (mm_zone_s != "").any():
+                mm_by_zone: Dict[str, Dict[str, Any]] = {}
+                custom_z_set = {
+                    z.lower()
+                    for z in (
+                        mm_custom_zones_applied
+                        if "mm_custom_zones_applied" in locals()
+                        else []
+                    )
+                }
+                for z_name in dict.fromkeys(
+                    z for z in mm_zone_s.loc[valid_mask].tolist() if z
+                ):
+                    z_mask_qc = valid_mask & (mm_zone_s == z_name)
+                    if not z_mask_qc.any():
+                        continue
+                    z_df = out_df.loc[z_mask_qc]
+                    z_chi2 = pd.to_numeric(
+                        z_df.get("CHI2_ERROR"), errors="coerce"
+                    ).dropna()
+                    z_rms = pd.to_numeric(
+                        z_df.get("MISFIT_RMS"), errors="coerce"
+                    ).dropna()
+                    z_opt = pd.to_numeric(
+                        z_df.get("OPTIMIZER_SUCCESS"), errors="coerce"
+                    ).dropna()
+                    z_diag = (
+                        mm_zone_diagnostics.get(z_name)
+                        if "mm_zone_diagnostics" in locals()
+                        else None
+                    ) or mm_diagnostics
+                    z_sigma = (
+                        z_diag.get("tool_sigma")
+                        or mm_diagnostics.get("tool_sigma")
+                        or {}
+                    )
+                    z_n_eq = z_diag.get("n_equations")
+                    z_n_unk = z_diag.get("n_unknowns")
+                    mm_by_zone[z_name] = {
+                        "n_rows": int(z_mask_qc.sum()),
+                        "custom_override": z_name.lower() in custom_z_set,
+                        "chi2_p50": round(float(z_chi2.median()), 3)
+                        if not z_chi2.empty
+                        else None,
+                        "chi2_mean": round(float(z_chi2.mean()), 3)
+                        if not z_chi2.empty
+                        else None,
+                        "chi2_dof": (
+                            int(z_n_eq) - int(z_n_unk)
+                            if z_n_eq is not None and z_n_unk is not None
+                            else None
+                        ),
+                        "n_equations": int(z_n_eq) if z_n_eq is not None else None,
+                        "n_unknowns": int(z_n_unk) if z_n_unk is not None else None,
+                        "misfit_rms_p50": round(float(z_rms.median()), 3)
+                        if not z_rms.empty
+                        else None,
+                        "success_rate": round(float(z_opt.mean()) * 100.0, 1)
+                        if not z_opt.empty
+                        else None,
+                        "coal_flag_rows": int((z_mask_qc & coal_mask).sum()),
+                        "tight_flag_rows": int(
+                            (z_mask_qc & tight_mask & (~coal_mask)).sum()
+                        ),
+                        "per_log_misfit": _multi_mineral_per_log_misfit(z_df, z_sigma),
+                    }
+                mm_summary["by_zone"] = mm_by_zone
             if "rt_col" in locals() and rt_col and "SWT_MM" in out_df:
                 # Porous, non-coal rows only so coal's SWT_MM = 1 convention doesn't bias it
                 phi_c = pd.to_numeric(out_df.get("PHIT_CONSTRUCTED"), errors="coerce")

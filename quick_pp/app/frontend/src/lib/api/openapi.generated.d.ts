@@ -10721,6 +10721,72 @@ export interface components {
              */
             rhob: number;
         };
+        /** MultiMineralZoneConfig */
+        MultiMineralZoneConfig: {
+            /**
+             * Gate Coal Flag
+             * @description Zone-specific coal sub-model toggle
+             */
+            gate_coal_flag?: boolean | null;
+            /**
+             * Gate Tight Flag
+             * @description Zone-specific tight calcite gating toggle
+             */
+            gate_tight_flag?: boolean | null;
+            /**
+             * Input Logs
+             * @description Zone-specific input log subset overriding well-wide input_logs
+             */
+            input_logs?: string[] | null;
+            /**
+             * Mineral Bounds
+             * @description Zone-specific per-mineral (min, max) volume bounds in [0, 1]
+             */
+            mineral_bounds?: {
+                [key: string]: [
+                    number,
+                    number
+                ];
+            } | null;
+            /**
+             * Mineral Endpoints
+             * @description Zone-specific per-mineral log response overrides (RHOB, NPHI, DTC, GR)
+             */
+            mineral_endpoints?: {
+                [key: string]: {
+                    [key: string]: number;
+                };
+            } | null;
+            /**
+             * Mineral Gates
+             * @description Zone-specific per-mineral flag gates ('always', 'tight_only', 'coal_only')
+             */
+            mineral_gates?: {
+                [key: string]: "always" | "tight_only" | "coal_only";
+            } | null;
+            /**
+             * Minerals
+             * @description Zone-specific active mineral list overriding well-wide minerals
+             */
+            minerals?: string[] | null;
+            /**
+             * Phi Max
+             * @description Zone-specific maximum total porosity ceiling (v/v)
+             */
+            phi_max?: number | null;
+            /**
+             * Sonic Model
+             * @description Zone-specific sonic forward model ('wyllie' or 'rhg')
+             */
+            sonic_model?: ("wyllie" | "rhg") | null;
+            /**
+             * Tool Uncertainties
+             * @description Zone-specific tool uncertainty overrides (sigma_k)
+             */
+            tool_uncertainties?: {
+                [key: string]: number;
+            } | null;
+        };
         /**
          * MultiWellComputeJobRequest
          * @description Request wrapper for launching heavy multi-well compute asynchronously.
@@ -16977,6 +17043,13 @@ export interface components {
                 number | null,
                 number | null
             ];
+            /**
+             * Zone Configs
+             * @description Optional per-zone multi-mineral overrides keyed by formation zone name (e.g. {'Ness': {...}, 'Rannoch': {...}}). Unspecified fields inherit from the well-wide request.
+             */
+            zone_configs?: {
+                [key: string]: components["schemas"]["MultiMineralZoneConfig"];
+            } | null;
             /**
              * Zones
              * @description List of zone names to filter

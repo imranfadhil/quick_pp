@@ -566,6 +566,30 @@
 			count: number;
 			share_pct: number;
 		}>;
+		by_zone?: Record<
+			string,
+			{
+				n_rows: number;
+				custom_override: boolean;
+				chi2_p50: number | null;
+				chi2_mean: number | null;
+				chi2_dof: number | null;
+				n_equations: number | null;
+				n_unknowns: number | null;
+				misfit_rms_p50: number | null;
+				success_rate: number | null;
+				coal_flag_rows: number;
+				tight_flag_rows: number;
+				per_log_misfit: Array<{
+					log: string;
+					rms_sigma: number;
+					bias_sigma: number;
+					sigma: number | null;
+					count: number;
+					share_pct: number;
+				}>;
+			}
+		>;
 	} | null>(null);
 
 	let carbSummary = $state<{
@@ -890,7 +914,142 @@
 		}
 	});
 
+	const mmActiveScopeZone = $derived.by((): string | null => {
+		const az = workbench.lithoParams.mmActiveZone;
+		if (az && tsAvailableZones.includes(az)) return az;
+		return null;
+	});
+
+	const mmIsCustomZone = $derived.by(() =>
+		Boolean(mmActiveScopeZone && workbench.lithoParams.mmZoneConfigs?.[mmActiveScopeZone])
+	);
+
+	function ensureZoneConfig(zoneName: string) {
+		const lp = workbench.lithoParams;
+		const existing = lp.mmZoneConfigs?.[zoneName];
+		if (existing) return existing;
+		const cloned = {
+			minerals: [...lp.minerals],
+			mineralBounds: { ...(lp.mineralBounds ?? {}) },
+			mineralGates: { ...(lp.mineralGates ?? {}) },
+			mineralEndpoints: Object.fromEntries(
+				Object.entries(lp.mineralEndpoints ?? {}).map(([k, v]) => [k, { ...v }])
+			),
+			inputLogs: [...lp.inputLogs],
+			toolUncertainties: { ...(lp.toolUncertainties ?? {}) },
+			sonicModel: lp.sonicModel,
+			phiMax: lp.phiMax,
+			gateCoalFlag: lp.gateCoalFlag,
+			gateTightFlag: lp.gateTightFlag
+		};
+		workbench.lithoParams.mmZoneConfigs = {
+			...(lp.mmZoneConfigs ?? {}),
+			[zoneName]: cloned
+		};
+		return cloned;
+	}
+
+	function resetZoneConfig(zoneName: string) {
+		const next = { ...(workbench.lithoParams.mmZoneConfigs ?? {}) };
+		delete next[zoneName];
+		workbench.lithoParams.mmZoneConfigs = next;
+	}
+
+	const mmScopeMinerals = $derived.by((): string[] => {
+		const lp = workbench.lithoParams;
+		if (mmActiveScopeZone && lp.mmZoneConfigs?.[mmActiveScopeZone]?.minerals) {
+			return lp.mmZoneConfigs[mmActiveScopeZone].minerals!;
+		}
+		return lp.minerals;
+	});
+
+	const mmScopeInputLogs = $derived.by((): string[] => {
+		const lp = workbench.lithoParams;
+		if (mmActiveScopeZone && lp.mmZoneConfigs?.[mmActiveScopeZone]?.inputLogs) {
+			return lp.mmZoneConfigs[mmActiveScopeZone].inputLogs!;
+		}
+		return lp.inputLogs;
+	});
+
+	const mmScopeBounds = $derived.by(() => {
+		const lp = workbench.lithoParams;
+		if (mmActiveScopeZone && lp.mmZoneConfigs?.[mmActiveScopeZone]?.mineralBounds) {
+			return lp.mmZoneConfigs[mmActiveScopeZone].mineralBounds!;
+		}
+		return lp.mineralBounds ?? {};
+	});
+
+	const mmScopeGates = $derived.by(() => {
+		const lp = workbench.lithoParams;
+		if (mmActiveScopeZone && lp.mmZoneConfigs?.[mmActiveScopeZone]?.mineralGates) {
+			return lp.mmZoneConfigs[mmActiveScopeZone].mineralGates!;
+		}
+		return lp.mineralGates ?? {};
+	});
+
+	const mmScopeEndpoints = $derived.by(() => {
+		const lp = workbench.lithoParams;
+		if (mmActiveScopeZone && lp.mmZoneConfigs?.[mmActiveScopeZone]?.mineralEndpoints) {
+			return lp.mmZoneConfigs[mmActiveScopeZone].mineralEndpoints!;
+		}
+		return lp.mineralEndpoints ?? {};
+	});
+
+	const mmScopeUncertainties = $derived.by(() => {
+		const lp = workbench.lithoParams;
+		if (mmActiveScopeZone && lp.mmZoneConfigs?.[mmActiveScopeZone]?.toolUncertainties) {
+			return lp.mmZoneConfigs[mmActiveScopeZone].toolUncertainties!;
+		}
+		return lp.toolUncertainties ?? {};
+	});
+
+	const mmScopeSonicModel = $derived.by(() => {
+		const lp = workbench.lithoParams;
+		if (mmActiveScopeZone && lp.mmZoneConfigs?.[mmActiveScopeZone]?.sonicModel) {
+			return lp.mmZoneConfigs[mmActiveScopeZone].sonicModel!;
+		}
+		return lp.sonicModel ?? 'wyllie';
+	});
+
+	const mmScopeGateCoal = $derived.by(() => {
+		const lp = workbench.lithoParams;
+		if (mmActiveScopeZone && lp.mmZoneConfigs?.[mmActiveScopeZone]?.gateCoalFlag != null) {
+			return Boolean(lp.mmZoneConfigs[mmActiveScopeZone].gateCoalFlag);
+		}
+		return Boolean(lp.gateCoalFlag);
+	});
+
+	const mmScopeGateTight = $derived.by(() => {
+		const lp = workbench.lithoParams;
+		if (mmActiveScopeZone && lp.mmZoneConfigs?.[mmActiveScopeZone]?.gateTightFlag != null) {
+			return Boolean(lp.mmZoneConfigs[mmActiveScopeZone].gateTightFlag);
+		}
+		return Boolean(lp.gateTightFlag);
+	});
+
+	const mmScopePhiMax = $derived.by(() => {
+		const lp = workbench.lithoParams;
+		if (mmActiveScopeZone && lp.mmZoneConfigs?.[mmActiveScopeZone]?.phiMax != null) {
+			return lp.mmZoneConfigs[mmActiveScopeZone].phiMax!;
+		}
+		return lp.phiMax;
+	});
+
 	function toggleMineral(m: string) {
+		if (mmActiveScopeZone) {
+			const zc = ensureZoneConfig(mmActiveScopeZone);
+			const cur = zc.minerals ?? workbench.lithoParams.minerals;
+			const next = cur.includes(m)
+				? cur.length <= 1
+					? cur
+					: cur.filter((x) => x !== m)
+				: [...cur, m];
+			workbench.lithoParams.mmZoneConfigs = {
+				...workbench.lithoParams.mmZoneConfigs,
+				[mmActiveScopeZone]: { ...zc, minerals: next }
+			};
+			return;
+		}
 		workbench.lithoParams.mineralPreset = 'standard';
 		if (workbench.lithoParams.minerals.includes(m)) {
 			if (workbench.lithoParams.minerals.length <= 1) return;
@@ -923,14 +1082,30 @@
 		return [mnemonic, `${mnemonic}_HC`, `${mnemonic}_ENH`].some((k) => keys.includes(k));
 	}
 
-	/** Logs actually sent to the inversion: the explicit selection, or all loaded curves. */
+	/** Logs actually sent to the inversion for the active scope: explicit selection, or all loaded curves. */
 	const effectiveInputLogs = $derived.by(() => {
-		const selected = workbench.lithoParams.inputLogs;
-		if (selected.length > 0) return selected;
+		if (mmScopeInputLogs.length > 0) return mmScopeInputLogs;
 		return AVAILABLE_INPUT_LOGS.map((l) => l.mnemonic).filter(inputLogLoaded);
 	});
 
 	function toggleInputLog(mnemonic: string) {
+		if (mmActiveScopeZone) {
+			const zc = ensureZoneConfig(mmActiveScopeZone);
+			const cur = zc.inputLogs ?? [];
+			const next =
+				cur.length === 0
+					? AVAILABLE_INPUT_LOGS.map((l) => l.mnemonic)
+							.filter(inputLogLoaded)
+							.filter((x) => x !== mnemonic)
+					: cur.includes(mnemonic)
+						? cur.filter((x) => x !== mnemonic)
+						: [...cur, mnemonic];
+			workbench.lithoParams.mmZoneConfigs = {
+				...workbench.lithoParams.mmZoneConfigs,
+				[mmActiveScopeZone]: { ...zc, inputLogs: next }
+			};
+			return;
+		}
 		workbench.lithoParams.mineralPreset = 'standard';
 		const current = workbench.lithoParams.inputLogs;
 		if (current.length === 0) {
@@ -946,22 +1121,30 @@
 	function setMineralMaxPct(minName: string, rawPct: number) {
 		if (!Number.isFinite(rawPct)) return;
 		const clamped = Math.max(1, Math.min(100, rawPct));
-		const next = { ...(workbench.lithoParams.mineralBounds ?? {}) };
+		const next = { ...mmScopeBounds };
 		if (clamped >= 100) {
 			delete next[minName];
 		} else {
 			next[minName] = [0, Number((clamped / 100).toFixed(3))];
 		}
-		workbench.lithoParams.mineralBounds = next;
+		if (mmActiveScopeZone) {
+			const zc = ensureZoneConfig(mmActiveScopeZone);
+			workbench.lithoParams.mmZoneConfigs = {
+				...workbench.lithoParams.mmZoneConfigs,
+				[mmActiveScopeZone]: { ...zc, mineralBounds: next }
+			};
+		} else {
+			workbench.lithoParams.mineralBounds = next;
+		}
 	}
 
 	function getMineralMaxPct(minName: string): number {
-		const b = workbench.lithoParams.mineralBounds?.[minName];
+		const b = mmScopeBounds[minName];
 		return b && Number.isFinite(b[1]) ? Math.round(b[1] * 100) : 100;
 	}
 
 	function setMineralGate(minName: string, gate: 'always' | 'tight_only' | 'coal_only') {
-		const next = { ...(workbench.lithoParams.mineralGates ?? {}) };
+		const next = { ...mmScopeGates };
 		if (gate === 'always') {
 			delete next[minName];
 		} else {
@@ -973,13 +1156,21 @@
 				workbench.lithoParams.enableCoalFlagging = true;
 			}
 		}
-		workbench.lithoParams.mineralGates = next;
+		if (mmActiveScopeZone) {
+			const zc = ensureZoneConfig(mmActiveScopeZone);
+			workbench.lithoParams.mmZoneConfigs = {
+				...workbench.lithoParams.mmZoneConfigs,
+				[mmActiveScopeZone]: { ...zc, mineralGates: next }
+			};
+		} else {
+			workbench.lithoParams.mineralGates = next;
+		}
 	}
 
 	function getMineralGate(minName: string): 'always' | 'tight_only' | 'coal_only' {
-		const explicit = workbench.lithoParams.mineralGates?.[minName];
+		const explicit = mmScopeGates[minName];
 		if (explicit) return explicit;
-		if (workbench.lithoParams.gateTightFlag && minName === 'CALCITE') return 'tight_only';
+		if (mmScopeGateTight && minName === 'CALCITE') return 'tight_only';
 		return 'always';
 	}
 
@@ -989,7 +1180,7 @@
 		rawVal: string
 	) {
 		const num = Number(rawVal);
-		const next = { ...(workbench.lithoParams.mineralEndpoints ?? {}) };
+		const next = { ...mmScopeEndpoints };
 		const cur = { ...(next[minName] ?? {}) };
 		if (rawVal.trim() === '' || !Number.isFinite(num)) {
 			delete cur[prop];
@@ -1001,23 +1192,39 @@
 		} else {
 			next[minName] = cur;
 		}
-		workbench.lithoParams.mineralEndpoints = next;
+		if (mmActiveScopeZone) {
+			const zc = ensureZoneConfig(mmActiveScopeZone);
+			workbench.lithoParams.mmZoneConfigs = {
+				...workbench.lithoParams.mmZoneConfigs,
+				[mmActiveScopeZone]: { ...zc, mineralEndpoints: next }
+			};
+		} else {
+			workbench.lithoParams.mineralEndpoints = next;
+		}
 	}
 
 	function resetMineralEndpoint(minName: string) {
-		const next = { ...(workbench.lithoParams.mineralEndpoints ?? {}) };
+		const next = { ...mmScopeEndpoints };
 		delete next[minName];
-		workbench.lithoParams.mineralEndpoints = next;
+		if (mmActiveScopeZone) {
+			const zc = ensureZoneConfig(mmActiveScopeZone);
+			workbench.lithoParams.mmZoneConfigs = {
+				...workbench.lithoParams.mmZoneConfigs,
+				[mmActiveScopeZone]: { ...zc, mineralEndpoints: next }
+			};
+		} else {
+			workbench.lithoParams.mineralEndpoints = next;
+		}
 	}
 
 	function hasCustomMineralEndpoint(minName: string): boolean {
-		const cur = workbench.lithoParams.mineralEndpoints?.[minName];
+		const cur = mmScopeEndpoints[minName];
 		return Boolean(cur && Object.keys(cur).length > 0);
 	}
 
 	function setToolSigma(mnemonic: string, rawVal: string) {
 		const num = Number(rawVal);
-		const next = { ...(workbench.lithoParams.toolUncertainties ?? {}) };
+		const next = { ...mmScopeUncertainties };
 		const defVal = DEFAULT_TOOL_SIGMA[mnemonic];
 		if (
 			rawVal.trim() === '' ||
@@ -1029,7 +1236,71 @@
 		} else {
 			next[mnemonic] = num;
 		}
-		workbench.lithoParams.toolUncertainties = next;
+		if (mmActiveScopeZone) {
+			const zc = ensureZoneConfig(mmActiveScopeZone);
+			workbench.lithoParams.mmZoneConfigs = {
+				...workbench.lithoParams.mmZoneConfigs,
+				[mmActiveScopeZone]: { ...zc, toolUncertainties: next }
+			};
+		} else {
+			workbench.lithoParams.toolUncertainties = next;
+		}
+	}
+
+	function setScopeSonicModel(modelVal: 'wyllie' | 'rhg') {
+		if (mmActiveScopeZone) {
+			const zc = ensureZoneConfig(mmActiveScopeZone);
+			workbench.lithoParams.mmZoneConfigs = {
+				...workbench.lithoParams.mmZoneConfigs,
+				[mmActiveScopeZone]: { ...zc, sonicModel: modelVal }
+			};
+		} else {
+			workbench.lithoParams.sonicModel = modelVal;
+		}
+	}
+
+	function setScopeGateCoal(checked: boolean) {
+		if (checked && !workbench.lithoParams.enableCoalFlagging) {
+			workbench.lithoParams.enableCoalFlagging = true;
+		}
+		if (mmActiveScopeZone) {
+			const zc = ensureZoneConfig(mmActiveScopeZone);
+			workbench.lithoParams.mmZoneConfigs = {
+				...workbench.lithoParams.mmZoneConfigs,
+				[mmActiveScopeZone]: { ...zc, gateCoalFlag: checked }
+			};
+		} else {
+			workbench.lithoParams.gateCoalFlag = checked;
+		}
+	}
+
+	function setScopeGateTight(checked: boolean) {
+		if (checked && !workbench.lithoParams.enableTightFlagging) {
+			workbench.lithoParams.enableTightFlagging = true;
+		}
+		if (mmActiveScopeZone) {
+			const zc = ensureZoneConfig(mmActiveScopeZone);
+			workbench.lithoParams.mmZoneConfigs = {
+				...workbench.lithoParams.mmZoneConfigs,
+				[mmActiveScopeZone]: { ...zc, gateTightFlag: checked }
+			};
+		} else {
+			workbench.lithoParams.gateTightFlag = checked;
+		}
+	}
+
+	function setScopePhiMax(val: number) {
+		if (!Number.isFinite(val)) return;
+		const clamped = Math.max(0.01, Math.min(0.6, val));
+		if (mmActiveScopeZone) {
+			const zc = ensureZoneConfig(mmActiveScopeZone);
+			workbench.lithoParams.mmZoneConfigs = {
+				...workbench.lithoParams.mmZoneConfigs,
+				[mmActiveScopeZone]: { ...zc, phiMax: clamped }
+			};
+		} else {
+			workbench.lithoParams.phiMax = clamped;
+		}
 	}
 
 	function toggleExpandMineral(minName: string) {
@@ -1044,9 +1315,8 @@
 	);
 
 	const mmEffectiveDeterminacy = $derived.by(() => {
-		const lp = workbench.lithoParams;
-		const mainMinerals = lp.minerals.filter((m) => getMineralGate(m) === 'always');
-		const nMin = mainMinerals.length > 0 ? mainMinerals.length : lp.minerals.length;
+		const mainMinerals = mmScopeMinerals.filter((m) => getMineralGate(m) === 'always');
+		const nMin = mainMinerals.length > 0 ? mainMinerals.length : mmScopeMinerals.length;
 		const nEqs = mmLinearSelectedLogs.length + 1;
 		const nUnk = nMin + 1;
 		return { nEqs, nUnk, dof: nEqs - nUnk };
@@ -1059,12 +1329,21 @@
 		AVAILABLE_INPUT_LOGS.filter((l) => !inputLogLoaded(l.mnemonic))
 	);
 
+	const mmActiveZoneQc = $derived.by(() => {
+		if (!mmActiveScopeZone || !mmSummary?.by_zone) return null;
+		return mmSummary.by_zone[mmActiveScopeZone] ?? null;
+	});
+
+	const mmPerLogMisfitList = $derived.by(() =>
+		mmActiveZoneQc ? mmActiveZoneQc.per_log_misfit : (mmSummary?.per_log_misfit ?? [])
+	);
+
 	const mmPerLogMisfitMap = $derived.by(() => {
 		const out: Record<
 			string,
 			{ rms_sigma: number; bias_sigma: number; share_pct: number; sigma: number | null }
 		> = {};
-		for (const pl of mmSummary?.per_log_misfit ?? []) {
+		for (const pl of mmPerLogMisfitList) {
 			out[pl.log] = pl;
 		}
 		return out;
@@ -1072,27 +1351,22 @@
 
 	const mmRemediationHints = $derived.by(() => {
 		const hints: Array<{ id: string; label: string; apply: () => void }> = [];
-		const lp = workbench.lithoParams;
 		const dtcMisfit = mmPerLogMisfitMap['DTC'];
 		const grMisfit = mmPerLogMisfitMap['GR'];
 		if (dtcMisfit && dtcMisfit.bias_sigma <= -2.0) {
-			if (lp.sonicModel !== 'rhg') {
+			if (mmScopeSonicModel !== 'rhg') {
 				hints.push({
 					id: 'rhg',
 					label: `DTC ${fmtNum(dtcMisfit.bias_sigma, 1)}σ → Use RHG sonic`,
-					apply: () => {
-						workbench.lithoParams.sonicModel = 'rhg';
-					}
+					apply: () => setScopeSonicModel('rhg')
 				});
 			}
-			const curSig = lp.toolUncertainties?.['DTC'] ?? DEFAULT_TOOL_SIGMA['DTC'];
+			const curSig = mmScopeUncertainties['DTC'] ?? DEFAULT_TOOL_SIGMA['DTC'];
 			if (curSig < 6.0) {
 				hints.push({
 					id: 'relax-dtc',
 					label: 'Relax σ_DTC → 8 µs/ft',
-					apply: () => {
-						setToolSigma('DTC', '8');
-					}
+					apply: () => setToolSigma('DTC', '8')
 				});
 			}
 		}
@@ -1100,26 +1374,23 @@
 			grMisfit &&
 			grMisfit.bias_sigma >= 2.5 &&
 			grMisfit.share_pct >= 35 &&
-			!lp.minerals.includes('KFELD')
+			!mmScopeMinerals.includes('KFELD')
 		) {
 			hints.push({
 				id: 'add-kfeld',
 				label: `GR +${fmtNum(grMisfit.bias_sigma, 1)}σ → Add KFELD (≤35%)`,
 				apply: () => {
-					workbench.lithoParams.mineralPreset = 'standard';
-					workbench.lithoParams.minerals = [...workbench.lithoParams.minerals, 'KFELD'];
+					toggleMineral('KFELD');
 					setMineralMaxPct('KFELD', 35);
 				}
 			});
 		}
-		if ((mmSummary?.coal_flag_rows ?? 0) > 0 && !lp.gateCoalFlag) {
+		const coalPts = mmActiveZoneQc?.coal_flag_rows ?? mmSummary?.coal_flag_rows ?? 0;
+		if (coalPts > 0 && !mmScopeGateCoal) {
 			hints.push({
 				id: 'gate-coal',
-				label: `Enable Coal sub-model (${mmSummary?.coal_flag_rows} pts)`,
-				apply: () => {
-					workbench.lithoParams.enableCoalFlagging = true;
-					workbench.lithoParams.gateCoalFlag = true;
-				}
+				label: `Enable Coal sub-model (${coalPts} pts)`,
+				apply: () => setScopeGateCoal(true)
 			});
 		}
 		return hints;
@@ -1132,8 +1403,16 @@
 		const lp = workbench.lithoParams;
 		let activeMnemonics: Set<string>;
 		if (lp.model === 'multi_mineral') {
+			const allMins = new Set<string>(lp.minerals);
+			for (const zc of Object.values(lp.mmZoneConfigs ?? {})) {
+				for (const zm of zc.minerals ?? []) allMins.add(zm);
+				if (zc.gateCoalFlag) allMins.add('COAL');
+			}
+			if (lp.gateCoalFlag) allMins.add('COAL');
 			activeMnemonics = new Set(
-				lp.minerals.map((m) => MINERAL_TO_CURVE_MNEMONIC[m.toUpperCase()]).filter(Boolean)
+				Array.from(allMins)
+					.map((m) => MINERAL_TO_CURVE_MNEMONIC[m.toUpperCase()])
+					.filter(Boolean)
 			);
 		} else if (lp.model === 'carbonate') {
 			activeMnemonics = new Set(['VCALC', 'VDOLO', 'VCLAY']);
@@ -1737,6 +2016,39 @@
 						sonic_model: lp.model === 'multi_mineral' ? (lp.sonicModel ?? 'wyllie') : undefined,
 						gate_coal_flag: lp.model === 'multi_mineral' ? Boolean(lp.gateCoalFlag) : undefined,
 						gate_tight_flag: lp.model === 'multi_mineral' ? Boolean(lp.gateTightFlag) : undefined,
+						zone_configs:
+							lp.model === 'multi_mineral' && Object.keys(lp.mmZoneConfigs ?? {}).length > 0
+								? Object.fromEntries(
+										Object.entries(lp.mmZoneConfigs).map(([zName, zc]) => [
+											zName,
+											{
+												minerals: zc.minerals,
+												mineral_bounds:
+													zc.mineralBounds && Object.keys(zc.mineralBounds).length > 0
+														? zc.mineralBounds
+														: undefined,
+												mineral_gates:
+													zc.mineralGates && Object.keys(zc.mineralGates).length > 0
+														? zc.mineralGates
+														: undefined,
+												mineral_endpoints:
+													zc.mineralEndpoints && Object.keys(zc.mineralEndpoints).length > 0
+														? zc.mineralEndpoints
+														: undefined,
+												input_logs:
+													zc.inputLogs && zc.inputLogs.length > 0 ? zc.inputLogs : undefined,
+												tool_uncertainties:
+													zc.toolUncertainties && Object.keys(zc.toolUncertainties).length > 0
+														? zc.toolUncertainties
+														: undefined,
+												sonic_model: zc.sonicModel,
+												phi_max: zc.phiMax,
+												gate_coal_flag: zc.gateCoalFlag,
+												gate_tight_flag: zc.gateTightFlag
+											}
+										])
+									)
+								: undefined,
 						porosity_method: lp.porosityMethod,
 						...carbArgs,
 						...gammaArgs,
@@ -3541,10 +3853,96 @@
 					{/if}
 				</div>
 
+				<!-- Zone Scope Pill Strip -->
+				{#if tsAvailableZones.length > 0}
+					<div class="mb-2 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] p-1.5">
+						<div class="mb-1 flex items-center justify-between text-[10px] font-medium text-[var(--text-secondary)]">
+							<span>Zone Scope</span>
+							{#if Object.keys(workbench.lithoParams.mmZoneConfigs ?? {}).length > 0}
+								<span class="mono-num text-[9px] text-[var(--accent-primary)]">
+									{Object.keys(workbench.lithoParams.mmZoneConfigs).length} custom
+								</span>
+							{/if}
+						</div>
+						<div class="flex flex-wrap gap-1">
+							<button
+								type="button"
+								onclick={() => (workbench.lithoParams.mmActiveZone = null)}
+								class="rounded-2xs border px-1.5 py-0.5 text-[9.5px] font-medium transition-colors {mmActiveScopeZone === null
+									? 'border-[var(--accent-primary)] bg-[var(--accent-primary)]/15 text-[var(--accent-primary)]'
+									: 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'}"
+							>
+								All
+							</button>
+							{#each tsAvailableZones as zName (zName)}
+								{@const isSelected = mmActiveScopeZone === zName}
+								{@const hasOverride = Boolean(workbench.lithoParams.mmZoneConfigs?.[zName])}
+								<button
+									type="button"
+									onclick={() => (workbench.lithoParams.mmActiveZone = zName)}
+									class="inline-flex items-center gap-1 rounded-2xs border px-1.5 py-0.5 text-[9.5px] font-medium transition-colors {isSelected
+										? 'border-[var(--accent-primary)] bg-[var(--accent-primary)]/15 text-[var(--accent-primary)]'
+										: 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'}"
+								>
+									<span>{zName}</span>
+									{#if hasOverride}
+										<span
+											class="inline-block h-1.5 w-1.5 rounded-full bg-[var(--accent-primary)]"
+											title="{zName} has custom multi-mineral overrides"
+										></span>
+									{/if}
+								</button>
+							{/each}
+						</div>
+						{#if mmActiveScopeZone}
+							<div class="mt-1.5 flex items-center justify-between gap-1 border-t border-[var(--border-hairline)] pt-1 text-[9.5px]">
+								{#if mmIsCustomZone}
+									<label class="flex items-center gap-1 text-[var(--text-secondary)]">
+										<span>φ_max</span>
+										<input
+											type="number"
+											min="0.01"
+											max="0.6"
+											step="0.02"
+											aria-label="{mmActiveScopeZone} maximum porosity ceiling in v/v"
+											value={mmScopePhiMax}
+											onchange={(e) =>
+												setScopePhiMax(Number((e.currentTarget as HTMLInputElement).value))}
+											class="mono-num h-5 w-13 rounded-2xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1 text-right text-[9.5px] text-[var(--text-primary)]"
+										/>
+										<span class="text-[8.5px] text-[var(--text-muted)]">v/v</span>
+									</label>
+									<button
+										type="button"
+										onclick={() => resetZoneConfig(mmActiveScopeZone)}
+										class="rounded-2xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-[9px] text-[var(--text-secondary)] hover:text-rose-600"
+									>
+										Reset to All
+									</button>
+								{:else}
+									<span class="text-[var(--text-muted)]">Inheriting from All Zones</span>
+									<button
+										type="button"
+										onclick={() => ensureZoneConfig(mmActiveScopeZone)}
+										class="rounded-2xs border border-[var(--accent-primary)]/40 bg-[var(--accent-primary)]/10 px-1.5 py-0.5 text-[9px] font-medium text-[var(--accent-primary)] hover:bg-[var(--accent-primary)]/20"
+									>
+										Customize {mmActiveScopeZone}
+									</button>
+								{/if}
+							</div>
+						{/if}
+					</div>
+				{/if}
+
 				<!-- Active Minerals Compact Table + Add Mineral Popover -->
 				<div class="relative mb-2">
 					<div class="mb-1 flex items-center justify-between text-[11px] font-medium text-[var(--text-secondary)]">
-						<span>Active Minerals ({workbench.lithoParams.minerals.length})</span>
+						<span>
+							Active Minerals ({mmScopeMinerals.length})
+							{#if mmActiveScopeZone}
+								<span class="text-[9.5px] font-normal text-[var(--text-muted)]">· {mmActiveScopeZone}</span>
+							{/if}
+						</span>
 						<button
 							type="button"
 							aria-expanded={mmAddMenuOpen}
@@ -3571,7 +3969,7 @@
 								{#each MINERAL_CATALOG_GROUPS as grp (grp.label)}
 									{@const filtered = grp.minerals.filter(
 										(m) =>
-											!workbench.lithoParams.minerals.includes(m) &&
+											!mmScopeMinerals.includes(m) &&
 											m.toLowerCase().includes(mmAddSearch.trim().toLowerCase())
 									)}
 									{#if filtered.length > 0}
@@ -3611,12 +4009,12 @@
 					{/if}
 
 					<div class="space-y-1 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] p-1">
-						{#each workbench.lithoParams.minerals as minName (minName)}
+						{#each mmScopeMinerals as minName (minName)}
 							{@const swatch = MINERAL_COLOR_MAP[minName]}
 							{@const isExpanded = Boolean(mmExpandedMinerals[minName])}
 							{@const isCustomEp = hasCustomMineralEndpoint(minName)}
 							{@const defEp = DEFAULT_MINERAL_ENDPOINTS[minName] ?? { RHOB: 2.65, NPHI: 0, DTC: 55.5, GR: 0 }}
-							{@const curEp = workbench.lithoParams.mineralEndpoints?.[minName] ?? {}}
+							{@const curEp = mmScopeEndpoints[minName] ?? {}}
 							{@const gateVal = getMineralGate(minName)}
 							<div class="rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)]">
 								<div class="flex items-center gap-1 px-1 py-1 text-[10.5px]">
@@ -3677,7 +4075,7 @@
 									</div>
 									<button
 										type="button"
-										disabled={workbench.lithoParams.minerals.length <= 1}
+										disabled={mmScopeMinerals.length <= 1}
 										aria-label="Remove {minName}"
 										onclick={() => toggleMineral(minName)}
 										class="flex h-4 w-4 shrink-0 items-center justify-center rounded-2xs text-[11px] text-[var(--text-muted)] hover:bg-rose-500/10 hover:text-rose-600 disabled:opacity-30"
@@ -3780,40 +4178,34 @@
 						<span class="flex items-center gap-1.5">
 							<input
 								type="checkbox"
-								checked={workbench.lithoParams.gateCoalFlag}
-								onchange={(e) => {
-									const checked = (e.currentTarget as HTMLInputElement).checked;
-									workbench.lithoParams.gateCoalFlag = checked;
-									if (checked && !workbench.lithoParams.enableCoalFlagging) {
-										workbench.lithoParams.enableCoalFlagging = true;
-									}
-								}}
+								checked={mmScopeGateCoal}
+								onchange={(e) =>
+									setScopeGateCoal((e.currentTarget as HTMLInputElement).checked)}
 								class="h-3.5 w-3.5 rounded-xs border-[var(--border-hairline)] text-[var(--accent-primary)]"
 							/>
 							<span>Coal Flag → Coal sub-model (φ ≤ 0.02 v/v)</span>
 						</span>
-						{#if mmSummary?.coal_flag_rows != null}
-							<span class="mono-num text-[9.5px] text-[var(--text-muted)]">{mmSummary.coal_flag_rows} pts</span>
+						{#if (mmActiveZoneQc?.coal_flag_rows ?? mmSummary?.coal_flag_rows) != null}
+							<span class="mono-num text-[9.5px] text-[var(--text-muted)]">
+								{mmActiveZoneQc?.coal_flag_rows ?? mmSummary?.coal_flag_rows} pts
+							</span>
 						{/if}
 					</label>
 					<label class="flex cursor-pointer items-center justify-between gap-1.5 text-[var(--text-primary)]">
 						<span class="flex items-center gap-1.5">
 							<input
 								type="checkbox"
-								checked={workbench.lithoParams.gateTightFlag}
-								onchange={(e) => {
-									const checked = (e.currentTarget as HTMLInputElement).checked;
-									workbench.lithoParams.gateTightFlag = checked;
-									if (checked && !workbench.lithoParams.enableTightFlagging) {
-										workbench.lithoParams.enableTightFlagging = true;
-									}
-								}}
+								checked={mmScopeGateTight}
+								onchange={(e) =>
+									setScopeGateTight((e.currentTarget as HTMLInputElement).checked)}
 								class="h-3.5 w-3.5 rounded-xs border-[var(--border-hairline)] text-[var(--accent-primary)]"
 							/>
 							<span>Tight Flag → Gate Calcite to tight streaks</span>
 						</span>
-						{#if mmSummary?.tight_flag_rows != null}
-							<span class="mono-num text-[9.5px] text-[var(--text-muted)]">{mmSummary.tight_flag_rows} pts</span>
+						{#if (mmActiveZoneQc?.tight_flag_rows ?? mmSummary?.tight_flag_rows) != null}
+							<span class="mono-num text-[9.5px] text-[var(--text-muted)]">
+								{mmActiveZoneQc?.tight_flag_rows ?? mmSummary?.tight_flag_rows} pts
+							</span>
 						{/if}
 					</label>
 				</div>
@@ -3824,16 +4216,24 @@
 						<span>
 							Input Logs &amp; Uncertainties
 							<span class="mono-num text-[9.5px] text-[var(--text-muted)]">
-								({workbench.lithoParams.inputLogs.length === 0 ? `auto ${effectiveInputLogs.length}` : `${workbench.lithoParams.inputLogs.length} active`})
+								({mmScopeInputLogs.length === 0 ? `auto ${effectiveInputLogs.length}` : `${mmScopeInputLogs.length} active`})
 							</span>
 						</span>
-						{#if workbench.lithoParams.inputLogs.length > 0 || Object.keys(workbench.lithoParams.toolUncertainties ?? {}).length > 0}
+						{#if mmScopeInputLogs.length > 0 || Object.keys(mmScopeUncertainties).length > 0}
 							<button
 								type="button"
 								class="rounded-xs border border-[var(--border-hairline)] px-1.5 py-0.5 text-[9.5px] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
 								onclick={() => {
-									workbench.lithoParams.inputLogs = [];
-									workbench.lithoParams.toolUncertainties = {};
+									if (mmActiveScopeZone) {
+										const zc = ensureZoneConfig(mmActiveScopeZone);
+										workbench.lithoParams.mmZoneConfigs = {
+											...workbench.lithoParams.mmZoneConfigs,
+											[mmActiveScopeZone]: { ...zc, inputLogs: [], toolUncertainties: {} }
+										};
+									} else {
+										workbench.lithoParams.inputLogs = [];
+										workbench.lithoParams.toolUncertainties = {};
+									}
 									executeLithoPoro(false);
 								}}
 							>
@@ -3867,7 +4267,7 @@
 											min="0.001"
 											aria-label="{log.mnemonic} uncertainty sigma in {log.unit}"
 											placeholder={defSig != null ? String(defSig) : ''}
-											value={workbench.lithoParams.toolUncertainties?.[log.mnemonic] ?? ''}
+											value={mmScopeUncertainties[log.mnemonic] ?? ''}
 											onchange={(e) =>
 												setToolSigma(
 													log.mnemonic,
@@ -3880,12 +4280,11 @@
 									{#if log.mnemonic === 'DTC'}
 										<select
 											aria-label="Sonic forward model"
-											value={workbench.lithoParams.sonicModel ?? 'wyllie'}
-											onchange={(e) => {
-												workbench.lithoParams.sonicModel = (
-													e.currentTarget as HTMLSelectElement
-												).value as 'wyllie' | 'rhg';
-											}}
+											value={mmScopeSonicModel}
+											onchange={(e) =>
+												setScopeSonicModel(
+													(e.currentTarget as HTMLSelectElement).value as 'wyllie' | 'rhg'
+												)}
 											class="h-5 rounded-2xs border border-[var(--border-hairline)] bg-[var(--bg-app)] px-1 text-[9px] text-[var(--text-secondary)]"
 										>
 											<option value="wyllie">Wyllie</option>
@@ -3921,16 +4320,28 @@
 				</div>
 
 				{#if mmSummary}
+					{@const qcChi2P50 = mmActiveZoneQc ? mmActiveZoneQc.chi2_p50 : mmSummary.chi2_p50}
+					{@const qcChi2Mean = mmActiveZoneQc ? mmActiveZoneQc.chi2_mean : mmSummary.chi2_mean}
+					{@const qcChi2Dof = mmActiveZoneQc ? mmActiveZoneQc.chi2_dof : mmSummary.chi2_dof}
+					{@const qcRmsP50 = mmActiveZoneQc ? mmActiveZoneQc.misfit_rms_p50 : mmSummary.misfit_rms_p50}
+					{@const qcSuccessRate = mmActiveZoneQc ? mmActiveZoneQc.success_rate : mmSummary.success_rate}
 					<div class="mb-2.5 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-app)] p-2">
 						<div class="mb-1 flex items-center justify-between text-[11px] font-semibold text-[var(--text-primary)]">
-							<span>Inversion Quality QC</span>
-							{#if mmSummary.success_rate !== null && mmSummary.success_rate !== undefined}
+							<span>
+								Inversion Quality QC
+								{#if mmActiveScopeZone && mmActiveZoneQc}
+									<span class="font-normal text-[var(--accent-primary)]">
+										· {mmActiveScopeZone} ({mmActiveZoneQc.n_rows} pts)
+									</span>
+								{/if}
+							</span>
+							{#if qcSuccessRate !== null && qcSuccessRate !== undefined}
 								<span
-									class="rounded-xs px-1 py-0.5 text-[9px] font-bold {mmSummary.success_rate >= 95
+									class="rounded-xs px-1 py-0.5 text-[9px] font-bold {qcSuccessRate >= 95
 										? 'bg-emerald-500/15 text-emerald-600'
 										: 'bg-amber-500/15 text-amber-600'}"
 								>
-									{fmtNum(mmSummary.success_rate, 0)}% converged
+									{fmtNum(qcSuccessRate, 0)}% converged
 								</span>
 							{/if}
 						</div>
@@ -3940,21 +4351,21 @@
 								title="Σ(r/σ)² ÷ degrees of freedom (logs + closure − unknowns), using the solver's own weights. Median over depths; mean shown in brackets. Coal rows{(mmSummary.misfit_excluded_badhole_rows ?? 0) > 0 ? ' and interpolated/nulled badhole rows' : ''} are excluded. ~1 means residuals match tool precision; ≫1 usually means endpoint or model error."
 							>
 								<span class="text-[var(--text-muted)]">
-									Reduced χ² (median{mmSummary.chi2_dof != null ? `, dof ${mmSummary.chi2_dof}` : ''})
+									Reduced χ² (median{qcChi2Dof != null ? `, dof ${qcChi2Dof}` : ''})
 								</span>
 								<span
-									class="mono-num text-xs font-semibold {mmSummary.chi2_p50 == null
+									class="mono-num text-xs font-semibold {qcChi2P50 == null
 										? 'text-[var(--text-muted)]'
-										: mmSummary.chi2_p50 <= 1.5
+										: qcChi2P50 <= 1.5
 											? 'text-emerald-600'
-											: mmSummary.chi2_p50 <= 3.0
+											: qcChi2P50 <= 3.0
 												? 'text-amber-600'
 												: 'text-rose-600'}"
 								>
-									{#if mmSummary.chi2_p50 != null}
-										{fmtNum(mmSummary.chi2_p50, 2)}
-										{#if mmSummary.chi2_mean != null}
-											<span class="text-[9px] font-normal text-[var(--text-muted)]">(mean {fmtNum(mmSummary.chi2_mean, 1)})</span>
+									{#if qcChi2P50 != null}
+										{fmtNum(qcChi2P50, 2)}
+										{#if qcChi2Mean != null}
+											<span class="text-[9px] font-normal text-[var(--text-muted)]">(mean {fmtNum(qcChi2Mean, 1)})</span>
 										{/if}
 									{:else}
 										— <span class="text-[9px] font-normal">(no redundancy)</span>
@@ -3967,11 +4378,11 @@
 							>
 								<span class="text-[var(--text-muted)]">RMS Misfit (σ)</span>
 								<span class="mono-num text-xs font-semibold text-[var(--text-primary)]">
-									{mmSummary.misfit_rms_p50 != null ? `${fmtNum(mmSummary.misfit_rms_p50, 2)}σ` : '—'}
+									{qcRmsP50 != null ? `${fmtNum(qcRmsP50, 2)}σ` : '—'}
 								</span>
 							</div>
 						</div>
-						{#if mmSummary.per_log_misfit && mmSummary.per_log_misfit.length > 0}
+						{#if mmPerLogMisfitList.length > 0}
 							<div class="mt-1.5 border-t border-[var(--border-hairline)] pt-1.5 text-[10px]">
 								<div class="mb-0.5 text-[var(--text-muted)]">
 									Misfit by Log <span class="text-[9px]">(bias &gt; 0: measured reads higher than model)</span>
@@ -3987,7 +4398,7 @@
 										</tr>
 									</thead>
 									<tbody>
-										{#each mmSummary.per_log_misfit as pl (pl.log)}
+										{#each mmPerLogMisfitList as pl (pl.log)}
 											<tr class="mono-num">
 												<td class="font-semibold text-[var(--text-primary)]">{pl.log}</td>
 												<td class="text-right text-[var(--text-muted)]">{pl.sigma != null ? fmtNum(pl.sigma, pl.sigma < 1 ? 3 : 1) : '—'}</td>
@@ -4000,6 +4411,33 @@
 										{/each}
 									</tbody>
 								</table>
+							</div>
+						{/if}
+						{#if !mmActiveScopeZone && mmSummary.by_zone && Object.keys(mmSummary.by_zone).length > 1}
+							<div class="mt-1.5 border-t border-[var(--border-hairline)] pt-1.5 text-[9.5px]">
+								<div class="mb-0.5 text-[var(--text-muted)]">Misfit by Zone (click to inspect/override)</div>
+								<div class="flex flex-wrap gap-1">
+									{#each Object.entries(mmSummary.by_zone) as [zKey, zQc] (zKey)}
+										<button
+											type="button"
+											onclick={() => (workbench.lithoParams.mmActiveZone = zKey)}
+											class="mono-num inline-flex items-center gap-1 rounded-2xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 py-0.5 hover:border-[var(--accent-primary)]"
+										>
+											<span class="font-medium text-[var(--text-primary)]">{zKey}</span>
+											<span
+												class="font-semibold {zQc.misfit_rms_p50 == null
+													? 'text-[var(--text-muted)]'
+													: zQc.misfit_rms_p50 <= 1.2
+														? 'text-emerald-600'
+														: zQc.misfit_rms_p50 <= 2.5
+															? 'text-amber-600'
+															: 'text-rose-600'}"
+											>
+												{zQc.misfit_rms_p50 != null ? `${fmtNum(zQc.misfit_rms_p50, 1)}σ` : '—'}
+											</span>
+										</button>
+									{/each}
+								</div>
 							</div>
 						{/if}
 						{#if mmSummary.rt_curve}

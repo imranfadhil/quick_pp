@@ -359,6 +359,8 @@ export interface LithoEndpointParams {
 	sonicModel: MultiMineralSonicModel;
 	gateCoalFlag: boolean;
 	gateTightFlag: boolean;
+	mmActiveZone: string | null;
+	mmZoneConfigs: Record<string, MultiMineralZoneConfig>;
 	badholeTreatment: BadholeTreatmentMode;
 	badholeRhobMethod: BadholeRhobReconstructMethod;
 	badholeRhobIncludeNphi: boolean;
@@ -419,6 +421,18 @@ export interface MultiMineralEndpointOverride {
 	NPHI?: number;
 	DTC?: number;
 	GR?: number;
+}
+export interface MultiMineralZoneConfig {
+	minerals?: string[];
+	mineralBounds?: Record<string, [number, number]>;
+	mineralGates?: Record<string, MultiMineralGate>;
+	mineralEndpoints?: Record<string, MultiMineralEndpointOverride>;
+	inputLogs?: string[];
+	toolUncertainties?: Record<string, number>;
+	sonicModel?: MultiMineralSonicModel;
+	phiMax?: number;
+	gateCoalFlag?: boolean;
+	gateTightFlag?: boolean;
 }
 
 export type ManualTightMineral = Exclude<TightCementMineral, 'AUTO'>;
@@ -1671,6 +1685,7 @@ class WorkbenchState {
 	mwKhParityPermCurve = $state<'AUTO' | 'PERM_TRANS' | 'PERM' | 'PERM_DST'>('AUTO');
 	mwCoreParityProperty = $state<'poro' | 'perm' | 'cgd'>('poro');
 	mwCoreParityCenterView = $state<'dashboard' | 'well-section'>('dashboard');
+	mwInventoryCenterView = $state<'well-section' | 'coverage'>('well-section');
 	mwCoreParityChartTab = $state<'crossplot' | 'forest' | 'lag'>('crossplot');
 	mwCoreParityColorBy = $state<'diagnosis' | 'well' | 'zone' | 'zone-well' | 'well-zone'>(
 		'diagnosis'
@@ -1958,6 +1973,8 @@ class WorkbenchState {
 		sonicModel: 'wyllie',
 		gateCoalFlag: false,
 		gateTightFlag: false,
+		mmActiveZone: null,
+		mmZoneConfigs: {},
 		badholeTreatment: 'reconstruct',
 		badholeRhobMethod: 'auto',
 		badholeRhobIncludeNphi: false,
