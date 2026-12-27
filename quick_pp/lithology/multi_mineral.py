@@ -18,6 +18,7 @@ from quick_pp import logger
 from quick_pp.config import Config
 
 CONDUCTIVITY_MODELS = ("sandsiltclay_waxman_smits", "waxman_smits", "dual_water")
+SONIC_MODELS = ("wyllie", "rhg")
 CLAY_MINERAL_NAMES = (
     "SHALE",
     "CLAY",
@@ -340,6 +341,73 @@ def solve_bounded_least_squares_batch(
     return V, success
 
 
+def raymer_hunt_gardner_dtc(
+    dtc_ma: Union[float, np.ndarray],
+    phi: Union[float, np.ndarray],
+    dtc_f: Union[float, np.ndarray] = 189.0,
+) -> Union[float, np.ndarray]:
+    """Compute compressional slowness via the Raymer-Hunt-Gardner (1980) transform.
+
+    Evaluates the consolidated-rock velocity mixing law:
+
+    $$
+    \\frac{1}{\\Delta t_{\\text{RHG}}}
+    = \\frac{(1 - \\phi)^2}{\\Delta t_{ma}} + \\frac{\\phi}{\\Delta t_f}
+    $$
+
+    Args:
+        dtc_ma (float or np.ndarray): Effective solid-matrix slowness [us/ft].
+        phi (float or np.ndarray): Total porosity [v/v, fraction].
+        dtc_f (float or np.ndarray, optional): Pore-fluid slowness [us/ft]. Defaults to 189.0.
+
+    Returns:
+        float or np.ndarray: Reconstructed compressional slowness [us/ft].
+
+    Assumptions:
+        - Consolidated clastic or carbonate formations with porosity ``0 <= phi < 0.37``
+          (above ``0.37`` the unconsolidated Wood/RHG transition branch applies; this
+          function smoothly evaluates the consolidated branch over ``0 <= phi <= 0.65``).
+        - Inputs ``dtc_ma`` and ``dtc_f`` are positive slownesses in ``us/ft`` and
+          ``phi`` is fractional porosity in ``v/v``.
+
+    References:
+        Raymer, L.L., Hunt, E.R., and Gardner, J.S. (1980). An Improved Sonic
+        Transit Time-to-Porosity Transform. SPWLA 21st Annual Logging Symposium,
+        Paper P.
+    """
+    phi_arr = np.clip(np.asarray(phi, dtype=float), 0.0, 0.99)
+    ma_arr = np.maximum(np.asarray(dtc_ma, dtype=float), 1.0)
+    fl_arr = np.maximum(np.asarray(dtc_f, dtype=float), 1.0)
+    inv_dt = ((1.0 - phi_arr) ** 2) / ma_arr + phi_arr / fl_arr
+    res = 1.0 / np.maximum(inv_dt, 1e-12)
+    return (
+        float(res)
+        if np.ndim(dtc_ma) == 0 and np.ndim(phi) == 0 and np.ndim(dtc_f) == 0
+        else res
+    )
+
+
+def _rhg_effective_fluid_dtc(
+    dtc_ma: np.ndarray,
+    phi: np.ndarray,
+    dtc_f: float = 189.0,
+) -> np.ndarray:
+    """Return the linearized effective fluid slowness matching RHG at (dtc_ma, phi)."""
+    phi_safe = np.clip(np.asarray(phi, dtype=float), 0.0, 0.99)
+    ma_safe = np.maximum(np.asarray(dtc_ma, dtype=float), 1.0)
+    fl_safe = max(float(dtc_f), 1.0)
+    dt_rhg = np.asarray(
+        raymer_hunt_gardner_dtc(ma_safe, phi_safe, fl_safe), dtype=float
+    )
+    # Exact analytical limit as phi -> 0: dtc_ma * (3 - dtc_ma / dtc_f)
+    limit_zero = ma_safe * (3.0 - ma_safe / fl_safe)
+    return np.where(
+        phi_safe > 1e-4,
+        ma_safe + (dt_rhg - ma_safe) / np.where(phi_safe > 1e-4, phi_safe, 1.0),
+        limit_zero,
+    )
+
+
 def sandsiltclay_waxman_smits_conductivity(
     phit: Union[float, np.ndarray],
     swt: Union[float, np.ndarray],
@@ -511,6 +579,7 @@ class MultiMineral:
         two_stage: bool = True,
         phi_max: float = 0.40,
         tool_uncertainties: Optional[Dict[str, float]] = None,
+        sonic_model: str = "wyllie",
     ):
         """Initialize the MultiMineral optimizer.
 
@@ -577,6 +646,11 @@ class MultiMineral:
         self.linearize_pef = bool(linearize_pef)
         self.two_stage = bool(two_stage)
         self.phi_max = float(phi_max)
+        self.sonic_model = (sonic_model or "wyllie").strip().lower()
+        if self.sonic_model not in SONIC_MODELS:
+            raise ValueError(
+                f"Unknown sonic_model '{sonic_model}'. Choose from {SONIC_MODELS}."
+            )
 
         self.tool_uncertainties = dict(DEFAULT_TOOL_UNCERTAINTIES)
         if tool_uncertainties is not None:
@@ -1218,6 +1292,7 @@ class MultiMineral:
         phit_uncertainty: float = 0.02,
         phi_max: Optional[float] = None,
         two_stage: Optional[bool] = None,
+        sonic_model: Optional[str] = None,
         **extra_logs: np.ndarray,
     ) -> pd.DataFrame:
         """Estimate mineral and fluid volumes for a set of log data points.
@@ -1401,10 +1476,17 @@ class MultiMineral:
             workers = n_jobs if n_jobs is not None else self.n_jobs
             phi_max_eff = float(phi_max) if phi_max is not None else self.phi_max
 
-            # Resolve two-stage execution mode
+            # Resolve two-stage execution mode and sonic forward model
             run_two_stage = self.two_stage if two_stage is None else bool(two_stage)
             if solver_choice == "slsqp":
                 run_two_stage = False
+            active_sonic_model = (
+                (sonic_model or self.sonic_model or "wyllie").strip().lower()
+            )
+            if active_sonic_model not in SONIC_MODELS:
+                raise ValueError(
+                    f"Unknown sonic_model '{active_sonic_model}'. Choose from {SONIC_MODELS}."
+                )
 
             if run_two_stage:
                 stage1_fluids = ["WATER"]
@@ -1646,6 +1728,41 @@ class MultiMineral:
                     )
                     V_stage1[valid_idx] = V_sub
                     success_flags[valid_idx] = ok_sub
+
+                # Iterative Raymer-Hunt-Gardner (1980) sonic linearization when requested.
+                if (
+                    active_sonic_model == "rhg"
+                    and run_two_stage
+                    and "DTC" in linear_log_names
+                ):
+                    dtc_col_idx = linear_log_names.index("DTC")
+                    dtc_min_vec = C_full[dtc_col_idx, :n_minerals]
+                    dtc_fluid_val = float(C_full[dtc_col_idx, -1])
+                    W_valid_rhg = W_matrix[valid_idx] * mask_sub
+                    Y_clean_rhg = np.where(mask_sub, Y_linear[valid_idx], 0.0)
+                    Yw_valid_rhg = Y_clean_rhg * W_valid_rhg
+                    V_curr = V_stage1[valid_idx].copy()
+                    ok_curr = success_flags[valid_idx].copy()
+                    for _ in range(3):
+                        phi_curr = np.clip(V_curr[:, -1], 0.0, 0.95)
+                        solid_sum = np.maximum(
+                            np.sum(V_curr[:, :n_minerals], axis=1), 1e-4
+                        )
+                        dtc_ma_curr = (V_curr[:, :n_minerals] @ dtc_min_vec) / solid_sum
+                        dtc_f_eff = _rhg_effective_fluid_dtc(
+                            dtc_ma_curr, phi_curr, dtc_fluid_val
+                        )
+                        C_3d_rhg = np.broadcast_to(
+                            C_full[None, :, :],
+                            (len(valid_idx), len(linear_log_names), n_vars),
+                        ).copy()
+                        C_3d_rhg[:, dtc_col_idx, -1] = dtc_f_eff
+                        Cw_3d_rhg = W_valid_rhg[:, :, None] * C_3d_rhg
+                        V_curr, ok_curr = solve_bounded_least_squares_batch(
+                            Cw_3d_rhg, Yw_valid_rhg, V_curr, lower, upper
+                        )
+                    V_stage1[valid_idx] = V_curr
+                    success_flags[valid_idx] = ok_curr
 
             # 9. Stage 2: Fluid Partitioning or Joint SLSQP
             use_joint_slsqp = solver_choice == "slsqp" or (
@@ -1923,6 +2040,35 @@ class MultiMineral:
             for col_i, l_name in enumerate(linear_log_names):
                 recon_dict[l_name] = recon_matrix[:, col_i]
 
+            if active_sonic_model == "rhg" and "DTC" in recon_dict:
+                dtc_col_idx = linear_log_names.index("DTC")
+                dtc_min_vec = C_full_all[dtc_col_idx, :n_minerals]
+                dtc_fl_vec = C_full_all[dtc_col_idx, n_minerals:]
+                solid_sum = np.sum(V_all[:, :n_minerals], axis=1)
+                phi_tot = np.clip(np.sum(V_all[:, n_minerals:], axis=1), 0.0, 0.99)
+                with np.errstate(invalid="ignore", divide="ignore"):
+                    dtc_ma_all = np.where(
+                        solid_sum > 1e-4,
+                        (V_all[:, :n_minerals] @ dtc_min_vec)
+                        / np.maximum(solid_sum, 1e-4),
+                        55.5,
+                    )
+                    dtc_fl_all = np.where(
+                        phi_tot > 1e-4,
+                        (V_all[:, n_minerals:] @ dtc_fl_vec)
+                        / np.maximum(phi_tot, 1e-4),
+                        float(
+                            self.fluid_properties.get("WATER", STAGE1_FLUID_PROPS).get(
+                                "dtc", 189.0
+                            )
+                        ),
+                    )
+                recon_dict["DTC"] = np.where(
+                    valid_rows,
+                    raymer_hunt_gardner_dtc(dtc_ma_all, phi_tot, dtc_fl_all),
+                    np.nan,
+                )
+
             # Reconstruct PEF from U and RHOB when PEF linearization is active
             if use_u_channel:
                 u_recon = recon_dict.get("U", np.full(n_samples, np.nan, dtype=float))
@@ -2096,6 +2242,7 @@ class MultiMineral:
                 "under_determined": under_det,
                 "under_determined_rows": int(np.sum(valid_rows & (dof_rows < 0.0))),
                 "bad_hole_rows": int(np.sum(is_bad & valid_rows)),
+                "sonic_model": active_sonic_model,
                 "tool_sigma": {
                     k: round(1.0 / v, 6)
                     for k, v in self.scaling_factors.items()
@@ -2172,6 +2319,7 @@ class Optim(MultiMineral):
         two_stage: bool = True,
         phi_max: float = 0.40,
         tool_uncertainties: Optional[Dict[str, float]] = None,
+        sonic_model: str = "wyllie",
     ):
         super().__init__(
             minerals=minerals,
@@ -2188,6 +2336,7 @@ class Optim(MultiMineral):
             two_stage=two_stage,
             phi_max=phi_max,
             tool_uncertainties=tool_uncertainties,
+            sonic_model=sonic_model,
         )
         self.A = A
         self.b = b

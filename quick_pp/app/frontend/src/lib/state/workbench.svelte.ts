@@ -352,6 +352,13 @@ export interface LithoEndpointParams {
 	tightForceZeroPhi: boolean;
 	tightSonicPoroCap: boolean;
 	mineralPreset: MultiMineralPreset;
+	mineralBounds: Record<string, [number, number]>;
+	mineralGates: Record<string, MultiMineralGate>;
+	mineralEndpoints: Record<string, MultiMineralEndpointOverride>;
+	toolUncertainties: Record<string, number>;
+	sonicModel: MultiMineralSonicModel;
+	gateCoalFlag: boolean;
+	gateTightFlag: boolean;
 	badholeTreatment: BadholeTreatmentMode;
 	badholeRhobMethod: BadholeRhobReconstructMethod;
 	badholeRhobIncludeNphi: boolean;
@@ -405,6 +412,14 @@ export type TightLithoMode =
 	| 'keep';
 
 export type MultiMineralPreset = 'standard' | 'brent_subarkose_calcite_4log';
+export type MultiMineralGate = 'always' | 'tight_only' | 'coal_only';
+export type MultiMineralSonicModel = 'wyllie' | 'rhg';
+export interface MultiMineralEndpointOverride {
+	RHOB?: number;
+	NPHI?: number;
+	DTC?: number;
+	GR?: number;
+}
 
 export type ManualTightMineral = Exclude<TightCementMineral, 'AUTO'>;
 
@@ -1936,6 +1951,13 @@ class WorkbenchState {
 		tightForceZeroPhi: false,
 		tightSonicPoroCap: false,
 		mineralPreset: 'standard',
+		mineralBounds: {},
+		mineralGates: {},
+		mineralEndpoints: {},
+		toolUncertainties: {},
+		sonicModel: 'wyllie',
+		gateCoalFlag: false,
+		gateTightFlag: false,
 		badholeTreatment: 'reconstruct',
 		badholeRhobMethod: 'auto',
 		badholeRhobIncludeNphi: false,

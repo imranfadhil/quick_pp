@@ -16565,6 +16565,18 @@ export interface components {
              */
             gamma_source: string;
             /**
+             * Gate Coal Flag
+             * @description When True, run a dedicated low-porosity coal sub-model (COAL/SHALE/QUARTZ, phi_max<=0.02) on COAL_FLAG rows
+             * @default false
+             */
+            gate_coal_flag: boolean;
+            /**
+             * Gate Tight Flag
+             * @description When True, restrict CALCITE (and any tight_only minerals) to TIGHT_FLAG rows so porous sand keeps higher degrees of freedom
+             * @default false
+             */
+            gate_tight_flag: boolean;
+            /**
              * Gr Clay
              * @description Shale GR endpoint (API)
              */
@@ -16612,6 +16624,32 @@ export interface components {
              * @description Minimum depth filter
              */
             min_depth?: number | null;
+            /**
+             * Mineral Bounds
+             * @description Optional per-mineral (min, max) volume fraction bounds in [0, 1], e.g. {'KFELD': (0.0, 0.35)}
+             */
+            mineral_bounds?: {
+                [key: string]: [
+                    number,
+                    number
+                ];
+            } | null;
+            /**
+             * Mineral Endpoints
+             * @description Optional per-mineral log response overrides (e.g. {'SHALE': {'RHOB': 2.68, 'NPHI': 0.34}})
+             */
+            mineral_endpoints?: {
+                [key: string]: {
+                    [key: string]: number;
+                };
+            } | null;
+            /**
+             * Mineral Gates
+             * @description Optional per-mineral flag gate: 'always', 'tight_only' (active only where TIGHT_FLAG=1), or 'coal_only' (active only where COAL_FLAG=1)
+             */
+            mineral_gates?: {
+                [key: string]: "always" | "tight_only" | "coal_only";
+            } | null;
             /**
              * Mineral Preset
              * @description Multi-mineral parameterization preset: 'standard' uses Config.MINERALS_LOG_VALUE; 'brent_subarkose_calcite_4log' configures a parsimonious 3-solid + fluid model (sub-arkose host QUARTZ [2.64 g/cc, 57.5 us/ft], CALCITE [2.71 g/cc, 47.5 us/ft], SHALE) over GR/NPHI/RHOB/DTC (5 equations, 4 unknowns, no PEF required).
@@ -16695,6 +16733,13 @@ export interface components {
              * @default 119
              */
             silt_line_angle: number;
+            /**
+             * Sonic Model
+             * @description Compressional slowness forward model for multi-mineral inversion: 'wyllie' (linear time-average) or 'rhg' (Raymer-Hunt-Gardner 1980)
+             * @default wyllie
+             * @enum {string}
+             */
+            sonic_model: "wyllie" | "rhg";
             /**
              * Sp Clean
              * @description Clean-sand SP endpoint (SSP) in mV
@@ -16834,6 +16879,13 @@ export interface components {
              * @default false
              */
             tight_sonic_poro_cap: boolean;
+            /**
+             * Tool Uncertainties
+             * @description Optional per-log measurement uncertainty overrides (sigma_k) for chi-squared weighting
+             */
+            tool_uncertainties?: {
+                [key: string]: number;
+            } | null;
             /**
              * Use Enhanced Logs
              * @description Use resolution-enhanced GR_ENH/NPHI_ENH/RHOB_ENH curves when present

@@ -448,3 +448,62 @@ def test_phit_guide_prior_weights_solution():
     )
 
     assert np.isclose(res_guided["PHIT_CONSTRUCTED"].iloc[0], 0.12, atol=0.01)
+
+
+def test_raymer_hunt_gardner_dtc_analytical_limits():
+    """Verify Raymer-Hunt-Gardner (1980) sonic transform analytical boundary conditions."""
+    from quick_pp.lithology.multi_mineral import raymer_hunt_gardner_dtc
+
+    # Zero-porosity limit: exact matrix slowness
+    assert np.isclose(raymer_hunt_gardner_dtc(55.5, 0.0, 189.0), 55.5, atol=1e-9)
+
+    # Consolidated sandstone at phi = 0.20, dt_ma = 55.5, dt_f = 189.0:
+    # 1 / (0.8^2 / 55.5 + 0.2 / 189.0) = 79.429 us/ft < Wyllie (82.2 us/ft)
+    dt_rhg = raymer_hunt_gardner_dtc(55.5, 0.20, 189.0)
+    dt_wyllie = 0.80 * 55.5 + 0.20 * 189.0
+    expected_rhg = 1.0 / ((0.80**2) / 55.5 + 0.20 / 189.0)
+    assert np.isclose(dt_rhg, expected_rhg, atol=1e-6)
+    assert dt_rhg < dt_wyllie
+
+
+def test_multi_mineral_rhg_sonic_recovers_consolidated_sandstone():
+    """Verify sonic_model='rhg' eliminates Wyllie negative DTC bias in consolidated sandstone."""
+    from quick_pp.config import Config
+    from quick_pp.lithology.multi_mineral import raymer_hunt_gardner_dtc
+
+    # Synthetic clean consolidated quartz sandstone: 80% quartz, 20% water-filled porosity
+    phi_true = 0.20
+    qtz = Config.MINERALS_LOG_VALUE["QUARTZ"]
+    gr = np.array([qtz["GR"]])
+    nphi = np.array([(1.0 - phi_true) * qtz["NPHI"] + phi_true * 1.0])
+    rhob = np.array([(1.0 - phi_true) * qtz["RHOB"] + phi_true * 1.0])
+    dtc = np.array([raymer_hunt_gardner_dtc(qtz["DTC"], phi_true, 189.0)])
+
+    mm_rhg = MultiMineral(
+        minerals=["QUARTZ", "CALCITE", "SHALE"],
+        sonic_model="rhg",
+    )
+    res_rhg = mm_rhg.estimate_lithology(gr=gr, nphi=nphi, rhob=rhob, dtc=dtc)
+
+    assert np.isclose(res_rhg["VSAND"].iloc[0], 0.80, atol=0.01)
+    assert np.isclose(res_rhg["VCALC"].iloc[0], 0.0, atol=0.01)
+    assert np.isclose(res_rhg["PHIT_CONSTRUCTED"].iloc[0], phi_true, atol=0.005)
+    assert abs(res_rhg["RESID_DTC"].iloc[0]) < 0.1
+    assert mm_rhg.last_diagnostics["sonic_model"] == "rhg"
+
+
+def test_multi_mineral_bounds_cap_kfeld_and_preserve_closure():
+    """Verify mineral_bounds cap mineral volume while maintaining exact simplex closure."""
+    mm = MultiMineral(
+        minerals=["QUARTZ", "SHALE", "KFELD"],
+        mineral_bounds={"KFELD": (0.0, 0.25)},
+    )
+    gr = np.array([120.0, 140.0])
+    nphi = np.array([0.12, 0.15])
+    rhob = np.array([2.42, 2.38])
+    dtc = np.array([76.0, 80.0])
+
+    res = mm.estimate_lithology(gr=gr, nphi=nphi, rhob=rhob, dtc=dtc)
+    assert (res["VKFELD"] <= 0.25 + 1e-4).all()
+    total_vol = res["VSAND"] + res["VCLAY"] + res["VKFELD"] + res["PHIT_CONSTRUCTED"]
+    assert np.allclose(total_vol, 1.0, atol=1e-4)

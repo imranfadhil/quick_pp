@@ -4682,6 +4682,36 @@ class WorkspaceLithologyRequest(
         ge=0.05,
         le=0.60,
     )
+    mineral_bounds: Optional[Dict[str, Tuple[float, float]]] = Field(
+        None,
+        description="Optional per-mineral (min, max) volume fraction bounds in [0, 1], e.g. {'KFELD': (0.0, 0.35)}",
+    )
+    mineral_gates: Optional[Dict[str, Literal["always", "tight_only", "coal_only"]]] = (
+        Field(
+            None,
+            description="Optional per-mineral flag gate: 'always', 'tight_only' (active only where TIGHT_FLAG=1), or 'coal_only' (active only where COAL_FLAG=1)",
+        )
+    )
+    mineral_endpoints: Optional[Dict[str, Dict[str, float]]] = Field(
+        None,
+        description="Optional per-mineral log response overrides (e.g. {'SHALE': {'RHOB': 2.68, 'NPHI': 0.34}})",
+    )
+    tool_uncertainties: Optional[Dict[str, float]] = Field(
+        None,
+        description="Optional per-log measurement uncertainty overrides (sigma_k) for chi-squared weighting",
+    )
+    sonic_model: Literal["wyllie", "rhg"] = Field(
+        "wyllie",
+        description="Compressional slowness forward model for multi-mineral inversion: 'wyllie' (linear time-average) or 'rhg' (Raymer-Hunt-Gardner 1980)",
+    )
+    gate_coal_flag: bool = Field(
+        False,
+        description="When True, run a dedicated low-porosity coal sub-model (COAL/SHALE/QUARTZ, phi_max<=0.02) on COAL_FLAG rows",
+    )
+    gate_tight_flag: bool = Field(
+        False,
+        description="When True, restrict CALCITE (and any tight_only minerals) to TIGHT_FLAG rows so porous sand keeps higher degrees of freedom",
+    )
     linearize_pef: bool = Field(
         False,
         description="Linearize PEF via volumetric cross-section U = PEF * RHOB",
@@ -12870,13 +12900,8 @@ def workspace_lithology(
                 if not selected_minerals:
                     selected_minerals = ["QUARTZ", "CALCITE", "DOLOMITE", "SHALE"]
 
-            mm_model = MultiMineral(
-                minerals=selected_minerals,
-                phi_max=req.phi_max,
-                linearize_pef=req.linearize_pef,
-            )
-            # Apply user GR clean / GR clay endpoints to instance-local mineral responses without mutating global Config
-            mm_model.responses = {
+            # Build instance-local mineral responses without mutating global Config
+            mm_responses: Dict[str, Dict[str, float]] = {
                 k: dict(v) for k, v in Config.MINERALS_LOG_VALUE.items()
             }
             if mm_preset == "brent_subarkose_calcite_4log":
@@ -12892,18 +12917,23 @@ def workspace_lithology(
                     if "dry_sand_point" in req.model_fields_set
                     else float(BRENT_SUBARKOSE_HOST_DEFAULTS["NPHI"])
                 )
-                mm_model.responses["QUARTZ"]["RHOB"] = sand_rho
-                mm_model.responses["QUARTZ"]["NPHI"] = sand_nphi
-                mm_model.responses["QUARTZ"]["DTC"] = float(
+                mm_responses["QUARTZ"]["RHOB"] = sand_rho
+                mm_responses["QUARTZ"]["NPHI"] = sand_nphi
+                mm_responses["QUARTZ"]["DTC"] = float(
                     BRENT_SUBARKOSE_HOST_DEFAULTS["DTC"]
                 )
-                mm_model.responses["CALCITE"]["DTC"] = float(
+                mm_responses["CALCITE"]["DTC"] = float(
                     TIGHT_CEMENT_DTC_US_FT["CALCITE"]
                 )
                 if req.dry_clay_point and req.dry_clay_point[1] is not None:
-                    mm_model.responses["SHALE"]["RHOB"] = float(req.dry_clay_point[1])
+                    mm_responses["SHALE"]["RHOB"] = float(req.dry_clay_point[1])
                 if req.dry_clay_point and req.dry_clay_point[0] is not None:
-                    mm_model.responses["SHALE"]["NPHI"] = float(req.dry_clay_point[0])
+                    mm_responses["SHALE"]["NPHI"] = float(req.dry_clay_point[0])
+            elif "dry_clay_point" in req.model_fields_set and req.dry_clay_point:
+                if req.dry_clay_point[1] is not None:
+                    mm_responses["SHALE"]["RHOB"] = float(req.dry_clay_point[1])
+                if req.dry_clay_point[0] is not None:
+                    mm_responses["SHALE"]["NPHI"] = float(req.dry_clay_point[0])
             if req.gr_clean is not None:
                 for clean_min in (
                     "QUARTZ",
@@ -12913,10 +12943,96 @@ def workspace_lithology(
                     "GYPSUM",
                     "HALITE",
                 ):
-                    if clean_min in mm_model.responses:
-                        mm_model.responses[clean_min]["GR"] = float(req.gr_clean)
-            if req.gr_clay is not None and "SHALE" in mm_model.responses:
-                mm_model.responses["SHALE"]["GR"] = float(req.gr_clay)
+                    if clean_min in mm_responses:
+                        mm_responses[clean_min]["GR"] = float(req.gr_clean)
+            if req.gr_clay is not None and "SHALE" in mm_responses:
+                mm_responses["SHALE"]["GR"] = float(req.gr_clay)
+
+            # Apply explicit per-mineral endpoint overrides (highest precedence)
+            if req.mineral_endpoints:
+                for m_raw, props in req.mineral_endpoints.items():
+                    m_key = str(m_raw).strip().upper()
+                    if m_key not in mm_responses or not isinstance(props, dict):
+                        continue
+                    for prop_k, prop_v in props.items():
+                        try:
+                            f_val = float(prop_v)
+                        except (TypeError, ValueError):
+                            continue
+                        if np.isfinite(f_val):
+                            mm_responses[m_key][str(prop_k).strip().upper()] = f_val
+
+            # Normalize per-mineral volume bounds and tool uncertainties
+            mm_bounds: Dict[str, Tuple[float, float]] = {}
+            if req.mineral_bounds:
+                for m_raw, b_pair in req.mineral_bounds.items():
+                    m_key = str(m_raw).strip().upper()
+                    if len(b_pair) == 2:
+                        lo = float(np.clip(float(b_pair[0]), 0.0, 1.0))
+                        hi = float(np.clip(float(b_pair[1]), lo, 1.0))
+                        mm_bounds[m_key] = (lo, hi)
+
+            mm_uncertainties: Dict[str, float] = {}
+            if req.tool_uncertainties:
+                for l_raw, sig_v in req.tool_uncertainties.items():
+                    try:
+                        s_val = float(sig_v)
+                    except (TypeError, ValueError):
+                        continue
+                    if np.isfinite(s_val) and s_val > 1e-6:
+                        mm_uncertainties[str(l_raw).strip().upper()] = s_val
+
+            mm_sonic_model = (
+                str(getattr(req, "sonic_model", "wyllie") or "wyllie").strip().lower()
+            )
+            if mm_sonic_model not in ("wyllie", "rhg"):
+                mm_sonic_model = "wyllie"
+
+            # Resolve flag-gated mineral sub-models (coal_only / tight_only)
+            gates_norm: Dict[str, str] = {}
+            if req.mineral_gates:
+                for m_raw, g_val in req.mineral_gates.items():
+                    gates_norm[str(m_raw).strip().upper()] = str(g_val).strip().lower()
+            if (
+                getattr(req, "gate_tight_flag", False)
+                and "CALCITE" in selected_minerals
+                and "CALCITE" not in gates_norm
+            ):
+                gates_norm["CALCITE"] = "tight_only"
+
+            coal_only_mins = [
+                m
+                for m in selected_minerals
+                if gates_norm.get(m, "always") == "coal_only"
+            ]
+            tight_only_mins = [
+                m
+                for m in selected_minerals
+                if gates_norm.get(m, "always") == "tight_only"
+            ]
+            base_minerals = [
+                m for m in selected_minerals if gates_norm.get(m, "always") == "always"
+            ]
+            if not base_minerals:
+                base_minerals = list(selected_minerals)
+                tight_only_mins = []
+            tight_minerals = list(dict.fromkeys(base_minerals + tight_only_mins))
+            use_coal_sub = bool(getattr(req, "gate_coal_flag", False) or coal_only_mins)
+            coal_sub_minerals = list(
+                dict.fromkeys(["COAL", "SHALE", "QUARTZ"] + coal_only_mins)
+            )
+            coal_sub_mask = (
+                (valid_mask & coal_mask)
+                if use_coal_sub
+                else pd.Series(False, index=df.index, dtype=bool)
+            )
+            use_tight_split = bool(len(tight_only_mins) > 0 and len(base_minerals) >= 1)
+            tight_sub_mask = (
+                (valid_mask & (~coal_sub_mask) & tight_mask)
+                if use_tight_split
+                else pd.Series(False, index=df.index, dtype=bool)
+            )
+            main_sub_mask = valid_mask & (~coal_sub_mask) & (~tight_sub_mask)
 
             # Resolve deep resistivity (RT) log for Stage 2 non-linear fluid saturation and HC partitioning
             rt_candidates = ("RT", "RD", "RDEP", "RDEEP", "LLD", "RILD", "RESD", "ILD")
@@ -12941,68 +13057,118 @@ def workspace_lithology(
                 or rt_col in user_req_logs
             )
 
-            rt_data = None
+            rt_series_full = None
             if use_rt and rt_col is not None:
                 rt_s = pd.to_numeric(df[rt_col], errors="coerce")
                 if rt_s.loc[valid_mask].notna().any():
-                    rt_data = rt_s.loc[valid_mask].to_numpy(dtype=float)
+                    rt_series_full = rt_s
 
             # Bad-hole down-weighting inside the inversion. Measured pad curves (RHOB, PEF/U)
             # are almost ignored in washouts; NPHI and DTC are moderately de-weighted. Curves
             # replaced by badhole reconstruction are modelled values, so they are kept as a
             # soft prior (0.30) instead of being trusted like a good-hole measurement.
-            mm_bh_mask = None
             mm_bh_weights: Dict[str, float] = {}
             if bh_mode != "none" and active_badhole.loc[valid_mask].any():
-                mm_bh_mask = active_badhole.loc[valid_mask].to_numpy(dtype=bool)
                 for spliced_log in bh_spliced_masks:
                     if spliced_log in ("RHOB", "NPHI"):
                         mm_bh_weights[spliced_log] = 0.30
 
-            res_df = mm_model.estimate_lithology(
-                logs={
-                    name: series[valid_mask].to_numpy(dtype=float)
-                    for name, series in input_logs.items()
-                },
-                rt=rt_data,
-                auto_scale=req.auto_scale,
-                phi_max=req.phi_max,
-                linearize_pef=req.linearize_pef,
-                bad_hole_mask=mm_bh_mask,
-                bad_hole_channel_weights=mm_bh_weights or None,
-            )
-
-            mm_diagnostics = dict(getattr(mm_model, "last_diagnostics", {}) or {})
-            n_lin = len(mm_diagnostics.get("linear_logs") or input_logs)
-            n_unknowns = int(
-                mm_diagnostics.get("n_unknowns") or (len(selected_minerals) + 1)
-            )
-            if "N_LOGS_USED" in res_df.columns:
-                n_used = pd.to_numeric(res_df["N_LOGS_USED"], errors="coerce")
-                # Low confidence: the row lost one or more selected curves, or the row's
-                # own equations (finite logs + closure) are fewer than the unknowns.
-                low_conf = n_used.notna() & (
-                    (n_used < n_lin) | ((n_used + 1) < n_unknowns)
+            def _run_mm_slice(
+                slice_mask: pd.Series,
+                slice_minerals: List[str],
+                slice_phi_max: float,
+            ) -> Tuple[pd.DataFrame, Dict[str, Any]]:
+                slice_model = MultiMineral(
+                    minerals=slice_minerals,
+                    phi_max=slice_phi_max,
+                    linearize_pef=req.linearize_pef,
+                    responses=mm_responses,
+                    mineral_bounds=mm_bounds or None,
+                    tool_uncertainties=mm_uncertainties or None,
+                    sonic_model=mm_sonic_model,
                 )
-                res_df["MM_LOW_CONF"] = np.where(n_used.notna(), low_conf, np.nan)
+                slice_bh = (
+                    active_badhole.loc[slice_mask].to_numpy(dtype=bool)
+                    if bh_mode != "none" and active_badhole.loc[slice_mask].any()
+                    else None
+                )
+                slice_rt = (
+                    rt_series_full.loc[slice_mask].to_numpy(dtype=float)
+                    if rt_series_full is not None
+                    else None
+                )
+                slice_res = slice_model.estimate_lithology(
+                    logs={
+                        name: series[slice_mask].to_numpy(dtype=float)
+                        for name, series in input_logs.items()
+                    },
+                    rt=slice_rt,
+                    auto_scale=req.auto_scale,
+                    phi_max=slice_phi_max,
+                    linearize_pef=req.linearize_pef,
+                    bad_hole_mask=slice_bh,
+                    bad_hole_channel_weights=mm_bh_weights or None,
+                    sonic_model=mm_sonic_model,
+                )
+                slice_diag = dict(getattr(slice_model, "last_diagnostics", {}) or {})
+                s_n_lin = len(slice_diag.get("linear_logs") or input_logs)
+                s_n_unk = int(slice_diag.get("n_unknowns") or (len(slice_minerals) + 1))
+                if "N_LOGS_USED" in slice_res.columns:
+                    n_used_s = pd.to_numeric(slice_res["N_LOGS_USED"], errors="coerce")
+                    low_c = n_used_s.notna() & (
+                        (n_used_s < s_n_lin) | ((n_used_s + 1) < s_n_unk)
+                    )
+                    slice_res["MM_LOW_CONF"] = np.where(n_used_s.notna(), low_c, np.nan)
+                slice_res = slice_res.rename(columns=MULTI_MINERAL_FLUID_QC_RENAME)
+                return slice_res, slice_diag
+
+            mm_diagnostics: Dict[str, Any] = {}
+            slice_outputs: List[Tuple[pd.Series, pd.DataFrame]] = []
+            if main_sub_mask.any():
+                main_res, main_diag = _run_mm_slice(
+                    main_sub_mask, base_minerals, req.phi_max
+                )
+                slice_outputs.append((main_sub_mask, main_res))
+                mm_diagnostics = main_diag
+            if tight_sub_mask.any():
+                tight_res, tight_diag = _run_mm_slice(
+                    tight_sub_mask, tight_minerals, req.phi_max
+                )
+                slice_outputs.append((tight_sub_mask, tight_res))
+                if not mm_diagnostics:
+                    mm_diagnostics = tight_diag
+            if coal_sub_mask.any():
+                coal_res, coal_diag = _run_mm_slice(
+                    coal_sub_mask, coal_sub_minerals, min(req.phi_max, 0.02)
+                )
+                slice_outputs.append((coal_sub_mask, coal_res))
+                if not mm_diagnostics:
+                    mm_diagnostics = coal_diag
+
+            all_res_cols: List[str] = []
+            for _, s_df in slice_outputs:
+                for col in s_df.columns:
+                    if col not in all_res_cols:
+                        all_res_cols.append(col)
+
             mm_warnings.extend(
                 _multi_mineral_determinacy_warnings(
-                    mm_diagnostics, selected_minerals, rt_data is not None
+                    mm_diagnostics, base_minerals, rt_series_full is not None
                 )
             )
-            # The inversion's stage-2 fluid partition (fixed Rw / a / m / n defaults) is QC
-            # only. Keep it out of SWT / BVW / VOIL / VGAS / VWATER, which belong to the
-            # Saturation step and feed pay cutoffs, HC density and the lithology fluid fill.
-            res_df = res_df.rename(columns=MULTI_MINERAL_FLUID_QC_RENAME)
 
-            for col in res_df.columns:
+            for col in all_res_cols:
                 col_series = pd.Series(np.nan, index=df.index, dtype=float)
-                col_vals = res_df[col]
-                if pd.api.types.is_bool_dtype(col_vals):
-                    col_vals = col_vals.astype(float)
-                col_series.loc[valid_mask] = pd.to_numeric(
-                    col_vals, errors="coerce"
-                ).to_numpy(dtype=float)
+                for s_mask, s_df in slice_outputs:
+                    if col in s_df.columns:
+                        col_vals = s_df[col]
+                        if pd.api.types.is_bool_dtype(col_vals):
+                            col_vals = col_vals.astype(float)
+                        col_series.loc[s_mask] = pd.to_numeric(
+                            col_vals, errors="coerce"
+                        ).to_numpy(dtype=float)
+                    elif col in ALL_LITHOLOGY_VOL_COLS:
+                        col_series.loc[s_mask] = 0.0
                 out_df[col] = col_series
                 # RESID_<LOG> curves are returned for inspection but not persisted.
                 if col.startswith("V") or col in (
@@ -13263,7 +13429,17 @@ def workspace_lithology(
             save_cols.append("COAL_FLAG_BASE")
 
         active_coal = valid_mask & coal_mask
-        if active_coal.any():
+        mm_solved_coal = bool(
+            model == "multi_mineral"
+            and (
+                getattr(req, "gate_coal_flag", False)
+                or any(
+                    str(v).strip().lower() == "coal_only"
+                    for v in (req.mineral_gates or {}).values()
+                )
+            )
+        )
+        if active_coal.any() and not mm_solved_coal:
             if "VCOAL" not in out_df.columns:
                 vcoal_s = pd.Series(np.nan, index=df.index, dtype=float)
                 vcoal_s.loc[valid_mask] = 0.0
@@ -13949,6 +14125,17 @@ def workspace_lithology(
                         else None
                     ),
                     "chi2_rows": int(chi2_valid.size),
+                    "sonic_model": mm_diagnostics.get("sonic_model") or req.sonic_model,
+                    "coal_flag_rows": int((valid_mask & coal_mask).sum()),
+                    "tight_flag_rows": int(
+                        (valid_mask & tight_mask & (~coal_mask)).sum()
+                    ),
+                    "coal_submodel_rows": int(coal_sub_mask.sum())
+                    if "coal_sub_mask" in locals()
+                    else 0,
+                    "tight_submodel_rows": int(tight_sub_mask.sum())
+                    if "tight_sub_mask" in locals()
+                    else 0,
                     "misfit_excluded_coal_rows": int((valid_mask & coal_mask).sum()),
                     "misfit_excluded_badhole_rows": int(active_badhole.sum())
                     if bh_mode in ("interpolate", "ignore", "null", "nan")
