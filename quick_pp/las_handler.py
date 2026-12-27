@@ -1369,7 +1369,7 @@ def _parse_coordinate_value(val: Any) -> Optional[float]:
 
 
 def _las_header_to_dataframe(las_header: lasio.LASFile) -> pd.DataFrame:
-    """Convert `lasio.LASFile` header sections into a welly-compatible header DataFrame."""
+    """Convert `lasio.LASFile` header sections into a tabular header DataFrame."""
     rows = []
     for section_name, section in (
         ("Version", getattr(las_header, "version", [])),
@@ -1405,7 +1405,7 @@ def extract_las_metadata(
 ) -> MetadataDict:
     """Extract standardized `~Well` and `~Parameter` metadata into a `WellHeaderMetadata`-compatible dict.
 
-    Supports `lasio.LASFile`, `welly` header `pd.DataFrame`, or raw dict.
+    Supports `lasio.LASFile`, tabular header `pd.DataFrame`, or raw dict.
     """
     from quick_pp.app.backend.schemas.well_metadata import WellHeaderMetadata
 

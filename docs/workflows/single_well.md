@@ -293,14 +293,14 @@ flowchart TD
     * **Spontaneous Potential Shale Volume (`shale_volume_sp`) & Combined `min(Vsh_GR, Vsh_SP)`:**
       In radioactive sands (feldspathic/micaceous/uranium-bearing), `Vshale Calibration` supports `SP` ($V_{\text{sh,SP}} = \operatorname{clip}\!\left(\frac{\text{SP} - \text{SP}_{\text{clean}}}{\text{SP}_{\text{shale}} - \text{SP}_{\text{clean}}}, 0, 1\right)$) and `min(GR, SP)` alongside `GR`, `CGR`, `SGR`, and synthetic `CGR_SYN`.
 
-    * **Multi-Mineral Constrained Optimization (SLSQP):**
+    * **Multi-Mineral Constrained Optimization (Two-Stage Active-Set BLS / SLSQP):**
       Given selectable log measurements $\mathbf{b}$ (`input_logs`, minimum 2 curves among `GR`, `NPHI`, `RHOB`, `PEF`, `DTC`, `POTA`, `THOR`, `URAN`) and mineral response matrix $\mathbf{A}$:
 
         $$
         \min_{\mathbf{v}} \sum_{j=1}^N w_j \left( \frac{\sum_{i=1}^M A_{ji} v_i - b_j}{\sigma_j} \right)^2 \quad \text{s.t.} \quad \sum_{i=1}^{M+1} v_i = 1, \quad 0 \le v_i \le 1
         $$
 
-        In bad-hole intervals, `bad_hole_channel_weights` strongly down-weights pad tools (`RHOB`, `PEF`, `U` by `bad_hole_weight = 0.05`) and moderately down-weights `NPHI` (`0.30`) and `DTC` (`0.50`), exposing convergence and misfit summaries via `last_diagnostics`.
+        Supports selectable compressional sonic forward models (`wyllie` vs. Raymer-Hunt-Gardner `rhg`), flag-gated mineral sub-models, per-zone mineral configurations (`zone_configs`), and the `brent_subarkose_calcite_4log` preset. In bad-hole intervals, `bad_hole_channel_weights` strongly down-weights pad tools (`RHOB`, `PEF`, `U` by `bad_hole_weight = 0.05`) and moderately down-weights `NPHI` (`0.30`) and `DTC` (`0.50`), exposing convergence and misfit summaries via `last_diagnostics`.
 
     * **Total Porosity ($\phi_t$) & Effective Porosity ($\phi_e$):**
       With the multi-mineral model, `phit_source` selects the `PHIT` source: `method` (the chosen porosity method, default) or `multi_mineral` (the solver's `PHIT_CONSTRUCTED`, falling back to the method where it is missing).
