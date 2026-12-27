@@ -4585,11 +4585,13 @@ def predict_sw_shm(
             - `'leverett_j'` (or `'j'`): Leverett-$J$ capillary scaling and power-law $J(S_{wn})$.
             - `'skelt_harrison'` (or `'skelt'`): Four-parameter Skelt-Harrison profile.
             - `'cuddy'`: Cuddy's bulk-volume-water power law.
+            - `'choo'` (or `'choo_shf'`): Choo (2010) dual-water analytical SHF (total-porosity basis).
             Defaults to `'leverett_j'`.
         shm_params (dict, list[dict], or tuple, optional): Model parameters:
             - For `'leverett_j'`: `{'a': 0.15, 'b': 1.5}` or list of per-rock-type dicts from `auto_j_params`.
             - For `'skelt_harrison'`: `{'a': 0.85, 'b': 35.0, 'c': 1.5, 'd': 2.0}` or per-rock-type mapping.
             - For `'cuddy'`: `{'a': 0.12, 'b': 0.65}`.
+            - For `'choo'`: `{'b0': 0.4}`.
         depth (array-like, optional): TVD / TVDSS array if `df` is None.
         phit (array-like, optional): Total porosity (frac) array if `df` is None.
         perm (array-like, optional): Permeability (mD) array if `df` is None.
@@ -4621,6 +4623,9 @@ def predict_sw_shm(
     References:
         Leverett, M.C. (1941). Capillary Behavior in Porous Solids. Transactions of the AIME,
         142, 152-169.
+        Choo, C.F. (2010). State-of-the-Art Permeability Determination from Well Logs to
+        Predict Drainage Capillary Water Saturation in Clastic Rocks. SPWLA 51st Annual
+        Logging Symposium, Perth, Australia, paper SPWLA-2010-68417.
 
     Note:
         Skelt-Harrison and Cuddy are empirical parameterizations. Their coefficients must be
@@ -4837,7 +4842,7 @@ def analyze_transition_zone(
 
     Args:
         fwl (float): Free Water Level in true vertical depth (ft or m).
-        model (str, optional): `'leverett_j'` or `'skelt_harrison'`. Defaults to `'leverett_j'`.
+        model (str, optional): `'leverett_j'`, `'skelt_harrison'`, or `'choo'`. Defaults to `'leverett_j'`.
         shm_params (dict, list, or tuple, optional): SHM parameters.
         phit (float or array-like, optional): Representative reservoir porosity (frac). Defaults to 0.18.
         perm (float or array-like, optional): Representative reservoir permeability (mD). Defaults to 50.0.

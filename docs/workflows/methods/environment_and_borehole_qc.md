@@ -102,6 +102,7 @@ Every environmentally conditioned sensor emits per-sample uncertainty and reliab
 - **Flat target well:** If a target well has span $< 10^{-12}$, falls back to pure additive shift (`scale = 1.0`).
 - **Bad-hole exclusion:** `exclude_badhole=True` masks `BADHOLE >= 0.5` during quantile estimation whenever $\ge 5$ valid samples remain.
 - **Opt-in consumption:** Writes `*_NORM`; downstream modules only consume normalized curves when `useNormalizedLogs` is explicitly enabled.
+- **Multi-Well Conditioning Audit Matrix & Section Lens (`conditioning_audit.py`):** Summarizes per-well/zone bad-hole, environmental correction, normalization, and imputation coverage across the field with single-well ↔ multi-well state synchronization and a dedicated conditioning lens in `WellSectionCanvas`.
 
 ---
 

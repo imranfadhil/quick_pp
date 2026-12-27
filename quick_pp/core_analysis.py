@@ -1778,11 +1778,11 @@ def sw_shf_choo(
         phit (float or np.ndarray): Total porosity $\\phi_t$ incl. CBW [v/v].
         phie (float or np.ndarray): Effective porosity $\\phi_e$ excl. CBW [v/v].
         depth (float or np.ndarray): Sample depth, TVDSS [ft or m per ``unit``].
-        fwl (float): Free water level, TVDSS [same unit as ``depth``].
-        ift (float): Reservoir interfacial tension $\\sigma$ [dyne/cm].
+        fwl (float or np.ndarray): Free water level, TVDSS [same unit as ``depth``].
+        ift (float or np.ndarray): Reservoir interfacial tension $\\sigma$ [dyne/cm].
         theta (float): Reservoir contact angle $\\theta$ [degrees], 0 <= theta < 90.
-        gw (float): Water density [g/cm3].
-        ghc (float): Hydrocarbon density [g/cm3]; must be < ``gw``.
+        gw (float or np.ndarray): Water density [g/cm3].
+        ghc (float or np.ndarray): Hydrocarbon density [g/cm3]; must be < ``gw``.
         b0 (float): Clean-rock desaturation exponent $b_0$. Defaults to 0.4
             (paper range 0.3-0.5 for clean, homogeneous samples).
         unit (str, optional): Depth unit, ``'imperial'``/``'ft'`` or ``'metric'``/``'m'``.

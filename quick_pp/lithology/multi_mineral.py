@@ -609,6 +609,9 @@ class MultiMineral:
                                         Defaults to True.
             phi_max (float, optional): Maximum physical porosity ceiling for the simplex. Defaults to 0.40.
             tool_uncertainties (dict, optional): Measurement uncertainties (sigma_k) per tool channel for chi2 weighting.
+            sonic_model (str, optional): Compressional sonic forward model for ``DTC``: ``'wyllie'``
+                (linear time-average) or ``'rhg'`` (Raymer-Hunt-Gardner, 1980 velocity mixing).
+                Defaults to ``'wyllie'``.
         """
         # Load mineral endpoints (merging defaults with any user-supplied overrides)
         base_responses = {k: dict(v) for k, v in Config.MINERALS_LOG_VALUE.items()}
@@ -1341,6 +1344,8 @@ class MultiMineral:
             phi_max (float, optional): Maximum physical porosity ceiling for the simplex. Defaults to self.phi_max.
             two_stage (bool, optional): If True, decouples linear lithology + total porosity from saturation partitioning.
                                         Defaults to self.two_stage (True).
+            sonic_model (str, optional): Override for the compressional sonic forward model
+                (``'wyllie'`` or ``'rhg'``). Defaults to ``self.sonic_model``.
             **extra_logs (np.ndarray): Additional log arrays passed as keyword arguments (e.g., pota=..., thor=...).
 
         Returns:

@@ -147,7 +147,7 @@ flowchart TD
 
 ### Step 1: Multi-Well Inventory & Mnemonic Standardization (`MultiWellInventory`) {#mw-step-1-inventory}
 
-* **Objective:** Ingest heterogeneous well databases, resolve vendor curve mnemonics into canonical families, harmonize physical units, and perform a field-wide and **zone-level** completeness audit (`quick_pp.core.zone_inventory`) across log suites, Hole Sections, surveys, tops, core, SCAL, electrical properties, and pressure tables (also surfaced in Report Section 02).
+* **Objective:** Ingest heterogeneous well databases, resolve vendor curve mnemonics into canonical families, harmonize physical units, and perform a field-wide and **zone-level** completeness audit (`quick_pp.core.zone_inventory`, interactive **Multi-Well Curve Availability Matrix** in `MultiWellCoverageCanvas`) across log suites, Hole Sections, surveys, tops, core, SCAL, electrical properties, and pressure tables (also surfaced in Report Section 02).
 
 * **Technical Foundation:**
   Enforces deterministic mapping into `quick_pp` canonical curve families:
@@ -183,8 +183,8 @@ flowchart TD
 
 * **Technical Foundation:**
 
-    * **Multi-Well Bad-Hole Flagging & Borehole Environmental Conditioning:**
-      Executes batch bad-hole detection (`BADHOLE`, `BS`, `DCALI` honoring per-well Hole Sections), generic `WL`/`LWD` borehole environmental and radial invasion corrections (`*_ENV_CORR`, `*_SIGMA`, `*_QC_CONF`), and pooled/per-well missing-data imputation across selected field wells.
+    * **Multi-Well Bad-Hole Flagging, Borehole Environmental Conditioning & Conditioning Audit Matrix (`conditioning_audit.py`, `MultiWellConditioningAuditPanel.svelte`):**
+      Executes batch bad-hole detection (`BADHOLE`, `BS`, `DCALI` honoring per-well Hole Sections), generic `WL`/`LWD` borehole environmental and radial invasion corrections (`*_ENV_CORR`, `*_SIGMA`, `*_QC_CONF`), and pooled/per-well missing-data imputation across selected field wells. Surfaces unified single-well ↔ multi-well conditioning visibility via the **Conditioning Audit Matrix** and **Multi-Well Section conditioning lens**.
 
     * **Multi-Well Core vs. Porosity Parity & Static–Dynamic $kh$ Parity QC (`quick_pp.core_parity`, `quick_pp.dst_calibration`, `MultiWellCoreParityCanvas.svelte`, `MultiWellKhParityCanvas.svelte`):**
       Audits measured core porosity (`CPORE`) against project-basis log porosity (`PHIT` / `PHIE`) across all cored field wells and zones (reporting per-well/zone bias, RMSE, $R^2$, Lin's CCC, triage severity flags, 4-panel publication SVG/table exports, and FDP Report Section 04 injection) and reconciles log-integrated $kh$ against Perf/DST dynamic $kh$ across field wells.
@@ -314,6 +314,9 @@ flowchart TD
     * **Log-Calibrated Pseudo-$J$ Calibration (`calc_pseudo_j`, `sw_shf_pseudo_j`, `fit_pseudo_j_params`):**
       When SCAL capillary pressure plugs are unavailable or sparse, calibrates a saturation-height function directly against wireline logs (the project-basis pair, `PHIT`/`SWT` or `PHIE`/`SWE`, + `PERM_TRANS`; `pseudo_j_pair` follows the basis) using either the **Buoyancy-Scaled Leverett $P_c$ Formulation** or the IFT-free **Height Formulation** ($J_{\text{pseudo}} = h\sqrt{k/\phi}$), with optional quantile binning, per-RT or global scope, and automatic persistence into FDP reports.
 
+    * **Choo (2010) Dual-Water Analytical SHF (`calibration_source = 'choo'`, `sw_shf_choo`):**
+      Computes a resistivity-independent dual-water capillary saturation-height profile directly from `PERM`, `PHIT`, `PHIE`, and clean-rock exponent $b_0$ (default `0.4`, SPWLA-2010-68417 eqs. 16–23) without requiring lab SCAL $P_c$ calibration; locked to the total-porosity (`PHIT`/`SWT`) basis and supported in `optimize_fwl` and `analyze_transition_zone`.
+
     * **Hydraulic System Grouping (`zone_groups`):**
       Zones that share one FWL and fluid column are analysed as a single hydraulic system, scoped by `fault_block` and `pressure_system` from the Step 1 tops so identical zone names in different blocks do not collide. Each system takes an optional fluid regime (`auto`, `oil`, `gas`, `gas_oil_water`), a `goc` for three-phase columns, and an MDT/FPT FWL prior (`mdt_fwl` ± `mdt_tolerance`). With `use_fluid_systems` on, project Fluids give per-system salinity, API, GOR and gas SG, and request values remain the fallback for untagged or blank intervals.
 
@@ -321,14 +324,14 @@ flowchart TD
       Provides a smooth 4-parameter saturation-height profile $S_{w,\text{SHF}}(h) = 1 - A \cdot \exp\!\left( - \left( \frac{B}{h + D} \right)^C \right)$ and nonlinear least-squares optimization (`workspace_optimize_fwl`) to invert $z_{\text{FWL}}$ against deep-resistivity log saturations across wells.
 
     * **Multi-Well Section (`WellSectionCanvas`) & Fluid Contact / Limits Delineation (`extract_fluid_contacts_and_limits`):**
-      Displays interactive multi-well `TVDSS` (or stratigraphically flattened) cross-sections with 5 track presets (`geological`, `qaqc`, `reservoir`, `fluid`, `composite`), fault-block dividers, stratigraphic zone correlation polygons, well picker & ordering, interactive inspection line, PNG export, and progressive **LOD tiering** (automatically streaming high-resolution viewport curve slices on zoom). Overlays fluid contact markers and limits:
+      Displays interactive multi-well `TVDSS` (or stratigraphically flattened) cross-sections with 5 track presets (`geological`, `qaqc`, `reservoir`, `fluid`, `composite`), fault-block dividers, stratigraphic zone correlation polygons, well picker & ordering, interactive inspection line, PNG and true vector **SVG export** (`svgCanvasRecorder.ts`), and progressive **LOD tiering** (automatically streaming high-resolution viewport curve slices on zoom). Overlays fluid contact markers and limits:
       * **Gas Limits & Contacts:** `GUT` (Gas Up To), `GDT` (Gas Down To), `GOC` (Gas-Oil Contact), `GWC` (Gas-Water Contact)
       * **Oil Limits & Contacts:** `OUT` (Oil Up To), `ODT` (Oil Down To), `OWC` (Oil-Water Contact)
       * **Water Limits & Contacts:** `WUT` (Water Up To), `FWL` (Free Water Level) — *`WDT` is excluded as petrophysically uninformative.*
 
 * **Input Data:** `TVDSS`, `PERM_TRANS`/`PERM`, project-basis `PHIT`/`SWT` (default) or `PHIE`/`SWE`, `FLUID_TYPE`, $z_{\text{FWL}}$ (global or per-zone), In-situ fluid densities ($\rho_w, \rho_{\text{hc}}$).
 * **Output Data:** `SW_SHF`, Persisted fluid contacts & limits table, Stick Plot structural correlation, Reconciliation crossplots & error metrics ($\text{RMSE}, R^2$).
-* **Method Deep-Dive (Tier 2):** [SHF Models (`SCAL` vs. `Pseudo-J`) & Multi-Well FWL Optimizer](methods/fpt_and_shf.md#method-shf-scal-models)
+* **Method Deep-Dive (Tier 2):** [SHF Models (`SCAL`, `Pseudo-J`, `Choo`) & Multi-Well FWL Optimizer](methods/fpt_and_shf.md#method-shf-scal-models)
 
 ---
 
