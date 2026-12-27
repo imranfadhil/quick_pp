@@ -134,7 +134,7 @@
 </script>
 
 <footer
-	class="relative flex h-6 shrink-0 items-center justify-between border-t border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3 text-[11px] select-none"
+	class="relative flex h-6 shrink-0 items-center justify-between border-t border-[var(--border-strong)] bg-[var(--bg-subtle)] px-3 text-[11px] select-none"
 >
 	<!-- Animated Top Progress Line when Busy -->
 	{#if appStatus.isBusy}

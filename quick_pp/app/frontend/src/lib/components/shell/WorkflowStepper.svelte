@@ -11,6 +11,36 @@
 		type MultiWellStep,
 		type SingleWellStep
 	} from '$lib/state/workbench.svelte';
+	import {
+		scrollAffordance,
+		type ScrollOverflowState
+	} from '$lib/utils/scrollAffordance';
+
+	let stepScrollState = $state<ScrollOverflowState>({
+		canScrollTop: false,
+		canScrollBottom: false,
+		canScrollLeft: false,
+		canScrollRight: false,
+		scrollTarget: null
+	});
+
+	function scrollStepsBy(dx: number) {
+		stepScrollState.scrollTarget?.scrollBy({ left: dx, behavior: 'smooth' });
+	}
+
+	const STEP_STALE_CURVES: Partial<Record<SingleWellStep, string[]>> = {
+		'litho-poro': ['VCLAY', 'VSHALE', 'PHIT', 'PHIE', 'VSAND', 'VSILT', 'VCALC', 'VDOLO', 'VCOAL'],
+		saturation: ['SWT', 'SWE', 'SW', 'BVW', 'M_CALC', 'RW'],
+		perm: ['PERM', 'PERM_TIMUR', 'PERM_COATES', 'PERM_CHOO', 'PERM_TIXIER', 'PERM_MB'],
+		ressum: ['PAY_FLAG', 'RES_FLAG', 'ROCK_FLAG']
+	};
+
+	function getStaleCurvesForStep(stepId: SingleWellStep): string[] {
+		const targets = STEP_STALE_CURVES[stepId];
+		if (!targets || wellData.staleCurveNames.length === 0) return [];
+		const staleSet = new Set(wellData.staleCurveNames.map((c) => c.toUpperCase()));
+		return targets.filter((c) => staleSet.has(c));
+	}
 
 	const GROUP_KEYS = Object.keys(CALCULATED_CURVE_GROUPS) as CalculatedCurveGroupKey[];
 
@@ -87,12 +117,14 @@
 		id: SingleWellStep;
 		num: number;
 		label: string;
+		shortLabel: string;
 		readyCheck: () => boolean;
 	}> = [
 		{
 			id: 'ancillary',
 			num: 1,
 			label: 'Well & Ancillary',
+			shortLabel: 'Ancillary',
 			readyCheck: () =>
 				wellData.tops.length > 0 ||
 				wellData.holeSections.length > 0 ||
@@ -109,36 +141,42 @@
 			id: 'qaqc',
 			num: 2,
 			label: 'Data & QAQC',
+			shortLabel: 'QAQC',
 			readyCheck: () => Object.keys(wellData.curves).length > 1
 		},
 		{
 			id: 'litho-poro',
 			num: 3,
 			label: 'Lithology & Porosity',
+			shortLabel: 'Litho/Φ',
 			readyCheck: () => Boolean(wellData.curves['PHIT'])
 		},
 		{
 			id: 'saturation',
 			num: 4,
 			label: 'Saturation',
+			shortLabel: 'Sw',
 			readyCheck: () => Boolean(wellData.curves['SWT'] || wellData.curves['SWE'])
 		},
 		{
 			id: 'perm',
 			num: 5,
 			label: 'Permeability',
+			shortLabel: 'Perm',
 			readyCheck: () => Boolean(wellData.curves['PERM'])
 		},
 		{
 			id: 'ressum',
 			num: 6,
 			label: 'Reservoir Summary',
+			shortLabel: 'ResSum',
 			readyCheck: () => wellData.zonalSummary.length > 0
 		},
 		{
 			id: 'report',
 			num: 7,
 			label: 'Well CPI Report',
+			shortLabel: 'Report',
 			readyCheck: () => workbench.singleWellReport !== null
 		}
 	];
@@ -147,18 +185,21 @@
 		id: MultiWellStep;
 		num: number;
 		label: string;
+		shortLabel: string;
 		readyCheck: () => boolean;
 	}> = [
 		{
 			id: 'inventory',
 			num: 1,
 			label: 'Field Inventory',
+			shortLabel: 'Inventory',
 			readyCheck: () => projectData.wells.length > 0
 		},
 		{
 			id: 'qaqc',
 			num: 2,
 			label: 'Data & QAQC',
+			shortLabel: 'QAQC',
 			readyCheck: () =>
 				projectData.multiWellQaqcResult !== null ||
 				projectData.multiWellCoreParityResult !== null ||
@@ -168,30 +209,35 @@
 			id: 'rock-typing',
 			num: 3,
 			label: 'Rock Typing',
+			shortLabel: 'Rock Type',
 			readyCheck: () => projectData.rockTypingResult !== null
 		},
 		{
 			id: 'perm-transform',
 			num: 4,
 			label: 'Perm Transform',
+			shortLabel: 'Perm',
 			readyCheck: () => projectData.permTransformResult !== null
 		},
 		{
 			id: 'shf',
 			num: 5,
 			label: 'Saturation Height (SHF)',
+			shortLabel: 'SHF',
 			readyCheck: () => projectData.shfResult !== null
 		},
 		{
 			id: 'volumetrics',
 			num: 6,
 			label: 'Volumetric Assessment',
+			shortLabel: 'Volumetrics',
 			readyCheck: () => projectData.volumetricResult !== null
 		},
 		{
 			id: 'report',
 			num: 7,
 			label: 'FDP Report',
+			shortLabel: 'FDP',
 			readyCheck: () => workbench.multiWellReport !== null
 		}
 	];
@@ -373,12 +419,28 @@
 <svelte:window onkeydown={(e) => e.key === 'Escape' && (showModulesMenu = false)} />
 
 <nav
-	class="flex h-9 shrink-0 items-center justify-between border-b border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3 select-none"
+	aria-label="Petrophysical workflow steps"
+	class="flex h-9 shrink-0 items-center justify-between border-b border-[var(--border-strong)] bg-[var(--bg-subtle)] px-3 select-none"
 >
 	<!-- Dynamic Workflow Step Tabs -->
 	<div class="flex min-w-0 flex-1 items-center gap-1">
-	<div class="flex min-w-0 items-center gap-1 overflow-x-auto">
-		<div class="flex items-center gap-1 mr-1">
+	<div class="relative flex min-w-0 items-center">
+		{#if stepScrollState.canScrollLeft}
+			<button
+				type="button"
+				aria-label="Scroll workflow steps left"
+				title="More workflow steps to the left"
+				onclick={() => scrollStepsBy(-180)}
+				class="absolute top-0 bottom-0 left-0 z-10 flex w-6 items-center justify-center bg-gradient-to-r from-[var(--bg-subtle)] via-[var(--bg-subtle)]/95 to-transparent text-xs font-bold text-[var(--text-secondary)] hover:text-[var(--scope-accent)]"
+			>
+				‹
+			</button>
+		{/if}
+		<div
+			use:scrollAffordance={{ onChange: (s) => (stepScrollState = s) }}
+			class="flex min-w-0 items-center gap-0.5 overflow-x-auto"
+		>
+		<div class="mr-1 flex shrink-0 items-center gap-1">
 			<span class="text-[10px] font-bold tracking-wider text-[var(--text-muted)] uppercase">
 				Workflow:
 			</span>
@@ -388,47 +450,64 @@
 				onclick={() => {
 					workbench.openWorkflowGuide(workbench.scope, getActiveWorkflowGuideAnchor());
 				}}
-				class="flex h-4 w-4 items-center justify-center rounded-2xs text-[10px] text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--accent-primary)]"
+				class="flex h-4 w-4 items-center justify-center rounded-2xs text-[10px] text-[var(--text-muted)] hover:bg-[var(--bg-surface)] hover:text-[var(--scope-accent)]"
 			>
 				📖
 			</button>
 		</div>
 
 		{#if workbench.scope === 'single-well'}
-			{#each SINGLE_WELL_STEPS as step (step.id)}
+			{#each SINGLE_WELL_STEPS as step, idx (step.id)}
 				{@const isActive = workbench.singleWellStep === step.id}
 				{@const isDone = step.readyCheck()}
+				{@const staleList = getStaleCurvesForStep(step.id)}
+				{@const isStale = staleList.length > 0}
+				{#if idx > 0}
+					<span aria-hidden="true" class="shrink-0 px-0.5 text-[10px] text-slate-400">›</span>
+				{/if}
 				<button
 					type="button"
-					title={step.label}
+					aria-current={isActive ? 'step' : undefined}
+					title={isStale
+						? `${step.label} — Stale upstream dependency (${staleList.join(', ')}); re-run to refresh`
+						: step.label}
 					onclick={() => (workbench.singleWellStep = step.id)}
-					class="flex h-7 items-center gap-1.5 rounded-sm border px-2.5 text-xs font-medium whitespace-nowrap transition-colors {isActive
-						? 'border-[var(--accent-primary)] bg-blue-50/90 font-semibold text-[var(--accent-primary)]'
-						: 'border-transparent text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]'}"
+					class="flex h-7 shrink-0 items-center gap-1.5 rounded-sm border px-2 text-xs font-medium whitespace-nowrap transition-colors {isActive
+						? 'border-[var(--scope-accent)] bg-[var(--bg-surface)] font-semibold text-[var(--scope-accent)] shadow-2xs'
+						: isStale
+							? 'border-amber-300 bg-amber-50/90 text-amber-900 hover:bg-amber-100/80'
+							: 'border-transparent text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:bg-[var(--bg-surface)]/80 hover:text-[var(--text-primary)]'}"
 				>
 					<span
-						class="mono-num flex h-4 w-4 items-center justify-center rounded-full text-[10px] {isActive
-							? 'bg-[var(--accent-primary)] text-white'
-							: isDone
-								? 'bg-emerald-100 text-emerald-700'
-								: 'bg-slate-200 text-slate-600'}"
+						class="mono-num flex h-4 w-4 items-center justify-center rounded-full text-[10px] font-semibold {isActive
+							? 'bg-[var(--scope-accent)] text-white'
+							: isStale
+								? 'bg-amber-500 text-white'
+								: isDone
+									? 'bg-emerald-600/15 text-emerald-700'
+									: 'bg-slate-300/80 text-slate-700'}"
 					>
-						{isDone && !isActive ? '✓' : step.num}
+						{isStale && !isActive ? '!' : isDone && !isActive ? '✓' : step.num}
 					</span>
-					<span class={isActive ? '' : 'hidden xl:inline'}>{step.label}</span>
+					<span class="hidden 2xl:inline">{step.label}</span>
+					<span class={isActive ? '2xl:hidden' : 'hidden md:inline 2xl:hidden'}>{step.shortLabel}</span>
 				</button>
 			{/each}
 		{:else}
-			{#each MULTI_WELL_STEPS as step (step.id)}
+			{#each MULTI_WELL_STEPS as step, idx (step.id)}
 				{@const isActive = workbench.multiWellStep === step.id}
 				{@const isDone = step.readyCheck()}
 				{@const shfNoTvd =
 					step.id === 'shf' &&
 					projectData.activeWells.length > 0 &&
 					projectData.wellsWithTvd.length === 0}
+				{#if idx > 0}
+					<span aria-hidden="true" class="shrink-0 px-0.5 text-[10px] text-slate-400">›</span>
+				{/if}
 				<button
 					type="button"
 					disabled={shfNoTvd}
+					aria-current={isActive ? 'step' : undefined}
 					title={shfNoTvd
 						? 'Disabled: No selected wells have TVD curve or directional survey (TVD is never assumed equal to MD)'
 						: step.label}
@@ -437,28 +516,41 @@
 						workbench.multiWellStep = step.id;
 						workbench.collapseExpandedSectionWell();
 					}}
-					class="flex h-7 items-center gap-1.5 rounded-sm border px-2.5 text-xs font-medium whitespace-nowrap transition-colors disabled:cursor-not-allowed disabled:opacity-45 {isActive
-						? 'border-[var(--accent-primary)] bg-blue-50/90 font-semibold text-[var(--accent-primary)]'
-						: 'border-transparent text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]'}"
+					class="flex h-7 shrink-0 items-center gap-1.5 rounded-sm border px-2 text-xs font-medium whitespace-nowrap transition-colors disabled:cursor-not-allowed disabled:opacity-45 {isActive
+						? 'border-[var(--scope-accent)] bg-[var(--bg-surface)] font-semibold text-[var(--scope-accent)] shadow-2xs'
+						: 'border-transparent text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:bg-[var(--bg-surface)]/80 hover:text-[var(--text-primary)]'}"
 				>
 					<span
-						class="mono-num flex h-4 w-4 items-center justify-center rounded-full text-[10px] {isActive
-							? 'bg-[var(--accent-primary)] text-white'
+						class="mono-num flex h-4 w-4 items-center justify-center rounded-full text-[10px] font-semibold {isActive
+							? 'bg-[var(--scope-accent)] text-white'
 							: isDone
-								? 'bg-emerald-100 text-emerald-700'
-								: 'bg-slate-200 text-slate-600'}"
+								? 'bg-emerald-600/15 text-emerald-700'
+								: 'bg-slate-300/80 text-slate-700'}"
 					>
 						{isDone && !isActive ? '✓' : step.num}
 					</span>
-					<span class={isActive ? '' : 'hidden xl:inline'}>{step.label}</span>
+					<span class="hidden 2xl:inline">{step.label}</span>
+					<span class={isActive ? '2xl:hidden' : 'hidden md:inline 2xl:hidden'}>{step.shortLabel}</span>
 				</button>
 			{/each}
 
 		{/if}
+		</div>
+		{#if stepScrollState.canScrollRight}
+			<button
+				type="button"
+				aria-label="Scroll workflow steps right"
+				title="More workflow steps to the right"
+				onclick={() => scrollStepsBy(180)}
+				class="absolute top-0 right-0 bottom-0 z-10 flex w-6 items-center justify-center bg-gradient-to-l from-[var(--bg-subtle)] via-[var(--bg-subtle)]/95 to-transparent text-xs font-bold text-[var(--text-secondary)] hover:text-[var(--scope-accent)]"
+			>
+				›
+			</button>
+		{/if}
 	</div>
 
 	<!-- Standalone modules: single grouped dropdown (keeps the bar from overflowing) -->
-	<div class="mx-1.5 h-4 w-[1px] shrink-0 bg-[var(--border-hairline)]"></div>
+	<div class="mx-1.5 h-4 w-[1px] shrink-0 bg-[var(--border-strong)]"></div>
 	<div class="relative shrink-0">
 		<button
 			type="button"
@@ -467,17 +559,17 @@
 			aria-expanded={showModulesMenu}
 			title="Standalone modules"
 			class="flex h-7 items-center gap-1.5 rounded-sm border px-2.5 text-xs font-medium whitespace-nowrap transition-colors {activeModule
-				? 'border-[var(--accent-primary)] bg-blue-50/90 font-semibold text-[var(--accent-primary)]'
-				: 'border-[var(--border-hairline)] bg-[var(--bg-subtle)]/60 text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]'}"
+				? 'border-[var(--scope-accent)] bg-[var(--bg-surface)] font-semibold text-[var(--scope-accent)] shadow-2xs'
+				: 'border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:border-slate-400 hover:text-[var(--text-primary)]'}"
 		>
 			{#if activeModule}
-				<span class="mono-num flex h-4 items-center justify-center rounded-xs bg-[var(--accent-primary)] px-1 text-[9px] font-bold text-white">
+				<span class="mono-num flex h-4 items-center justify-center rounded-xs bg-[var(--scope-accent)] px-1 text-[9px] font-bold text-white">
 					{activeModule.badge}
 				</span>
 				<span>{activeModule.label}</span>
 			{:else}
 				<span class="text-[9.5px] font-bold tracking-wider uppercase">Modules</span>
-				<span class="mono-num rounded-2xs bg-slate-200 px-1 text-[9px] font-bold text-slate-600">
+				<span class="mono-num rounded-2xs bg-[var(--bg-subtle)] px-1 text-[9px] font-bold text-[var(--text-secondary)]">
 					{modules.length}
 				</span>
 			{/if}

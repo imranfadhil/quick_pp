@@ -233,3 +233,69 @@ def test_five_stage_las_hygiene_and_gap_capped_ressum():
     assert med == pytest.approx(0.5)
     assert int(gap_mask.sum()) == 1
     assert np.all(dz_direct <= 1.5 * med)
+
+
+def test_lasio_fallback_reader_and_index_consistency(tmp_path):
+    import lasio
+
+    from quick_pp.las_handler import (
+        check_index_consistent,
+        read_las_file_lasio,
+        read_las_file_mmap,
+        read_las_file_welly,
+    )
+
+    assert read_las_file_welly is read_las_file_lasio
+
+    las_path = tmp_path / "fallback_test.las"
+    las_path.write_text(
+        "\n".join(
+            [
+                "~Version Information",
+                " VERS. 2.0 : CWLS LOG ASCII STANDARD - VERSION 2.0",
+                " WRAP. NO : ONE LINE PER DEPTH STEP",
+                "~Well Information",
+                " STRT.FT 1000.0 : START DEPTH",
+                " STOP.FT 1002.0 : STOP DEPTH",
+                " STEP.FT 0.5 : STEP",
+                " NULL. -999.25 : NULL VALUE",
+                " WELL. TEST/WELL 1 : WELL",
+                " UWI. 1234567890 : UWI",
+                "~Curve Information",
+                " DEPT.FT : DEPTH",
+                " GR.GAPI : GAMMA RAY",
+                " RHOB.G/C3 : BULK DENSITY",
+                "~ASCII",
+                " 1000.0 45.0 2.35",
+                " 1000.5 -999.25 2.36",
+                " 1001.0 55.0 2.37",
+                " 1001.5 60.0 2.38",
+                " 1002.0 65.0 2.39",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    with open(las_path, "rb") as fh:
+        df, header = read_las_file_lasio(fh, depth_uom="m")
+
+    assert len(df) == 5
+    assert df["DEPTH"].iloc[0] == pytest.approx(1000.0 * 0.3048, rel=1e-4)
+    assert np.isnan(df["GR"].iloc[1])
+    assert df["WELL_NAME"].iloc[0] == "TEST-WELL-1"
+    assert str(df["UWI"].iloc[0]) == "1234567890"
+    assert isinstance(header, pd.DataFrame) and not header.empty
+
+    with open(las_path, "rb") as fh:
+        mmap_df, mmap_header, las_obj = read_las_file_mmap(fh)
+
+    assert isinstance(mmap_df, pd.DataFrame) and len(mmap_df) == 5
+    assert isinstance(mmap_header, pd.DataFrame) and not mmap_header.empty
+    assert isinstance(las_obj, lasio.LASFile)
+
+    assert check_index_consistent(las_obj) is True
+    assert check_index_consistent(df) is True
+    assert check_index_consistent([100.0, 100.5, 102.0]) is False
+    assert check_index_consistent([102.0, 101.5, 101.0]) is False
+    assert check_index_consistent([100.0, np.nan, 101.0]) is False

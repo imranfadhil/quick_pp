@@ -25,6 +25,22 @@
 	import { depthAxisTicks, depthFromMeters, depthToMeters } from '$lib/utils/depthUnits';
 	import { computeBrushedDepthBands } from '$lib/utils/depthIntervalUtils';
 	import {
+		scrollAffordance,
+		type ScrollOverflowState
+	} from '$lib/utils/scrollAffordance';
+
+	let trackScrollState = $state<ScrollOverflowState>({
+		canScrollTop: false,
+		canScrollBottom: false,
+		canScrollLeft: false,
+		canScrollRight: false,
+		scrollTarget: null
+	});
+
+	function scrollTracksBy(dx: number) {
+		trackScrollState.scrollTarget?.scrollBy({ left: dx, behavior: 'smooth' });
+	}
+	import {
 		analyzeTiePointSegments,
 		clampTieLogDepthForMonotonicDrag,
 		previewTiePointInsertion,
@@ -7069,7 +7085,27 @@
 	</div>
 
 	<!-- Synchronized horizontal-scroll wrapper so 9–11 tracks keep legible headers on narrow panes -->
-	<div class="flex min-h-0 flex-1 flex-col overflow-x-auto overflow-y-hidden">
+	<div class="relative flex min-h-0 flex-1 overflow-hidden">
+		{#if trackScrollState.canScrollLeft}
+			<div
+				aria-hidden="true"
+				class="pointer-events-none absolute top-0 bottom-2 left-0 z-20 w-5 bg-gradient-to-r from-slate-900/12 to-transparent"
+			></div>
+			<button
+				type="button"
+				onclick={() => scrollTracksBy(-260)}
+				aria-label="Scroll log tracks left"
+				title="More log tracks to the left — click to scroll"
+				class="absolute top-2 left-2 z-30 flex items-center gap-1 rounded-full border border-[var(--border-strong)] bg-[var(--bg-chrome)]/90 px-2 py-0.5 text-[10px] font-semibold text-white shadow-md backdrop-blur-xs transition-transform hover:scale-105 hover:bg-[var(--scope-accent)]"
+			>
+				<span aria-hidden="true">←</span>
+				<span>Tracks</span>
+			</button>
+		{/if}
+		<div
+			use:scrollAffordance={{ onChange: (s) => (trackScrollState = s) }}
+			class="flex min-h-0 flex-1 flex-col overflow-x-auto overflow-y-hidden"
+		>
 		<div style="min-width: {minCanvasWidthPx}px;" class="flex min-h-0 flex-1 flex-col">
 	<!-- Vertically Stacked Petrophysical Track Scale Headers (aligned with Plotly track domains) -->
 	<div
@@ -10327,6 +10363,23 @@
 		</div>
 	</div>
 		</div>
+	</div>
+		{#if trackScrollState.canScrollRight}
+			<div
+				aria-hidden="true"
+				class="pointer-events-none absolute top-0 right-0 bottom-2 z-20 w-5 bg-gradient-to-l from-slate-900/12 to-transparent"
+			></div>
+			<button
+				type="button"
+				onclick={() => scrollTracksBy(260)}
+				aria-label="Scroll log tracks right"
+				title="More log tracks to the right — click to scroll"
+				class="absolute top-2 right-2 z-30 flex items-center gap-1 rounded-full border border-[var(--border-strong)] bg-[var(--bg-chrome)]/90 px-2 py-0.5 text-[10px] font-semibold text-white shadow-md backdrop-blur-xs transition-transform hover:scale-105 hover:bg-[var(--scope-accent)]"
+			>
+				<span>More tracks</span>
+				<span aria-hidden="true">→</span>
+			</button>
+		{/if}
 	</div>
 
 	<!-- Lasso / Interval Selection Toolbar (visible only when interval/depths are selected) -->

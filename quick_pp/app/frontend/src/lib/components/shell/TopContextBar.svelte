@@ -569,18 +569,18 @@
 
 <!-- Never scrolls horizontally: groups shrink and labels collapse at lg / xl breakpoints -->
 <header
-	class="flex h-10 shrink-0 flex-nowrap items-center justify-between gap-2 border-b border-[var(--border-hairline)] bg-[var(--bg-app)] px-3 select-none"
+	class="flex h-10 shrink-0 flex-nowrap items-center justify-between gap-2 border-b border-[var(--border-chrome)] bg-[var(--bg-chrome)] px-3 text-[var(--text-chrome)] select-none"
 >
 	<!-- Left Group: Brand, Project Combobox, Scope Toggle, Well Switcher -->
 	<div class="flex min-w-0 items-center gap-2">
 		<div class="flex shrink-0 items-center gap-1.5 pr-1">
-			<img src={logo} alt="quick_pp logo" class="h-6 w-6 shrink-0 object-contain" />
-			<span class="hidden text-xs font-bold tracking-tight text-[var(--text-primary)] md:inline">quick_pp</span
+			<img src={logo} alt="quick_pp logo" class="h-6 w-6 shrink-0 rounded-xs object-contain" />
+			<span class="hidden text-xs font-bold tracking-tight text-white md:inline">quick_pp</span
 			>
 			{#if authState.appVersion}
 				<span
 					title="quick_pp v{authState.appVersion}"
-					class="mono-num hidden rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-1 py-0.5 text-[9px] xl:inline font-medium text-[var(--text-muted)]"
+					class="mono-num hidden rounded-xs border border-[var(--border-chrome)] bg-[var(--bg-chrome-elevated)] px-1 py-0.5 text-[9px] font-medium text-[var(--text-chrome-muted)] xl:inline"
 				>
 					v{authState.appVersion}
 				</span>
@@ -588,7 +588,7 @@
 			{#if authState.isDemoMode}
 				<span
 					title="Ephemeral Demo Session — Pre-seeded Volve & Costa SQLite DB is read-only"
-					class="rounded-xs border border-emerald-300 bg-emerald-50 px-1.5 py-0.5 text-[9px] font-bold tracking-wider text-emerald-800 uppercase"
+					class="rounded-xs border border-emerald-500/50 bg-emerald-500/20 px-1.5 py-0.5 text-[9px] font-bold tracking-wider text-emerald-300 uppercase"
 				>
 					LIVE DEMO
 				</span>
@@ -597,13 +597,13 @@
 						? `${demoSession.onlineUsers}/${demoSession.maxUsers} visitors online (${demoSession.activeComputeJobs} compute active). Shared 1-vCPU demo server may feel slightly laggy during simultaneous calculations.`
 						: `${demoSession.onlineUsers}/${demoSession.maxUsers} visitors currently online on the shared demo server (idle sessions pause after ${Math.round(demoSession.idleTimeoutSeconds / 60)} min).`}
 					class="mono-num inline-flex items-center gap-1 rounded-xs border px-1.5 py-0.5 text-[9px] font-semibold {demoSession.lagWarning
-						? 'border-amber-300 bg-amber-50 text-amber-900'
-						: 'border-slate-200 bg-slate-50 text-slate-700'}"
+						? 'border-amber-400/50 bg-amber-500/20 text-amber-200'
+						: 'border-[var(--border-chrome)] bg-[var(--bg-chrome-elevated)] text-[var(--text-chrome-secondary)]'}"
 				>
 					<span
 						class="inline-block h-1.5 w-1.5 rounded-full {demoSession.lagWarning
-							? 'animate-pulse bg-amber-500'
-							: 'bg-emerald-500'}"
+							? 'animate-pulse bg-amber-400'
+							: 'bg-emerald-400'}"
 					></span>
 					<span>
 						{demoSession.onlineUsers} online{demoSession.lagWarning
@@ -614,17 +614,17 @@
 			{/if}
 		</div>
 
-		<span class="text-[var(--border-hairline)]">/</span>
+		<span class="text-slate-600">/</span>
 
 		<!-- Project Selector -->
 		<div class="relative flex min-w-0 items-center gap-1">
-			<span class="hidden text-[11px] font-medium text-[var(--text-muted)] xl:inline">Project:</span>
+			<span class="hidden text-[11px] font-medium text-[var(--text-chrome-muted)] xl:inline">Project:</span>
 			<select
 				aria-label="Project"
 				title="Project"
 				value={workbench.projectId != null ? String(workbench.projectId) : ''}
 				onchange={handleProjectChange}
-				class="h-7 w-[150px] min-w-[96px] shrink rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 py-0 text-xs font-medium text-[var(--text-primary)] focus:border-[var(--border-focus)] focus:outline-none"
+				class="h-7 w-[150px] min-w-[96px] shrink rounded-sm border border-[var(--border-chrome)] bg-[var(--bg-chrome-elevated)] px-2 py-0 text-xs font-medium text-[var(--text-chrome)] focus:border-blue-400 focus:outline-none"
 			>
 				{#if sortedProjects.length === 0}
 					<option value="">No Projects</option>
@@ -644,14 +644,14 @@
 				{#if isActiveProjectLocked}
 					<span
 						title="This project is frozen (read-only submission lock)"
-						class="hidden shrink-0 rounded-xs border border-amber-300 bg-amber-50 px-1.5 py-0.5 text-[10px] font-bold text-amber-900 uppercase sm:inline"
+						class="hidden shrink-0 rounded-xs border border-amber-400/50 bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-bold text-amber-200 uppercase sm:inline"
 					>
 						Frozen
 					</span>
 				{:else if activeProjectRole === 'viewer'}
 					<span
 						title="You have Viewer (read-only) access on this project"
-						class="hidden shrink-0 rounded-xs border border-slate-300 bg-slate-100 px-1.5 py-0.5 text-[10px] font-semibold text-slate-700 uppercase sm:inline"
+						class="hidden shrink-0 rounded-xs border border-slate-500 bg-slate-700 px-1.5 py-0.5 text-[10px] font-semibold text-slate-200 uppercase sm:inline"
 					>
 						Read-Only
 					</span>
@@ -674,8 +674,8 @@
 						class="flex h-7 w-7 items-center justify-center rounded-sm transition-colors {showProjectMenu ||
 						showManageProjectPopover ||
 						showNewProjectPopover
-							? 'bg-blue-50 text-[var(--accent-primary)]'
-							: 'text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]'}"
+							? 'bg-blue-500/25 text-blue-300'
+							: 'text-[var(--text-chrome-secondary)] hover:bg-[var(--bg-chrome-hover)] hover:text-white'}"
 					>
 						<svg viewBox="0 0 16 16" class="h-4 w-4" fill="currentColor" aria-hidden="true">
 							<circle cx="3" cy="8" r="1.4" /><circle cx="8" cy="8" r="1.4" /><circle cx="13" cy="8" r="1.4" />
@@ -691,7 +691,7 @@
 						></button>
 						<div
 							role="menu"
-							class="absolute top-8 left-0 z-50 w-52 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] py-1 shadow-lg"
+							class="absolute top-8 left-0 z-50 w-52 rounded-sm border border-[var(--border-strong)] bg-[var(--bg-surface)] py-1 text-[var(--text-primary)] shadow-xl"
 						>
 							{#if authState.canCreateProject}
 								<button
@@ -740,7 +740,7 @@
 
 			{#if showNewProjectPopover}
 				<div
-					class="absolute top-8 left-0 z-50 w-64 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-2.5 shadow-lg"
+					class="absolute top-8 left-0 z-50 w-64 rounded-sm border border-[var(--border-strong)] bg-[var(--bg-surface)] p-2.5 text-[var(--text-primary)] shadow-xl"
 				>
 					<div class="mb-1.5 text-xs font-semibold text-[var(--text-primary)]">
 						Create New Project
@@ -797,7 +797,7 @@
 
 			{#if showManageProjectPopover && workbench.projectId}
 				<div
-					class="absolute top-8 left-0 z-50 w-72 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-2.5 shadow-lg"
+					class="absolute top-8 left-0 z-50 w-72 rounded-sm border border-[var(--border-strong)] bg-[var(--bg-surface)] p-2.5 text-[var(--text-primary)] shadow-xl"
 				>
 					<div class="mb-1.5 flex items-center justify-between">
 						<span class="text-xs font-semibold text-[var(--text-primary)]">
@@ -913,21 +913,21 @@
 			{/if}
 		</div>
 
-		<span class="text-[var(--border-hairline)]">/</span>
+		<span class="text-slate-600">/</span>
 
-		<!-- Scope Segmented Toggle -->
+		<!-- Scope Segmented Toggle (Blue = Single-Well, Teal = Multi-Well Field) -->
 		<div
 			role="group"
 			aria-label="Workbench scope"
-			class="flex h-7 shrink-0 items-center rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-0.5"
+			class="flex h-7 shrink-0 items-center rounded-sm border border-[var(--border-chrome)] bg-[var(--bg-chrome-elevated)] p-0.5"
 		>
 			<button
 				type="button"
 				onclick={() => (workbench.scope = 'single-well')}
 				class="h-6 rounded-xs px-2 text-[11px] font-medium transition-colors {workbench.scope ===
 				'single-well'
-					? 'bg-[var(--bg-surface)] font-semibold text-[var(--accent-primary)] shadow-2xs'
-					: 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'}"
+					? 'bg-[var(--accent-primary)] font-semibold text-white shadow-2xs'
+					: 'text-[var(--text-chrome-secondary)] hover:bg-[var(--bg-chrome-hover)] hover:text-white'}"
 			>
 				Single<span class="hidden xl:inline"> Well</span>
 			</button>
@@ -939,8 +939,8 @@
 				}}
 				class="h-6 rounded-xs px-2 text-[11px] font-medium transition-colors {workbench.scope ===
 				'multi-well'
-					? 'bg-[var(--bg-surface)] font-semibold text-[var(--accent-primary)] shadow-2xs'
-					: 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'}"
+					? 'bg-[var(--accent-multi)] font-semibold text-white shadow-2xs'
+					: 'text-[var(--text-chrome-secondary)] hover:bg-[var(--bg-chrome-hover)] hover:text-white'}"
 			>
 				Multi<span class="hidden xl:inline">-Well Field</span>
 			</button>
@@ -948,14 +948,14 @@
 
 		<!-- Well Switcher (< Well Dropdown >) -->
 		{#if sortedWells.length > 0}
-			<span class="text-[var(--border-hairline)]">/</span>
+			<span class="text-slate-600">/</span>
 			<div class="relative flex min-w-0 items-center gap-0.5">
 				<button
 					type="button"
 					title="Previous well"
 					aria-label="Previous well"
 					onclick={() => projectData.stepWell(-1)}
-					class="flex h-7 w-6 shrink-0 items-center justify-center rounded-l-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-sm text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]"
+					class="flex h-7 w-6 shrink-0 items-center justify-center rounded-l-sm border border-[var(--border-chrome)] bg-[var(--bg-chrome-elevated)] text-sm text-[var(--text-chrome-secondary)] hover:bg-[var(--bg-chrome-hover)] hover:text-white"
 				>
 					‹
 				</button>
@@ -964,7 +964,7 @@
 					title="Active well"
 					value={workbench.wellId ?? ''}
 					onchange={handleWellChange}
-					class="mono-num h-7 w-[130px] min-w-[84px] shrink border-y border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 py-0 text-xs font-semibold text-[var(--text-primary)] focus:outline-none"
+					class="mono-num h-7 w-[130px] min-w-[84px] shrink border-y border-[var(--border-chrome)] bg-[var(--bg-chrome-elevated)] px-2 py-0 text-xs font-semibold text-[var(--text-chrome)] focus:border-blue-400 focus:outline-none"
 				>
 					{#each sortedWells as w (w.name)}
 						<option value={w.name}>{w.name}</option>
@@ -975,7 +975,7 @@
 					title="Next well"
 					aria-label="Next well"
 					onclick={() => projectData.stepWell(1)}
-					class="flex h-7 w-6 shrink-0 items-center justify-center rounded-r-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-sm text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]"
+					class="flex h-7 w-6 shrink-0 items-center justify-center rounded-r-sm border border-[var(--border-chrome)] bg-[var(--bg-chrome-elevated)] text-sm text-[var(--text-chrome-secondary)] hover:bg-[var(--bg-chrome-hover)] hover:text-white"
 				>
 					›
 				</button>
@@ -986,8 +986,8 @@
 						aria-label="Rename or delete active well"
 						onclick={openManageWellPopover}
 						class="ml-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-sm transition-colors {showManageWellPopover
-							? 'bg-blue-50 text-[var(--accent-primary)]'
-							: 'text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]'}"
+							? 'bg-blue-500/25 text-blue-300'
+							: 'text-[var(--text-chrome-secondary)] hover:bg-[var(--bg-chrome-hover)] hover:text-white'}"
 					>
 						<svg viewBox="0 0 16 16" class="h-3.5 w-3.5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" aria-hidden="true">
 							<path d="M10.5 2.5l3 3L6 13H3v-3l7.5-7.5Z" />
@@ -997,7 +997,7 @@
 
 				{#if showManageWellPopover && workbench.wellId}
 					<div
-						class="absolute top-8 left-0 z-50 w-68 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-2.5 shadow-lg"
+						class="absolute top-8 left-0 z-50 w-68 rounded-sm border border-[var(--border-strong)] bg-[var(--bg-surface)] p-2.5 text-[var(--text-primary)] shadow-xl"
 					>
 						<div class="mb-1.5 flex items-center justify-between">
 							<span class="text-xs font-semibold text-[var(--text-primary)]">
@@ -1103,13 +1103,13 @@
 				showFilterPopover = !showFilterPopover;
 			}}
 			class="flex h-7 min-w-0 items-center gap-1.5 rounded-sm border px-2 text-xs transition-colors {hasActiveFilter
-				? 'border-blue-500 bg-blue-50 font-medium text-blue-800'
-				: 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]'}"
+				? 'border-blue-400 bg-blue-500/25 font-medium text-blue-100'
+				: 'border-[var(--border-chrome)] bg-[var(--bg-chrome-elevated)] text-[var(--text-chrome-secondary)] hover:bg-[var(--bg-chrome-hover)] hover:text-white'}"
 		>
 			<svg viewBox="0 0 16 16" class="h-3.5 w-3.5 shrink-0" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" aria-hidden="true">
 				<path d="M2 3h12L9.5 8.5V13l-3-1.5v-3L2 3Z" />
 			</svg>
-			<span class="hidden text-[10px] text-[var(--text-muted)] uppercase 2xl:inline">Filter:</span>
+			<span class="hidden text-[10px] text-[var(--text-chrome-muted)] uppercase 2xl:inline">Filter:</span>
 			<span class="mono-num hidden min-w-0 max-w-[140px] truncate lg:inline xl:max-w-[200px] 2xl:max-w-[260px]">{filterSummaryText}</span>
 		</button>
 
@@ -1125,7 +1125,7 @@
 						wellData.saveWellFocusDepth(null, null, true);
 					}
 				}}
-				class="flex h-7 w-6 items-center justify-center rounded-sm border border-blue-200 bg-blue-50 text-xs font-bold text-blue-700 hover:bg-blue-100"
+				class="flex h-7 w-6 items-center justify-center rounded-sm border border-blue-400/60 bg-blue-500/25 text-xs font-bold text-blue-200 hover:bg-blue-500/40"
 			>
 				×
 			</button>
@@ -1136,9 +1136,9 @@
 			role="group"
 			aria-label="Global porosity-saturation basis contract"
 			title="Project-level SSOT Porosity–Saturation Basis Contract enforced across Core Parity, Permeability, DRT, SHF, Reservoir Summary, Volumetrics, Reports, and Deliverables"
-			class="flex h-7 shrink-0 items-center rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-0.5 text-[11px]"
+			class="flex h-7 shrink-0 items-center rounded-sm border border-[var(--border-chrome)] bg-[var(--bg-chrome-elevated)] p-0.5 text-[11px]"
 		>
-			<span class="hidden px-1.5 text-[10px] font-medium text-[var(--text-muted)] uppercase xl:inline"
+			<span class="hidden px-1.5 text-[10px] font-medium text-[var(--text-chrome-muted)] uppercase xl:inline"
 				>Basis</span
 			>
 			<button
@@ -1148,8 +1148,8 @@
 				onclick={() => projectData.setProjectBasis('total')}
 				class="mono-num h-5.5 rounded-xs px-1.5 font-semibold transition-colors {projectData.poroSatBasis ===
 				'total'
-					? 'bg-[var(--accent-primary)] text-white'
-					: 'text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]'}"
+					? 'bg-[var(--scope-accent)] text-white'
+					: 'text-[var(--text-chrome-secondary)] hover:bg-[var(--bg-chrome-hover)] hover:text-white'}"
 			>
 				PHIT/SWT
 			</button>
@@ -1160,8 +1160,8 @@
 				onclick={() => projectData.setProjectBasis('effective')}
 				class="mono-num h-5.5 rounded-xs px-1.5 font-semibold transition-colors {projectData.poroSatBasis ===
 				'effective'
-					? 'bg-[var(--accent-primary)] text-white'
-					: 'text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]'}"
+					? 'bg-[var(--scope-accent)] text-white'
+					: 'text-[var(--text-chrome-secondary)] hover:bg-[var(--bg-chrome-hover)] hover:text-white'}"
 			>
 				PHIE/SWE
 			</button>
@@ -1172,9 +1172,9 @@
 			role="group"
 			aria-label="Global depth display unit"
 			title="Global depth display unit across all logs, headers, tables, and plots"
-			class="flex h-7 shrink-0 items-center rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-0.5 text-[11px]"
+			class="flex h-7 shrink-0 items-center rounded-sm border border-[var(--border-chrome)] bg-[var(--bg-chrome-elevated)] p-0.5 text-[11px]"
 		>
-			<span class="hidden px-1.5 text-[10px] font-medium text-[var(--text-muted)] uppercase xl:inline"
+			<span class="hidden px-1.5 text-[10px] font-medium text-[var(--text-chrome-muted)] uppercase xl:inline"
 				>Depth</span
 			>
 			<button
@@ -1183,8 +1183,8 @@
 				onclick={() => depthDisplay.setUnit('m')}
 				class="mono-num h-5.5 rounded-xs px-1.5 font-semibold transition-colors {depthDisplay.unit ===
 				'm'
-					? 'bg-[var(--accent-primary)] text-white'
-					: 'text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]'}"
+					? 'bg-[var(--scope-accent)] text-white'
+					: 'text-[var(--text-chrome-secondary)] hover:bg-[var(--bg-chrome-hover)] hover:text-white'}"
 			>
 				m
 			</button>
@@ -1194,8 +1194,8 @@
 				onclick={() => depthDisplay.setUnit('ft')}
 				class="mono-num h-5.5 rounded-xs px-1.5 font-semibold transition-colors {depthDisplay.unit ===
 				'ft'
-					? 'bg-[var(--accent-primary)] text-white'
-					: 'text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]'}"
+					? 'bg-[var(--scope-accent)] text-white'
+					: 'text-[var(--text-chrome-secondary)] hover:bg-[var(--bg-chrome-hover)] hover:text-white'}"
 			>
 				ft
 			</button>
@@ -1203,7 +1203,7 @@
 
 		{#if showFilterPopover}
 			<div
-				class="absolute top-8 left-0 z-50 w-80 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-3 shadow-lg"
+				class="absolute top-8 left-0 z-50 w-80 rounded-sm border border-[var(--border-strong)] bg-[var(--bg-surface)] p-3 text-[var(--text-primary)] shadow-xl"
 			>
 				<div class="mb-2 flex items-center justify-between">
 					<span class="text-xs font-semibold text-[var(--text-primary)]">
@@ -1442,7 +1442,7 @@
 				disabled={isResettingDemo}
 				onclick={resetDemoSession}
 				title="Reset ephemeral session edits back to pre-seeded Volve & Costa state"
-				class="h-7 rounded-sm border border-amber-300 bg-amber-50 px-2 text-[11px] font-semibold text-amber-800 hover:bg-amber-100 disabled:opacity-50"
+				class="h-7 rounded-sm border border-amber-400/50 bg-amber-500/20 px-2 text-[11px] font-semibold text-amber-200 hover:bg-amber-500/30 disabled:opacity-50"
 			>
 				{isResettingDemo ? 'Resetting…' : 'Reset Demo'}
 			</button>
@@ -1461,14 +1461,14 @@
 					showDataMenu = next;
 				}}
 				class="flex h-7 items-center gap-1.5 rounded-sm border px-2 text-xs font-medium transition-colors {showDataMenu
-					? 'border-[var(--accent-primary)] bg-blue-50 text-[var(--accent-primary)]'
-					: 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-primary)] hover:bg-[var(--bg-subtle)]'}"
+					? 'border-blue-400 bg-blue-500/25 text-blue-100'
+					: 'border-[var(--border-chrome)] bg-[var(--bg-chrome-elevated)] text-[var(--text-chrome)] hover:bg-[var(--bg-chrome-hover)]'}"
 			>
 				<svg viewBox="0 0 16 16" class="h-3.5 w-3.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
 					<path d="M5 6.5 8 3.5l3 3M8 3.5V10M3 10.5v2h10v-2" />
 				</svg>
 				<span class="hidden lg:inline">Data</span>
-				<span class="text-[10px] text-[var(--text-muted)]">▾</span>
+				<span class="text-[10px] text-[var(--text-chrome-muted)]">▾</span>
 			</button>
 			{#if showDataMenu}
 				<button
@@ -1480,7 +1480,7 @@
 				></button>
 				<div
 					role="menu"
-					class="absolute top-8 right-0 z-50 max-h-[calc(100vh-4rem)] w-72 overflow-y-auto rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] py-1 shadow-lg"
+					class="absolute top-8 right-0 z-50 max-h-[calc(100vh-4rem)] w-72 overflow-y-auto rounded-sm border border-[var(--border-strong)] bg-[var(--bg-surface)] py-1 text-[var(--text-primary)] shadow-xl"
 				>
 					<div
 						class="px-3 py-1 text-[10px] font-semibold tracking-wider text-[var(--text-muted)] uppercase"
@@ -1632,7 +1632,7 @@
 			{/if}
 		</div>
 
-		<div class="mx-0.5 h-4 w-[1px] shrink-0 bg-[var(--border-hairline)]"></div>
+		<div class="mx-0.5 h-4 w-[1px] shrink-0 bg-[var(--border-chrome)]"></div>
 
 		<!-- Icon toggles: borderless when off, tinted when on -->
 		<button
@@ -1645,8 +1645,8 @@
 					? workbench.closeWorkflowGuide()
 					: workbench.openWorkflowGuide()}
 			class="flex h-7 w-7 shrink-0 items-center justify-center rounded-sm transition-colors {workbench.workflowGuideOpen
-				? 'bg-blue-50 text-[var(--accent-primary)] ring-1 ring-[var(--accent-primary)]/40'
-				: 'text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]'}"
+				? 'bg-blue-500/25 text-blue-200 ring-1 ring-blue-400/50'
+				: 'text-[var(--text-chrome-secondary)] hover:bg-[var(--bg-chrome-hover)] hover:text-white'}"
 		>
 			<svg viewBox="0 0 16 16" class="h-4 w-4" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" aria-hidden="true">
 				<path d="M8 4.2C6.6 3.2 4.6 3 2.5 3.3v9c2.1-.3 4.1-.1 5.5.9 1.4-1 3.4-1.2 5.5-.9v-9C11.4 3 9.4 3.2 8 4.2Zm0 0v9" />
@@ -1660,8 +1660,8 @@
 			aria-pressed={workbench.aiDrawerOpen}
 			onclick={() => (workbench.aiDrawerOpen = !workbench.aiDrawerOpen)}
 			class="flex h-7 w-7 shrink-0 items-center justify-center rounded-sm transition-colors {workbench.aiDrawerOpen
-				? 'bg-blue-50 text-[var(--accent-primary)] ring-1 ring-[var(--accent-primary)]/40'
-				: 'text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]'}"
+				? 'bg-blue-500/25 text-blue-200 ring-1 ring-blue-400/50'
+				: 'text-[var(--text-chrome-secondary)] hover:bg-[var(--bg-chrome-hover)] hover:text-white'}"
 		>
 			<svg viewBox="0 0 16 16" class="h-4 w-4" fill="currentColor" aria-hidden="true">
 				<path d="M6.5 1.5 7.6 5a2 2 0 0 0 1.3 1.3l3.6 1.2-3.6 1.1A2 2 0 0 0 7.6 10l-1.1 3.5L5.4 10a2 2 0 0 0-1.3-1.3L.5 7.5l3.6-1.2A2 2 0 0 0 5.4 5l1.1-3.5ZM12.5 9.5l.5 1.5 1.5.5-1.5.5-.5 1.5-.5-1.5-1.5-.5 1.5-.5.5-1.5Z" />
@@ -1681,18 +1681,18 @@
 						showUserMenu = next;
 					}}
 					class="flex h-7 items-center gap-1.5 rounded-sm px-1.5 text-xs font-medium transition-colors {showUserMenu
-						? 'bg-blue-50 text-[var(--accent-primary)]'
-						: 'text-[var(--text-primary)] hover:bg-[var(--bg-subtle)]'}"
+						? 'bg-blue-500/25 text-blue-100'
+						: 'text-[var(--text-chrome)] hover:bg-[var(--bg-chrome-hover)]'}"
 				>
 					<span
-						class="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-[var(--accent-primary)] text-[9px] font-bold text-white"
+						class="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-[var(--scope-accent)] text-[9px] font-bold text-white"
 					>
 						{authState.userInitials}
 					</span>
 					<span class="hidden max-w-[96px] truncate font-semibold lg:inline"
 						>{authState.user.username}</span
 					>
-					<span class="text-[10px] text-[var(--text-muted)]">▾</span>
+					<span class="text-[10px] text-[var(--text-chrome-muted)]">▾</span>
 				</button>
 
 				{#if showUserMenu}
@@ -1704,7 +1704,7 @@
 						onclick={() => (showUserMenu = false)}
 					></button>
 					<div
-						class="absolute top-8 right-0 z-50 w-56 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] py-1 shadow-lg"
+						class="absolute top-8 right-0 z-50 w-56 rounded-sm border border-[var(--border-strong)] bg-[var(--bg-surface)] py-1 text-[var(--text-primary)] shadow-xl"
 					>
 						<div class="border-b border-[var(--border-hairline)] px-3 py-2">
 							<div class="flex items-center justify-between">

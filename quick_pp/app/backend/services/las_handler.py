@@ -48,7 +48,7 @@ from quick_pp.las_handler import (
     mnemonic_mapper,
     read_dlis_frame,
     read_las_file_fast,
-    read_las_file_welly,
+    read_las_file_lasio,
     read_lis_frame,
     splice_and_regularize_runs,
     standardize_curve_units,
@@ -96,7 +96,7 @@ def read_las_file(input_path: Path, destination: Path):
                 df, _ = read_las_file_fast(f)
             except Exception:
                 f.seek(0)
-                df, _ = read_las_file_welly(f)
+                df, _ = read_las_file_lasio(f)
             df.to_parquet(destination, index=False)
         return {"message": f"File {destination.name} processed successfully"}
     except Exception as e:

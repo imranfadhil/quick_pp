@@ -8,16 +8,34 @@
 @custom-variant dark (&:is(.dark *));
 
 :root {
-	/* Precision Daylight Surface & Semantic Tokens */
-	--bg-app: #f8fafc;
+	/* Precision Daylight Surface & Semantic Tokens (Expanded Shade Ladder) */
+	/* Dark Slate Global App Chrome (TopContextBar) */
+	--bg-chrome: #0f172a;
+	--bg-chrome-elevated: #1e293b;
+	--bg-chrome-hover: #334155;
+	--border-chrome: #334155;
+	--text-chrome: #f8fafc;
+	--text-chrome-secondary: #cbd5e1;
+	--text-chrome-muted: #94a3b8;
+
+	/* Light Workbench Surfaces: pure white reserved for data canvases & editable inputs */
+	--bg-app: #eef2f6;
+	--bg-inspector: #f1f5f9;
 	--bg-surface: #ffffff;
-	--bg-subtle: #f1f5f9;
-	--border-hairline: #e2e8f0;
+	--bg-subtle: #e8eef5;
+	--bg-inset: #eef2f6;
+	--border-hairline: #dce4ee;
+	--border-strong: #cbd5e1;
 	--border-focus: #2563eb;
 	--text-primary: #0f172a;
 	--text-secondary: #334155;
 	--text-muted: #64748b;
 	--accent-primary: #2563eb;
+	--accent-primary-soft: #eff6ff;
+	--accent-multi: #0d9488;
+	--accent-multi-soft: #f0fdfa;
+	--scope-accent: var(--accent-primary);
+	--scope-accent-soft: var(--accent-primary-soft);
 	--status-ok: #16a34a;
 	--status-warn: #d97706;
 	--status-error: #dc2626;
@@ -174,18 +192,40 @@ select {
 	background-position: right 0.35rem center !important;
 }
 
-/* High-density engineering scrollbar styling */
+/* Scope-aware accent override for Multi-Well Field workflows */
+[data-scope='multi-well'] {
+	--scope-accent: var(--accent-multi);
+	--scope-accent-soft: var(--accent-multi-soft);
+}
+
+/* High-density engineering scrollbar styling (higher contrast for discoverability) */
 ::-webkit-scrollbar {
-	width: 6px;
-	height: 6px;
+	width: 8px;
+	height: 8px;
 }
 ::-webkit-scrollbar-track {
-	background: var(--bg-app);
+	background: #e2e8f0;
 }
 ::-webkit-scrollbar-thumb {
-	background: #cbd5e1;
-	border-radius: 3px;
+	background: #94a3b8;
+	border-radius: 4px;
+	border: 1px solid #e2e8f0;
 }
 ::-webkit-scrollbar-thumb:hover {
-	background: #94a3b8;
+	background: #64748b;
+}
+::-webkit-scrollbar-corner {
+	background: #e2e8f0;
+}
+
+/* Firefox thin high-contrast scrollbars */
+* {
+	scrollbar-width: thin;
+	scrollbar-color: #94a3b8 #e2e8f0;
+}
+
+/* Dark-chrome native select options stay readable in OS dropdown popups */
+header select option {
+	background-color: #ffffff;
+	color: #0f172a;
 }

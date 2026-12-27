@@ -21,7 +21,6 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
 import lasio
 import numpy as np
 import pandas as pd
-import welly
 
 from quick_pp import logger
 from quick_pp.config import Config
@@ -117,12 +116,13 @@ def read_las_files(las_files, depth_uom=None):
     This function iterates through a list of LAS file objects, reads each one,
     and concatenates their curve data and header information into respective
     pandas DataFrames. It prioritizes the fast hybrid reader (`read_las_file_fast`),
-    then `welly`, and uses a memory-mapped fallback for multi-set robustness.
+    then `lasio` (`read_las_file_lasio`), and uses a memory-mapped fallback for
+    multi-set robustness.
 
     Args:
         las_files (list): A list of file-like objects, each opened in binary mode.
-        depth_uom (str, optional): The unit of measurement for the depth index,
-                                   to be used by `welly`. Defaults to None.
+        depth_uom (str, optional): Target unit of measurement for the depth column
+                                   (`'m'` or `'ft'`). Defaults to None.
 
     Returns:
         tuple[pd.DataFrame, pd.DataFrame]:
@@ -139,7 +139,7 @@ def read_las_files(las_files, depth_uom=None):
             try:
                 if hasattr(f, "seek"):
                     f.seek(0)
-                df, well_header = read_las_file_welly(f, depth_uom)
+                df, well_header = read_las_file_lasio(f, depth_uom)
             except Exception as e:
                 logger.error(
                     f"[read_las_files] Exception for {getattr(f, 'name', f)} | {e} "
@@ -178,10 +178,10 @@ def read_las_file_mmap(file_object, required_sets=["PEP"]):  # noqa
                                         will be processed. Defaults to ['PEP'].
 
     Returns:
-        tuple[pd.DataFrame, pd.DataFrame, welly.well.Well]: A tuple containing:
+        tuple[pd.DataFrame, pd.DataFrame, Optional[lasio.LASFile]]: A tuple containing:
             - A DataFrame containing the curve data.
             - A DataFrame containing the header information.
-            - A `welly.well.Well` object representing the well.
+            - The parsed `lasio.LASFile` object (or `None` if no matching set was found).
     """
     fileno = file_object.fileno()  # identifier for files
     parameter_line_numbers = []
@@ -233,7 +233,7 @@ def read_las_file_mmap(file_object, required_sets=["PEP"]):  # noqa
             ]
 
             mmap_obj.seek(0)  # Reset the pointer location
-            curves_df, header_df, welly_object = concat_datasets(
+            curves_df, header_df, las_object = concat_datasets(
                 file_object=mmap_obj.read(),
                 header_line_numbers=well_header_line_numbers,
                 parameter_line_numbers=parameter_line_numbers,
@@ -274,62 +274,106 @@ def read_las_file_mmap(file_object, required_sets=["PEP"]):  # noqa
                     section_dict[section] = b"".join(chunks)
 
             mmap_obj.seek(0)  # Reset the pointer location
-            curves_df, header_df, welly_object = extract_dataset(section_dict)
+            curves_df, header_df, las_object = extract_dataset(section_dict)
 
-    return curves_df, header_df, welly_object
+    return curves_df, header_df, las_object
 
 
-def read_las_file_welly(file_object, depth_uom=None):
-    """Read a LAS file using the welly library.
-
-    This function reads a LAS file into a `welly` object and then processes it
-    to extract curve data and header information into pandas DataFrames.
+def read_las_file_lasio(file_object, depth_uom=None):
+    """Read a LAS file using `lasio` and apply standard ingestion hygiene.
 
     Args:
-        file_object (file): A file-like object, whose `.name` attribute (file path)
-                            is used by `welly`.
-        depth_uom (str, optional): The unit of measurement for the depth index,
-                                   passed to `welly` for index creation. Defaults to None.
+        file_object: File path (`str` / `Path`) or readable file-like object.
+        depth_uom (str, optional): Target unit of measurement for the depth column
+            (`'m'` or `'ft'`). Defaults to None.
+
+    Returns:
+        tuple[pd.DataFrame, _LASHeaderDataFrame]:
+            - A DataFrame containing the processed curve data.
+            - A header DataFrame with attached `_meta_dict` metadata lookup.
+    """
+    if isinstance(file_object, (str, Path)):
+        las_object = lasio.read(str(file_object))
+    elif hasattr(file_object, "read"):
+        raw = file_object.read()
+        text = (
+            raw.decode("utf-8", errors="ignore")
+            if isinstance(raw, (bytes, bytearray))
+            else raw
+        )
+        las_object = lasio.read(io.StringIO(text))
+    else:
+        las_object = lasio.read(file_object)
+
+    df, well_header = pre_process(las_object, depth_uom=depth_uom)
+    wrapped_header = _LASHeaderDataFrame(well_header)
+    wrapped_header._meta_dict = dict(extract_las_metadata(las_object))
+    return df, wrapped_header
+
+
+# Backward-compatible alias for callers previously importing read_las_file_welly
+read_las_file_welly = read_las_file_lasio
+
+
+def pre_process(las_object, depth_uom=None):
+    """Pre-process a `lasio.LASFile` object to extract and clean curve/header data.
+
+    Performs the following steps:
+    1. Extracts numeric curve data and converts the depth index into a `'DEPTH'` column.
+    2. Converts depth units when `depth_uom` is specified.
+    3. Replaces the LAS-defined NULL value and vendor sentinels with `np.nan`.
+    4. Applies monotonic depth hygiene and inserts `'WELL_NAME'` and `'UWI'` columns.
+
+    Args:
+        las_object (lasio.LASFile): The parsed LAS object to process.
+        depth_uom (str, optional): Target depth unit (`'m'` or `'ft'`). Defaults to None.
 
     Returns:
         tuple[pd.DataFrame, pd.DataFrame]:
             - A DataFrame containing the processed curve data.
             - A DataFrame containing the header information.
     """
-    welly_dataset = welly.las.from_las(file_object.name)
-    welly_object = welly.well.Well.from_datasets(welly_dataset, index_units=depth_uom)
-    df, well_header = pre_process(welly_object)
-    return df, well_header
-
-
-def pre_process(welly_object):
-    """Pre-process a `welly` object to extract and clean data.
-
-    This function takes a `welly.well.Well` object and performs the following
-    pre-processing steps:
-    1. Converts the depth index into a 'DEPTH' column.
-    2. Replaces the LAS-defined NULL value with `np.nan`.
-    3. Inserts 'WELL_NAME' and 'UWI' columns at the beginning of the DataFrame.
-
-    Args:
-        welly_object (welly.well.Well): The welly object to process.
-
-    Returns:
-        tuple[pd.DataFrame, pd.DataFrame]:
-            - A DataFrame containing the processed curve data.
-            - A DataFrame containing the header information.
-    """
-    header_df = getattr(welly_object, "header", pd.DataFrame())
-
-    # Guard against welly objects with no LAS data
-    try:
-        data_df = welly_object.las[0]
-    except Exception as e:
-        logger.error(f"[las_handler] pre_process: no las data in welly_object | {e}")
-        return pd.DataFrame(), header_df
+    if isinstance(las_object, lasio.LASFile):
+        header_df = _las_header_to_dataframe(las_object)
+        try:
+            data_df = las_object.df()
+        except Exception as e:
+            logger.error(f"[las_handler] pre_process: no las data in las_object | {e}")
+            return pd.DataFrame(), header_df
+        data_df = data_df.apply(pd.to_numeric, errors="coerce")
+        raw_d_unit = (
+            str(getattr(las_object.curves[0], "unit", "") or "").strip().lower()
+            if len(las_object.curves) > 0
+            else ""
+        )
+    else:
+        header_df = getattr(las_object, "header", pd.DataFrame())
+        try:
+            data_df = las_object.las[0].copy()
+        except Exception as e:
+            logger.error(f"[las_handler] pre_process: no las data in las_object | {e}")
+            return pd.DataFrame(), header_df
+        raw_d_unit = ""
 
     data_df.index.rename("DEPTH", inplace=True)
     data_df = data_df.reset_index(drop=False)
+    data_df["DEPTH"] = pd.to_numeric(data_df["DEPTH"], errors="coerce")
+
+    if depth_uom and raw_d_unit:
+        target_d_unit = str(depth_uom).strip().lower()
+        if raw_d_unit in ("ft", "f", "feet") and target_d_unit in (
+            "m",
+            "meter",
+            "meters",
+        ):
+            data_df["DEPTH"] = data_df["DEPTH"] * 0.3048
+        elif raw_d_unit in ("m", "meter", "meters") and target_d_unit in (
+            "ft",
+            "f",
+            "feet",
+        ):
+            data_df["DEPTH"] = data_df["DEPTH"] / 0.3048
+
     data_df["DEPTH"] = data_df["DEPTH"].round(4)
 
     # Safely determine NULL value from header, with sensible default
@@ -459,14 +503,15 @@ def extract_dataset(section_dict):
 
     This function is designed for LAS files with a single data set. It
     reconstructs the LAS file content from a dictionary of its sections,
-    reads it using `lasio` and `welly`, and then applies pre-processing.
+    reads it using `lasio`, and then applies pre-processing.
 
     Args:
         section_dict (dict): A dictionary where keys are LAS section names
                              (e.g., 'WELL', 'CURVE') and values are their content.
 
     Returns:
-        tuple[pd.DataFrame, pd.DataFrame, welly.well.Well]: A tuple containing the processed curve data, header data, and the `welly` object.
+        tuple[pd.DataFrame, pd.DataFrame, lasio.LASFile]: A tuple containing the
+            processed curve data, header data, and the `lasio.LASFile` object.
     """
     header_bytes = section_dict["WELL"]
     data_bytes = b""
@@ -475,18 +520,16 @@ def extract_dataset(section_dict):
             data_bytes = data_bytes + v
 
     file_object = header_bytes.decode() + data_bytes.decode()
-    las_object = lasio.read(file_object, read_policy=())
+    las_object = lasio.read(io.StringIO(file_object), read_policy=())
 
     # Fix las_object
     df = las_object.df()
     df = df.apply(pd.to_numeric, errors="coerce")
     las_object.set_data_from_df(df)
 
-    welly_object = welly.Well.from_lasio(las_object)
-    well_df = pre_process(welly_object)
-    header_df = welly_object.header
+    well_df, header_df = pre_process(las_object)
 
-    return well_df, header_df, welly_object
+    return well_df, header_df, las_object
 
 
 def concat_datasets(
@@ -509,12 +552,13 @@ def concat_datasets(
                                         concatenate. Defaults to ['PEP'].
 
     Returns:
-        tuple[pd.DataFrame, pd.DataFrame, welly.well.Well]: A tuple containing the concatenated curve data, the last header data, and the last `welly` object.
+        tuple[pd.DataFrame, pd.DataFrame, Optional[lasio.LASFile]]: A tuple containing
+            the concatenated curve data, the last header data, and the last `lasio.LASFile`.
     """
     required_sets = required_sets or ["PEP"]
     well_df = pd.DataFrame()
     header_df = pd.DataFrame()
-    welly_object = welly.Well()
+    las_object = None
     for i, (_, param_set, pointer, _) in enumerate(parameter_line_numbers):
         # Currently only extracting one dataset: PEP
         if param_set in required_sets:
@@ -528,38 +572,52 @@ def concat_datasets(
             else:
                 temp_file_object = file_object[pointer:].decode()
             temp_file_object = well_info + temp_file_object
-            las_object = lasio.read(temp_file_object, read_policy=())
+            las_object = lasio.read(io.StringIO(temp_file_object), read_policy=())
 
             # Fix las_object
             df = las_object.df()
             df = df.apply(pd.to_numeric, errors="coerce")
             las_object.set_data_from_df(df)
 
-            welly_object = welly.Well.from_lasio(las_object)
-            temp_well_df = pre_process(welly_object)
+            temp_well_df, header_df = pre_process(las_object)
             well_df = pd.concat([well_df, temp_well_df], axis=1)
-            header_df = welly_object.header
 
-    return well_df, header_df, welly_object
+    return well_df, header_df, las_object
 
 
-def check_index_consistent(welly_object):
-    """Check if the depth index of a welly object is consistent.
+def check_index_consistent(las_or_df):
+    """Check if the depth index of a LAS object, DataFrame, or 1D array is consistent.
 
     A consistent index means it is monotonically increasing with a constant step.
 
     Args:
-        welly_object (welly.well.Well): The welly object to check.
+        las_or_df: A `lasio.LASFile`, `pd.DataFrame` (with `'DEPTH'` column or
+            depth index), or 1D array-like of depths.
 
     Returns:
         bool: True if the index is consistent, False otherwise.
     """
     try:
-        index_diff = np.diff(welly_object.las[0].index)
-        if all(index_diff == index_diff[0]) and all(index_diff > 0):
-            return True
+        if isinstance(las_or_df, lasio.LASFile):
+            index_vals = np.asarray(las_or_df.index, dtype=float)
+        elif isinstance(las_or_df, pd.DataFrame):
+            index_vals = (
+                las_or_df["DEPTH"].to_numpy(dtype=float)
+                if "DEPTH" in las_or_df.columns
+                else np.asarray(las_or_df.index, dtype=float)
+            )
+        elif hasattr(las_or_df, "las"):
+            index_vals = np.asarray(las_or_df.las[0].index, dtype=float)
         else:
+            index_vals = np.asarray(las_or_df, dtype=float)
+        if index_vals.size < 2:
             return False
+        index_diff = np.diff(index_vals)
+        return bool(
+            np.all(np.isfinite(index_diff))
+            and np.all(index_diff > 0)
+            and np.allclose(index_diff, index_diff[0])
+        )
     except Exception as e:
         logger.error(f"[las_handler] `check_index_consistent` Error | {e}")
         return False

@@ -66,6 +66,7 @@
 	</div>
 {:else if authState.isAuthenticated}
 	<div
+		data-scope={workbench.scope}
 		class="flex h-screen w-screen flex-col overflow-hidden bg-[var(--bg-app)] text-[var(--text-primary)]"
 	>
 		{#if banner && !bannerDismissed}
