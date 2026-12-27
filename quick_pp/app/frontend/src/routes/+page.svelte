@@ -60,6 +60,7 @@
 	import VolumetricsCanvas from '$lib/components/workbench/VolumetricsCanvas.svelte';
 	import VolumetricsRightPanel from '$lib/components/workbench/VolumetricsRightPanel.svelte';
 	import MultiWellCoreParityCanvas from '$lib/components/workbench/MultiWellCoreParityCanvas.svelte';
+	import MultiWellCoverageCanvas from '$lib/components/workbench/MultiWellCoverageCanvas.svelte';
 	import MultiWellKhParityCanvas from '$lib/components/workbench/MultiWellKhParityCanvas.svelte';
 	import MultiWellKhParityRightPanel from '$lib/components/workbench/MultiWellKhParityRightPanel.svelte';
 	import { fpt } from '$lib/state/fpt.svelte';
@@ -167,6 +168,9 @@
 		workbench.scope === 'multi-well' &&
 			workbench.multiWellStep === 'qaqc' &&
 			workbench.mwQaqcMode === 'kh-parity'
+	);
+	let isMwInventoryMode = $derived(
+		workbench.scope === 'multi-well' && workbench.multiWellStep === 'inventory'
 	);
 
 	/** FPT grid: clicking a row selects the point on the Pressure vs TVDSS plots. SCAL grids: clicking a row spotlights that sample plug. */
@@ -1996,6 +2000,28 @@
 									class="rounded-xs border border-blue-200 bg-blue-50 px-2 py-0.5 text-[10.5px] font-semibold text-blue-700 hover:bg-blue-100"
 								>
 									← Back to Parity Matrix
+								</button>
+							</div>
+							<div class="min-h-0 flex-1 overflow-hidden">
+								<WellSectionCanvas />
+							</div>
+						</div>
+					{:else if isMwInventoryMode && workbench.mwInventoryCenterView === 'coverage'}
+						<MultiWellCoverageCanvas />
+					{:else if isMwInventoryMode}
+						<div class="flex h-full flex-col overflow-hidden">
+							<div
+								class="flex h-7 shrink-0 items-center justify-between border-b border-[var(--border-hairline)] bg-[var(--bg-app)] px-2.5 text-[11px]"
+							>
+								<span class="font-semibold text-[var(--text-primary)]">
+									Multi-Well Section
+								</span>
+								<button
+									type="button"
+									onclick={() => (workbench.mwInventoryCenterView = 'coverage')}
+									class="rounded-xs border border-blue-200 bg-blue-50 px-2 py-0.5 text-[10px] font-semibold text-blue-800 hover:bg-blue-100"
+								>
+									⊞ Curve Coverage Matrix &amp; Depth Spans
 								</button>
 							</div>
 							<div class="min-h-0 flex-1 overflow-hidden">
