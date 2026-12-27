@@ -41,7 +41,7 @@ STAGE_ORDER: Tuple[str, ...] = (
     "DECK",
 )
 
-# Directed edges: upstream_stage -> downstream dependent stages
+# Directed edges: upstream_stage -> downstream dependent stages (strictly acyclic DAG)
 STAGE_EDGES: Dict[str, Tuple[str, ...]] = {
     "RAW": ("ENV_CORR", "RECON", "VSH", "LITHO", "POROSITY", "SATURATION"),
     "ENV_CORR": ("RECON", "VSH", "LITHO", "POROSITY", "SATURATION"),
@@ -51,9 +51,9 @@ STAGE_EDGES: Dict[str, Tuple[str, ...]] = {
     "POROSITY": ("SATURATION", "PERMEABILITY", "ROCK_TYPING", "RESSUM", "UPSCALING"),
     "TRAJECTORY": ("ENVIRONMENT", "SATURATION", "RESSUM", "UPSCALING"),
     "ENVIRONMENT": ("SATURATION", "DECK"),
-    "SATURATION": ("PERMEABILITY", "RESSUM", "UPSCALING", "DECK"),
-    "ROCK_TYPING": ("PERMEABILITY", "SATURATION", "UPSCALING", "DECK"),
+    "SATURATION": ("PERMEABILITY", "ROCK_TYPING", "RESSUM", "UPSCALING", "DECK"),
     "PERMEABILITY": ("ROCK_TYPING", "RESSUM", "UPSCALING", "DECK"),
+    "ROCK_TYPING": ("RESSUM", "UPSCALING", "DECK"),
     "RESSUM": ("UPSCALING", "DECK"),
     "UPSCALING": ("DECK",),
     "DECK": (),
@@ -110,8 +110,11 @@ CURVE_TO_STAGE: Dict[str, str] = {
     "VSH_LAM": "LITHO",
     "VSH_DIS": "LITHO",
     "VSH_STR": "LITHO",
-    "RHOM": "LITHO",
+    "VCOAL": "LITHO",
+    "VSH_SAND": "LITHO",
+    "VCL_SAND": "LITHO",
     # Porosity
+    "RHOM": "POROSITY",
     "PHID": "POROSITY",
     "PHIN": "POROSITY",
     "PHIS": "POROSITY",
@@ -152,6 +155,8 @@ CURVE_TO_STAGE: Dict[str, str] = {
     "SWT_DUAL_WATER": "SATURATION",
     "SXO": "SATURATION",
     "SXOT": "SATURATION",
+    "SXOE": "SATURATION",
+    "SXO_TIER": "SATURATION",
     "SWIRR": "SATURATION",
     "BVW": "SATURATION",
     "BVWE": "SATURATION",
@@ -162,7 +167,20 @@ CURVE_TO_STAGE: Dict[str, str] = {
     "M_CALC": "SATURATION",
     "N_CALC": "SATURATION",
     "A_CALC": "SATURATION",
+    "M_STAR": "SATURATION",
+    "RWA": "SATURATION",
+    "RW_SAL": "SATURATION",
+    "RHO_HC": "SATURATION",
+    "CWA": "SATURATION",
+    "VCL_OVER_PHI": "SATURATION",
     "FLUID_TYPE": "SATURATION",
+    "HC_FLAG": "SATURATION",
+    "GAS_FLAG": "SATURATION",
+    "OIL_FLAG": "SATURATION",
+    "UNC_FLAG": "SATURATION",
+    "VOIL": "SATURATION",
+    "VGAS": "SATURATION",
+    "VUNC": "SATURATION",
     # Rock typing & permeability
     "ROCK_FLAG": "ROCK_TYPING",
     "ROCK_FLAG_ML": "ROCK_TYPING",
@@ -173,10 +191,16 @@ CURVE_TO_STAGE: Dict[str, str] = {
     "PERM_TIMUR": "PERMEABILITY",
     "PERM_COATES": "PERMEABILITY",
     "PERM_TRANSFORM": "PERMEABILITY",
+    "SWIRR_BUCKLES": "PERMEABILITY",
     # Reservoir summary, upscaling & simulation deck
     "ROCK_NET_FLAG": "RESSUM",
     "RESERVOIR_FLAG": "RESSUM",
+    "RES_FLAG": "RESSUM",
+    "NET_FLAG": "RESSUM",
+    "GROSS_FLAG": "RESSUM",
     "PAY_FLAG": "RESSUM",
+    "PAY_FLAGS": "RESSUM",
+    "PAY_PROB": "RESSUM",
     "DZ_CELL": "RESSUM",
     "PHIT_UPSCALED": "UPSCALING",
     "SW_UPSCALED": "UPSCALING",
@@ -227,6 +251,10 @@ def get_stage_for_curve(curve_name: str) -> str:
     key = str(curve_name or "").strip().upper()
     if key in CURVE_TO_STAGE:
         return CURVE_TO_STAGE[key]
+    if key.endswith(("_UPSCALED", "_BLK")):
+        return "UPSCALING"
+    if key.endswith(("_P10", "_P50", "_P90")):
+        return "RESSUM"
     if key.endswith(("_ENV_CORR", "_NORM")):
         return "ENV_CORR"
     if key.endswith(("_RECON", "_HC", "_ENH", "_IMP")):
@@ -239,8 +267,6 @@ def get_stage_for_curve(curve_name: str) -> str:
         return "SATURATION"
     if key.startswith(("PERM", "KLOG", "KH", "KV")):
         return "PERMEABILITY"
-    if key.endswith("_UPSCALED"):
-        return "UPSCALING"
     return "RAW"
 
 
@@ -248,6 +274,42 @@ def get_stage_for_module(module_name: str) -> str:
     """Resolve the canonical DAG stage for a backend compute module name."""
     key = str(module_name or "").strip().lower()
     return MODULE_TO_STAGE.get(key, "RAW")
+
+
+# Stages legitimately owned/produced by multi-stage modules
+_MODULE_ALLOWED_STAGES: Dict[str, Tuple[str, ...]] = {
+    "qaqc": ("ENV_CORR", "RECON"),
+    "lithology": ("VSH", "LITHO"),
+    "litho-poro": ("VSH", "LITHO", "POROSITY"),
+    "ressum": ("RESSUM", "UPSCALING"),
+}
+
+
+def resolve_run_stages_and_curves(
+    module_name: str,
+    output_curve_names: Iterable[str],
+) -> Tuple[Set[str], List[str]]:
+    """Return ``(stages_touched, owned_output_curves)`` for a ``CalcRun``.
+
+    For known modules in ``MODULE_TO_STAGE``, filters out pass-through upstream
+    curves (e.g. ``PHIT``/``VCLAY`` saved alongside ``permeability``, or
+    ``RHOB_RECON`` saved alongside ``porosity``) and unmapped helper curves that
+    would otherwise default to ``RAW`` and falsely invalidate upstream stages.
+    For generic/override modules (e.g. ``manual_override``), infers stages from
+    the explicitly modified output curves.
+    """
+    mod_key = str(module_name or "").strip().lower()
+    outputs = [
+        str(c).strip().upper() for c in (output_curve_names or ()) if str(c).strip()
+    ]
+    if mod_key in MODULE_TO_STAGE:
+        mod_stage = MODULE_TO_STAGE[mod_key]
+        allowed = set(_MODULE_ALLOWED_STAGES.get(mod_key, (mod_stage,)))
+        owned = [c for c in outputs if get_stage_for_curve(c) in allowed]
+        stages = {get_stage_for_curve(c) for c in owned} if owned else {mod_stage}
+        return stages, owned
+    stages = {get_stage_for_curve(c) for c in outputs} if outputs else {"RAW"}
+    return stages, outputs
 
 
 def get_downstream_stages(changed_stages: Iterable[str]) -> List[str]:
@@ -493,19 +555,16 @@ def compute_staleness_from_runs(
     latest_curve_run: Dict[str, Dict[str, Any]] = {}
 
     for run in runs_sorted:
-        stage = get_stage_for_module(str(run.get("module") or ""))
+        mod_name = str(run.get("module") or "")
         outputs = [
             str(c).strip().upper()
             for c in (run.get("output_curve_names") or [])
             if str(c).strip()
         ]
-        # Prefer curve-inferred stages when explicit output curves exist
-        stages_touched = (
-            {get_stage_for_curve(c) for c in outputs} if outputs else {stage}
-        )
+        stages_touched, owned_outputs = resolve_run_stages_and_curves(mod_name, outputs)
         for st in stages_touched:
             latest_stage_run[st] = run
-        for c in outputs:
+        for c in owned_outputs:
             latest_curve_run[c] = run
 
     avail_list = sorted(
@@ -525,6 +584,7 @@ def compute_staleness_from_runs(
         c_ts = str(c_run.get("ts_utc") or "") if c_run else ""
 
         triggers: List[Dict[str, Any]] = []
+        seen_trigger_keys: Set[Tuple[str, str]] = set()
         for up_stage in sorted(upstream_of.get(c_stage, set())):
             up_run = latest_stage_run.get(up_stage)
             if not up_run:
@@ -533,6 +593,13 @@ def compute_staleness_from_runs(
             if up_run.get("run_id") != (c_run.get("run_id") if c_run else None) and (
                 not c_ts or up_ts > c_ts
             ):
+                dedup_key = (
+                    str(up_run.get("run_id") or up_stage),
+                    str(up_run.get("module") or up_stage),
+                )
+                if dedup_key in seen_trigger_keys:
+                    continue
+                seen_trigger_keys.add(dedup_key)
                 triggers.append(
                     {
                         "stage": up_stage,
@@ -569,5 +636,6 @@ __all__ = [
     "get_stage_for_module",
     "get_downstream_stages",
     "get_downstream_curves",
+    "resolve_run_stages_and_curves",
     "compute_staleness_from_runs",
 ]

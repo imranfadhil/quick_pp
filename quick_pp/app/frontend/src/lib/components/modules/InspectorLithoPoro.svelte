@@ -2245,6 +2245,8 @@
 					await wellData.saveModuleComputed('litho-poro', 'Litho & Poro Saved ✓');
 				} else {
 					wellData.lastSavedMessage = 'Litho & Poro Saved ✓';
+					void wellData.refreshStaleCurves();
+					void wellData.refreshCalcRunHistory();
 				}
 			}
 		} catch (e: any) {
@@ -7639,7 +7641,7 @@
 				title="Lithology & Porosity Equation & Provenance"
 				draftParams={lithoPoroDraftParams}
 				runHistory={wellData.getModuleRunHistory(['porosity', 'lithology', 'litho-poro', 'hc_correction'])}
-				onRerun={() => void executeLithoPoro(false)}
+				onRerun={() => void executeLithoPoro(true)}
 			/>
 		</div>
 

@@ -24,6 +24,7 @@ from quick_pp.app.backend.services import provenance as prov_service
 from quick_pp.app.backend.services import workspace as ws_service
 from quick_pp.app.backend.utils import db as db_utils
 from quick_pp.core.lineage_dag import (
+    STAGE_EDGES,
     STAGE_ORDER,
     compute_staleness_from_runs,
     get_downstream_curves,
@@ -134,6 +135,119 @@ def test_lineage_dag_compute_staleness_from_runs_chronology():
     assert set(report["stale_curve_names"]) == {"SWT", "SWE"}
     assert report["stale_count"] == 2
     assert report["stale_curves"]["SWT"]["stale_reasons"][0]["run_id"] == "run-3"
+
+
+def test_lineage_dag_is_strictly_acyclic_and_perm_does_not_invalidate_saturation():
+    order_idx = {stage: i for i, stage in enumerate(STAGE_ORDER)}
+    for src, targets in STAGE_EDGES.items():
+        assert src in order_idx
+        for dst in targets:
+            assert dst in order_idx
+            assert order_idx[src] < order_idx[dst], (
+                f"Cycle or topological inversion in STAGE_EDGES: {src} -> {dst}"
+            )
+
+    perm_ds = get_downstream_stages(["PERMEABILITY"])
+    assert set(perm_ds) == {"ROCK_TYPING", "RESSUM", "UPSCALING", "DECK"}
+    assert "SATURATION" not in perm_ds
+    assert "POROSITY" not in perm_ds
+    assert "LITHO" not in perm_ds
+
+    rt_ds = get_downstream_stages(["ROCK_TYPING"])
+    assert set(rt_ds) == {"RESSUM", "UPSCALING", "DECK"}
+    assert "PERMEABILITY" not in rt_ds
+    assert "SATURATION" not in rt_ds
+
+
+def test_lineage_dag_filters_passthrough_curves_and_deduplicates_reasons():
+    # Normal forward evaluation order including legacy pass-through curves and
+    # unmapped/helper outputs must produce ZERO false stale warnings.
+    runs = [
+        {
+            "run_id": "run-litho",
+            "ts_utc": "2026-01-01T10:00:00+00:00",
+            "module": "lithology",
+            "output_curve_names": ["VSHALE", "VCLAY", "VSAND", "VSILT"],
+        },
+        {
+            "run_id": "run-poro",
+            "ts_utc": "2026-01-01T10:01:00+00:00",
+            "module": "porosity",
+            "output_curve_names": ["PHIT", "PHIE", "PHID", "RHOM", "RHOB_RECON"],
+        },
+        {
+            "run_id": "run-sat",
+            "ts_utc": "2026-01-01T10:02:00+00:00",
+            "module": "saturation",
+            "output_curve_names": [
+                "SWT",
+                "SWE",
+                "BVHC",
+                "BVW",
+                "BVWE",
+                "SXOT",
+                "SXOE",
+                "HC_FLAG",
+                "RHO_HC",
+                "PHIT",
+                "PHIE",
+                "VCLAY",
+            ],
+        },
+        {
+            "run_id": "run-perm",
+            "ts_utc": "2026-01-01T10:03:00+00:00",
+            "module": "permeability",
+            "output_curve_names": ["PERM", "SWIRR_BUCKLES", "PHIT", "VCLAY", "VSILT"],
+        },
+        {
+            "run_id": "run-ressum",
+            "ts_utc": "2026-01-01T10:04:00+00:00",
+            "module": "ressum",
+            "output_curve_names": ["RES_FLAG", "PAY_FLAG"],
+        },
+    ]
+    available = [
+        "DEPTH",
+        "GR",
+        "VSHALE",
+        "VCLAY",
+        "PHIT",
+        "PHIE",
+        "PHID",
+        "RHOM",
+        "SWT",
+        "SWE",
+        "BVHC",
+        "BVW",
+        "BVWE",
+        "SXOT",
+        "SXOE",
+        "PERM",
+        "RES_FLAG",
+        "PAY_FLAG",
+    ]
+    clean_report = compute_staleness_from_runs(runs, available)
+    assert clean_report["stale_count"] == 0, clean_report["stale_curves"]
+
+    # Re-running lithology (which touches both VSH and LITHO) after downstream
+    # runs must invalidate downstream curves with ONE deduplicated reason entry.
+    runs.append(
+        {
+            "run_id": "run-litho-2",
+            "ts_utc": "2026-01-01T10:05:00+00:00",
+            "module": "lithology",
+            "output_curve_names": ["VSHALE", "VCLAY", "VSAND"],
+        }
+    )
+    stale_report = compute_staleness_from_runs(runs, available)
+    assert "SWT" in stale_report["stale_curves"]
+    assert "PHIT" in stale_report["stale_curves"]
+    assert "VSHALE" not in stale_report["stale_curves"]
+    assert len(stale_report["stale_curves"]["SWT"]["stale_reasons"]) == 1
+    assert (
+        stale_report["stale_curves"]["SWT"]["stale_reasons"][0]["module"] == "lithology"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -648,3 +762,145 @@ def test_workspace_calc_provenance_preview_vs_persist_and_clipping_qc(monkeypatc
     assert proj_post_resp.status_code == 200
     assert proj_post_resp.json()["saved"] is True
     assert proj_post_resp.json()["module"] == "volumetrics"
+
+
+def test_save_computed_perm_does_not_stale_litho_poro_or_saturation(monkeypatch):
+    session = _build_in_memory_session(monkeypatch)
+
+    proj = Project(db_session=session, name="save_computed_perm_proj")
+    proj.save()
+    df = pd.DataFrame(
+        {
+            "DEPTH": [3100.0, 3100.5, 3101.0],
+            "GR": [45.0, 50.0, 55.0],
+            "VSHALE": [0.15, 0.20, 0.25],
+            "VCLAY": [0.12, 0.16, 0.20],
+            "VSILT": [0.10, 0.12, 0.14],
+            "PHIT": [0.22, 0.20, 0.18],
+            "PHIE": [0.19, 0.17, 0.15],
+            "PHID": [0.21, 0.19, 0.17],
+            "RHOM": [2.65, 2.66, 2.67],
+            "SWT": [0.30, 0.35, 0.40],
+            "SWE": [0.25, 0.30, 0.35],
+            "PERM": [120.0, 95.0, 70.0],
+            "PAY_FLAG": [1.0, 1.0, 0.0],
+            "RES_FLAG": [1.0, 1.0, 1.0],
+        }
+    )
+    well = Well(db_session=session, project_id=proj.project_id, name="WELL-PERM-SAVE")
+    well.save()
+    well.update_data(df)
+
+    client = TestClient(app)
+    resp = client.post(
+        f"/quick_pp/workspace/projects/{proj.project_id}/wells/WELL-PERM-SAVE/save_computed",
+        json={
+            "module": "perm",
+            "depths": [3100.0, 3100.5, 3101.0],
+            "curves": {
+                "PERM": [130.0, 100.0, 75.0],
+                "PHIT": [0.22, 0.20, 0.18],
+                "VCLAY": [0.12, 0.16, 0.20],
+                "VSILT": [0.10, 0.12, 0.14],
+            },
+        },
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert set(body["stale_curves"]) == {"PAY_FLAG", "RES_FLAG"}
+
+    stale_resp = client.get(
+        f"/api/v1/provenance/projects/{proj.project_id}/wells/WELL-PERM-SAVE/stale"
+    )
+    assert stale_resp.status_code == 200
+    stale_names = set(stale_resp.json()["stale_curve_names"])
+    assert stale_names == {"PAY_FLAG", "RES_FLAG"}
+    for upstream_curve in (
+        "VSHALE",
+        "VCLAY",
+        "PHIT",
+        "PHIE",
+        "PHID",
+        "RHOM",
+        "SWT",
+        "SWE",
+    ):
+        assert upstream_curve not in stale_names
+
+
+def test_ressum_upscaling_blk_and_uncertainty_curves_map_to_upscaling_and_ressum():
+    for blk_curve in (
+        "PHIT_BLK",
+        "PHIE_BLK",
+        "SWT_BLK",
+        "BVW_BLK",
+        "BVHC_BLK",
+        "PERM_BLK",
+        "PERM_ARITH_BLK",
+        "KV_KH_RATIO_BLK",
+        "VCLAY_BLK",
+    ):
+        assert get_stage_for_curve(blk_curve) == "UPSCALING"
+
+    for unc_curve in (
+        "PHIT_P10",
+        "PHIE_P50",
+        "SW_P90",
+        "VCLAY_P10",
+        "BVHC_P50",
+        "PAY_PROB",
+    ):
+        assert get_stage_for_curve(unc_curve) == "RESSUM"
+
+    runs = [
+        {
+            "run_id": "run-poro",
+            "ts_utc": "2026-01-01T10:00:00+00:00",
+            "module": "porosity",
+            "output_curve_names": ["PHIT", "PHIE"],
+        },
+        {
+            "run_id": "run-sat",
+            "ts_utc": "2026-01-01T10:01:00+00:00",
+            "module": "saturation",
+            "output_curve_names": ["SWT", "SWE"],
+        },
+        {
+            "run_id": "run-perm",
+            "ts_utc": "2026-01-01T10:02:00+00:00",
+            "module": "permeability",
+            "output_curve_names": ["PERM"],
+        },
+        {
+            "run_id": "run-ressum",
+            "ts_utc": "2026-01-01T10:03:00+00:00",
+            "module": "ressum",
+            "output_curve_names": [
+                "RES_FLAG",
+                "PAY_FLAG",
+                "PHIT_BLK",
+                "SWT_BLK",
+                "PERM_BLK",
+                "PHIT_P50",
+                "PAY_PROB",
+            ],
+        },
+    ]
+    report = compute_staleness_from_runs(
+        runs,
+        [
+            "PHIT",
+            "PHIE",
+            "SWT",
+            "SWE",
+            "PERM",
+            "RES_FLAG",
+            "PAY_FLAG",
+            "PHIT_BLK",
+            "SWT_BLK",
+            "PERM_BLK",
+            "PHIT_P50",
+            "PAY_PROB",
+        ],
+    )
+    assert report["stale_count"] == 0, report["stale_curves"]

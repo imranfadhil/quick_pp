@@ -1219,7 +1219,10 @@
 				wellData.setModuleProvenance('saturation', (data as any).provenance);
 			}
 			wellData.mergeComputedCurves(data.data, data.stats, selectionIndices);
-			wellData.markModuleComputed('saturation', data.data);
+			const satOwnedCols = Object.keys(data.data || {}).filter(
+				(c) => !['DEPTH', 'DEPT', 'PHIT', 'PHIE', 'VCLAY'].includes(c.toUpperCase())
+			);
+			wellData.markModuleComputed('saturation', satOwnedCols);
 			// Only sync rwPickett to median RW when a single salinity regime is active
 			// (multi-pressure-system wells have distinct Rw per system, shown on Pickett directly).
 			const appliedSystemsCount = Object.keys(
@@ -1237,6 +1240,8 @@
 					await wellData.saveModuleComputed('saturation', 'Saturation Saved ✓');
 				} else {
 					wellData.lastSavedMessage = 'Saturation Saved ✓';
+					void wellData.refreshStaleCurves();
+					void wellData.refreshCalcRunHistory();
 				}
 			}
 		} catch (e: any) {
@@ -3987,7 +3992,7 @@
 				title="Saturation Equation & Provenance"
 				draftParams={saturationDraftParams}
 				runHistory={wellData.getModuleRunHistory('saturation')}
-				onRerun={() => void executeSaturation(false)}
+				onRerun={() => void executeSaturation(true)}
 			/>
 		</div>
 

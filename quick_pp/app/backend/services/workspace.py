@@ -17315,10 +17315,9 @@ def workspace_porosity(
                 f"PHIT fell back to density/neutron on {phit_source_fallback_count} rows where primary source was unavailable."
             )
         poro_out_names = (
-            ["PHIT", "PHIE", "PHID"]
+            ["PHIT", "PHIE", "PHID", "PHIT_SH", "RHOM"]
             + list(vug_curves)
             + list(rho_fl_curves.keys())
-            + list(bh_recon_curves.keys())
         )
         poro_provenance = record_workspace_calc_provenance(
             project_id=project_id,
@@ -18697,7 +18696,9 @@ def workspace_permeability(
             params_used=perm_params_used,
             input_series=perm_inputs,
             output_series={"PERM": perm_s},
-            output_curve_names=[c for c in save_cols if c != "DEPTH"],
+            output_curve_names=[
+                c for c in save_cols if c not in ("DEPTH", "PHIT", "VCLAY", "VSILT")
+            ],
             units={
                 "PERM": "mD",
                 "porosity_curve": "v/v",
@@ -21333,7 +21334,9 @@ def workspace_saturation(
             params_used=sat_params_used,
             input_series=sat_inputs,
             output_series={"SWT": primary_swt, "SWE": primary_swe},
-            output_curve_names=[c for c in save_sat_cols if c != "DEPTH"],
+            output_curve_names=[
+                c for c in save_sat_cols if c not in ("DEPTH", "PHIT", "PHIE", "VCLAY")
+            ],
             units={
                 "rw_p50": "ohm·m",
                 "rwb_p50": "ohm·m",
@@ -22359,6 +22362,21 @@ def workspace_reservoir_summary(
                 "value": int(req.n_samples),
                 "origin": "user",
             }
+        ressum_out_names: List[str] = ["RES_FLAG", "PAY_FLAG"]
+        for c in flags_df.columns:
+            cu = str(c).strip().upper()
+            if cu and cu not in ("DEPTH", "ZONES") and cu not in ressum_out_names:
+                ressum_out_names.append(cu)
+        if req.include_upscaling and "step_df" in locals():
+            for c in step_df.columns:
+                cu = str(c).strip().upper()
+                if cu and cu not in ("DEPTH", "ZONES") and cu not in ressum_out_names:
+                    ressum_out_names.append(cu)
+        if req.include_uncertainty and "cpi_cols" in locals():
+            for c in cpi_cols:
+                cu = str(c).strip().upper()
+                if cu and cu not in ("DEPTH", "ZONES") and cu not in ressum_out_names:
+                    ressum_out_names.append(cu)
         response["provenance"] = record_workspace_calc_provenance(
             project_id=project_id,
             well_name=well_name,
@@ -22370,7 +22388,7 @@ def workspace_reservoir_summary(
             params_used=ressum_params_used,
             input_series=ressum_inputs,
             output_series={"RES_FLAG": res_flag, "PAY_FLAG": pay_flag},
-            output_curve_names=["RES_FLAG", "PAY_FLAG"],
+            output_curve_names=ressum_out_names,
             units={
                 "vsh_cutoff": "v/v",
                 "phi_cutoff": "v/v",
@@ -37852,11 +37870,15 @@ def _sync_well_curve_provenance_and_staleness(
 
                 # Clear stale flag on directly updated target curves, then flag
                 # physically dependent downstream curves via refined lineage DAG
-                updated_targets = {
-                    str(u.get("target_curve") or "").strip().upper()
-                    for u in updates
-                    if u.get("target_curve")
-                } | set(restores)
+                updated_targets = (
+                    {
+                        str(u.get("target_curve") or "").strip().upper()
+                        for u in updates
+                        if u.get("target_curve")
+                    }
+                    | set(restores)
+                    | set(changed)
+                )
                 for tm in updated_targets:
                     c_obj = by_mnem.get(tm)
                     if c_obj is not None:
@@ -38569,12 +38591,20 @@ def workspace_save_computed_curves(
                     }
                 )
         non_ori_saved = [c for c in saved_curve_names if not c.endswith("_ORI")]
+        if req.module:
+            from quick_pp.core.lineage_dag import resolve_run_stages_and_curves
+
+            _, staleness_changed = resolve_run_stages_and_curves(
+                str(req.module), non_ori_saved
+            )
+        else:
+            staleness_changed = non_ori_saved
         prov_view, stale_names, unit_warnings = (
             _sync_well_curve_provenance_and_staleness(
                 project_id,
                 well_name,
                 updates=prov_updates,
-                changed_curves=non_ori_saved,
+                changed_curves=staleness_changed,
                 persist=True,
             )
         )
