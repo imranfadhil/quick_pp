@@ -1025,6 +1025,15 @@ class WellDataState {
 	cpermCurve = $derived(
 		this.curves['CPERM'] ?? this.curves['CORE_PERM'] ?? WellDataState.EMPTY_ARR
 	);
+	cgdCurve = $derived(
+		this.curves['CGD'] ??
+			this.curves['GDEN'] ??
+			this.curves['GRDEN'] ??
+			this.curves['GRAIN_DEN'] ??
+			this.curves['CGRAIN_DENSITY'] ??
+			this.curves['RHOG'] ??
+			WellDataState.EMPTY_ARR
+	);
 	tocCurve = $derived(
 		this.curves['TOC'] ?? this.curves['TOC_PASSEY'] ?? WellDataState.EMPTY_ARR
 	);
@@ -1371,6 +1380,7 @@ class WellDataState {
 		const permArr = this.permCurve;
 		const cporeArr = this.cporeCurve;
 		const cpermArr = this.cpermCurve;
+		const cgdArr = this.cgdCurve;
 		const vcoalArr = this.vcoalCurve;
 		const sampleFlags = resolveSampleFlags(this.curves, workbench.lithoParams);
 		const sortedTops = [...this.tops].sort((a, b) => a.depth - b.depth);
@@ -1402,6 +1412,32 @@ class WellDataState {
 			return val;
 		};
 
+		const normGrainDensity = (val: unknown): number | null => {
+			if (val === null || val === undefined || val === '') return null;
+			const n = typeof val === 'number' ? val : Number(val);
+			if (!Number.isFinite(n) || n < 1.5 || n > 3.5) return null;
+			return n;
+		};
+
+		const readSampleGrainDensity = (s: Record<string, any>): number | null => {
+			for (const key of [
+				'grain_density',
+				'CGD',
+				'grainDensity',
+				'GRDEN',
+				'GDEN',
+				'GRAIN_DEN',
+				'CGRAIN_DENSITY',
+				'RHOG',
+				'rho_g',
+				'rhog'
+			]) {
+				const v = normGrainDensity(s[key]);
+				if (v !== null) return v;
+			}
+			return null;
+		};
+
 		const rows: Array<{
 			DEPTH: number;
 			PLUG_DEPTH: number;
@@ -1422,6 +1458,7 @@ class WellDataState {
 			ABS_ERR_PHIT: number | null;
 			REL_ERR_PHIT: number | null;
 			CPERM: number | null;
+			CGD: number | null;
 			PERM: number | null;
 			ERR_PERM: number | null;
 			LOG10_ERR_PERM: number | null;
@@ -1438,7 +1475,8 @@ class WellDataState {
 			cp: number | null,
 			ck: number | null,
 			overburdenCorrected: boolean,
-			sampled?: { phie: number | null; phit: number | null; perm: number | null }
+			sampled?: { phie: number | null; phit: number | null; perm: number | null },
+			cgd: number | null = null
 		) => {
 			const phieVal =
 				sampled !== undefined
@@ -1500,6 +1538,7 @@ class WellDataState {
 				ABS_ERR_PHIT: absErrPhit,
 				REL_ERR_PHIT: relErrPhit,
 				CPERM: ck,
+				CGD: cgd,
 				PERM: permVal,
 				ERR_PERM: errPerm,
 				LOG10_ERR_PERM: log10ErrPerm,
@@ -1516,6 +1555,7 @@ class WellDataState {
 		// SCAL or RCA subset never drops LAS core points from calibration QC.
 		const coveredCalibPoro = new Set<number>();
 		const coveredCalibPerm = new Set<number>();
+		const coveredCalibCgd = new Set<number>();
 		if (this.coreSamples.length > 0 && dept.length > 0) {
 			const sortedPlugs = this.coreSamples
 				.map((s, sIdx) => ({ s, sIdx, sd: Number(s.depth ?? s.DEPTH) }))
@@ -1525,7 +1565,8 @@ class WellDataState {
 			for (const { s, sIdx, sd } of sortedPlugs) {
 				const sp = normPoro(Number(s.porosity ?? s.CPORE ?? s.poro));
 				const sk = normPerm(Number(s.permeability ?? s.CPERM ?? s.perm));
-				if (sp === null && sk === null) continue;
+				const scgd = readSampleGrainDensity(s);
+				if (sp === null && sk === null && scgd === null) continue;
 
 				const phieSample = sampleLogCurveAtDepth(dept, phieArr, sd, {
 					toleranceM: 0.5,
@@ -1537,6 +1578,7 @@ class WellDataState {
 				if (bestIdx < 0 || !visibleSet.has(bestIdx)) continue;
 				if (sp !== null) coveredCalibPoro.add(bestIdx);
 				if (sk !== null) coveredCalibPerm.add(bestIdx);
+				if (scgd !== null) coveredCalibCgd.add(bestIdx);
 				if (flagAtIdx(bestIdx) === 'coal') continue;
 
 				const phitSample = sampleLogCurveAtDepth(dept, phitArr, sd, {
@@ -1570,11 +1612,12 @@ class WellDataState {
 						phie: phieSample.value,
 						phit: phitSample.value,
 						perm: permSample.value
-					}
+					},
+					scgd
 				);
 			}
 		}
-		if (dept.length > 0 && (cporeArr.length > 0 || cpermArr.length > 0)) {
+		if (dept.length > 0 && (cporeArr.length > 0 || cpermArr.length > 0 || cgdArr.length > 0)) {
 			let autoSampleCounter = 1;
 			for (const idx of indices) {
 				const d = dept[idx];
@@ -1583,7 +1626,8 @@ class WellDataState {
 
 				const cp = coveredCalibPoro.has(idx) ? null : normPoro(cporeArr[idx]);
 				const ck = coveredCalibPerm.has(idx) ? null : normPerm(cpermArr[idx]);
-				if (cp === null && ck === null) continue;
+				const cgd = coveredCalibCgd.has(idx) ? null : normGrainDensity(cgdArr[idx]);
+				if (cp === null && ck === null && cgd === null) continue;
 
 				buildRow(
 					idx,
@@ -1592,10 +1636,12 @@ class WellDataState {
 					`C-${autoSampleCounter++}`,
 					cp,
 					ck,
-					Boolean(this.curves['CPORE_AMB'] || cfgOverburden)
+					Boolean(this.curves['CPORE_AMB'] || cfgOverburden),
+					undefined,
+					cgd
 				);
 			}
-			if (coveredCalibPoro.size > 0 || coveredCalibPerm.size > 0) {
+			if (coveredCalibPoro.size > 0 || coveredCalibPerm.size > 0 || coveredCalibCgd.size > 0) {
 				rows.sort((a, b) => a.DEPTH - b.DEPTH);
 			}
 		}
