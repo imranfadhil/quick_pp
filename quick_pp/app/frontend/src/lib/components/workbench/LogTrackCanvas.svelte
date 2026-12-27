@@ -6392,6 +6392,47 @@
 		const targetEl = e.target as HTMLElement | null;
 		if (targetEl?.closest('[data-overlay-interactive="true"], .modebar')) return;
 
+		if (workbench.logAlignTiePick.active && workbench.logAlignTiePick.targetCurve) {
+			const rect = plotContainer.getBoundingClientRect();
+			const plotLeft = rect.left + plotAreaLeft;
+			if (e.clientX < plotLeft) return;
+
+			e.preventDefault();
+			e.stopPropagation();
+
+			const plotTop = rect.top + 6;
+			const plotHeight = Math.max(1, rect.height - 14);
+			const [maxD, minD] = yRange;
+			const viewMin = Math.min(minD, maxD);
+			const viewMax = Math.max(minD, maxD);
+			if (!Number.isFinite(viewMin) || !Number.isFinite(viewMax) || viewMax <= viewMin) return;
+
+			const relY = Math.min(1, Math.max(0, (e.clientY - plotTop) / plotHeight));
+			const plotD = viewMin + relY * (viewMax - viewMin);
+			const clickedMd = Number(
+				(effectiveDepthIndex === 'TVDSS' ? tvdssToMd(plotD) : plotD).toFixed(3)
+			);
+
+			const lp = workbench.logAlignTiePick;
+			const targetCurve = lp.targetCurve;
+			if (!targetCurve) return;
+			if (lp.step === 'pick_ref' && lp.pendingSourceDepthM !== null) {
+				workbench.addLogAlignTiePoint(targetCurve, lp.pendingSourceDepthM, clickedMd);
+				workbench.logAlignTiePick = {
+					...lp,
+					step: 'pick_source',
+					pendingSourceDepthM: null
+				};
+			} else {
+				workbench.logAlignTiePick = {
+					...lp,
+					step: 'pick_ref',
+					pendingSourceDepthM: clickedMd
+				};
+			}
+			return;
+		}
+
 		if (workbench.coreTiePick.active) {
 			const rect = plotContainer.getBoundingClientRect();
 			const plotLeft = rect.left + plotAreaLeft;

@@ -29997,7 +29997,7 @@ class WorkspaceEnvCorrectionRequest(WorkspaceFilterBase):
 
 
 class WorkspaceDepthAlignmentRequest(WorkspaceFilterBase):
-    """Inter-log raw curve depth alignment QC and bulk/dynamic shift conditioning."""
+    """Inter-log raw curve depth alignment QC and bulk/dynamic/hybrid/tie-point shift conditioning."""
 
     reference_curve: str = Field(
         "GR", description="Reference curve mnemonic (e.g. 'GR', 'RHOB')"
@@ -30005,15 +30005,39 @@ class WorkspaceDepthAlignmentRequest(WorkspaceFilterBase):
     target_curves: Optional[List[str]] = Field(None)
     max_shift: float = Field(3.0, gt=0, description="Maximum search lag")
     shift_unit: Literal["m", "ft"] = Field(
-        "m", description="Unit of max_shift, window_size, and manual_shifts"
+        "m",
+        description="Unit of max_shift, window_size, manual_shifts, and manual_tie_points",
     )
     window_size: float = Field(40.0, gt=0, description="Sliding window height")
     window_step: float = Field(10.0, gt=0, description="Sliding window step")
     exclude_badhole: bool = Field(True)
     apply: bool = Field(False, description="Apply shifts to misaligned/selected curves")
-    shift_mode: Literal["bulk", "dynamic"] = Field("bulk")
+    shift_mode: Literal["auto", "hybrid", "bulk", "dynamic", "tie_points"] = Field(
+        "auto"
+    )
     curves_to_shift: Optional[List[str]] = Field(None)
     manual_shifts: Optional[Dict[str, float]] = Field(None)
+    per_curve_modes: Optional[
+        Dict[str, Literal["auto", "hybrid", "bulk", "dynamic", "tie_points"]]
+    ] = Field(None)
+    manual_tie_points: Optional[Dict[str, List[Tuple[float, float]]]] = Field(
+        None,
+        description="Per-curve piecewise-linear (source_depth, reference_depth) tie-point knots",
+    )
+    linked_groups: Optional[Dict[str, str]] = Field(
+        None,
+        description="Optional {slave_curve: master_curve} toolstring links sharing one shift profile",
+    )
+    max_strain_pct: float = Field(
+        8.0,
+        gt=0,
+        le=50.0,
+        description="Maximum allowed dynamic stretch/squeeze strain (%)",
+    )
+    use_ori_source: bool = Field(
+        True,
+        description="Resample idempotently from <CURVE>_ORI when present to avoid double-interpolation",
+    )
 
 
 class WorkspaceStratNormalizationRequest(BaseModel):
@@ -33851,7 +33875,14 @@ def workspace_depth_alignment(
     When ``req.apply`` is True, original unshifted curves are backed up to ``<CURVE>_ORI``
     (unless ``<CURVE>_ORI`` already exists) before writing bulk or dynamic depth shifts.
     """
-    from quick_pp.depth_alignment import apply_depth_alignment, evaluate_depth_alignment
+    from quick_pp.depth_alignment import (
+        DepthInversionError,
+        _build_monotonic_shift_profile,
+        _build_tie_point_shift_profile,
+        _resample_shifted_curve,
+        apply_depth_alignment,
+        evaluate_depth_alignment,
+    )
 
     try:
         df = _get_filtered_well_df(
@@ -33896,12 +33927,28 @@ def workspace_depth_alignment(
             if req.manual_shifts
             else None
         )
+        tie_points_scaled = (
+            {
+                str(k).upper(): [
+                    (float(p[0]) * unit_scale, float(p[1]) * unit_scale) for p in pts
+                ]
+                for k, pts in req.manual_tie_points.items()
+                if pts
+            }
+            if req.manual_tie_points
+            else None
+        )
         shifted_df, applied_info = apply_depth_alignment(
             df,
             report,
             curves_to_shift=req.curves_to_shift,
             mode=req.shift_mode,
             manual_shifts=manual_scaled,
+            per_curve_modes=req.per_curve_modes,
+            manual_tie_points=tie_points_scaled,
+            linked_groups=req.linked_groups,
+            max_strain_pct=float(req.max_strain_pct),
+            use_ori_source=bool(req.use_ori_source),
         )
 
         out_cols = list(applied_info.keys())
@@ -33937,7 +33984,8 @@ def workspace_depth_alignment(
                     _update_in_memory_well_cache(project_id, well_name, ori_df)
 
             # Re-interpolate shifted curves using full_df source samples when available
-            # so shifting across filtered-zone boundaries does not introduce edge NaNs.
+            # so shifting across filtered-zone boundaries does not introduce edge NaNs
+            # and internal unlogged gaps are never bridged.
             out_df = shifted_df[["DEPTH"] + out_cols].copy()
             if not full_df.empty and "DEPTH" in full_df.columns:
                 full_d = pd.to_numeric(full_df["DEPTH"], errors="coerce").to_numpy(
@@ -33946,52 +33994,56 @@ def workspace_depth_alignment(
                 sub_d = pd.to_numeric(df["DEPTH"], errors="coerce").to_numpy(
                     dtype=float
                 )
-                for col in out_cols:
-                    if col not in full_df.columns:
-                        continue
-                    full_v = pd.to_numeric(full_df[col], errors="coerce").to_numpy(
-                        dtype=float
-                    )
-                    valid_fv = np.isfinite(full_d) & np.isfinite(full_v)
-                    if valid_fv.sum() < 2:
-                        continue
-                    info = applied_info[col]
-                    if info["mode"] == "dynamic":
-                        # Map dynamic shift profile from sub_d onto full_d
-                        diag = next(
-                            (
-                                r
-                                for r in (report.get("curves") or [])
-                                if r["curve"] == col
-                            ),
-                            None,
-                        )
-                        if diag and len(diag.get("windows") or []) >= 2:
-                            from quick_pp.depth_alignment import (
-                                _build_monotonic_shift_profile,
-                            )
+                diag_by_curve = {
+                    str(r["curve"]).upper(): r for r in (report.get("curves") or [])
+                }
 
-                            shift_full = _build_monotonic_shift_profile(
-                                full_d[valid_fv],
+                def _full_shift_vector_for(
+                    target_col: str, info_row: Dict[str, Any]
+                ) -> np.ndarray:
+                    eff_col = info_row.get("linked_to") or target_col
+                    raw_mode = str(info_row.get("mode") or "bulk")
+                    base_mode = (
+                        raw_mode.split(":", 1)[1] if ":" in raw_mode else raw_mode
+                    )
+                    if (
+                        base_mode == "tie_points"
+                        and tie_points_scaled
+                        and eff_col in tie_points_scaled
+                    ):
+                        s_vec, _ = _build_tie_point_shift_profile(
+                            full_d, tie_points_scaled[eff_col]
+                        )
+                        return s_vec
+                    if base_mode in ("dynamic", "hybrid_dynamic"):
+                        diag = diag_by_curve.get(eff_col)
+                        if diag and len(diag.get("windows") or []) >= 2:
+                            return _build_monotonic_shift_profile(
+                                full_d,
                                 diag["windows"],
                                 fallback_shift=float(diag.get("suggested_shift", 0.0)),
+                                max_strain_pct=float(req.max_strain_pct),
                             )
-                        else:
-                            shift_full = np.full(
-                                int(valid_fv.sum()), float(info["mean_shift"])
-                            )
-                    else:
-                        shift_full = np.full(
-                            int(valid_fv.sum()), float(info["mean_shift"])
-                        )
-                    warped_d = full_d[valid_fv] + shift_full
-                    order = np.argsort(warped_d, kind="stable")
-                    out_df[col] = np.interp(
-                        sub_d,
-                        warped_d[order],
-                        full_v[valid_fv][order],
-                        left=np.nan,
-                        right=np.nan,
+                    return np.full(
+                        full_d.size, float(info_row["mean_shift"]), dtype=float
+                    )
+
+                for col in out_cols:
+                    src_col = (
+                        f"{col}_ORI"
+                        if (req.use_ori_source and f"{col}_ORI" in full_df.columns)
+                        else col
+                    )
+                    if src_col not in full_df.columns:
+                        continue
+                    full_v = pd.to_numeric(full_df[src_col], errors="coerce").to_numpy(
+                        dtype=float
+                    )
+                    if int((np.isfinite(full_d) & np.isfinite(full_v)).sum()) < 2:
+                        continue
+                    shift_full = _full_shift_vector_for(col, applied_info[col])
+                    out_df[col] = _resample_shifted_curve(
+                        sub_d, full_d, full_v, shift_full
                     )
 
             saved_rows = 0
@@ -34093,6 +34145,8 @@ def workspace_depth_alignment(
             "ori_curves": [],
             "alignment": report,
         }
+    except DepthInversionError:
+        raise
     except Exception as e:
         raise HTTPException(
             status_code=400, detail=f"Depth alignment QC failed: {e}"

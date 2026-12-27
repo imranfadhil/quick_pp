@@ -37,7 +37,13 @@
 	import { selectSpliceInterval, type SpliceInterval } from '$lib/utils/spliceIntervals';
 	import { salinityFromRmf } from '$lib/utils/fluidUnits';
 	import { parseHeaderWaterDepthMeters, syncHeaderToEnvParams } from '$lib/utils/envCorrQc';
-	import { computeDepthAlignmentQcSummary } from '$lib/utils/depthAlignmentQc';
+	import {
+		buildDefaultToolstringLinks,
+		computeDepthAlignmentQcSummary,
+		seedInterLogTiePoints,
+		type DepthAlignShiftMode
+	} from '$lib/utils/depthAlignmentQc';
+	import { analyzeTiePointSegments } from '$lib/utils/coreDepthShift';
 	import DepthIntervalTrimPanel, {
 		type TrimSeedRequest
 	} from '$lib/components/modules/DepthIntervalTrimPanel.svelte';
@@ -1914,9 +1920,11 @@
 		})
 	);
 
-	// Auto-select OFF_DEPTH / MINOR curves unless explicitly toggled by the user
+	// Auto-select OFF_DEPTH / MINOR curves (or curves with manual overrides / tie-points)
 	function isAlignCurveSelected(curve: string, status: string, conf: number): boolean {
 		if (curve in selectedAlignCurves) return selectedAlignCurves[curve];
+		if (curve in dap.manualShiftsM) return true;
+		if ((dap.manualTiePoints[curve]?.length ?? 0) > 0) return true;
 		return (status === 'OFF_DEPTH' || status === 'MINOR') && conf >= 0.35;
 	}
 
@@ -1930,10 +1938,168 @@
 			.map((r) => r.CURVE)
 	);
 
+	let defaultToolstringLinks = $derived(
+		buildDefaultToolstringLinks(
+			liveDepthAlign.rows.map((r) => r.CURVE),
+			dap.referenceCurve
+		)
+	);
+	let hasActiveToolstringLinks = $derived(Object.keys(dap.linkedGroups).length > 0);
+
+	function toggleToolstringLinks() {
+		if (hasActiveToolstringLinks) {
+			dap.linkedGroups = {};
+		} else {
+			dap.linkedGroups = { ...defaultToolstringLinks };
+		}
+	}
+
+	function effectiveCurveMode(curve: string): DepthAlignShiftMode {
+		return dap.perCurveModes[curve] ?? dap.shiftMode;
+	}
+
+	function cycleCurveMode(curve: string) {
+		const order: DepthAlignShiftMode[] = ['auto', 'bulk', 'dynamic', 'tie_points'];
+		const cur = effectiveCurveMode(curve);
+		const next = order[(order.indexOf(cur) + 1) % order.length];
+		const nextMap = { ...dap.perCurveModes };
+		if (next === dap.shiftMode) {
+			delete nextMap[curve];
+		} else {
+			nextMap[curve] = next;
+		}
+		dap.perCurveModes = nextMap;
+		if (next === 'tie_points') {
+			workbench.depthAlignFocusCurve = curve;
+			showManualTiePanel = true;
+		}
+	}
+
+	function setManualShiftDisplay(curve: string, rawVal: string) {
+		const trimmed = rawVal.trim();
+		const next = { ...dap.manualShiftsM };
+		if (!trimmed) {
+			delete next[curve];
+			dap.manualShiftsM = next;
+			return;
+		}
+		const parsed = Number(trimmed);
+		if (!Number.isFinite(parsed)) return;
+		next[curve] = depthDisplay.unit === 'ft' ? depthToMeters(parsed, 'ft') : parsed;
+		dap.manualShiftsM = next;
+	}
+
+	let showManualTiePanel = $state(false);
+	let activeTieCurve = $derived.by(() => {
+		const focus = workbench.depthAlignFocusCurve;
+		if (focus && liveDepthAlign.rows.some((r) => r.CURVE === focus)) return focus;
+		return liveDepthAlign.rows[0]?.CURVE ?? null;
+	});
+	let activeTiePoints = $derived(
+		activeTieCurve ? (dap.manualTiePoints[activeTieCurve] ?? []) : []
+	);
+	let activeTieSegments = $derived(
+		analyzeTiePointSegments(
+			activeTiePoints.map((p) => ({ coreDepth: p.sourceDepthM, logDepth: p.refDepthM }))
+		)
+	);
+	let activeTieWarnings = $derived(activeTieSegments.filter((s) => s.severity !== 'ok'));
+	let hasAnyTieInversion = $derived.by(() => {
+		for (const curve of activeAlignTargetList) {
+			const effM = effectiveCurveMode(curve);
+			const pts = dap.manualTiePoints[curve];
+			if (effM === 'tie_points' && pts && pts.length >= 2) {
+				const segs = analyzeTiePointSegments(
+					pts.map((p) => ({ coreDepth: p.sourceDepthM, logDepth: p.refDepthM }))
+				);
+				if (segs.some((s) => s.inverted || s.duplicateCore)) return true;
+			}
+		}
+		return false;
+	});
+
+	function seedTiePointsForActiveCurve() {
+		if (!activeTieCurve) return;
+		const row = liveDepthAlign.rows.find((r) => r.CURVE === activeTieCurve);
+		if (!row) return;
+		const seeded = seedInterLogTiePoints(row, 5, 0.35);
+		if (seeded.length === 0) {
+			alignStatusMsg = `No reliable windows found to seed tie-points for ${activeTieCurve}`;
+			return;
+		}
+		dap.manualTiePoints = { ...dap.manualTiePoints, [activeTieCurve]: seeded };
+		dap.perCurveModes = { ...dap.perCurveModes, [activeTieCurve]: 'tie_points' };
+		showManualTiePanel = true;
+		alignStatusMsg = `Seeded ${seeded.length} editable tie-points for ${activeTieCurve} from auto drift profile`;
+	}
+
+	function addBlankTiePoint() {
+		if (!activeTieCurve) return;
+		const row = liveDepthAlign.rows.find((r) => r.CURVE === activeTieCurve);
+		const existing = dap.manualTiePoints[activeTieCurve] ?? [];
+		const depths = wellData.curves['DEPT'] ?? wellData.curves['DEPTH'] ?? [];
+		const vis = wellData.visibleIndices;
+		const dTop = vis.length > 0 ? Number(depths[vis[0]] ?? 2000) : 2000;
+		const dBot = vis.length > 0 ? Number(depths[vis[vis.length - 1]] ?? dTop + 50) : dTop + 50;
+		const defaultRef =
+			existing.length === 0
+				? dTop + 0.25 * (dBot - dTop)
+				: Math.min(dBot, existing[existing.length - 1].refDepthM + 0.2 * (dBot - dTop));
+		const shiftM = row?.SHIFT_M ?? 0;
+		workbench.addLogAlignTiePoint(activeTieCurve, defaultRef - shiftM, defaultRef);
+	}
+
+	function updateTiePointDisplay(
+		idx: number,
+		field: 'sourceDepthM' | 'refDepthM',
+		rawVal: string
+	) {
+		if (!activeTieCurve) return;
+		const parsed = Number(rawVal);
+		if (!Number.isFinite(parsed)) return;
+		const meters = depthDisplay.unit === 'ft' ? depthToMeters(parsed, 'ft') : parsed;
+		const pts = [...(dap.manualTiePoints[activeTieCurve] ?? [])];
+		if (!pts[idx]) return;
+		pts[idx] = { ...pts[idx], [field]: Number(meters.toFixed(3)) };
+		dap.manualTiePoints = { ...dap.manualTiePoints, [activeTieCurve]: pts };
+	}
+
+	function removeTiePoint(idx: number) {
+		if (!activeTieCurve) return;
+		const pts = (dap.manualTiePoints[activeTieCurve] ?? []).filter((_, i) => i !== idx);
+		const nextMap = { ...dap.manualTiePoints };
+		if (pts.length === 0) {
+			delete nextMap[activeTieCurve];
+		} else {
+			nextMap[activeTieCurve] = pts;
+		}
+		dap.manualTiePoints = nextMap;
+	}
+
+	function clearTiePointsForActiveCurve() {
+		if (!activeTieCurve) return;
+		const nextMap = { ...dap.manualTiePoints };
+		delete nextMap[activeTieCurve];
+		dap.manualTiePoints = nextMap;
+		if (dap.perCurveModes[activeTieCurve] === 'tie_points') {
+			const nextModes = { ...dap.perCurveModes };
+			delete nextModes[activeTieCurve];
+			dap.perCurveModes = nextModes;
+		}
+		if (workbench.logAlignTiePick.active && workbench.logAlignTiePick.targetCurve === activeTieCurve) {
+			workbench.cancelLogAlignTiePick();
+		}
+	}
+
 	$effect(() => {
 		wellData.wellLoadGeneration;
 		selectedAlignCurves = {};
 		alignStatusMsg = null;
+		dap.perCurveModes = {};
+		dap.manualShiftsM = {};
+		dap.manualTiePoints = {};
+		dap.linkedGroups = {};
+		workbench.cancelLogAlignTiePick();
 	});
 
 	async function runDepthAlignment(applyShifts: boolean = false, persist: boolean = false) {
@@ -1942,10 +2108,28 @@
 			wellData.lastError = 'Select at least one misaligned curve to depth-shift.';
 			return;
 		}
+		if (applyShifts && hasAnyTieInversion) {
+			wellData.lastError =
+				'Fix depth inversions or duplicate depths in manual tie-points before applying.';
+			return;
+		}
 		wellData.isCalculating = true;
 		wellData.lastError = null;
 		alignStatusMsg = null;
 		try {
+			const manualShiftsPayload =
+				Object.keys(dap.manualShiftsM).length > 0 ? dap.manualShiftsM : null;
+			const perCurveModesPayload =
+				Object.keys(dap.perCurveModes).length > 0 ? dap.perCurveModes : null;
+			const manualTiePayload: Record<string, Array<[number, number]>> = {};
+			for (const [k, pts] of Object.entries(dap.manualTiePoints)) {
+				if (pts.length > 0) {
+					manualTiePayload[k] = pts.map((p) => [p.sourceDepthM, p.refDepthM]);
+				}
+			}
+			const linkedGroupsPayload =
+				Object.keys(dap.linkedGroups).length > 0 ? dap.linkedGroups : null;
+
 			const res = await postJson<any>(
 				`/quick_pp/workspace/projects/${encodeURIComponent(workbench.projectId)}/wells/${encodeURIComponent(workbench.wellId)}/depth_alignment`,
 				{
@@ -1957,6 +2141,13 @@
 					exclude_badhole: dap.excludeBadhole,
 					apply: applyShifts,
 					shift_mode: dap.shiftMode,
+					per_curve_modes: perCurveModesPayload,
+					manual_shifts: manualShiftsPayload,
+					manual_tie_points:
+						Object.keys(manualTiePayload).length > 0 ? manualTiePayload : null,
+					linked_groups: linkedGroupsPayload,
+					max_strain_pct: dap.maxStrainPct,
+					use_ori_source: true,
 					curves_to_shift: applyShifts ? activeAlignTargetList : null,
 					min_depth: workbench.depthFilter?.min ?? null,
 					max_depth: workbench.depthFilter?.max ?? null,
@@ -5153,15 +5344,17 @@
 			<div
 				class="mb-1.5 rounded-xs bg-[var(--bg-subtle)] px-2 py-1 text-[10px] leading-snug text-[var(--text-secondary)]"
 			>
-				Gap-masked bed-boundary gradient (<span class="mono-num">|∂f/∂z|</span>) cross-correlation
-				detects bulk off-depth logging runs and sliding-window cable stretch before environmental
-				corrections, invasion inversion, or thin-bed deconvolution. Originals are backed up to
-				<span class="mono-num">*_ORI</span>.
+				Two-stage bulk + residual dynamic bed-boundary (<span class="mono-num">|∂f/∂z|</span>)
+				alignment with optional toolstring linking and manual tie-points. Resampling preserves
+				unlogged gaps and backs up originals to <span class="mono-num">*_ORI</span>.
 			</div>
 
 			<div class="grid grid-cols-[1fr_132px] items-center gap-x-2 py-0.5">
-				<span class="text-xs font-medium text-[var(--text-primary)]">Reference Curve</span>
+				<label for="da-ref-curve" class="text-xs font-medium text-[var(--text-primary)]">
+					Reference Curve
+				</label>
 				<select
+					id="da-ref-curve"
 					bind:value={dap.referenceCurve}
 					class="h-7 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 py-0 text-xs font-medium text-[var(--text-primary)]"
 				>
@@ -5181,7 +5374,7 @@
 					step={depthDisplay.unit === 'ft' ? 1 : 0.5}
 					decimals={1}
 				/>
-				<div class="flex flex-col justify-center">
+				<div class="flex flex-col justify-center gap-1">
 					<label
 						class="flex cursor-pointer items-center gap-1.5 text-[10.5px] font-medium text-[var(--text-primary)]"
 					>
@@ -5192,6 +5385,20 @@
 						/>
 						<span>Mask BADHOLE</span>
 					</label>
+					{#if Object.keys(defaultToolstringLinks).length > 0}
+						<label
+							class="flex cursor-pointer items-center gap-1.5 text-[10.5px] font-medium text-[var(--text-primary)]"
+							title="Link co-recorded toolstring curves (NPHI/PEF → RHOB, RM/RXO → RT, DTS → DTC) so they share one identical shift profile"
+						>
+							<input
+								type="checkbox"
+								checked={hasActiveToolstringLinks}
+								onchange={toggleToolstringLinks}
+								class="h-3.5 w-3.5 rounded-xs border-[var(--border-hairline)] text-[var(--accent-primary)]"
+							/>
+							<span>Link Toolstrings</span>
+						</label>
+					{/if}
 				</div>
 			</div>
 
@@ -5203,7 +5410,7 @@
 							<th class="py-0.5 text-left font-medium">Curve</th>
 							<th
 								class="py-0.5 text-right font-medium"
-								title="Suggested depth shift (+Down / −Up) to align with {liveDepthAlign.referenceCurve}"
+								title="Suggested or manual override Δz (+Down / −Up) to align with {liveDepthAlign.referenceCurve}"
 							>
 								Δz ({depthDisplay.unit})
 							</th>
@@ -5211,10 +5418,13 @@
 								class="py-0.5 text-right font-medium"
 								title="95th percentile local sliding-window drift"
 							>
-								P95 Drift
+								P95
 							</th>
-							<th class="py-0.5 text-right font-medium" title="Correlation confidence (0–1)">
-								Conf
+							<th
+								class="py-0.5 text-center font-medium"
+								title="Per-curve shift mode (click badge to cycle Auto / Bulk / Dyn / Tie-Pts)"
+							>
+								Mode
 							</th>
 							<th class="py-0.5 text-right font-medium">Status</th>
 						</tr>
@@ -5222,6 +5432,10 @@
 					<tbody>
 						{#each liveDepthAlign.rows as r (r.CURVE)}
 							{@const checked = isAlignCurveSelected(r.CURVE, r.STATUS, r.CONFIDENCE)}
+							{@const cMode = effectiveCurveMode(r.CURVE)}
+							{@const linkedMaster = dap.linkedGroups[r.CURVE]}
+							{@const manualValM = dap.manualShiftsM[r.CURVE]}
+							{@const tieCount = dap.manualTiePoints[r.CURVE]?.length ?? 0}
 							<tr
 								class="cursor-pointer border-t border-[var(--border-hairline)] hover:bg-[var(--bg-subtle)] {workbench.depthAlignFocusCurve ===
 								r.CURVE
@@ -5238,6 +5452,7 @@
 								<td class="py-0.5" onclick={(e) => e.stopPropagation()}>
 									<input
 										type="checkbox"
+										aria-label="Select {r.CURVE} for depth alignment"
 										{checked}
 										onchange={() => toggleAlignCurve(r.CURVE, checked)}
 										class="h-3 w-3 rounded-2xs border-[var(--border-hairline)]"
@@ -5254,20 +5469,71 @@
 										</span>
 									{/if}
 								</td>
-								<td
-									class="mono-num py-0.5 text-right {r.STATUS === 'OFF_DEPTH'
-										? 'font-bold text-red-700'
-										: r.STATUS === 'MINOR'
-											? 'font-semibold text-amber-700'
-											: 'text-[var(--text-primary)]'}"
-								>
-									{r.SHIFT_DISPLAY >= 0 ? '+' : ''}{r.SHIFT_DISPLAY}
+								<td class="py-0.5 text-right" onclick={(e) => e.stopPropagation()}>
+									<input
+										type="number"
+										step="0.05"
+										aria-label="Manual depth shift override for {r.CURVE} ({depthDisplay.unit})"
+										value={manualValM !== undefined
+											? Number(
+													(depthDisplay.unit === 'ft'
+														? depthFromMeters(manualValM, 'ft')
+														: manualValM
+													).toFixed(2)
+												)
+											: ''}
+										placeholder={`${r.SHIFT_DISPLAY >= 0 ? '+' : ''}${r.SHIFT_DISPLAY}`}
+										onchange={(e) =>
+											setManualShiftDisplay(r.CURVE, (e.currentTarget as HTMLInputElement).value)}
+										title={manualValM !== undefined
+											? 'Manual constant Δz override active (clear to revert to auto)'
+											: `Auto-detected Δz (${r.SHIFT_DISPLAY >= 0 ? '+' : ''}${r.SHIFT_DISPLAY} ${depthDisplay.unit}). Type a value to override.`}
+										class="mono-num h-4.5 w-13 rounded-2xs border px-1 text-right text-[9.5px] {manualValM !==
+										undefined
+											? 'border-blue-400 bg-blue-50 font-semibold text-blue-800'
+											: r.STATUS === 'OFF_DEPTH'
+												? 'border-transparent bg-transparent font-bold text-red-700 hover:border-[var(--border-hairline)]'
+												: r.STATUS === 'MINOR'
+													? 'border-transparent bg-transparent font-semibold text-amber-700 hover:border-[var(--border-hairline)]'
+													: 'border-transparent bg-transparent text-[var(--text-primary)] hover:border-[var(--border-hairline)]'}"
+									/>
 								</td>
 								<td class="mono-num py-0.5 text-right text-[var(--text-secondary)]">
 									{r.P95_DRIFT_DISPLAY}{r.VARIABLE_DRIFT ? ' ↕' : ''}
 								</td>
-								<td class="mono-num py-0.5 text-right text-[var(--text-secondary)]">
-									{r.CONFIDENCE.toFixed(2)}
+								<td class="py-0.5 text-center" onclick={(e) => e.stopPropagation()}>
+									{#if linkedMaster}
+										<span
+											class="rounded-2xs bg-indigo-50 px-1 py-0.2 text-[8px] font-semibold text-indigo-700"
+											title="Linked to {linkedMaster} (shares identical shift vector)"
+										>
+											→{linkedMaster}
+										</span>
+									{:else}
+										<button
+											type="button"
+											onclick={() => cycleCurveMode(r.CURVE)}
+											title="Click to cycle per-curve mode (Auto → Bulk → Dynamic → Tie-Points)"
+											class="rounded-2xs border px-1 py-0.2 text-[8px] font-semibold {cMode ===
+											'tie_points'
+												? 'border-purple-300 bg-purple-50 text-purple-800'
+												: cMode === 'dynamic'
+													? 'border-blue-300 bg-blue-50 text-blue-800'
+													: cMode === 'bulk'
+														? 'border-slate-300 bg-slate-50 text-slate-700'
+														: 'border-emerald-200 bg-emerald-50/70 text-emerald-800'}"
+										>
+											{#if cMode === 'tie_points'}
+												Tie{tieCount > 0 ? `(${tieCount})` : ''}
+											{:else if cMode === 'dynamic'}
+												Dyn
+											{:else if cMode === 'bulk'}
+												Bulk
+											{:else}
+												Auto{r.RECOMMENDED_MODE === 'dynamic' ? '·D' : '·B'}
+											{/if}
+										</button>
+									{/if}
 								</td>
 								<td class="py-0.5 text-right">
 									<span
@@ -5294,17 +5560,20 @@
 					</tbody>
 				</table>
 
-				<div class="mt-1.5 flex items-center justify-between gap-2 text-[10px]">
-					<span class="font-medium text-[var(--text-secondary)]">Shift Mode:</span>
+				<div class="mt-1.5 flex items-center justify-between gap-1.5 text-[10px]">
+					<span class="font-medium text-[var(--text-secondary)]">Default Mode:</span>
 					<div
 						class="inline-flex rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)]"
 					>
-						{#each [['bulk', 'Bulk Constant', 'Apply constant bulk shift Δz to each selected curve'], ['dynamic', 'Dynamic Stretch', 'Apply monotonic sliding-window depth-shift profile Δz(z) for cable stretch / stick-slip']] as [sKey, sLbl, sTip]}
+						{#each [['auto', 'Auto', 'Per-curve hybrid: Bulk only when constant, Bulk + Residual Dynamic when variable cable stretch is detected'], ['bulk', 'Bulk', 'Apply constant bulk shift Δz to each selected curve'], ['dynamic', 'Bulk+Dyn', 'Apply two-stage bulk + strain-bounded residual dynamic profile Δz(z)'], ['tie_points', 'Tie-Pts', 'Apply manual piecewise-linear (source depth → ref depth) tie-points']] as [sKey, sLbl, sTip]}
 							<button
 								type="button"
 								title={sTip}
-								onclick={() => (dap.shiftMode = sKey as 'bulk' | 'dynamic')}
-								class="h-5 border-r border-[var(--border-hairline)] px-2 text-[9.5px] font-medium transition-colors last:border-r-0 {dap.shiftMode ===
+								onclick={() => {
+									dap.shiftMode = sKey as DepthAlignShiftMode;
+									if (sKey === 'tie_points') showManualTiePanel = true;
+								}}
+								class="h-5 border-r border-[var(--border-hairline)] px-1.5 text-[9.5px] font-medium transition-colors last:border-r-0 {dap.shiftMode ===
 								sKey
 									? 'bg-blue-600 font-semibold text-white'
 									: 'text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]'}"
@@ -5313,6 +5582,211 @@
 							</button>
 						{/each}
 					</div>
+				</div>
+
+				{#if dap.shiftMode === 'auto' || dap.shiftMode === 'dynamic'}
+					<div class="mt-1 flex items-center justify-between gap-2 text-[10px]">
+						<label for="da-max-strain" class="text-[var(--text-secondary)]">
+							Dynamic Max Strain Guardrail
+						</label>
+						<div class="flex items-center gap-1">
+							<input
+								id="da-max-strain"
+								type="number"
+								min="1"
+								max="25"
+								step="1"
+								bind:value={dap.maxStrainPct}
+								class="mono-num h-5 w-12 rounded-2xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1 text-right text-[10px]"
+							/>
+							<span class="text-[var(--text-muted)]">%</span>
+						</div>
+					</div>
+				{/if}
+
+				<div class="mt-1.5 border-t border-[var(--border-hairline)] pt-1.5">
+					<div class="flex items-center justify-between">
+						<button
+							type="button"
+							onclick={() => (showManualTiePanel = !showManualTiePanel)}
+							class="text-[10px] font-semibold text-[var(--accent-primary)] hover:underline"
+						>
+							{showManualTiePanel ? '▾' : '▸'} Manual Tie-Points ({activeTieCurve ?? '—'}{#if activeTiePoints.length > 0}: {activeTiePoints.length}{/if})
+						</button>
+						{#if activeTieCurve}
+							<button
+								type="button"
+								onclick={seedTiePointsForActiveCurve}
+								title="Seed editable tie-point knots from the auto-detected drift profile for {activeTieCurve}"
+								class="rounded-2xs border border-purple-200 bg-purple-50 px-1.5 py-0.5 text-[9px] font-semibold text-purple-800 hover:bg-purple-100"
+							>
+								Seed from Auto
+							</button>
+						{/if}
+					</div>
+
+					{#if showManualTiePanel && activeTieCurve}
+						<div class="mt-1.5 space-y-1.5 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-subtle)]/60 p-1.5">
+							<div class="flex items-center justify-between gap-1.5">
+								<select
+									aria-label="Target curve for manual inter-log tie-points"
+									value={activeTieCurve}
+									onchange={(e) => {
+										workbench.depthAlignFocusCurve = (e.currentTarget as HTMLSelectElement).value;
+									}}
+									class="h-5.5 rounded-2xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1 text-[10px] font-semibold text-[var(--text-primary)]"
+								>
+									{#each liveDepthAlign.rows as r (r.CURVE)}
+										<option value={r.CURVE}>{r.CURVE}</option>
+									{/each}
+								</select>
+
+								<div class="flex items-center gap-1">
+									<button
+										type="button"
+										onclick={() => {
+											if (
+												workbench.logAlignTiePick.active &&
+												workbench.logAlignTiePick.targetCurve === activeTieCurve
+											) {
+												workbench.cancelLogAlignTiePick();
+											} else {
+												workbench.startLogAlignTiePick(activeTieCurve);
+											}
+										}}
+										class="h-5.5 rounded-2xs border px-1.5 text-[9.5px] font-semibold {workbench.logAlignTiePick
+											.active && workbench.logAlignTiePick.targetCurve === activeTieCurve
+											? 'border-purple-600 bg-purple-600 text-white'
+											: 'border-purple-300 bg-white text-purple-800 hover:bg-purple-50'}"
+									>
+										{workbench.logAlignTiePick.active &&
+										workbench.logAlignTiePick.targetCurve === activeTieCurve
+											? 'Stop Pick'
+											: 'Pick on Track'}
+									</button>
+									<button
+										type="button"
+										onclick={addBlankTiePoint}
+										class="h-5.5 rounded-2xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 text-[9.5px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-subtle)]"
+									>
+										+ Row
+									</button>
+									{#if activeTiePoints.length > 0}
+										<button
+											type="button"
+											onclick={clearTiePointsForActiveCurve}
+											class="h-5.5 rounded-2xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 text-[9.5px] text-[var(--text-muted)] hover:text-red-700"
+										>
+											Clear
+										</button>
+									{/if}
+								</div>
+							</div>
+
+							{#if workbench.logAlignTiePick.active && workbench.logAlignTiePick.targetCurve === activeTieCurve}
+								<div class="rounded-2xs border border-purple-300 bg-purple-50 px-1.5 py-1 text-[9.5px] text-purple-900">
+									{#if workbench.logAlignTiePick.step === 'pick_ref' && workbench.logAlignTiePick.pendingSourceDepthM !== null}
+										Step 2/2: Source {activeTieCurve} picked at
+										<span class="mono-num font-semibold">
+											{fmtDepth(
+												depthFromMeters(workbench.logAlignTiePick.pendingSourceDepthM, depthDisplay.unit),
+												depthDisplay.unit
+											)}
+										</span>
+										— now click matching bed on <span class="font-semibold">{dap.referenceCurve}</span>.
+									{:else}
+										Step 1/2: Click a bed boundary on <span class="font-semibold">{activeTieCurve}</span>
+										in the log track, then click the matching depth on <span class="font-semibold">{dap.referenceCurve}</span>.
+									{/if}
+								</div>
+							{/if}
+
+							{#if activeTiePoints.length > 0}
+								<table class="w-full border-collapse text-[9.5px]">
+									<thead>
+										<tr class="text-[var(--text-muted)]">
+											<th class="py-0.5 text-left font-medium">{activeTieCurve} ({depthDisplay.unit})</th>
+											<th class="py-0.5 text-left font-medium">{dap.referenceCurve} ({depthDisplay.unit})</th>
+											<th class="py-0.5 text-right font-medium">Δz</th>
+											<th class="w-5 py-0.5"></th>
+										</tr>
+									</thead>
+									<tbody>
+										{#each activeTiePoints as tp, tpIdx (tpIdx)}
+											{@const srcDisp =
+												depthDisplay.unit === 'ft'
+													? depthFromMeters(tp.sourceDepthM, 'ft')
+													: tp.sourceDepthM}
+											{@const refDisp =
+												depthDisplay.unit === 'ft'
+													? depthFromMeters(tp.refDepthM, 'ft')
+													: tp.refDepthM}
+											{@const deltaDisp = refDisp - srcDisp}
+											<tr class="border-t border-[var(--border-hairline)]">
+												<td class="py-0.5 pr-1">
+													<input
+														type="number"
+														step="0.1"
+														aria-label="Tie point {tpIdx + 1} source depth ({depthDisplay.unit})"
+														value={Number(srcDisp.toFixed(2))}
+														onchange={(e) =>
+															updateTiePointDisplay(
+																tpIdx,
+																'sourceDepthM',
+																(e.currentTarget as HTMLInputElement).value
+															)}
+														class="mono-num h-5 w-full rounded-2xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1 text-[9.5px]"
+													/>
+												</td>
+												<td class="py-0.5 pr-1">
+													<input
+														type="number"
+														step="0.1"
+														aria-label="Tie point {tpIdx + 1} reference depth ({depthDisplay.unit})"
+														value={Number(refDisp.toFixed(2))}
+														onchange={(e) =>
+															updateTiePointDisplay(
+																tpIdx,
+																'refDepthM',
+																(e.currentTarget as HTMLInputElement).value
+															)}
+														class="mono-num h-5 w-full rounded-2xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1 text-[9.5px]"
+													/>
+												</td>
+												<td class="mono-num py-0.5 text-right text-[var(--text-secondary)]">
+													{deltaDisp >= 0 ? '+' : ''}{deltaDisp.toFixed(2)}
+												</td>
+												<td class="py-0.5 text-right">
+													<button
+														type="button"
+														aria-label="Remove tie point {tpIdx + 1}"
+														onclick={() => removeTiePoint(tpIdx)}
+														class="px-1 text-[10px] font-bold text-[var(--text-muted)] hover:text-red-700"
+													>
+														×
+													</button>
+												</td>
+											</tr>
+										{/each}
+									</tbody>
+								</table>
+							{:else}
+								<div class="text-[9.5px] text-[var(--text-muted)]">
+									No tie-points yet. Click <strong>Seed from Auto</strong>, <strong>Pick on Track</strong>, or <strong>+ Row</strong>.
+								</div>
+							{/if}
+
+							{#if activeTieWarnings.length > 0}
+								<div class="space-y-0.5 rounded-2xs border border-amber-300 bg-amber-50 px-1.5 py-1 text-[9px] text-amber-900">
+									{#each activeTieWarnings as w, wIdx (wIdx)}
+										<div class={w.severity === 'bad' ? 'font-semibold text-red-700' : ''}>
+											⚠ {w.warning}
+										</div>
+									{/each}
+								</div>
+							{/if}
+						</div>
+					{/if}
 				</div>
 			{/if}
 

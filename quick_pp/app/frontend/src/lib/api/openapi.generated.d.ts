@@ -15037,7 +15037,7 @@ export interface components {
         };
         /**
          * WorkspaceDepthAlignmentRequest
-         * @description Inter-log raw curve depth alignment QC and bulk/dynamic shift conditioning.
+         * @description Inter-log raw curve depth alignment QC and bulk/dynamic/hybrid/tie-point shift conditioning.
          */
         WorkspaceDepthAlignmentRequest: {
             /**
@@ -15058,9 +15058,26 @@ export interface components {
              * @description Optional fault block / compartment filter
              */
             fault_blocks?: string[] | null;
+            /**
+             * Linked Groups
+             * @description Optional {slave_curve: master_curve} toolstring links sharing one shift profile
+             */
+            linked_groups?: {
+                [key: string]: string;
+            } | null;
             /** Manual Shifts */
             manual_shifts?: {
                 [key: string]: number;
+            } | null;
+            /**
+             * Manual Tie Points
+             * @description Per-curve piecewise-linear (source_depth, reference_depth) tie-point knots
+             */
+            manual_tie_points?: {
+                [key: string]: [
+                    number,
+                    number
+                ][];
             } | null;
             /**
              * Max Depth
@@ -15074,10 +15091,20 @@ export interface components {
              */
             max_shift: number;
             /**
+             * Max Strain Pct
+             * @description Maximum allowed dynamic stretch/squeeze strain (%)
+             * @default 8
+             */
+            max_strain_pct: number;
+            /**
              * Min Depth
              * @description Minimum depth filter
              */
             min_depth?: number | null;
+            /** Per Curve Modes */
+            per_curve_modes?: {
+                [key: string]: "auto" | "hybrid" | "bulk" | "dynamic" | "tie_points";
+            } | null;
             /**
              * Pressure Systems
              * @description Optional pressure system filter
@@ -15097,19 +15124,25 @@ export interface components {
             save: boolean;
             /**
              * Shift Mode
-             * @default bulk
+             * @default auto
              * @enum {string}
              */
-            shift_mode: "bulk" | "dynamic";
+            shift_mode: "auto" | "hybrid" | "bulk" | "dynamic" | "tie_points";
             /**
              * Shift Unit
-             * @description Unit of max_shift, window_size, and manual_shifts
+             * @description Unit of max_shift, window_size, manual_shifts, and manual_tie_points
              * @default m
              * @enum {string}
              */
             shift_unit: "m" | "ft";
             /** Target Curves */
             target_curves?: string[] | null;
+            /**
+             * Use Ori Source
+             * @description Resample idempotently from <CURVE>_ORI when present to avoid double-interpolation
+             * @default true
+             */
+            use_ori_source: boolean;
             /**
              * Window Size
              * @description Sliding window height

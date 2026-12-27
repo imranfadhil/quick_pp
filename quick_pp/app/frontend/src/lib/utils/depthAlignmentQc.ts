@@ -14,10 +14,17 @@
 
 export type DepthAlignViewMode = 'drift' | 'correlogram';
 export type DepthAlignStatus = 'ALIGNED' | 'MINOR' | 'OFF_DEPTH' | 'LOW_SIGNAL';
+export type DepthAlignShiftMode = 'auto' | 'bulk' | 'dynamic' | 'tie_points';
+
+export interface InterLogTiePoint {
+	sourceDepthM: number;
+	refDepthM: number;
+}
 
 export interface DepthAlignWindowPoint {
 	depthM: number;
 	shiftM: number;
+	residualShiftM?: number;
 	shiftSamples: number;
 	peakCorr: number;
 	confidence: number;
@@ -26,6 +33,7 @@ export interface DepthAlignWindowPoint {
 export interface DepthAlignCurveRow {
 	CURVE: string;
 	REF_CURVE: string;
+	RECOMMENDED_MODE: 'bulk' | 'dynamic' | 'none';
 	SAMPLES: number;
 	SHIFT_M: number;
 	SHIFT_DISPLAY: number;
@@ -571,9 +579,30 @@ export function computeDepthAlignmentQcSummary(opts: ComputeDepthAlignOptions): 
 			}
 		}
 
+		// Two-stage bulk-first residual sliding-window drift profile
 		const windows: DepthAlignWindowPoint[] = [];
+		const bulkInt = Math.round(peak.lagSamples);
 		if (n >= winSamples) {
-			const winMaxLag = Math.min(maxLagSamples, Math.max(2, Math.floor(winSamples / 4)));
+			let shiftedTgtSig = useTgt.signal;
+			let shiftedTgtVal = useTgt.valid;
+			if (bulkInt !== 0) {
+				shiftedTgtSig = new Float64Array(n);
+				shiftedTgtVal = new Uint8Array(n);
+				if (bulkInt > 0 && bulkInt < n) {
+					shiftedTgtSig.set(useTgt.signal.subarray(0, n - bulkInt), bulkInt);
+					shiftedTgtVal.set(useTgt.valid.subarray(0, n - bulkInt), bulkInt);
+				} else if (bulkInt < 0 && -bulkInt < n) {
+					const kAbs = -bulkInt;
+					shiftedTgtSig.set(useTgt.signal.subarray(kAbs), 0);
+					shiftedTgtVal.set(useTgt.valid.subarray(kAbs), 0);
+				}
+			}
+
+			const resMaxLag = Math.min(
+				maxLagSamples,
+				Math.max(2, Math.floor(winSamples / 4)),
+				Math.max(3, Math.round(Math.max(1.0 / Math.max(dzM, 0.02), 0.5 * maxLagSamples)))
+			);
 			const starts: number[] = [];
 			for (let s = 0; s <= n - winSamples; s += stepSamples) starts.push(s);
 			if (starts[starts.length - 1] !== n - winSamples && n - winSamples - starts[starts.length - 1] >= Math.floor(stepSamples / 2)) {
@@ -584,9 +613,9 @@ export function computeDepthAlignmentQcSummary(opts: ComputeDepthAlignOptions): 
 				const wNcc = nccAtLags(
 					useRef.signal.subarray(st, en),
 					useRef.valid.subarray(st, en),
-					useTgt.signal.subarray(st, en),
-					useTgt.valid.subarray(st, en),
-					winMaxLag,
+					shiftedTgtSig.subarray(st, en),
+					shiftedTgtVal.subarray(st, en),
+					resMaxLag,
 					Math.max(12, Math.floor(winSamples / 4))
 				);
 				const wPeak = refinePeak(wNcc.lags, wNcc.corrs, wNcc.counts);
@@ -594,10 +623,13 @@ export function computeDepthAlignmentQcSummary(opts: ComputeDepthAlignOptions): 
 				const dCenterM =
 					0.5 *
 					((depthsMeters[validIdx[st]] as number) + (depthsMeters[validIdx[en - 1]] as number));
+				const totSamp = bulkInt + wPeak.lagSamples;
+				const resM = (totSamp - peak.lagSamples) * dzM;
 				windows.push({
 					depthM: Number(dCenterM.toFixed(3)),
-					shiftM: Number((wPeak.lagSamples * dzM).toFixed(4)),
-					shiftSamples: Number(wPeak.lagSamples.toFixed(2)),
+					shiftM: Number((totSamp * dzM).toFixed(4)),
+					residualShiftM: Number(resM.toFixed(4)),
+					shiftSamples: Number(totSamp.toFixed(2)),
 					peakCorr: wPeak.peakCorr,
 					confidence: wPeak.confidence
 				});
@@ -626,6 +658,13 @@ export function computeDepthAlignmentQcSummary(opts: ComputeDepthAlignOptions): 
 			status = 'MINOR';
 		}
 
+		const recommendedMode: 'bulk' | 'dynamic' | 'none' =
+			(status === 'OFF_DEPTH' || status === 'MINOR') && peak.confidence >= 0.35
+				? variableDrift && reliableWins.length >= 3
+					? 'dynamic'
+					: 'bulk'
+				: 'none';
+
 		const lagsM: number[] = [];
 		const corrsClean: number[] = [];
 		for (let i = 0; i < ncc.lags.length; i++) {
@@ -638,6 +677,7 @@ export function computeDepthAlignmentQcSummary(opts: ComputeDepthAlignOptions): 
 		rows.push({
 			CURVE: col,
 			REF_CURVE: effRef,
+			RECOMMENDED_MODE: recommendedMode,
 			SAMPLES: peak.samples,
 			SHIFT_M: Number(shiftM.toFixed(4)),
 			SHIFT_DISPLAY: Number((shiftM * toDisp).toFixed(3)),
@@ -1074,4 +1114,85 @@ export function buildDepthAlignmentQcPlot(opts: BuildDepthAlignPlotOptions): {
 	};
 
 	return { traces, layout, summary, activeTarget };
+}
+
+/**
+ * Convert an evaluated alignment row into editable (sourceDepthM, refDepthM) tie-points
+ * seeded from reliable sliding windows (or endpoints + bulk shift when windows are sparse).
+ */
+export function seedInterLogTiePoints(
+	row: DepthAlignCurveRow,
+	maxKnots: number = 5,
+	minConf: number = 0.4
+): InterLogTiePoint[] {
+	const reliable = (row.windows ?? [])
+		.filter((w) => w.confidence >= minConf && Number.isFinite(w.depthM) && Number.isFinite(w.shiftM))
+		.sort((a, b) => a.depthM - b.depthM);
+
+	if (reliable.length < 2) {
+		const allW = (row.windows ?? []).slice().sort((a, b) => a.depthM - b.depthM);
+		if (allW.length >= 2) {
+			const topD = allW[0].depthM;
+			const botD = allW[allW.length - 1].depthM;
+			return [
+				{
+					sourceDepthM: Number((topD - row.SHIFT_M).toFixed(3)),
+					refDepthM: Number(topD.toFixed(3))
+				},
+				{
+					sourceDepthM: Number((botD - row.SHIFT_M).toFixed(3)),
+					refDepthM: Number(botD.toFixed(3))
+				}
+			];
+		}
+		return [];
+	}
+
+	const k = Math.max(2, Math.min(Math.trunc(maxKnots), reliable.length));
+	const chosen: DepthAlignWindowPoint[] = [];
+	if (reliable.length <= k) {
+		chosen.push(...reliable);
+	} else {
+		const seenIdx = new Set<number>();
+		for (let i = 0; i < k; i++) {
+			const idx = Math.round((i * (reliable.length - 1)) / (k - 1));
+			if (!seenIdx.has(idx)) {
+				seenIdx.add(idx);
+				chosen.push(reliable[idx]);
+			}
+		}
+	}
+
+	return chosen.map((w) => ({
+		sourceDepthM: Number((w.depthM - w.shiftM).toFixed(3)),
+		refDepthM: Number(w.depthM.toFixed(3))
+	}));
+}
+
+/**
+ * Build default co-recorded wireline toolstring links ({slave: master}) among available
+ * curves so Density-Neutron (RHOB/NPHI/PEF), Resistivity Array (RT/RM/RXO), and Sonic
+ * (DTC/DTS) shift rigidly together without introducing spurious inter-curve crossovers.
+ */
+export function buildDefaultToolstringLinks(
+	availableCurves: readonly string[],
+	referenceCurve: string
+): Record<string, string> {
+	const avail = new Set(availableCurves.map((c) => c.trim().toUpperCase()));
+	const refUp = referenceCurve.trim().toUpperCase();
+	const groups: Array<{ master: string; slaves: string[] }> = [
+		{ master: 'RHOB', slaves: ['NPHI', 'PEF'] },
+		{ master: 'RT', slaves: ['RM', 'RXO'] },
+		{ master: 'DTC', slaves: ['DTS'] }
+	];
+	const links: Record<string, string> = {};
+	for (const g of groups) {
+		if (!avail.has(g.master) || g.master === refUp) continue;
+		for (const s of g.slaves) {
+			if (avail.has(s) && s !== refUp) {
+				links[s] = g.master;
+			}
+		}
+	}
+	return links;
 }
