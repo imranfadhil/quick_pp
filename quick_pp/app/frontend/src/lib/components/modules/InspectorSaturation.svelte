@@ -1239,9 +1239,7 @@
 				if (selectionMode) {
 					await wellData.saveModuleComputed('saturation', 'Saturation Saved ✓');
 				} else {
-					wellData.lastSavedMessage = 'Saturation Saved ✓';
-					void wellData.refreshStaleCurves();
-					void wellData.refreshCalcRunHistory();
+					await wellData.finalizeDirectPersist('saturation', 'Saturation Saved ✓');
 				}
 			}
 		} catch (e: any) {

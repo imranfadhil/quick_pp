@@ -3812,6 +3812,39 @@ class WellDataState {
 	}
 
 	/**
+	 * Finalize a direct backend-persisted calculation (e.g. `Re-run & Save` with `save: true`):
+	 * clears pending dirty state for the module, persists the UI parameter snapshot so settings
+	 * (such as HC correction parameters) survive well reload, and refreshes DAG staleness & run history.
+	 */
+	async finalizeDirectPersist(
+		moduleKey: string,
+		successLabel: string
+	): Promise<boolean> {
+		const pid = workbench.projectId;
+		const wid = workbench.wellId;
+		const nextPending = { ...this.pendingModuleCurves };
+		delete nextPending[moduleKey];
+		delete this.pendingModuleRowIndices[moduleKey];
+		this.pendingModuleCurves = nextPending;
+
+		const forceCurrent: ParamModuleKey[] = isParamModuleKey(moduleKey) ? [moduleKey] : [];
+		const paramsSaved =
+			forceCurrent.length > 0 ? await this.persistModuleParams([moduleKey], forceCurrent) : true;
+
+		if (paramsSaved) {
+			this.lastSavedMessage = successLabel;
+			if (wid) appStatus.success(successLabel, wid);
+		} else {
+			this.lastSavedMessage = `${successLabel.replace(/\s*✓$/, '')} (curves saved; parameters failed)`;
+		}
+		if (pid && wid) {
+			void this.refreshStaleCurves(pid, wid);
+			void this.refreshCalcRunHistory(pid, wid);
+		}
+		return paramsSaved;
+	}
+
+	/**
 	 * Refresh the list of downstream curves currently flagged STALE in the backend
 	 * CalcRun dependency DAG for the active well.
 	 */
