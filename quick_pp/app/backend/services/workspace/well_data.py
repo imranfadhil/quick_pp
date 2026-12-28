@@ -184,6 +184,8 @@ def workspace_well_bundle(
         raw_db_header: Dict[str, Any] = {}
         db_uwi: Optional[str] = None
         db_depth_uom: Optional[str] = None
+        db_calc_run_curves: set[str] = set()
+        db_edited_calc_run_curves: set[str] = set()
         try:
             with get_db() as session:
                 proj = db_objects.Project.load(session, project_id=project_id)
@@ -201,6 +203,45 @@ def workspace_well_bundle(
                         well_config = {**well_config, **well_obj._orm_well.config_data}
                     if isinstance(well_obj._orm_well.header_data, dict):
                         raw_db_header = dict(well_obj._orm_well.header_data)
+                    from quick_pp.core.curve_provenance import (
+                        EDIT_CALC_MODULES,
+                        RAW_INGEST_CALC_MODULES,
+                    )
+
+                    well_db_id = well_obj._orm_well.well_id
+                    run_mod_rows = (
+                        session.query(
+                            db_models.CalcRun.run_id, db_models.CalcRun.module
+                        )
+                        .filter(db_models.CalcRun.well_id == well_db_id)
+                        .all()
+                    )
+                    run_module_by_id = {
+                        str(rid): str(mod or "").strip().lower()
+                        for rid, mod in run_mod_rows
+                        if rid
+                    }
+                    curve_run_rows = (
+                        session.query(
+                            db_models.Curve.mnemonic,
+                            db_models.Curve.last_calc_run_id,
+                        )
+                        .filter(
+                            db_models.Curve.well_id == well_db_id,
+                            db_models.Curve.last_calc_run_id.isnot(None),
+                        )
+                        .all()
+                    )
+                    for mnem, rid in curve_run_rows:
+                        if not mnem or not rid:
+                            continue
+                        mod = run_module_by_id.get(str(rid), "")
+                        if mod in RAW_INGEST_CALC_MODULES:
+                            continue
+                        if mod in EDIT_CALC_MODULES:
+                            db_edited_calc_run_curves.add(str(mnem).strip().upper())
+                        else:
+                            db_calc_run_curves.add(str(mnem).strip().upper())
         except Exception:
             pass
         eph_cfg = _ephemeral_well_configs.get(
@@ -751,6 +792,29 @@ def workspace_well_bundle(
         core_samples_list.sort(key=lambda r: (r["depth"], r["sample_name"]))
         scal_pc_list.sort(key=lambda r: (r["depth"], r["sample_name"], r["pc"]))
 
+        # Detect shifted / stress- or Klinkenberg-corrected core curves from core samples
+        # and config so raw core stays RAW while shifted/corrected core moves to EDITED.
+        has_core_shift = bool(well_config.get("core_shift_applied")) or any(
+            abs(float(s.get("shift_m") or 0.0)) > 1e-6 for s in core_samples_list
+        )
+        if any(s.get("porosity_amb") is not None for s in core_samples_list):
+            db_edited_calc_run_curves.add("CPORE")
+        if any(s.get("perm_air") is not None for s in core_samples_list):
+            db_edited_calc_run_curves.add("CPERM")
+
+        from quick_pp.core.curve_provenance import classify_well_curves
+
+        curve_categories = classify_well_curves(
+            list(curves_map.keys()),
+            curve_provenance=well_header.get("curve_provenance"),
+            curve_lineage=well_header.get("curve_lineage")
+            if isinstance(well_header.get("curve_lineage"), list)
+            else None,
+            calc_run_curves=db_calc_run_curves,
+            edited_calc_run_curves=db_edited_calc_run_curves,
+            core_shift_applied=has_core_shift,
+        )
+
         return _sanitize_for_json(
             {
                 "project_id": project_id,
@@ -758,6 +822,7 @@ def workspace_well_bundle(
                 "row_count": col_payload.get("row_count", 0),
                 "columns": col_payload.get("columns", []),
                 "curves": curves_map,
+                "curve_categories": curve_categories,
                 "stats": stats,
                 "tops": tops,
                 "contacts": contacts,

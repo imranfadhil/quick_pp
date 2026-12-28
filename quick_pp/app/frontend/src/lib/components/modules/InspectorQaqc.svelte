@@ -23,7 +23,6 @@
 	import {
 		ALL_CALCULATED_CURVE_MNEMONICS,
 		CALCULATED_CURVE_GROUPS,
-		isCalculatedCurveMnemonic,
 		wellData,
 		type CalculatedCurveGroupKey,
 		type CurveEditOperation,
@@ -60,17 +59,18 @@
 
 	let curveList = $derived(wellData.availableCurves);
 
-	// Raw = as-loaded logs (incl. *_ORI backups); Edited = curves renamed or modified in place
-	// (e.g. RT renamed from RDEEP); Computed = derived petrophysical calculations & volumetrics.
+	// Raw = as-loaded logs & raw core (incl. *_ORI / *_UNSHIFTED / *_AMB / *_AIR backups);
+	// Edited = renamed, spliced, edited logs & shifted/corrected core;
+	// Computed = derived petrophysical calculations, multi-mineral, flags, fluid properties & upscaling.
 	let curveGroups = $derived.by(() => {
-		const calc = new Set(wellData.calculatedCurvesPresent);
 		const raw: string[] = [];
 		const edited: string[] = [];
 		const computed: string[] = [];
 		for (const c of curveList) {
-			if (calc.has(c) || isCalculatedCurveMnemonic(c)) {
+			const cat = wellData.classifyCurveCategory(c);
+			if (cat === 'computed') {
 				computed.push(c);
-			} else if (wellData.isCurveEdited(c).edited) {
+			} else if (cat === 'edited') {
 				edited.push(c);
 			} else {
 				raw.push(c);
@@ -82,19 +82,19 @@
 		{
 			key: 'raw',
 			label: 'Raw',
-			hint: 'Original logs as loaded from file, survey, or core (including _ORI backups)',
+			hint: 'Original logs and raw core measurements as loaded (including _ORI, _UNSHIFTED, _AMB, _AIR backups)',
 			curves: curveGroups.raw
 		},
 		{
 			key: 'edited',
-			label: 'Edited',
-			hint: 'Curves renamed or modified in place (e.g. RT renamed from RDEEP)',
+			label: 'Edited / Corrected',
+			hint: 'Renamed, spliced, edited logs and depth-shifted or stress/Klinkenberg-corrected core curves',
 			curves: curveGroups.edited
 		},
 		{
 			key: 'computed',
 			label: 'Computed',
-			hint: 'Derived petrophysical calculations, volumetrics, and synthetic models',
+			hint: 'Derived petrophysical calculations, multi-mineral outputs, flags, fluid properties, and upscaling',
 			curves: curveGroups.computed
 		}
 	]);

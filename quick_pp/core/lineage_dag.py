@@ -88,8 +88,11 @@ CURVE_TO_STAGE: Dict[str, str] = {
     "RHOB_NORM": "ENV_CORR",
     "NPHI_NORM": "ENV_CORR",
     "BADHOLE": "RECON",
+    "BADHOLE_DEWEIGHTED": "LITHO",
     "COAL_FLAG": "RECON",
+    "COAL_FLAG_BASE": "RECON",
     "TIGHT_FLAG": "RECON",
+    "TIGHT_FLAG_BASE": "RECON",
     "RHOB_RECON": "RECON",
     "NPHI_RECON": "RECON",
     "DTC_RECON": "RECON",
@@ -102,6 +105,9 @@ CURVE_TO_STAGE: Dict[str, str] = {
     "VSHALE": "VSH",
     "VSH_GR": "VSH",
     "VSH_ND": "VSH",
+    "IGR": "VSH",
+    "GR_CLEAN_LINE": "VSH",
+    "GR_SHALE_LINE": "VSH",
     "VCLAY": "LITHO",
     "VSAND": "LITHO",
     "VSILT": "LITHO",
@@ -113,6 +119,12 @@ CURVE_TO_STAGE: Dict[str, str] = {
     "VCOAL": "LITHO",
     "VSH_SAND": "LITHO",
     "VCL_SAND": "LITHO",
+    "AVG_ERROR": "LITHO",
+    "CHI2_ERROR": "LITHO",
+    "MISFIT_RMS": "LITHO",
+    "MM_LOW_CONF": "LITHO",
+    "BVW_MM": "LITHO",
+    "OPTIMIZER_SUCCESS": "LITHO",
     # Porosity
     "RHOM": "POROSITY",
     "PHID": "POROSITY",
@@ -202,6 +214,7 @@ CURVE_TO_STAGE: Dict[str, str] = {
     "PAY_FLAGS": "RESSUM",
     "PAY_PROB": "RESSUM",
     "DZ_CELL": "RESSUM",
+    "CELL_ID": "UPSCALING",
     "PHIT_UPSCALED": "UPSCALING",
     "SW_UPSCALED": "UPSCALING",
     "PERM_KH_UPSCALED": "UPSCALING",
@@ -257,8 +270,12 @@ def get_stage_for_curve(curve_name: str) -> str:
         return "RESSUM"
     if key.endswith(("_ENV_CORR", "_NORM")):
         return "ENV_CORR"
-    if key.endswith(("_RECON", "_HC", "_ENH", "_IMP")):
+    if key.endswith(("_RECON", "_RECONSTRUCTED", "_HC", "_ENH", "_IMP")):
         return "RECON"
+    if key.endswith(("_FLAG_BASE", "_FLAG_RAW")):
+        return "RECON"
+    if key.startswith("HI_"):
+        return "POROSITY"
     if key.startswith("VSH") or key.startswith("VCL"):
         return "VSH"
     if key.startswith("PHI"):
