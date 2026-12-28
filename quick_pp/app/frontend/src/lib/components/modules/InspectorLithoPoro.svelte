@@ -2249,9 +2249,7 @@
 				if (selectionMode) {
 					await wellData.saveModuleComputed('litho-poro', 'Litho & Poro Saved ✓');
 				} else {
-					wellData.lastSavedMessage = 'Litho & Poro Saved ✓';
-					void wellData.refreshStaleCurves();
-					void wellData.refreshCalcRunHistory();
+					await wellData.finalizeDirectPersist('litho-poro', 'Litho & Poro Saved ✓');
 				}
 			}
 		} catch (e: any) {

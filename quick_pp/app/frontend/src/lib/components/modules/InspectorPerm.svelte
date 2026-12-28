@@ -480,9 +480,7 @@
 				if (selectionMode) {
 					await wellData.saveModuleComputed('perm', 'Permeability Saved ✓');
 				} else {
-					wellData.lastSavedMessage = 'Permeability Saved ✓';
-					void wellData.refreshStaleCurves();
-					void wellData.refreshCalcRunHistory();
+					await wellData.finalizeDirectPersist('perm', 'Permeability Saved ✓');
 				}
 			}
 		} catch (e: any) {

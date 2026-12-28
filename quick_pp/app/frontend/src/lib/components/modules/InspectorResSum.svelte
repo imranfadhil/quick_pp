@@ -526,9 +526,7 @@
 				if (selectionMode) {
 					await wellData.saveModuleComputed('ressum', 'Pay Flags Saved ✓');
 				} else {
-					wellData.lastSavedMessage = 'Pay Flags Saved ✓';
-					void wellData.refreshStaleCurves();
-					void wellData.refreshCalcRunHistory();
+					await wellData.finalizeDirectPersist('ressum', 'Pay Flags Saved ✓');
 				}
 			}
 		} catch (e: any) {
