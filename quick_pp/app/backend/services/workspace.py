@@ -5294,7 +5294,27 @@ class WorkspaceThomasStieberRequest(WorkspaceFilterBase, QcWeightedInputsMixin):
     )
     use_existing_phit_vsh: bool = Field(
         True,
-        description="Use existing evaluated PHIT and VCLAY/VSHALE curves if present",
+        description="Use existing evaluated PHIT and Vshale/Vclay curves if present",
+    )
+    vsh_source: Literal["auto", "vsh_gr", "vshale", "vclay", "vclay_norm"] = Field(
+        "auto",
+        description=(
+            "Shale volume basis for Thomas-Stieber (1975) partitioning: "
+            "'auto' (VSH_GR -> VSHALE -> VCLAY -> NPHI/RHOB), "
+            "'vsh_gr' (independent GR/CGR wet-shale VSH_GR), "
+            "'vshale' (SSC VCLAY+VSILT or bulk VSHALE), "
+            "'vclay' (raw dry clay VCLAY), or "
+            "'vclay_norm' (shale-normalized VCLAY / VCLAY_shale)."
+        ),
+    )
+    vclay_shale_endpoint: Optional[float] = Field(
+        None,
+        gt=0.05,
+        le=1.0,
+        description=(
+            "Optional pure-shale dry clay fraction VCLAY_shale (v/v) used when "
+            "vsh_source='vclay_norm'. When omitted, auto-estimated from P95 of valid VCLAY."
+        ),
     )
     dry_sand_poro: float = Field(0.28, description="Clean sand endpoint porosity (v/v)")
     dry_shale_poro: float = Field(
@@ -5337,7 +5357,15 @@ class WorkspaceThomasStieberRequest(WorkspaceFilterBase, QcWeightedInputsMixin):
     )
     vclay: Optional[List[Optional[float]]] = Field(
         None,
-        description="Optional client-side VCLAY/VSHALE array override aligned to client_depths",
+        description="Optional client-side VCLAY array override aligned to client_depths",
+    )
+    vshale: Optional[List[Optional[float]]] = Field(
+        None,
+        description="Optional client-side VSHALE array override aligned to client_depths",
+    )
+    vsh_gr: Optional[List[Optional[float]]] = Field(
+        None,
+        description="Optional client-side VSH_GR array override aligned to client_depths",
     )
     coal_flag: Optional[List[Optional[float]]] = Field(
         None,
@@ -14749,6 +14777,8 @@ def workspace_thomas_stieber(
             for arr_vals, col_name in (
                 (req.phit, "PHIT"),
                 (req.vclay, "VCLAY"),
+                (req.vshale, "VSHALE"),
+                (req.vsh_gr, "VSH_GR"),
                 (req.coal_flag, "COAL_FLAG"),
                 (req.tight_flag, "TIGHT_FLAG"),
                 (req.badhole_flag, "BADHOLE"),
@@ -14828,55 +14858,6 @@ def workspace_thomas_stieber(
             fluid_point=req.fluid_point,
         )
 
-        has_existing = (
-            req.use_existing_phit_vsh
-            and not req.use_enhanced_logs
-            and "PHIT" in df.columns
-            and ("VCLAY" in df.columns or "VSHALE" in df.columns)
-        )
-
-        phit_s = (
-            pd.to_numeric(df["PHIT"], errors="coerce")
-            if "PHIT" in df.columns
-            else pd.Series(np.nan, index=df.index, dtype=float)
-        )
-        vclay_col = (
-            "VCLAY"
-            if "VCLAY" in df.columns
-            else ("VSHALE" if "VSHALE" in df.columns else None)
-        )
-        vclay_bulk_s = (
-            pd.to_numeric(df[vclay_col], errors="coerce")
-            if vclay_col is not None
-            else pd.Series(np.nan, index=df.index, dtype=float)
-        )
-
-        if not has_existing or not (phit_s.notna() & vclay_bulk_s.notna()).any():
-            nphi, rhob = _select_nphi_rhob(
-                df,
-                use_hc_corrected=req.use_hc_corrected,
-                use_enhanced=req.use_enhanced_logs,
-                use_imputed=bool(getattr(req, "use_imputed_logs", False)),
-            )
-            valid_nd = nphi.notna() & rhob.notna()
-            if not valid_nd.any():
-                raise ValueError(
-                    "No valid PHIT/VCLAY or NPHI/RHOB pairs found in the selected interval"
-                )
-            _, vsh_tb, phit_tb, _, _, _, _, _, _, _ = tb.estimate_litho_poro(
-                nphi[valid_nd].to_numpy(dtype=float),
-                rhob[valid_nd].to_numpy(dtype=float),
-            )
-            phit_s.loc[valid_nd] = np.clip(np.asarray(phit_tb, dtype=float), 0.0, 0.5)
-            vsh_norm_nd = np.clip(np.asarray(vsh_tb, dtype=float), 0.0, 1.0)
-            vclay_bulk_s.loc[valid_nd] = vsh_norm_nd
-
-        valid_mask = phit_s.notna() & vclay_bulk_s.notna()
-        if not valid_mask.any():
-            raise ValueError(
-                "No valid porosity and shale volume rows available for Thomas-Stieber estimation"
-            )
-
         # Coal is never a sand-shale rock: ALWAYS nullify Thomas-Stieber outputs on coal seams.
         coal_flag_mask = pd.Series(False, index=df.index, dtype=bool)
         for flag_col in ("COAL_FLAG", "VCOAL"):
@@ -14895,6 +14876,132 @@ def workspace_thomas_stieber(
                 badhole_flag_mask = badhole_flag_mask | (
                     pd.to_numeric(df[flag_col], errors="coerce").fillna(0.0) >= 0.5
                 )
+        excluded_flag_mask = (
+            coal_flag_mask | tight_flag_mask | badhole_flag_mask
+            if req.exclude_coal_badhole
+            else coal_flag_mask
+        )
+
+        phit_s = (
+            pd.to_numeric(df["PHIT"], errors="coerce")
+            if "PHIT" in df.columns
+            else pd.Series(np.nan, index=df.index, dtype=float)
+        )
+
+        def _col_series(col: str) -> Optional[pd.Series]:
+            if col not in df.columns:
+                return None
+            s = pd.to_numeric(df[col], errors="coerce")
+            return s if s.notna().any() else None
+
+        vsh_source_req = str(getattr(req, "vsh_source", "auto") or "auto").lower()
+        vsh_source_used = "NPHI_RHOB"
+        vclay_shale_endpoint_used: Optional[float] = None
+        vclay_bulk_s = pd.Series(np.nan, index=df.index, dtype=float)
+
+        allow_existing = bool(req.use_existing_phit_vsh and not req.use_enhanced_logs)
+
+        if vsh_source_req == "vsh_gr":
+            s_gr = _col_series("VSH_GR")
+            if s_gr is None:
+                raise ValueError(
+                    "VSH_GR curve is required when vsh_source='vsh_gr'. "
+                    "Compute GR Vshale first or select another Vshale source."
+                )
+            vclay_bulk_s = s_gr.clip(0.0, 1.0)
+            vsh_source_used = "VSH_GR"
+        elif vsh_source_req == "vshale":
+            s_vsh = _col_series("VSHALE")
+            if s_vsh is None:
+                s_vcl = _col_series("VCLAY")
+                s_vsl = _col_series("VSILT")
+                if s_vcl is not None and s_vsl is not None:
+                    s_vsh = (s_vcl + s_vsl).clip(0.0, 1.0)
+            if s_vsh is None:
+                raise ValueError(
+                    "VSHALE (or VCLAY + VSILT) curve is required when vsh_source='vshale'. "
+                    "Compute Lithology first or select another Vshale source."
+                )
+            vclay_bulk_s = s_vsh.clip(0.0, 1.0)
+            vsh_source_used = "VSHALE"
+        elif vsh_source_req == "vclay":
+            s_vcl = _col_series("VCLAY")
+            if s_vcl is None:
+                raise ValueError(
+                    "VCLAY curve is required when vsh_source='vclay'. "
+                    "Compute Lithology first or select another Vshale source."
+                )
+            vclay_bulk_s = s_vcl.clip(0.0, 1.0)
+            vsh_source_used = "VCLAY"
+        elif vsh_source_req == "vclay_norm":
+            s_vcl = _col_series("VCLAY")
+            if s_vcl is None:
+                raise ValueError(
+                    "VCLAY curve is required when vsh_source='vclay_norm'. "
+                    "Compute Lithology first or select another Vshale source."
+                )
+            if req.vclay_shale_endpoint is not None:
+                vclay_sh_ep = float(req.vclay_shale_endpoint)
+            else:
+                clean_vcl = s_vcl.loc[s_vcl.notna() & ~excluded_flag_mask].to_numpy(
+                    dtype=float
+                )
+                if clean_vcl.size == 0:
+                    clean_vcl = s_vcl.dropna().to_numpy(dtype=float)
+                p95_vcl = (
+                    float(np.nanpercentile(clean_vcl, 95))
+                    if clean_vcl.size > 0
+                    else 1.0
+                )
+                vclay_sh_ep = float(np.clip(p95_vcl, 0.20, 1.0))
+            vclay_shale_endpoint_used = round(vclay_sh_ep, 4)
+            vclay_bulk_s = (s_vcl / vclay_sh_ep).clip(0.0, 1.0)
+            vsh_source_used = "VCLAY_NORM"
+        else:
+            # 'auto': prefer independent wet-shale VSH_GR -> whole shale VSHALE -> VCLAY
+            if allow_existing:
+                for cand_col in ("VSH_GR", "VSHALE", "VCLAY"):
+                    s_cand = _col_series(cand_col)
+                    if s_cand is not None and (phit_s.notna() & s_cand.notna()).any():
+                        vclay_bulk_s = s_cand.clip(0.0, 1.0)
+                        vsh_source_used = cand_col
+                        break
+
+        need_nd_fallback = (
+            not allow_existing or not (phit_s.notna() & vclay_bulk_s.notna()).any()
+        )
+        if need_nd_fallback:
+            nphi, rhob = _select_nphi_rhob(
+                df,
+                use_hc_corrected=req.use_hc_corrected,
+                use_enhanced=req.use_enhanced_logs,
+                use_imputed=bool(getattr(req, "use_imputed_logs", False)),
+            )
+            valid_nd = nphi.notna() & rhob.notna()
+            if not valid_nd.any():
+                raise ValueError(
+                    "No valid PHIT/Vshale or NPHI/RHOB pairs found in the selected interval"
+                )
+            _, vsh_tb, phit_tb, _, _, _, _, _, _, _ = tb.estimate_litho_poro(
+                nphi[valid_nd].to_numpy(dtype=float),
+                rhob[valid_nd].to_numpy(dtype=float),
+            )
+            if not phit_s.notna().any() or not allow_existing:
+                phit_s.loc[valid_nd] = np.clip(
+                    np.asarray(phit_tb, dtype=float), 0.0, 0.5
+                )
+            if vsh_source_req == "auto" and (
+                not vclay_bulk_s.notna().any() or not allow_existing
+            ):
+                vsh_norm_nd = np.clip(np.asarray(vsh_tb, dtype=float), 0.0, 1.0)
+                vclay_bulk_s.loc[valid_nd] = vsh_norm_nd
+                vsh_source_used = "NPHI_RHOB"
+
+        valid_mask = phit_s.notna() & vclay_bulk_s.notna()
+        if not valid_mask.any():
+            raise ValueError(
+                "No valid porosity and shale volume rows available for Thomas-Stieber estimation"
+            )
 
         excluded_coal_count = int((valid_mask & coal_flag_mask).sum())
         excluded_tight_count = (
@@ -14910,11 +15017,6 @@ def workspace_thomas_stieber(
             )
             if req.exclude_coal_badhole
             else 0
-        )
-        excluded_flag_mask = (
-            coal_flag_mask | tight_flag_mask | badhole_flag_mask
-            if req.exclude_coal_badhole
-            else coal_flag_mask
         )
         excluded_flag_count = int((valid_mask & excluded_flag_mask).sum())
         if excluded_flag_count > 0:
@@ -15432,6 +15534,8 @@ def workspace_thomas_stieber(
         cfg_patch: Dict[str, Any] = {
             "thomas_stieber_enabled": bool(n_valid > 0),
             "thomas_stieber_zone_mode": by_zone_mode,
+            "thomas_stieber_vsh_source": vsh_source_req,
+            "thomas_stieber_vclay_shale_endpoint": req.vclay_shale_endpoint,
         }
         if by_zone_mode and req.zone_params is not None:
             cfg_patch["thomas_stieber_zone_params"] = {
@@ -15476,6 +15580,9 @@ def workspace_thomas_stieber(
                 "triaxial_rv_curve": rv_col_resolved,
                 "triaxial_rh_curve": rh_col_resolved,
                 "triaxial_valid_count": int(triaxial_applied_mask.sum()),
+                "vsh_source_requested": vsh_source_req,
+                "vsh_source_used": vsh_source_used,
+                "vclay_shale_endpoint_used": vclay_shale_endpoint_used,
                 "lower_vertex_vsh": round(dry_sand_poro, 4),
                 "lower_vertex_phit": round(dry_sand_poro * dry_shale_poro, 4),
                 "upper_vertex_vsh": round(1.0 - dry_sand_poro, 4),
@@ -17315,10 +17422,9 @@ def workspace_porosity(
                 f"PHIT fell back to density/neutron on {phit_source_fallback_count} rows where primary source was unavailable."
             )
         poro_out_names = (
-            ["PHIT", "PHIE", "PHID"]
+            ["PHIT", "PHIE", "PHID", "PHIT_SH", "RHOM"]
             + list(vug_curves)
             + list(rho_fl_curves.keys())
-            + list(bh_recon_curves.keys())
         )
         poro_provenance = record_workspace_calc_provenance(
             project_id=project_id,
@@ -18697,7 +18803,9 @@ def workspace_permeability(
             params_used=perm_params_used,
             input_series=perm_inputs,
             output_series={"PERM": perm_s},
-            output_curve_names=[c for c in save_cols if c != "DEPTH"],
+            output_curve_names=[
+                c for c in save_cols if c not in ("DEPTH", "PHIT", "VCLAY", "VSILT")
+            ],
             units={
                 "PERM": "mD",
                 "porosity_curve": "v/v",
@@ -21333,7 +21441,9 @@ def workspace_saturation(
             params_used=sat_params_used,
             input_series=sat_inputs,
             output_series={"SWT": primary_swt, "SWE": primary_swe},
-            output_curve_names=[c for c in save_sat_cols if c != "DEPTH"],
+            output_curve_names=[
+                c for c in save_sat_cols if c not in ("DEPTH", "PHIT", "PHIE", "VCLAY")
+            ],
             units={
                 "rw_p50": "ohm·m",
                 "rwb_p50": "ohm·m",
@@ -22359,6 +22469,21 @@ def workspace_reservoir_summary(
                 "value": int(req.n_samples),
                 "origin": "user",
             }
+        ressum_out_names: List[str] = ["RES_FLAG", "PAY_FLAG"]
+        for c in flags_df.columns:
+            cu = str(c).strip().upper()
+            if cu and cu not in ("DEPTH", "ZONES") and cu not in ressum_out_names:
+                ressum_out_names.append(cu)
+        if req.include_upscaling and "step_df" in locals():
+            for c in step_df.columns:
+                cu = str(c).strip().upper()
+                if cu and cu not in ("DEPTH", "ZONES") and cu not in ressum_out_names:
+                    ressum_out_names.append(cu)
+        if req.include_uncertainty and "cpi_cols" in locals():
+            for c in cpi_cols:
+                cu = str(c).strip().upper()
+                if cu and cu not in ("DEPTH", "ZONES") and cu not in ressum_out_names:
+                    ressum_out_names.append(cu)
         response["provenance"] = record_workspace_calc_provenance(
             project_id=project_id,
             well_name=well_name,
@@ -22370,7 +22495,7 @@ def workspace_reservoir_summary(
             params_used=ressum_params_used,
             input_series=ressum_inputs,
             output_series={"RES_FLAG": res_flag, "PAY_FLAG": pay_flag},
-            output_curve_names=["RES_FLAG", "PAY_FLAG"],
+            output_curve_names=ressum_out_names,
             units={
                 "vsh_cutoff": "v/v",
                 "phi_cutoff": "v/v",
@@ -29979,7 +30104,7 @@ class WorkspaceEnvCorrectionRequest(WorkspaceFilterBase):
 
 
 class WorkspaceDepthAlignmentRequest(WorkspaceFilterBase):
-    """Inter-log raw curve depth alignment QC and bulk/dynamic shift conditioning."""
+    """Inter-log raw curve depth alignment QC and bulk/dynamic/hybrid/tie-point shift conditioning."""
 
     reference_curve: str = Field(
         "GR", description="Reference curve mnemonic (e.g. 'GR', 'RHOB')"
@@ -29987,15 +30112,39 @@ class WorkspaceDepthAlignmentRequest(WorkspaceFilterBase):
     target_curves: Optional[List[str]] = Field(None)
     max_shift: float = Field(3.0, gt=0, description="Maximum search lag")
     shift_unit: Literal["m", "ft"] = Field(
-        "m", description="Unit of max_shift, window_size, and manual_shifts"
+        "m",
+        description="Unit of max_shift, window_size, manual_shifts, and manual_tie_points",
     )
     window_size: float = Field(40.0, gt=0, description="Sliding window height")
     window_step: float = Field(10.0, gt=0, description="Sliding window step")
     exclude_badhole: bool = Field(True)
     apply: bool = Field(False, description="Apply shifts to misaligned/selected curves")
-    shift_mode: Literal["bulk", "dynamic"] = Field("bulk")
+    shift_mode: Literal["auto", "hybrid", "bulk", "dynamic", "tie_points"] = Field(
+        "auto"
+    )
     curves_to_shift: Optional[List[str]] = Field(None)
     manual_shifts: Optional[Dict[str, float]] = Field(None)
+    per_curve_modes: Optional[
+        Dict[str, Literal["auto", "hybrid", "bulk", "dynamic", "tie_points"]]
+    ] = Field(None)
+    manual_tie_points: Optional[Dict[str, List[Tuple[float, float]]]] = Field(
+        None,
+        description="Per-curve piecewise-linear (source_depth, reference_depth) tie-point knots",
+    )
+    linked_groups: Optional[Dict[str, str]] = Field(
+        None,
+        description="Optional {slave_curve: master_curve} toolstring links sharing one shift profile",
+    )
+    max_strain_pct: float = Field(
+        8.0,
+        gt=0,
+        le=50.0,
+        description="Maximum allowed dynamic stretch/squeeze strain (%)",
+    )
+    use_ori_source: bool = Field(
+        True,
+        description="Resample idempotently from <CURVE>_ORI when present to avoid double-interpolation",
+    )
 
 
 class WorkspaceStratNormalizationRequest(BaseModel):
@@ -33833,7 +33982,14 @@ def workspace_depth_alignment(
     When ``req.apply`` is True, original unshifted curves are backed up to ``<CURVE>_ORI``
     (unless ``<CURVE>_ORI`` already exists) before writing bulk or dynamic depth shifts.
     """
-    from quick_pp.depth_alignment import apply_depth_alignment, evaluate_depth_alignment
+    from quick_pp.depth_alignment import (
+        DepthInversionError,
+        _build_monotonic_shift_profile,
+        _build_tie_point_shift_profile,
+        _resample_shifted_curve,
+        apply_depth_alignment,
+        evaluate_depth_alignment,
+    )
 
     try:
         df = _get_filtered_well_df(
@@ -33878,12 +34034,28 @@ def workspace_depth_alignment(
             if req.manual_shifts
             else None
         )
+        tie_points_scaled = (
+            {
+                str(k).upper(): [
+                    (float(p[0]) * unit_scale, float(p[1]) * unit_scale) for p in pts
+                ]
+                for k, pts in req.manual_tie_points.items()
+                if pts
+            }
+            if req.manual_tie_points
+            else None
+        )
         shifted_df, applied_info = apply_depth_alignment(
             df,
             report,
             curves_to_shift=req.curves_to_shift,
             mode=req.shift_mode,
             manual_shifts=manual_scaled,
+            per_curve_modes=req.per_curve_modes,
+            manual_tie_points=tie_points_scaled,
+            linked_groups=req.linked_groups,
+            max_strain_pct=float(req.max_strain_pct),
+            use_ori_source=bool(req.use_ori_source),
         )
 
         out_cols = list(applied_info.keys())
@@ -33919,7 +34091,8 @@ def workspace_depth_alignment(
                     _update_in_memory_well_cache(project_id, well_name, ori_df)
 
             # Re-interpolate shifted curves using full_df source samples when available
-            # so shifting across filtered-zone boundaries does not introduce edge NaNs.
+            # so shifting across filtered-zone boundaries does not introduce edge NaNs
+            # and internal unlogged gaps are never bridged.
             out_df = shifted_df[["DEPTH"] + out_cols].copy()
             if not full_df.empty and "DEPTH" in full_df.columns:
                 full_d = pd.to_numeric(full_df["DEPTH"], errors="coerce").to_numpy(
@@ -33928,52 +34101,56 @@ def workspace_depth_alignment(
                 sub_d = pd.to_numeric(df["DEPTH"], errors="coerce").to_numpy(
                     dtype=float
                 )
-                for col in out_cols:
-                    if col not in full_df.columns:
-                        continue
-                    full_v = pd.to_numeric(full_df[col], errors="coerce").to_numpy(
-                        dtype=float
-                    )
-                    valid_fv = np.isfinite(full_d) & np.isfinite(full_v)
-                    if valid_fv.sum() < 2:
-                        continue
-                    info = applied_info[col]
-                    if info["mode"] == "dynamic":
-                        # Map dynamic shift profile from sub_d onto full_d
-                        diag = next(
-                            (
-                                r
-                                for r in (report.get("curves") or [])
-                                if r["curve"] == col
-                            ),
-                            None,
-                        )
-                        if diag and len(diag.get("windows") or []) >= 2:
-                            from quick_pp.depth_alignment import (
-                                _build_monotonic_shift_profile,
-                            )
+                diag_by_curve = {
+                    str(r["curve"]).upper(): r for r in (report.get("curves") or [])
+                }
 
-                            shift_full = _build_monotonic_shift_profile(
-                                full_d[valid_fv],
+                def _full_shift_vector_for(
+                    target_col: str, info_row: Dict[str, Any]
+                ) -> np.ndarray:
+                    eff_col = info_row.get("linked_to") or target_col
+                    raw_mode = str(info_row.get("mode") or "bulk")
+                    base_mode = (
+                        raw_mode.split(":", 1)[1] if ":" in raw_mode else raw_mode
+                    )
+                    if (
+                        base_mode == "tie_points"
+                        and tie_points_scaled
+                        and eff_col in tie_points_scaled
+                    ):
+                        s_vec, _ = _build_tie_point_shift_profile(
+                            full_d, tie_points_scaled[eff_col]
+                        )
+                        return s_vec
+                    if base_mode in ("dynamic", "hybrid_dynamic"):
+                        diag = diag_by_curve.get(eff_col)
+                        if diag and len(diag.get("windows") or []) >= 2:
+                            return _build_monotonic_shift_profile(
+                                full_d,
                                 diag["windows"],
                                 fallback_shift=float(diag.get("suggested_shift", 0.0)),
+                                max_strain_pct=float(req.max_strain_pct),
                             )
-                        else:
-                            shift_full = np.full(
-                                int(valid_fv.sum()), float(info["mean_shift"])
-                            )
-                    else:
-                        shift_full = np.full(
-                            int(valid_fv.sum()), float(info["mean_shift"])
-                        )
-                    warped_d = full_d[valid_fv] + shift_full
-                    order = np.argsort(warped_d, kind="stable")
-                    out_df[col] = np.interp(
-                        sub_d,
-                        warped_d[order],
-                        full_v[valid_fv][order],
-                        left=np.nan,
-                        right=np.nan,
+                    return np.full(
+                        full_d.size, float(info_row["mean_shift"]), dtype=float
+                    )
+
+                for col in out_cols:
+                    src_col = (
+                        f"{col}_ORI"
+                        if (req.use_ori_source and f"{col}_ORI" in full_df.columns)
+                        else col
+                    )
+                    if src_col not in full_df.columns:
+                        continue
+                    full_v = pd.to_numeric(full_df[src_col], errors="coerce").to_numpy(
+                        dtype=float
+                    )
+                    if int((np.isfinite(full_d) & np.isfinite(full_v)).sum()) < 2:
+                        continue
+                    shift_full = _full_shift_vector_for(col, applied_info[col])
+                    out_df[col] = _resample_shifted_curve(
+                        sub_d, full_d, full_v, shift_full
                     )
 
             saved_rows = 0
@@ -34075,6 +34252,8 @@ def workspace_depth_alignment(
             "ori_curves": [],
             "alignment": report,
         }
+    except DepthInversionError:
+        raise
     except Exception as e:
         raise HTTPException(
             status_code=400, detail=f"Depth alignment QC failed: {e}"
@@ -35869,9 +36048,24 @@ def workspace_qaqc_reset(
                     project_id, wn, matched, save=req.save
                 )
                 if dropped:
+                    prov_view, stale_names, _warnings = (
+                        _sync_well_curve_provenance_and_staleness(
+                            project_id,
+                            wn,
+                            changed_curves=dropped,
+                            persist=req.save,
+                        )
+                    )
                     affected_wells += 1
                     all_cleared.update(dropped)
-                    well_summaries.append({"well_name": wn, "cleared_curves": dropped})
+                    well_summaries.append(
+                        {
+                            "well_name": wn,
+                            "cleared_curves": dropped,
+                            "curve_provenance": prov_view,
+                            "stale_curves": stale_names,
+                        }
+                    )
 
         return {
             "project_id": project_id,
@@ -37852,11 +38046,15 @@ def _sync_well_curve_provenance_and_staleness(
 
                 # Clear stale flag on directly updated target curves, then flag
                 # physically dependent downstream curves via refined lineage DAG
-                updated_targets = {
-                    str(u.get("target_curve") or "").strip().upper()
-                    for u in updates
-                    if u.get("target_curve")
-                } | set(restores)
+                updated_targets = (
+                    {
+                        str(u.get("target_curve") or "").strip().upper()
+                        for u in updates
+                        if u.get("target_curve")
+                    }
+                    | set(restores)
+                    | set(changed)
+                )
                 for tm in updated_targets:
                     c_obj = by_mnem.get(tm)
                     if c_obj is not None:
@@ -38569,12 +38767,20 @@ def workspace_save_computed_curves(
                     }
                 )
         non_ori_saved = [c for c in saved_curve_names if not c.endswith("_ORI")]
+        if req.module:
+            from quick_pp.core.lineage_dag import resolve_run_stages_and_curves
+
+            _, staleness_changed = resolve_run_stages_and_curves(
+                str(req.module), non_ori_saved
+            )
+        else:
+            staleness_changed = non_ori_saved
         prov_view, stale_names, unit_warnings = (
             _sync_well_curve_provenance_and_staleness(
                 project_id,
                 well_name,
                 updates=prov_updates,
-                changed_curves=non_ori_saved,
+                changed_curves=staleness_changed,
                 persist=True,
             )
         )
@@ -39134,6 +39340,15 @@ def workspace_clear_calculated_curves(
                     persist_db=bool(req.save),
                 )
 
+            prov_view, stale_names, _warnings = (
+                _sync_well_curve_provenance_and_staleness(
+                    project_id,
+                    well_name,
+                    changed_curves=present_targets,
+                    persist=req.save,
+                )
+            )
+
             return {
                 "well_name": well_name,
                 "scope": "full",
@@ -39142,6 +39357,8 @@ def workspace_clear_calculated_curves(
                 "cleared_rows": int(len(full_df)) if not full_df.empty else 0,
                 "saved": req.save,
                 "stats": {},
+                "curve_provenance": prov_view,
+                "stale_curves": stale_names,
             }
 
         # Case 2: Partial clear (by formation/zone, depth interval, or explicit depths)

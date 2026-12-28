@@ -2770,6 +2770,24 @@ class WellDataState {
 					? savedTsEnabled && hasLoadedTsCurves
 					: hasLoadedTsCurves;
 			workbench.tsParams.showOverlay = true;
+			const savedTsVshSource = tsCfg.thomas_stieber_vsh_source;
+			workbench.tsParams.vshSource =
+				savedTsVshSource === 'auto' ||
+				savedTsVshSource === 'vsh_gr' ||
+				savedTsVshSource === 'vshale' ||
+				savedTsVshSource === 'vclay' ||
+				savedTsVshSource === 'vclay_norm'
+					? savedTsVshSource
+					: 'auto';
+			const savedTsVclEp = Number(tsCfg.thomas_stieber_vclay_shale_endpoint);
+			workbench.tsParams.vclayShaleEndpoint =
+				tsCfg.thomas_stieber_vclay_shale_endpoint !== null &&
+				tsCfg.thomas_stieber_vclay_shale_endpoint !== undefined &&
+				Number.isFinite(savedTsVclEp) &&
+				savedTsVclEp > 0.05 &&
+				savedTsVclEp <= 1.0
+					? savedTsVclEp
+					: null;
 			const rawZoneParams = tsCfg.thomas_stieber_zone_params;
 			if (rawZoneParams && typeof rawZoneParams === 'object' && !Array.isArray(rawZoneParams)) {
 				const restored: Record<string, any> = {};
@@ -3741,6 +3759,17 @@ class WellDataState {
 			...this.latestProvenanceByModule,
 			[norm]: { ...envelope, module: norm }
 		};
+	}
+
+	/**
+	 * Clear the cached provenance envelope for a module (e.g. after Reset).
+	 */
+	clearModuleProvenance(moduleKey: string): void {
+		const norm = normalizeProvenanceModuleKey(moduleKey);
+		if (!(norm in this.latestProvenanceByModule)) return;
+		const next = { ...this.latestProvenanceByModule };
+		delete next[norm];
+		this.latestProvenanceByModule = next;
 	}
 
 	/**
@@ -4738,18 +4767,22 @@ class WellDataState {
 					: (remaining[0] ?? 'GR');
 			}
 
-			if (persist && workbench.projectId && workbench.wellId) {
+			if (workbench.projectId && workbench.wellId) {
 				this.isCalculating = true;
 				try {
-					await postJson(
+					const res = await postJson<{
+						curve_provenance?: Record<string, CurveProvenanceEntry>;
+						stale_curves?: string[];
+					}>(
 						`/quick_pp/workspace/projects/${encodeURIComponent(workbench.projectId)}/wells/${encodeURIComponent(workbench.wellId)}/clear_calculated`,
 						{
 							scope: 'full',
 							groups: opts?.groups ?? null,
 							curves: targetCurves,
-							save: true
+							save: persist
 						}
 					);
+					if (res) this.syncProvenanceFromServer(res, targetCurves);
 				} finally {
 					this.isCalculating = false;
 				}
@@ -4841,10 +4874,13 @@ class WellDataState {
 			.map((i) => deptArr[i])
 			.filter((d): d is number => typeof d === 'number' && Number.isFinite(d));
 
-		if (persist && workbench.projectId && workbench.wellId) {
+		if (workbench.projectId && workbench.wellId) {
 			this.isCalculating = true;
 			try {
-				await postJson(
+				const res = await postJson<{
+					curve_provenance?: Record<string, CurveProvenanceEntry>;
+					stale_curves?: string[];
+				}>(
 					`/quick_pp/workspace/projects/${encodeURIComponent(workbench.projectId)}/wells/${encodeURIComponent(workbench.wellId)}/clear_calculated`,
 					{
 						scope: scope === 'selection' ? 'filtered' : scope,
@@ -4856,9 +4892,10 @@ class WellDataState {
 						depths: clearedDepths,
 						groups: opts?.groups ?? null,
 						curves: targetCurves,
-						save: true
+						save: persist
 					}
 				);
+				if (res) this.syncProvenanceFromServer(res, targetCurves);
 			} finally {
 				this.isCalculating = false;
 			}
@@ -4944,7 +4981,7 @@ class WellDataState {
 		delete nextPendingProv[src];
 		this.pendingCurveProvenance = nextPendingProv;
 
-		if (persist && workbench.projectId && workbench.wellId) {
+		if (workbench.projectId && workbench.wellId) {
 			if (oriName) {
 				const res = await postJson<{
 					well_summaries?: Array<{
@@ -4959,12 +4996,12 @@ class WellDataState {
 						well_names: [workbench.wellId],
 						curves: [src],
 						drop_ori: dropOri,
-						save: true
+						save: persist
 					}
 				);
 				const summary = res?.well_summaries?.[0];
 				if (summary) this.syncProvenanceFromServer(summary, [src]);
-			} else {
+			} else if (persist) {
 				const res = await postJson<{
 					curve_provenance?: Record<string, CurveProvenanceEntry>;
 					stale_curves?: string[];
@@ -4982,7 +5019,7 @@ class WellDataState {
 				);
 				this.syncProvenanceFromServer(res, [src]);
 			}
-			this.lastSavedMessage = `Restored ${src} ✓`;
+			if (persist) this.lastSavedMessage = `Restored ${src} ✓`;
 		}
 		appStatus.info(`Restored original values for ${src}`, workbench.wellId ?? undefined);
 	}
@@ -5033,7 +5070,7 @@ class WellDataState {
 		for (const b of restored) delete nextPendingProv[b];
 		this.pendingCurveProvenance = nextPendingProv;
 
-		if (persist && workbench.projectId && workbench.wellId) {
+		if (workbench.projectId && workbench.wellId) {
 			this.isCalculating = true;
 			try {
 				const res = await postJson<{
@@ -5049,7 +5086,7 @@ class WellDataState {
 						well_names: [workbench.wellId],
 						curves: restored,
 						drop_ori: dropOri,
-						save: true
+						save: persist
 					}
 				);
 				const summary = res?.well_summaries?.[0];
@@ -5057,6 +5094,16 @@ class WellDataState {
 			} finally {
 				this.isCalculating = false;
 			}
+		}
+
+		workbench.conditioningRevision += 1;
+		workbench.missingMatrixRevision += 1;
+		if (typeof window !== 'undefined') {
+			window.dispatchEvent(
+				new CustomEvent('quickpp:conditioning-changed', {
+					detail: { scope: 'single-well', action: 'restore_ori', curves: restored }
+				})
+			);
 		}
 		const msg = `Restored ${restored.join(', ')} to raw baseline ✓`;
 		this.lastSavedMessage = msg;

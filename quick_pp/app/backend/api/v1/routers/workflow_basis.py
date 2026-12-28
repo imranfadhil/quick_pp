@@ -459,12 +459,21 @@ def get_well_workflow_basis(
                     stale_for_stage.append(c_up)
                     for reason in stale_curves_map[c_up].get("stale_reasons") or []:
                         if isinstance(reason, dict):
-                            src = reason.get("upstream_stage") or reason.get("trigger")
+                            src = (
+                                reason.get("module")
+                                or reason.get("stage")
+                                or reason.get("upstream_stage")
+                                or reason.get("trigger")
+                            )
                             detail = reason.get("reason") or reason.get("message")
                             txt = (
                                 f"{src}: {detail}"
                                 if src and detail
-                                else str(detail or src or reason)
+                                else (
+                                    f"invalidated by {src}"
+                                    if src
+                                    else str(detail or reason)
+                                )
                             )
                         else:
                             txt = str(reason)

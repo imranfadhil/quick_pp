@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+	buildDefaultToolstringLinks,
 	buildDepthAlignmentQcPlot,
-	computeDepthAlignmentQcSummary
+	computeDepthAlignmentQcSummary,
+	seedInterLogTiePoints
 } from '../src/lib/utils/depthAlignmentQc.ts';
 
 function buildSyntheticCurves(shiftDtcM = 0.6) {
@@ -99,4 +101,35 @@ test('buildDepthAlignmentQcPlot builds both 3-track drift composite and correlog
 	});
 	assert.ok(corrPlot.traces.length >= 4);
 	assert.ok(corrPlot.layout.xaxis.title.text.includes('ft'));
+});
+
+test('seedInterLogTiePoints and buildDefaultToolstringLinks produce valid knots and links', () => {
+	const { depths, indices, curves } = buildSyntheticCurves(0.6);
+	const summary = computeDepthAlignmentQcSummary({
+		curves,
+		depthsMeters: depths,
+		indices,
+		depthUnit: 'm',
+		referenceCurve: 'GR',
+		windowSizeM: 20,
+		windowStepM: 5
+	});
+	const dtc = summary.rows.find((r) => r.CURVE === 'DTC');
+	assert.ok(dtc);
+	assert.equal(dtc.RECOMMENDED_MODE, 'bulk');
+
+	const seeded = seedInterLogTiePoints(dtc, 4, 0.3);
+	assert.ok(seeded.length >= 2);
+	for (let i = 1; i < seeded.length; i++) {
+		assert.ok(seeded[i].sourceDepthM > seeded[i - 1].sourceDepthM);
+		assert.ok(seeded[i].refDepthM > seeded[i - 1].refDepthM);
+	}
+
+	const links = buildDefaultToolstringLinks(['GR', 'RHOB', 'NPHI', 'PEF', 'RT', 'RXO', 'DTC', 'DTS'], 'GR');
+	assert.deepEqual(links, {
+		NPHI: 'RHOB',
+		PEF: 'RHOB',
+		RXO: 'RT',
+		DTS: 'DTC'
+	});
 });

@@ -462,10 +462,13 @@ export interface LithoQuickFlagRequest {
 
 export type TsMode = 'single' | 'by_zone';
 export type TsXplotColorBy = 'gr' | 'rt' | 'zone';
+export type TsVshSource = 'auto' | 'vsh_gr' | 'vshale' | 'vclay' | 'vclay_norm';
 
 export interface ThomasStieberParams {
 	enabled: boolean;
 	mode: TsMode;
+	vshSource: TsVshSource;
+	vclayShaleEndpoint: number | null;
 	activeZone: string | null;
 	zoneParams: Record<string, ThomasStieberZoneEntry>;
 	showContextZones: boolean;
@@ -1530,14 +1533,76 @@ class WorkbenchState {
 		maxShiftM: number;
 		windowSizeM: number;
 		excludeBadhole: boolean;
-		shiftMode: 'bulk' | 'dynamic';
+		shiftMode: 'auto' | 'bulk' | 'dynamic' | 'tie_points';
+		maxStrainPct: number;
+		perCurveModes: Record<string, 'auto' | 'bulk' | 'dynamic' | 'tie_points'>;
+		manualShiftsM: Record<string, number>;
+		manualTiePoints: Record<string, Array<{ sourceDepthM: number; refDepthM: number }>>;
+		linkedGroups: Record<string, string>;
 	}>({
 		referenceCurve: 'GR',
 		maxShiftM: 3.0,
 		windowSizeM: 40.0,
 		excludeBadhole: true,
-		shiftMode: 'bulk'
+		shiftMode: 'auto',
+		maxStrainPct: 8.0,
+		perCurveModes: {},
+		manualShiftsM: {},
+		manualTiePoints: {},
+		linkedGroups: {}
 	});
+
+	/** Interactive 2-click tie-point picker on the log track for inter-log depth alignment. */
+	logAlignTiePick = $state<{
+		active: boolean;
+		targetCurve: string | null;
+		step: 'idle' | 'pick_source' | 'pick_ref';
+		pendingSourceDepthM: number | null;
+	}>({
+		active: false,
+		targetCurve: null,
+		step: 'idle',
+		pendingSourceDepthM: null
+	});
+
+	startLogAlignTiePick(curve: string) {
+		this.cancelCoreTiePick();
+		this.logAlignTiePick = {
+			active: true,
+			targetCurve: curve.toUpperCase(),
+			step: 'pick_source',
+			pendingSourceDepthM: null
+		};
+	}
+
+	cancelLogAlignTiePick() {
+		this.logAlignTiePick = {
+			active: false,
+			targetCurve: null,
+			step: 'idle',
+			pendingSourceDepthM: null
+		};
+	}
+
+	addLogAlignTiePoint(curve: string, sourceDepthM: number, refDepthM: number) {
+		const key = curve.toUpperCase();
+		const existing = this.depthAlignParams.manualTiePoints[key] ?? [];
+		const next = [
+			...existing,
+			{
+				sourceDepthM: Number(sourceDepthM.toFixed(3)),
+				refDepthM: Number(refDepthM.toFixed(3))
+			}
+		].sort((a, b) => a.sourceDepthM - b.sourceDepthM);
+		this.depthAlignParams.manualTiePoints = {
+			...this.depthAlignParams.manualTiePoints,
+			[key]: next
+		};
+		this.depthAlignParams.perCurveModes = {
+			...this.depthAlignParams.perCurveModes,
+			[key]: 'tie_points'
+		};
+	}
 
 	/** Controls for the 'env-corr-qc' Borehole Environmental Correction QC multi-track view. */
 	envQcViewMode = $state<EnvQcViewMode>('overlay');
@@ -2012,6 +2077,8 @@ class WorkbenchState {
 	tsParams = $state<ThomasStieberParams>({
 		enabled: false,
 		mode: 'single',
+		vshSource: 'auto',
+		vclayShaleEndpoint: null,
 		activeZone: null,
 		zoneParams: {},
 		showContextZones: true,

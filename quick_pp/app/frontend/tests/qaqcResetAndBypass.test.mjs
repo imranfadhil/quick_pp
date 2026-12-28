@@ -80,7 +80,62 @@ test('QAQC curve reset restores *_ORI backups and comparisonRequest forwards byp
 		assert.equal(calls.length, 1);
 		assert.match(calls[0].url, /\/qaqc\/reset$/);
 		assert.equal(calls[0].body.action, 'restore_ori');
+		assert.equal(calls[0].body.save, true);
 		assert.deepEqual(calls[0].body.curves, ['GR', 'NPHI']);
+
+		// Preview-then-Reset (persist = false) MUST still hit backend cache with save: false
+		// so unsaved shifted/corrected curves do not leak into downstream backend calculations.
+		calls.length = 0;
+		wellData.curves = {
+			DEPT: depths,
+			RHOB: [2.41, 2.42, 2.43],
+			RHOB_ORI: [2.35, 2.36, 2.37],
+			RHOB_ENV_CORR: [2.39, 2.40, 2.41]
+		};
+		wellData.pendingModuleCurves = {
+			'qaqc-align': ['RHOB', 'RHOB_ORI'],
+			'qaqc-env': ['RHOB_ENV_CORR']
+		};
+
+		globalThis.fetch = async (url, init) => {
+			calls.push({ url: String(url), body: JSON.parse(init.body) });
+			if (String(url).endsWith('/qaqc/reset')) {
+				return new Response(
+					JSON.stringify({
+						well_summaries: [
+							{ well_name: 'W-1', restored_curves: ['RHOB'], stale_curves: ['PHIT'] }
+						]
+					}),
+					{ status: 200, headers: { 'Content-Type': 'application/json' } }
+				);
+			}
+			return new Response(
+				JSON.stringify({
+					well_name: 'W-1',
+					cleared_curves: ['RHOB_ENV_CORR'],
+					stale_curves: ['PHIT', 'SWT']
+				}),
+				{ status: 200, headers: { 'Content-Type': 'application/json' } }
+			);
+		};
+
+		const previewRestored = await wellData.restoreMultipleCurvesFromOri(['RHOB'], false, true);
+		assert.deepEqual(previewRestored, ['RHOB']);
+		assert.equal(calls.length, 1);
+		assert.match(calls[0].url, /\/qaqc\/reset$/);
+		assert.equal(calls[0].body.save, false);
+		assert.equal(wellData.curves.RHOB_ORI, undefined);
+
+		const cleared = await wellData.clearCalculatedCurves({
+			scope: 'full',
+			curves: ['RHOB_ENV_CORR'],
+			persist: false
+		});
+		assert.deepEqual(cleared.clearedCurves, ['RHOB_ENV_CORR']);
+		assert.equal(calls.length, 2);
+		assert.match(calls[1].url, /\/clear_calculated$/);
+		assert.equal(calls[1].body.save, false);
+		assert.equal(wellData.curves.RHOB_ENV_CORR, undefined);
 	} finally {
 		globalThis.fetch = originalFetch;
 		await server.close();

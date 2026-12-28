@@ -138,6 +138,72 @@ export function coupleShaleVerticalResistivity(
 	return clampRound(Math.max(rh, rh * defaultRatio), rh, 50, 2);
 }
 
+export type TsVshSourceOption = 'auto' | 'vsh_gr' | 'vshale' | 'vclay' | 'vclay_norm';
+
+/**
+ * Resolve the shale-volume array corresponding to `vshSource` for Thomas-Stieber
+ * endpoint auto-picking and pre-run crossplot preview.
+ */
+export function resolveTsVshArray(
+	curves: Record<string, any[]>,
+	vshSource: TsVshSourceOption = 'auto',
+	vclayShaleEndpoint: number | null = null
+): number[] {
+	const hasFinite = (arr: unknown): arr is number[] =>
+		Array.isArray(arr) && arr.some((v) => typeof v === 'number' && Number.isFinite(v));
+
+	const getVshale = (): number[] | null => {
+		if (hasFinite(curves['VSHALE'])) return curves['VSHALE'] as number[];
+		if (hasFinite(curves['VCLAY']) && hasFinite(curves['VSILT'])) {
+			const vcl = curves['VCLAY'] as number[];
+			const vsl = curves['VSILT'] as number[];
+			return vcl.map((c, i) => {
+				const s = vsl[i];
+				if (typeof c === 'number' && Number.isFinite(c) && typeof s === 'number' && Number.isFinite(s)) {
+					return Math.max(0, Math.min(1, c + s));
+				}
+				return Number.NaN;
+			});
+		}
+		return null;
+	};
+
+	if (vshSource === 'vsh_gr') {
+		return hasFinite(curves['VSH_GR']) ? (curves['VSH_GR'] as number[]) : [];
+	}
+	if (vshSource === 'vshale') {
+		return getVshale() ?? [];
+	}
+	if (vshSource === 'vclay') {
+		return hasFinite(curves['VCLAY']) ? (curves['VCLAY'] as number[]) : [];
+	}
+	if (vshSource === 'vclay_norm') {
+		if (!hasFinite(curves['VCLAY'])) return [];
+		const vcl = curves['VCLAY'] as number[];
+		let ep =
+			vclayShaleEndpoint !== null &&
+			Number.isFinite(vclayShaleEndpoint) &&
+			vclayShaleEndpoint > 0.05 &&
+			vclayShaleEndpoint <= 1.0
+				? vclayShaleEndpoint
+				: null;
+		if (ep === null) {
+			const finiteVals = vcl.filter((v) => typeof v === 'number' && Number.isFinite(v));
+			const p95 = calcPercentile(finiteVals, 0.95);
+			ep = p95 !== null ? Math.max(0.2, Math.min(1.0, p95)) : 1.0;
+		}
+		return vcl.map((v) =>
+			typeof v === 'number' && Number.isFinite(v) ? Math.max(0, Math.min(1, v / ep!)) : Number.NaN
+		);
+	}
+	// 'auto': VSH_GR -> VSHALE -> VCLAY
+	if (hasFinite(curves['VSH_GR'])) return curves['VSH_GR'] as number[];
+	const vsh = getVshale();
+	if (vsh) return vsh;
+	if (hasFinite(curves['VCLAY'])) return curves['VCLAY'] as number[];
+	return [];
+}
+
 /**
  * Auto-pick Thomas-Stieber porosity & Hagiwara resistivity endpoints for a given index subset,
  * with hierarchical fallback to well-level endpoints when clean sand or pure shale is sparse.
@@ -149,6 +215,8 @@ export function autoPickThomasStieberForIndices(
 	opts: {
 		excludeTightBadhole: boolean;
 		currentRvShale: number;
+		vshSource?: TsVshSourceOption;
+		vclayShaleEndpoint?: number | null;
 		fallback?: {
 			drySandPoro?: number | null;
 			dryShalePoro?: number | null;
@@ -160,7 +228,11 @@ export function autoPickThomasStieberForIndices(
 ): TsAutoPickResult {
 	const minSamples = opts.minSamples ?? 5;
 	const phitArr = (curves['PHIT'] ?? []) as number[];
-	const vshArr = (curves['VCLAY'] ?? curves['VSHALE'] ?? []) as number[];
+	const vshArr = resolveTsVshArray(
+		curves,
+		opts.vshSource ?? 'auto',
+		opts.vclayShaleEndpoint ?? null
+	);
 	const rtArr = (curves['RT'] ??
 		curves['RD'] ??
 		curves['RDEP'] ??
@@ -355,6 +427,8 @@ export function autoPickAllZonesThomasStieber(
 		rhShale: number;
 		theta: number;
 		excludeTightBadhole: boolean;
+		vshSource?: TsVshSourceOption;
+		vclayShaleEndpoint?: number | null;
 	}
 ): Record<string, ThomasStieberZoneEntry> {
 	const rowZones = resolveRowZoneNames(curves, tops);
@@ -371,6 +445,8 @@ export function autoPickAllZonesThomasStieber(
 	const globalPick = autoPickThomasStieberForIndices(curves, survey, visibleIndices, {
 		excludeTightBadhole: defaults.excludeTightBadhole,
 		currentRvShale: defaults.rvShale,
+		vshSource: defaults.vshSource,
+		vclayShaleEndpoint: defaults.vclayShaleEndpoint,
 		minSamples: 3
 	});
 	const fallback = {
@@ -386,6 +462,8 @@ export function autoPickAllZonesThomasStieber(
 		const pick = autoPickThomasStieberForIndices(curves, survey, zIdx, {
 			excludeTightBadhole: defaults.excludeTightBadhole,
 			currentRvShale: prev?.rvShale ?? defaults.rvShale,
+			vshSource: defaults.vshSource,
+			vclayShaleEndpoint: defaults.vclayShaleEndpoint,
 			fallback,
 			minSamples: 5
 		});

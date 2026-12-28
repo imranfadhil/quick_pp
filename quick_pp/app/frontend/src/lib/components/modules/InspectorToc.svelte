@@ -742,7 +742,7 @@
 			title="Source Rock (TOC) Equation & Provenance"
 			draftParams={tocDraftParams}
 			runHistory={wellData.getModuleRunHistory(['source_rock', 'toc'])}
-			onRerun={() => void executeToc(false)}
+			onRerun={() => void executeToc(true)}
 		/>
 	</div>
 

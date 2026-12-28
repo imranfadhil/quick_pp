@@ -73,7 +73,8 @@
 	import {
 		detectTriaxialCurves,
 		listWellZonesForTs,
-		resolveRowZoneNames
+		resolveRowZoneNames,
+		resolveTsVshArray
 	} from '$lib/utils/thomasStieberZones';
 	import {
 		curveDepthSeries,
@@ -430,7 +431,11 @@
 		if (effectiveMode !== 'thomas-stieber') return null;
 		const phitArr = wellData.curves['PHIT'] ?? [];
 		const vshTsArr = wellData.curves['VSH_TS'];
-		const vclayArr = wellData.curves['VCLAY'] ?? wellData.curves['VSHALE'] ?? [];
+		const vclayArr = resolveTsVshArray(
+			wellData.curves,
+			workbench.tsParams.vshSource,
+			workbench.tsParams.vclayShaleEndpoint
+		);
 		const sampleFlags = resolveSampleFlags(wellData.curves, workbench.lithoParams);
 		const focusZone = tsXplotActiveZone;
 		const rowZones = focusZone ? resolveRowZoneNames(wellData.curves, wellData.tops) : null;
@@ -3005,7 +3010,11 @@
 		if (effectiveMode === 'thomas-stieber') {
 			const phitArr = wellData.curves['PHIT'] ?? [];
 			const vshTsArr = wellData.curves['VSH_TS'];
-			const vclayArr = wellData.curves['VCLAY'] ?? wellData.curves['VSHALE'] ?? [];
+			const vclayArr = resolveTsVshArray(
+				wellData.curves,
+				workbench.tsParams.vshSource,
+				workbench.tsParams.vclayShaleEndpoint
+			);
 			const grArr = wellData.curves['GR'] ?? [];
 			const rtArr =
 				wellData.curves['RT'] ??
@@ -14774,6 +14783,8 @@
 			void wellData.curves['TS_OOB_FLAG'];
 			void wellData.tops;
 			void workbench.tsParams.mode;
+			void workbench.tsParams.vshSource;
+			void workbench.tsParams.vclayShaleEndpoint;
 			void workbench.tsParams.activeZone;
 			void workbench.tsParams.zoneParams;
 			void workbench.tsParams.showContextZones;

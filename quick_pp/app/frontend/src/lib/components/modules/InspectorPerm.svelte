@@ -459,7 +459,10 @@
 				wellData.setModuleProvenance('permeability', anyData.provenance);
 			}
 			wellData.mergeComputedCurves(data.data, data.stats, selectionIndices);
-			wellData.markModuleComputed('perm', data.data);
+			const permOwnedCols = Object.keys(data.data || {}).filter(
+				(c) => !['DEPTH', 'DEPT', 'PHIT', 'VCLAY', 'VSILT'].includes(c.toUpperCase())
+			);
+			wellData.markModuleComputed('perm', permOwnedCols);
 			wellData.permCoreMetrics = data.core_metrics;
 			if (!selectionMode) {
 				try {
@@ -478,6 +481,8 @@
 					await wellData.saveModuleComputed('perm', 'Permeability Saved ✓');
 				} else {
 					wellData.lastSavedMessage = 'Permeability Saved ✓';
+					void wellData.refreshStaleCurves();
+					void wellData.refreshCalcRunHistory();
 				}
 			}
 		} catch (e: any) {
@@ -2404,7 +2409,7 @@
 				title="Permeability Equation & Provenance"
 				draftParams={permDraftParams}
 				runHistory={wellData.getModuleRunHistory(['permeability', 'perm'])}
-				onRerun={() => void executePerm(false)}
+				onRerun={() => void executePerm(true)}
 			/>
 		</div>
 

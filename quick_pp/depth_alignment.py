@@ -587,44 +587,74 @@ def evaluate_depth_alignment(
                 lags, corrs, counts, peak = lags_rt, corrs_rt, counts_rt, peak_rt
                 corr_method = "direct"
 
-        # Sliding-window drift profile along depth
+        # Two-stage sliding-window drift profile along depth:
+        # Remove the integer bulk offset first so residual window correlation searches
+        # a tight lag band around the bulk tie-in (avoids cycle-skipping & overlap loss).
         windows: List[Dict[str, float]] = []
+        bulk_samp = peak["lag_samples"]
+        bulk_int = int(round(bulk_samp))
         if n >= win_samples:
+            if bulk_int != 0:
+                shifted_t_sig = np.zeros_like(use_t_sig)
+                shifted_t_val = np.zeros_like(use_t_val)
+                if bulk_int > 0 and bulk_int < n:
+                    shifted_t_sig[bulk_int:] = use_t_sig[: n - bulk_int]
+                    shifted_t_val[bulk_int:] = use_t_val[: n - bulk_int]
+                elif bulk_int < 0 and -bulk_int < n:
+                    k_abs = -bulk_int
+                    shifted_t_sig[: n - k_abs] = use_t_sig[k_abs:]
+                    shifted_t_val[: n - k_abs] = use_t_val[k_abs:]
+            else:
+                shifted_t_sig = use_t_sig
+                shifted_t_val = use_t_val
+
             starts = list(range(0, n - win_samples + 1, step_samples))
             if (
                 starts[-1] != n - win_samples
                 and (n - win_samples - starts[-1]) >= step_samples // 2
             ):
                 starts.append(n - win_samples)
-            win_max_lag = min(max_lag_samples, max(2, win_samples // 4))
+            # Residual search band around bulk tie-in: up to max(1.0 m, 0.5 * max_shift)
+            res_max_lag = min(
+                max_lag_samples,
+                max(2, win_samples // 4),
+                max(
+                    3,
+                    int(round(max(1.0 / max(dz_m, 0.02), 0.5 * max_lag_samples))),
+                ),
+            )
             for st_i in starts:
                 en_i = st_i + win_samples
                 w_lags, w_corrs, w_counts = _ncc_at_lags(
                     use_r_sig[st_i:en_i],
                     use_r_val[st_i:en_i],
-                    use_t_sig[st_i:en_i],
-                    use_t_val[st_i:en_i],
-                    win_max_lag,
+                    shifted_t_sig[st_i:en_i],
+                    shifted_t_val[st_i:en_i],
+                    res_max_lag,
                     min_overlap=max(12, win_samples // 4),
                 )
                 w_peak = _refine_peak_and_confidence(w_lags, w_corrs, w_counts)
                 if w_peak["overlap_samples"] <= 0:
                     continue
                 center_d = float(0.5 * (depths[st_i] + depths[en_i - 1]))
-                w_shift = w_peak["lag_samples"] * dz
+                res_samp = float(w_peak["lag_samples"])
+                tot_samp = float(bulk_int) + res_samp
+                w_shift = tot_samp * dz
+                res_shift = (tot_samp - bulk_samp) * dz
                 windows.append(
                     {
                         "depth": round(center_d, 3),
                         "depth_m": round(center_d * to_m, 3),
                         "shift": round(w_shift, 4),
                         "shift_m": round(w_shift * to_m, 4),
-                        "shift_samples": round(w_peak["lag_samples"], 2),
+                        "residual_shift": round(res_shift, 4),
+                        "residual_shift_m": round(res_shift * to_m, 4),
+                        "shift_samples": round(tot_samp, 2),
                         "peak_corr": round(w_peak["peak_corr"], 3),
                         "confidence": w_peak["confidence"],
                     }
                 )
 
-        bulk_samp = peak["lag_samples"]
         bulk_shift = bulk_samp * dz
         bulk_shift_m = bulk_samp * dz_m
         conf = peak["confidence"]
@@ -667,12 +697,20 @@ def evaluate_depth_alignment(
         else:
             status = "ALIGNED"
 
+        if status in ("OFF_DEPTH", "MINOR") and conf >= 0.35:
+            recommended_mode = (
+                "dynamic" if (variable_drift and len(reliable_wins) >= 3) else "bulk"
+            )
+        else:
+            recommended_mode = "none"
+
         finite_lag_mask = np.isfinite(corrs)
         curve_results.append(
             {
                 "curve": col,
                 "reference_curve": paired_ref,
                 "method": corr_method,
+                "recommended_mode": recommended_mode,
                 "samples": int(peak["overlap_samples"]),
                 "shift_samples": round(bulk_samp, 2),
                 "suggested_shift": round(bulk_shift, 4),
@@ -744,13 +782,71 @@ def evaluate_depth_alignment(
     }
 
 
+def _resample_shifted_curve(
+    target_depths: np.ndarray,
+    source_depths: np.ndarray,
+    source_values: np.ndarray,
+    shift_vec: np.ndarray,
+    *,
+    max_gap_factor: float = 1.5,
+) -> np.ndarray:
+    """Resample ``source_values`` onto ``target_depths`` after applying ``shift_vec`` without bridging unlogged gaps."""
+    valid = (
+        np.isfinite(source_depths) & np.isfinite(source_values) & np.isfinite(shift_vec)
+    )
+    out = np.full(target_depths.size, np.nan, dtype=float)
+    if int(valid.sum()) < 2:
+        return out
+
+    s_d = source_depths[valid]
+    s_v = source_values[valid]
+    warped = s_d + shift_vec[valid]
+    order = np.argsort(warped, kind="stable")
+    w_sorted = warped[order]
+    v_sorted = s_v[order]
+
+    # Compute nominal depth step from original source grid
+    all_d = source_depths[np.isfinite(source_depths)]
+    d_diffs = np.diff(np.sort(all_d))
+    pos_diffs = d_diffs[d_diffs > 1e-6]
+    median_step = float(np.median(pos_diffs)) if pos_diffs.size > 0 else 0.1524
+    # Account for local stretch in the warped grid when defining unlogged gap threshold
+    max_bridge = max(max_gap_factor * median_step, 1e-4)
+
+    interp_vals = np.interp(
+        target_depths, w_sorted, v_sorted, left=np.nan, right=np.nan
+    )
+
+    # Mask any target depth that falls strictly inside an unlogged source gap
+    finite_t = np.isfinite(target_depths)
+    idx_hi = np.searchsorted(w_sorted, target_depths, side="left")
+    in_bounds = finite_t & (idx_hi > 0) & (idx_hi < w_sorted.size)
+    if np.any(in_bounds):
+        hi_i = idx_hi[in_bounds]
+        lo_i = hi_i - 1
+        span = w_sorted[hi_i] - w_sorted[lo_i]
+        # Allow slight stretch up to 1.25x on adjacent original samples; mask true gaps
+        gap_mask = span > max_bridge * 1.25
+        if np.any(gap_mask):
+            bad_positions = np.flatnonzero(in_bounds)[gap_mask]
+            # Keep exact knot hits within half a step of either valid edge
+            dist_lo = np.abs(target_depths[bad_positions] - w_sorted[lo_i[gap_mask]])
+            dist_hi = np.abs(w_sorted[hi_i[gap_mask]] - target_depths[bad_positions])
+            truly_in_gap = np.minimum(dist_lo, dist_hi) > 0.55 * median_step
+            interp_vals[bad_positions[truly_in_gap]] = np.nan
+
+    out[:] = interp_vals
+    return out
+
+
 def _build_monotonic_shift_profile(
     depths: np.ndarray,
     windows: Sequence[Dict[str, Any]],
     fallback_shift: float,
     min_conf: float = 0.40,
+    max_strain_pct: float = 8.0,
 ) -> np.ndarray:
-    """Interpolate window shifts onto ``depths`` while enforcing monotonic ``z + shift(z)``."""
+    """Interpolate window shifts onto ``depths`` with monotonic & strain-bounded ``z + shift(z)``."""
     pts = [
         (float(w["depth"]), float(w["shift"]), float(w["confidence"]))
         for w in windows
@@ -774,14 +870,92 @@ def _build_monotonic_shift_profile(
 
     shift_arr = np.interp(depths, w_d, w_s, left=w_s[0], right=w_s[-1])
 
-    # Enforce strict monotonicity of warped depth z' = z + shift(z) so dz'/dz >= 0.25
+    # Enforce strict monotonicity and symmetric strain limits:
+    # (1 - max_strain) <= dz'/dz <= (1 + max_strain)
+    strain = float(np.clip(max_strain_pct / 100.0, 0.01, 0.50))
+    min_slope = max(0.25, 1.0 - strain)
+    max_slope = 1.0 + strain
     warped = depths + shift_arr
-    dz = np.diff(depths)
-    min_step = 0.25 * np.maximum(dz, 1e-6)
+    dz = np.maximum(np.diff(depths), 1e-6)
+    min_step = min_slope * dz
+    max_step = max_slope * dz
     for i in range(1, warped.size):
-        if warped[i] < warped[i - 1] + min_step[i - 1]:
-            warped[i] = warped[i - 1] + min_step[i - 1]
+        lo = warped[i - 1] + min_step[i - 1]
+        hi = warped[i - 1] + max_step[i - 1]
+        if warped[i] < lo:
+            warped[i] = lo
+        elif warped[i] > hi:
+            warped[i] = hi
     return warped - depths
+
+
+def _build_tie_point_shift_profile(
+    depths: np.ndarray,
+    tie_points: Sequence[Tuple[float, float]],
+    *,
+    strain_warn_pct: float = 5.0,
+    strain_extreme_pct: float = 10.0,
+) -> Tuple[np.ndarray, Dict[str, Any]]:
+    """Build piecewise-linear shift vector from ``(source_depth, ref_depth)`` tie-points."""
+    analysis = validate_core_tie_points(
+        tie_points,
+        strain_warn_pct=strain_warn_pct,
+        strain_extreme_pct=strain_extreme_pct,
+        allow_inversion=False,
+    )
+    pts = analysis["tie_points"]
+    if not pts:
+        return np.zeros_like(depths, dtype=float), analysis
+    if len(pts) == 1:
+        delta = pts[0][1] - pts[0][0]
+        return np.full_like(depths, delta, dtype=float), analysis
+
+    src_d = np.array([p[0] for p in pts], dtype=float)
+    shifts = np.array([p[1] - p[0] for p in pts], dtype=float)
+    shift_vec = np.interp(depths, src_d, shifts, left=shifts[0], right=shifts[-1])
+    return shift_vec, analysis
+
+
+# provenance: exempt
+def seed_tie_points_from_alignment(
+    alignment_row: Dict[str, Any],
+    *,
+    max_knots: int = 6,
+    min_conf: float = 0.40,
+) -> List[Tuple[float, float]]:
+    """Convert an evaluated alignment row into editable ``(source_depth, ref_depth)`` tie-points.
+
+    Useful for seeding manual inter-log tie-point editing from automated bulk or
+    sliding-window residual dynamic estimates.
+    """
+    windows = [
+        w
+        for w in (alignment_row.get("windows") or [])
+        if float(w.get("confidence", 0.0)) >= min_conf
+        and np.isfinite(w.get("depth", np.nan))
+        and np.isfinite(w.get("shift", np.nan))
+    ]
+    if len(windows) < 2:
+        return []
+
+    windows.sort(key=lambda w: float(w["depth"]))
+    n = len(windows)
+    k = max(2, min(int(max_knots), n))
+    if n <= k:
+        chosen = windows
+    else:
+        # Always include endpoints + interior knots spaced evenly across reliable windows
+        idxs = sorted(set(np.linspace(0, n - 1, k).round().astype(int).tolist()))
+        chosen = [windows[i] for i in idxs]
+
+    knots: List[Tuple[float, float]] = []
+    for w in chosen:
+        ref_d = float(w["depth"])
+        sh = float(w["shift"])
+        # z_ref = z_src + shift  =>  z_src = z_ref - shift
+        src_d = ref_d - sh
+        knots.append((round(src_d, 3), round(ref_d, 3)))
+    return knots
 
 
 # provenance: exempt
@@ -789,24 +963,42 @@ def apply_depth_alignment(
     df: pd.DataFrame,
     alignment_report: Dict[str, Any],
     curves_to_shift: Optional[Sequence[str]] = None,
-    mode: str = "bulk",
+    mode: str = "auto",
     manual_shifts: Optional[Dict[str, float]] = None,
     min_confidence: float = 0.35,
+    *,
+    per_curve_modes: Optional[Dict[str, str]] = None,
+    manual_tie_points: Optional[Dict[str, Sequence[Tuple[float, float]]]] = None,
+    linked_groups: Optional[Dict[str, str]] = None,
+    max_strain_pct: float = 8.0,
+    use_ori_source: bool = True,
 ) -> Tuple[pd.DataFrame, Dict[str, Dict[str, Any]]]:
-    """Apply bulk or dynamic depth shifts to curves in ``df``.
+    """Apply bulk, dynamic, hybrid auto, or manual tie-point depth shifts to curves in ``df``.
 
     Args:
         df: Input well DataFrame with ``DEPTH``.
         alignment_report: Output from `evaluate_depth_alignment`.
         curves_to_shift: Optional explicit list of curves to shift; defaults to all
             ``OFF_DEPTH`` and ``MINOR`` curves meeting ``min_confidence``.
-        mode: ``'bulk'`` (constant shift) or ``'dynamic'`` (monotonic window profile).
-        manual_shifts: Optional ``{curve: shift_in_df_depth_unit}`` overrides.
+        mode: Global fallback shift mode:
+            - ``'auto'`` / ``'hybrid'``: per-curve bulk + residual dynamic when
+              ``variable_drift`` is significant, otherwise bulk constant.
+            - ``'bulk'``: constant bulk shift.
+            - ``'dynamic'``: two-stage bulk + residual dynamic profile (strain-bounded).
+            - ``'tie_points'``: piecewise-linear ``(source_depth, ref_depth)`` knots.
+        manual_shifts: Optional ``{curve: shift_in_df_depth_unit}`` constant overrides.
         min_confidence: Minimum alignment confidence required when auto-selecting curves.
+        per_curve_modes: Optional ``{curve: mode}`` overrides per curve.
+        manual_tie_points: Optional ``{curve: [(src_depth, ref_depth), ...]}`` knots.
+        linked_groups: Optional ``{slave_curve: master_curve}`` map so co-recorded
+            toolstring curves (e.g. ``NPHI`` -> ``RHOB``) share an identical shift vector.
+        max_strain_pct: Maximum allowed stretch/squeeze percentage for dynamic profiles.
+        use_ori_source: When True and ``<CURVE>_ORI`` exists in ``df``, resample from
+            ``<CURVE>_ORI`` so iterative alignment refinements do not double-interpolate.
 
     Returns:
         ``(shifted_df, applied_info)`` where ``applied_info[curve]`` summarizes the
-        applied shift mode, mean shift, and min/max shift.
+        applied shift mode, mean/min/max shift, link target, and any strain warnings.
     """
     out = df.copy()
     if out.empty or "DEPTH" not in out.columns:
@@ -825,11 +1017,26 @@ def apply_depth_alignment(
         for k, v in (manual_shifts or {}).items()
         if v is not None
     }
+    per_mode_map = {
+        str(k).upper(): str(v).strip().lower()
+        for k, v in (per_curve_modes or {}).items()
+        if v
+    }
+    tie_map = {
+        str(k).upper(): [(float(p[0]), float(p[1])) for p in pts]
+        for k, pts in (manual_tie_points or {}).items()
+        if pts
+    }
+    link_map = {
+        str(k).upper(): str(v).strip().upper()
+        for k, v in (linked_groups or {}).items()
+        if v and str(k).strip().upper() != str(v).strip().upper()
+    }
 
     if curves_to_shift is not None:
         selected = [c.strip().upper() for c in curves_to_shift if c and c.strip()]
-    elif manual_map:
-        selected = list(manual_map.keys())
+    elif manual_map or tie_map:
+        selected = list(dict.fromkeys(list(manual_map.keys()) + list(tie_map.keys())))
     else:
         selected = [
             r["curve"]
@@ -838,53 +1045,141 @@ def apply_depth_alignment(
             and float(r.get("confidence", 0.0)) >= min_confidence
         ]
 
+    norm_global_mode = str(mode or "auto").strip().lower()
+    if norm_global_mode not in ("auto", "hybrid", "bulk", "dynamic", "tie_points"):
+        norm_global_mode = "bulk"
+
+    def _resolve_shift_vec(
+        curve_name: str,
+    ) -> Tuple[Optional[np.ndarray], str, List[str], int]:
+        """Compute shift vector for ``curve_name`` without link indirection."""
+        diag = row_by_curve.get(curve_name)
+        c_mode = per_mode_map.get(curve_name, norm_global_mode)
+
+        # Explicit manual tie-points take priority when mode is tie_points or provided
+        if curve_name in tie_map and (
+            c_mode == "tie_points" or curve_name not in manual_map
+        ):
+            s_vec, analysis = _build_tie_point_shift_profile(
+                depth_arr, tie_map[curve_name]
+            )
+            return (
+                s_vec,
+                "tie_points",
+                list(analysis.get("warnings") or []),
+                len(tie_map[curve_name]),
+            )
+
+        if curve_name in manual_map:
+            return (
+                np.full(depth_arr.size, manual_map[curve_name], dtype=float),
+                "manual",
+                [],
+                0,
+            )
+
+        if diag is None:
+            return None, "none", [], 0
+
+        if c_mode in ("auto", "hybrid"):
+            rec = str(diag.get("recommended_mode") or "").lower()
+            reliable_cnt = sum(
+                1
+                for w in (diag.get("windows") or [])
+                if float(w.get("confidence", 0.0)) >= 0.40
+            )
+            use_dyn = (rec == "dynamic") or (
+                bool(diag.get("variable_drift")) and reliable_cnt >= 3
+            )
+            if use_dyn and len(diag.get("windows") or []) >= 2:
+                s_vec = _build_monotonic_shift_profile(
+                    depth_arr,
+                    diag["windows"],
+                    fallback_shift=float(diag.get("suggested_shift", 0.0)),
+                    max_strain_pct=max_strain_pct,
+                )
+                return s_vec, "hybrid_dynamic", [], 0
+            s_val = float(diag.get("suggested_shift", 0.0))
+            return np.full(depth_arr.size, s_val, dtype=float), "hybrid_bulk", [], 0
+
+        if c_mode == "dynamic" and len(diag.get("windows") or []) >= 2:
+            s_vec = _build_monotonic_shift_profile(
+                depth_arr,
+                diag["windows"],
+                fallback_shift=float(diag.get("suggested_shift", 0.0)),
+                max_strain_pct=max_strain_pct,
+            )
+            return s_vec, "dynamic", [], 0
+
+        s_val = float(diag.get("suggested_shift", 0.0))
+        return np.full(depth_arr.size, s_val, dtype=float), "bulk", [], 0
+
+    computed_vectors: Dict[str, Tuple[np.ndarray, str, List[str], int]] = {}
     applied: Dict[str, Dict[str, Any]] = {}
-    eff_mode = "dynamic" if str(mode).strip().lower() == "dynamic" else "bulk"
+
+    # Compute master curves first so linked slave curves reuse exact shift vectors
+    masters_needed = [
+        link_map[c] for c in selected if c in link_map and link_map[c] not in selected
+    ]
+    for master in dict.fromkeys(masters_needed + selected):
+        if master in link_map:
+            continue
+        vec, u_mode, warns, n_tp = _resolve_shift_vec(master)
+        if vec is not None:
+            computed_vectors[master] = (vec, u_mode, warns, n_tp)
 
     for col in selected:
         if col not in out.columns:
             continue
-        val_arr = pd.to_numeric(out[col], errors="coerce").to_numpy(dtype=float)
+
+        # Prefer idempotent resampling from <CURVE>_ORI when present
+        src_col = (
+            f"{col}_ORI" if (use_ori_source and f"{col}_ORI" in out.columns) else col
+        )
+        val_arr = pd.to_numeric(out[src_col], errors="coerce").to_numpy(dtype=float)
         valid = valid_d & np.isfinite(val_arr)
         if valid.sum() < 2:
             continue
 
-        diag = row_by_curve.get(col)
-        if col in manual_map:
-            shift_vec = np.full(depth_arr.size, manual_map[col], dtype=float)
-            used_mode = "manual"
-        elif eff_mode == "dynamic" and diag and len(diag.get("windows") or []) >= 2:
-            shift_vec = _build_monotonic_shift_profile(
-                depth_arr,
-                diag["windows"],
-                fallback_shift=float(diag.get("suggested_shift", 0.0)),
-            )
-            used_mode = "dynamic"
-        elif diag is not None:
-            s_val = float(diag.get("suggested_shift", 0.0))
-            shift_vec = np.full(depth_arr.size, s_val, dtype=float)
-            used_mode = "bulk"
+        linked_to: Optional[str] = None
+        if col in link_map and link_map[col] in computed_vectors:
+            linked_to = link_map[col]
+            shift_vec, base_mode, warns, n_tp = computed_vectors[linked_to]
+            used_mode = f"linked:{base_mode}"
+        elif col in computed_vectors:
+            shift_vec, used_mode, warns, n_tp = computed_vectors[col]
         else:
-            continue
+            vec, used_mode, warns, n_tp = _resolve_shift_vec(col)
+            if vec is None:
+                continue
+            shift_vec = vec
 
         if np.max(np.abs(shift_vec[valid])) < 1e-6:
             continue
 
-        shifted_depths = depth_arr[valid] + shift_vec[valid]
-        order = np.argsort(shifted_depths, kind="stable")
-        interp_vals = np.interp(
-            depth_arr,
-            shifted_depths[order],
-            val_arr[valid][order],
-            left=np.nan,
-            right=np.nan,
-        )
+        interp_vals = _resample_shifted_curve(depth_arr, depth_arr, val_arr, shift_vec)
         out[col] = interp_vals
+
+        # Report peak local strain % for transparency
+        valid_idx = np.flatnonzero(valid)
+        dz_v = np.diff(depth_arr[valid_idx])
+        ds_v = np.diff(shift_vec[valid_idx])
+        pos_dz = dz_v > 1e-6
+        peak_strain_pct = (
+            float(np.max(np.abs(ds_v[pos_dz] / dz_v[pos_dz])) * 100.0)
+            if np.any(pos_dz)
+            else 0.0
+        )
+
         applied[col] = {
             "mode": used_mode,
             "mean_shift": round(float(np.mean(shift_vec[valid])), 4),
             "min_shift": round(float(np.min(shift_vec[valid])), 4),
             "max_shift": round(float(np.max(shift_vec[valid])), 4),
+            "max_strain_pct": round(peak_strain_pct, 2),
+            "linked_to": linked_to,
+            "tie_point_count": n_tp,
+            "warnings": warns,
         }
 
     return out, applied

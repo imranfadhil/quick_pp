@@ -380,18 +380,26 @@
 								<button
 									type="button"
 									onclick={onRerun}
+									title="Re-run calculation and save to resolve STALE status"
 									class="rounded-xs bg-red-600 px-1.5 py-0.5 text-[9.5px] font-semibold text-white hover:bg-red-700"
 								>
-									Re-run
+									Re-run & Save
 								</button>
 							{/if}
 						</div>
 						<div class="mt-0.5 space-y-0.5 text-[9.5px]">
 							{#each envelope.stale_upstream as item}
+								{@const reasonLabels = Array.from(
+									new Set(
+										item.reasons
+											.map((r) => String(r.module || r.stage || '').trim())
+											.filter(Boolean)
+									)
+								)}
 								<div class="mono-num">
 									<strong>{item.curve}</strong>
-									{#if item.reasons.length > 0}
-										— invalidated by {item.reasons.map((r) => r.module || r.stage).join(', ')}
+									{#if reasonLabels.length > 0}
+										— invalidated by {reasonLabels.join(', ')}
 									{/if}
 								</div>
 							{/each}

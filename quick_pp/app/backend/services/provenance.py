@@ -28,6 +28,7 @@ from quick_pp.core.lineage_dag import (
     compute_staleness_from_runs,
     get_downstream_curves,
     get_stage_for_curve,
+    resolve_run_stages_and_curves,
 )
 from quick_pp.database import objects as db_objects
 from quick_pp.database.models import CalcRun, Curve, ParameterSet
@@ -687,8 +688,10 @@ def record_calc_run(
                 output_curve_ids.append(int(c_obj.curve_id))
 
         # Mark all transitive downstream curves stale via lineage DAG
-        if out_names and by_mnem:
-            downstream_map = get_downstream_curves(out_names, by_mnem.keys())
+        # Only propagate from curves owned by this module (exclude pass-through upstream inputs)
+        _, owned_out_names = resolve_run_stages_and_curves(str(module), out_names)
+        if owned_out_names and by_mnem:
+            downstream_map = get_downstream_curves(owned_out_names, by_mnem.keys())
             for d_mnem in downstream_map:
                 c_down = by_mnem.get(d_mnem)
                 if c_down is not None:

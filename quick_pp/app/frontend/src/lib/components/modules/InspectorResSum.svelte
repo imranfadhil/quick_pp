@@ -527,6 +527,8 @@
 					await wellData.saveModuleComputed('ressum', 'Pay Flags Saved ✓');
 				} else {
 					wellData.lastSavedMessage = 'Pay Flags Saved ✓';
+					void wellData.refreshStaleCurves();
+					void wellData.refreshCalcRunHistory();
 				}
 			}
 		} catch (e: any) {
@@ -1816,7 +1818,7 @@
 				title="Reservoir Summary & Cutoffs Provenance"
 				draftParams={resSumDraftParams}
 				runHistory={wellData.getModuleRunHistory('ressum')}
-				onRerun={() => void executeResSum(false)}
+				onRerun={() => void executeResSum(true)}
 			/>
 		</div>
 

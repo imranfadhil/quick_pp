@@ -721,3 +721,112 @@ def test_vsh_phit_xplot_frontend_parity_and_zero_shale_poro():
         show_structural_grid=False,
     )
     assert fig_zero.axes[0].get_ylabel() == "Total Porosity PHIT (v/v)"
+
+
+def test_workspace_thomas_stieber_explicit_vsh_source_selection(ts_workspace_client):
+    """Explicit vsh_source must select VSH_GR, VSHALE, VCLAY, or shale-normalized VCLAY consistently."""
+    client, pid, depths = ts_workspace_client
+    base = f"/quick_pp/workspace/projects/{pid}/wells/Well-TS"
+    n = len(depths)
+
+    # Distinct synthetic curves on non-flagged rows (indices >= 2):
+    # VCLAY = 0.30, VSHALE = 0.55 (e.g. Vclay + Vsilt), VSH_GR = 0.45
+    client_depths = [float(d) for d in depths]
+    vclay_vals = [0.30] * n
+    vshale_vals = [0.55] * n
+    vsh_gr_vals = [0.45] * n
+
+    # 1. Missing VSH_GR when explicitly requested must fail with 400
+    r_missing = client.post(
+        f"{base}/thomas_stieber",
+        json={"vsh_source": "vsh_gr", "save": False},
+    )
+    assert r_missing.status_code == 400
+    assert "VSH_GR" in r_missing.json()["detail"]
+
+    # 2. Explicit vsh_gr honors VSH_GR client override
+    r_gr = client.post(
+        f"{base}/thomas_stieber",
+        json={
+            "vsh_source": "vsh_gr",
+            "client_depths": client_depths,
+            "vclay": vclay_vals,
+            "vshale": vshale_vals,
+            "vsh_gr": vsh_gr_vals,
+            "save": False,
+        },
+    )
+    assert r_gr.status_code == 200, r_gr.text
+    b_gr = r_gr.json()
+    assert b_gr["summary"]["vsh_source_requested"] == "vsh_gr"
+    assert b_gr["summary"]["vsh_source_used"] == "VSH_GR"
+    assert np.isclose(b_gr["data"]["VSH_TS"][3], 0.45, atol=1e-4)
+
+    # 3. Explicit vshale uses VSHALE (SSC Vclay + Vsilt)
+    r_vsh = client.post(
+        f"{base}/thomas_stieber",
+        json={
+            "vsh_source": "vshale",
+            "client_depths": client_depths,
+            "vclay": vclay_vals,
+            "vshale": vshale_vals,
+            "vsh_gr": vsh_gr_vals,
+            "save": False,
+        },
+    )
+    assert r_vsh.status_code == 200, r_vsh.text
+    b_vsh = r_vsh.json()
+    assert b_vsh["summary"]["vsh_source_used"] == "VSHALE"
+    assert np.isclose(b_vsh["data"]["VSH_TS"][3], 0.55, atol=1e-4)
+
+    # 4. Explicit vclay uses raw VCLAY
+    r_vcl = client.post(
+        f"{base}/thomas_stieber",
+        json={
+            "vsh_source": "vclay",
+            "client_depths": client_depths,
+            "vclay": vclay_vals,
+            "vshale": vshale_vals,
+            "vsh_gr": vsh_gr_vals,
+            "save": False,
+        },
+    )
+    assert r_vcl.status_code == 200, r_vcl.text
+    b_vcl = r_vcl.json()
+    assert b_vcl["summary"]["vsh_source_used"] == "VCLAY"
+    assert np.isclose(b_vcl["data"]["VSH_TS"][3], 0.30, atol=1e-4)
+
+    # 5. Explicit vclay_norm scales VCLAY / vclay_shale_endpoint (0.30 / 0.60 = 0.50)
+    r_norm = client.post(
+        f"{base}/thomas_stieber",
+        json={
+            "vsh_source": "vclay_norm",
+            "vclay_shale_endpoint": 0.60,
+            "client_depths": client_depths,
+            "vclay": vclay_vals,
+            "vshale": vshale_vals,
+            "save": False,
+        },
+    )
+    assert r_norm.status_code == 200, r_norm.text
+    b_norm = r_norm.json()
+    assert b_norm["summary"]["vsh_source_used"] == "VCLAY_NORM"
+    assert np.isclose(b_norm["summary"]["vclay_shale_endpoint_used"], 0.60, atol=1e-4)
+    assert np.isclose(b_norm["data"]["VSH_TS"][3], 0.50, atol=1e-4)
+
+    # 6. Auto prioritizes VSH_GR -> VSHALE -> VCLAY
+    r_auto = client.post(
+        f"{base}/thomas_stieber",
+        json={
+            "vsh_source": "auto",
+            "client_depths": client_depths,
+            "vclay": vclay_vals,
+            "vshale": vshale_vals,
+            "vsh_gr": vsh_gr_vals,
+            "save": False,
+        },
+    )
+    assert r_auto.status_code == 200, r_auto.text
+    b_auto = r_auto.json()
+    assert b_auto["summary"]["vsh_source_used"] == "VSH_GR"
+    assert np.isclose(b_auto["data"]["VSH_TS"][3], 0.45, atol=1e-4)
