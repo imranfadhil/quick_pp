@@ -28,6 +28,50 @@ FRONTEND_LIB_DIR = FRONTEND_SRC_DIR / "lib"
 LEGACY_SERVICE_ROUTE_CEILING = 310
 LEGACY_SERVICE_SILENT_SWALLOW_CEILING = 90
 
+# New non-generated Python/Svelte/TypeScript source files must stay under this ceiling
+# (see AGENTS.md Section 7 "Module & Component Size Discipline"). Existing files above
+# this limit are grandfathered at their high-water mark so they only shrink over time.
+NEW_SOURCE_FILE_LINE_LIMIT = 2500
+GRANDFATHERED_LARGE_FILE_CEILINGS: dict[str, int] = {
+    "quick_pp/app/backend/services/ancillary.py": 5400,
+    "quick_pp/app/backend/services/database.py": 4400,
+    "quick_pp/app/backend/services/fpt.py": 2950,
+    "quick_pp/app/backend/services/report/context.py": 7000,
+    "quick_pp/app/backend/services/workspace/_common.py": 2750,
+    "quick_pp/app/backend/services/workspace/_schemas.py": 4100,
+    "quick_pp/app/backend/services/workspace/conditioning.py": 3450,
+    "quick_pp/app/backend/services/workspace/lithology.py": 3800,
+    "quick_pp/app/backend/services/workspace/multi_well_qaqc.py": 2600,
+    "quick_pp/app/backend/services/workspace/saturation.py": 2600,
+    "quick_pp/app/backend/services/workspace/shf.py": 3200,
+    "quick_pp/app/frontend/src/lib/components/modules/InspectorAncillary.svelte": 5400,
+    "quick_pp/app/frontend/src/lib/components/modules/InspectorLithoPoro.svelte": 7850,
+    "quick_pp/app/frontend/src/lib/components/modules/InspectorQaqc.svelte": 6900,
+    "quick_pp/app/frontend/src/lib/components/modules/InspectorSaturation.svelte": 4100,
+    "quick_pp/app/frontend/src/lib/components/modules/MultiWellInventory.svelte": 2650,
+    "quick_pp/app/frontend/src/lib/components/modules/MultiWellQaqc.svelte": 2650,
+    "quick_pp/app/frontend/src/lib/components/modules/MultiWellShf.svelte": 3100,
+    "quick_pp/app/frontend/src/lib/components/modules/MultiWellSwirr.svelte": 4150,
+    "quick_pp/app/frontend/src/lib/components/workbench/CrossplotCanvas.svelte": 6100,
+    "quick_pp/app/frontend/src/lib/components/workbench/LogTrackCanvas.svelte": 7700,
+    "quick_pp/app/frontend/src/lib/components/workbench/wellSection/WellSectionRenderer.svelte": 3000,
+    "quick_pp/app/frontend/src/lib/state/projectData.svelte.ts": 7150,
+    "quick_pp/app/frontend/src/lib/state/wellData.svelte.ts": 7400,
+    "quick_pp/app/frontend/src/lib/state/workbench.svelte.ts": 3050,
+    "quick_pp/app/frontend/src/lib/utils/hcCorrQc.ts": 3600,
+    "quick_pp/app/frontend/src/lib/utils/rhobReconQc.ts": 3050,
+    "quick_pp/core_analysis.py": 4400,
+    "quick_pp/database/objects.py": 5950,
+    "quick_pp/fluid_type.py": 2550,
+    "quick_pp/handover.py": 5950,
+    "quick_pp/las_handler.py": 5250,
+    "quick_pp/plotter/report_plots.py": 4900,
+    "quick_pp/qaqc.py": 7800,
+    "quick_pp/rock_type.py": 3600,
+    "quick_pp/saturation.py": 8250,
+    "quick_pp/scal.py": 4300,
+}
+
 FORBIDDEN_CORE_IMPORTS: Set[str] = {
     "dlisio",
     "fastapi",
@@ -492,4 +536,31 @@ def test_backend_mutation_audit_middleware_and_nginx_proxy_parity():
     )
     assert "quick_pp" in nginx_src and "api/v1" in nginx_src, (
         "quick_pp/app/docker/nginx.conf must proxy both /quick_pp and /api/v1."
+    )
+
+
+def test_source_file_size_guardrail():
+    """Enforce new-file size cap and grandfathered high-water-mark ceilings (AGENTS.md Section 7)."""
+    ignored_dirs = {"__pycache__", "node_modules", ".svelte-kit", "build", "dist"}
+    violations: List[str] = []
+
+    for path in sorted((REPO_ROOT / "quick_pp").rglob("*")):
+        if any(part in ignored_dirs for part in path.parts):
+            continue
+        if (
+            not path.is_file()
+            or path.suffix not in {".py", ".svelte", ".ts"}
+            or path.name.endswith(".generated.d.ts")
+        ):
+            continue
+        rel = path.relative_to(REPO_ROOT).as_posix()
+        line_count = sum(1 for _ in path.open("rb"))
+        ceiling = GRANDFATHERED_LARGE_FILE_CEILINGS.get(rel, NEW_SOURCE_FILE_LINE_LIMIT)
+        if line_count > ceiling:
+            violations.append(f"{rel}: {line_count} lines (ceiling {ceiling})")
+
+    assert not violations, (
+        "Source file size guardrail violated (see AGENTS.md Section 7):\n"
+        + "\n".join(violations)
+        + "\nFix: extract cohesive submodules/helpers rather than growing monolithic files."
     )
