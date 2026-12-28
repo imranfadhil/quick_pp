@@ -5294,7 +5294,27 @@ class WorkspaceThomasStieberRequest(WorkspaceFilterBase, QcWeightedInputsMixin):
     )
     use_existing_phit_vsh: bool = Field(
         True,
-        description="Use existing evaluated PHIT and VCLAY/VSHALE curves if present",
+        description="Use existing evaluated PHIT and Vshale/Vclay curves if present",
+    )
+    vsh_source: Literal["auto", "vsh_gr", "vshale", "vclay", "vclay_norm"] = Field(
+        "auto",
+        description=(
+            "Shale volume basis for Thomas-Stieber (1975) partitioning: "
+            "'auto' (VSH_GR -> VSHALE -> VCLAY -> NPHI/RHOB), "
+            "'vsh_gr' (independent GR/CGR wet-shale VSH_GR), "
+            "'vshale' (SSC VCLAY+VSILT or bulk VSHALE), "
+            "'vclay' (raw dry clay VCLAY), or "
+            "'vclay_norm' (shale-normalized VCLAY / VCLAY_shale)."
+        ),
+    )
+    vclay_shale_endpoint: Optional[float] = Field(
+        None,
+        gt=0.05,
+        le=1.0,
+        description=(
+            "Optional pure-shale dry clay fraction VCLAY_shale (v/v) used when "
+            "vsh_source='vclay_norm'. When omitted, auto-estimated from P95 of valid VCLAY."
+        ),
     )
     dry_sand_poro: float = Field(0.28, description="Clean sand endpoint porosity (v/v)")
     dry_shale_poro: float = Field(
@@ -5337,7 +5357,15 @@ class WorkspaceThomasStieberRequest(WorkspaceFilterBase, QcWeightedInputsMixin):
     )
     vclay: Optional[List[Optional[float]]] = Field(
         None,
-        description="Optional client-side VCLAY/VSHALE array override aligned to client_depths",
+        description="Optional client-side VCLAY array override aligned to client_depths",
+    )
+    vshale: Optional[List[Optional[float]]] = Field(
+        None,
+        description="Optional client-side VSHALE array override aligned to client_depths",
+    )
+    vsh_gr: Optional[List[Optional[float]]] = Field(
+        None,
+        description="Optional client-side VSH_GR array override aligned to client_depths",
     )
     coal_flag: Optional[List[Optional[float]]] = Field(
         None,
@@ -14749,6 +14777,8 @@ def workspace_thomas_stieber(
             for arr_vals, col_name in (
                 (req.phit, "PHIT"),
                 (req.vclay, "VCLAY"),
+                (req.vshale, "VSHALE"),
+                (req.vsh_gr, "VSH_GR"),
                 (req.coal_flag, "COAL_FLAG"),
                 (req.tight_flag, "TIGHT_FLAG"),
                 (req.badhole_flag, "BADHOLE"),
@@ -14828,55 +14858,6 @@ def workspace_thomas_stieber(
             fluid_point=req.fluid_point,
         )
 
-        has_existing = (
-            req.use_existing_phit_vsh
-            and not req.use_enhanced_logs
-            and "PHIT" in df.columns
-            and ("VCLAY" in df.columns or "VSHALE" in df.columns)
-        )
-
-        phit_s = (
-            pd.to_numeric(df["PHIT"], errors="coerce")
-            if "PHIT" in df.columns
-            else pd.Series(np.nan, index=df.index, dtype=float)
-        )
-        vclay_col = (
-            "VCLAY"
-            if "VCLAY" in df.columns
-            else ("VSHALE" if "VSHALE" in df.columns else None)
-        )
-        vclay_bulk_s = (
-            pd.to_numeric(df[vclay_col], errors="coerce")
-            if vclay_col is not None
-            else pd.Series(np.nan, index=df.index, dtype=float)
-        )
-
-        if not has_existing or not (phit_s.notna() & vclay_bulk_s.notna()).any():
-            nphi, rhob = _select_nphi_rhob(
-                df,
-                use_hc_corrected=req.use_hc_corrected,
-                use_enhanced=req.use_enhanced_logs,
-                use_imputed=bool(getattr(req, "use_imputed_logs", False)),
-            )
-            valid_nd = nphi.notna() & rhob.notna()
-            if not valid_nd.any():
-                raise ValueError(
-                    "No valid PHIT/VCLAY or NPHI/RHOB pairs found in the selected interval"
-                )
-            _, vsh_tb, phit_tb, _, _, _, _, _, _, _ = tb.estimate_litho_poro(
-                nphi[valid_nd].to_numpy(dtype=float),
-                rhob[valid_nd].to_numpy(dtype=float),
-            )
-            phit_s.loc[valid_nd] = np.clip(np.asarray(phit_tb, dtype=float), 0.0, 0.5)
-            vsh_norm_nd = np.clip(np.asarray(vsh_tb, dtype=float), 0.0, 1.0)
-            vclay_bulk_s.loc[valid_nd] = vsh_norm_nd
-
-        valid_mask = phit_s.notna() & vclay_bulk_s.notna()
-        if not valid_mask.any():
-            raise ValueError(
-                "No valid porosity and shale volume rows available for Thomas-Stieber estimation"
-            )
-
         # Coal is never a sand-shale rock: ALWAYS nullify Thomas-Stieber outputs on coal seams.
         coal_flag_mask = pd.Series(False, index=df.index, dtype=bool)
         for flag_col in ("COAL_FLAG", "VCOAL"):
@@ -14895,6 +14876,132 @@ def workspace_thomas_stieber(
                 badhole_flag_mask = badhole_flag_mask | (
                     pd.to_numeric(df[flag_col], errors="coerce").fillna(0.0) >= 0.5
                 )
+        excluded_flag_mask = (
+            coal_flag_mask | tight_flag_mask | badhole_flag_mask
+            if req.exclude_coal_badhole
+            else coal_flag_mask
+        )
+
+        phit_s = (
+            pd.to_numeric(df["PHIT"], errors="coerce")
+            if "PHIT" in df.columns
+            else pd.Series(np.nan, index=df.index, dtype=float)
+        )
+
+        def _col_series(col: str) -> Optional[pd.Series]:
+            if col not in df.columns:
+                return None
+            s = pd.to_numeric(df[col], errors="coerce")
+            return s if s.notna().any() else None
+
+        vsh_source_req = str(getattr(req, "vsh_source", "auto") or "auto").lower()
+        vsh_source_used = "NPHI_RHOB"
+        vclay_shale_endpoint_used: Optional[float] = None
+        vclay_bulk_s = pd.Series(np.nan, index=df.index, dtype=float)
+
+        allow_existing = bool(req.use_existing_phit_vsh and not req.use_enhanced_logs)
+
+        if vsh_source_req == "vsh_gr":
+            s_gr = _col_series("VSH_GR")
+            if s_gr is None:
+                raise ValueError(
+                    "VSH_GR curve is required when vsh_source='vsh_gr'. "
+                    "Compute GR Vshale first or select another Vshale source."
+                )
+            vclay_bulk_s = s_gr.clip(0.0, 1.0)
+            vsh_source_used = "VSH_GR"
+        elif vsh_source_req == "vshale":
+            s_vsh = _col_series("VSHALE")
+            if s_vsh is None:
+                s_vcl = _col_series("VCLAY")
+                s_vsl = _col_series("VSILT")
+                if s_vcl is not None and s_vsl is not None:
+                    s_vsh = (s_vcl + s_vsl).clip(0.0, 1.0)
+            if s_vsh is None:
+                raise ValueError(
+                    "VSHALE (or VCLAY + VSILT) curve is required when vsh_source='vshale'. "
+                    "Compute Lithology first or select another Vshale source."
+                )
+            vclay_bulk_s = s_vsh.clip(0.0, 1.0)
+            vsh_source_used = "VSHALE"
+        elif vsh_source_req == "vclay":
+            s_vcl = _col_series("VCLAY")
+            if s_vcl is None:
+                raise ValueError(
+                    "VCLAY curve is required when vsh_source='vclay'. "
+                    "Compute Lithology first or select another Vshale source."
+                )
+            vclay_bulk_s = s_vcl.clip(0.0, 1.0)
+            vsh_source_used = "VCLAY"
+        elif vsh_source_req == "vclay_norm":
+            s_vcl = _col_series("VCLAY")
+            if s_vcl is None:
+                raise ValueError(
+                    "VCLAY curve is required when vsh_source='vclay_norm'. "
+                    "Compute Lithology first or select another Vshale source."
+                )
+            if req.vclay_shale_endpoint is not None:
+                vclay_sh_ep = float(req.vclay_shale_endpoint)
+            else:
+                clean_vcl = s_vcl.loc[s_vcl.notna() & ~excluded_flag_mask].to_numpy(
+                    dtype=float
+                )
+                if clean_vcl.size == 0:
+                    clean_vcl = s_vcl.dropna().to_numpy(dtype=float)
+                p95_vcl = (
+                    float(np.nanpercentile(clean_vcl, 95))
+                    if clean_vcl.size > 0
+                    else 1.0
+                )
+                vclay_sh_ep = float(np.clip(p95_vcl, 0.20, 1.0))
+            vclay_shale_endpoint_used = round(vclay_sh_ep, 4)
+            vclay_bulk_s = (s_vcl / vclay_sh_ep).clip(0.0, 1.0)
+            vsh_source_used = "VCLAY_NORM"
+        else:
+            # 'auto': prefer independent wet-shale VSH_GR -> whole shale VSHALE -> VCLAY
+            if allow_existing:
+                for cand_col in ("VSH_GR", "VSHALE", "VCLAY"):
+                    s_cand = _col_series(cand_col)
+                    if s_cand is not None and (phit_s.notna() & s_cand.notna()).any():
+                        vclay_bulk_s = s_cand.clip(0.0, 1.0)
+                        vsh_source_used = cand_col
+                        break
+
+        need_nd_fallback = (
+            not allow_existing or not (phit_s.notna() & vclay_bulk_s.notna()).any()
+        )
+        if need_nd_fallback:
+            nphi, rhob = _select_nphi_rhob(
+                df,
+                use_hc_corrected=req.use_hc_corrected,
+                use_enhanced=req.use_enhanced_logs,
+                use_imputed=bool(getattr(req, "use_imputed_logs", False)),
+            )
+            valid_nd = nphi.notna() & rhob.notna()
+            if not valid_nd.any():
+                raise ValueError(
+                    "No valid PHIT/Vshale or NPHI/RHOB pairs found in the selected interval"
+                )
+            _, vsh_tb, phit_tb, _, _, _, _, _, _, _ = tb.estimate_litho_poro(
+                nphi[valid_nd].to_numpy(dtype=float),
+                rhob[valid_nd].to_numpy(dtype=float),
+            )
+            if not phit_s.notna().any() or not allow_existing:
+                phit_s.loc[valid_nd] = np.clip(
+                    np.asarray(phit_tb, dtype=float), 0.0, 0.5
+                )
+            if vsh_source_req == "auto" and (
+                not vclay_bulk_s.notna().any() or not allow_existing
+            ):
+                vsh_norm_nd = np.clip(np.asarray(vsh_tb, dtype=float), 0.0, 1.0)
+                vclay_bulk_s.loc[valid_nd] = vsh_norm_nd
+                vsh_source_used = "NPHI_RHOB"
+
+        valid_mask = phit_s.notna() & vclay_bulk_s.notna()
+        if not valid_mask.any():
+            raise ValueError(
+                "No valid porosity and shale volume rows available for Thomas-Stieber estimation"
+            )
 
         excluded_coal_count = int((valid_mask & coal_flag_mask).sum())
         excluded_tight_count = (
@@ -14910,11 +15017,6 @@ def workspace_thomas_stieber(
             )
             if req.exclude_coal_badhole
             else 0
-        )
-        excluded_flag_mask = (
-            coal_flag_mask | tight_flag_mask | badhole_flag_mask
-            if req.exclude_coal_badhole
-            else coal_flag_mask
         )
         excluded_flag_count = int((valid_mask & excluded_flag_mask).sum())
         if excluded_flag_count > 0:
@@ -15432,6 +15534,8 @@ def workspace_thomas_stieber(
         cfg_patch: Dict[str, Any] = {
             "thomas_stieber_enabled": bool(n_valid > 0),
             "thomas_stieber_zone_mode": by_zone_mode,
+            "thomas_stieber_vsh_source": vsh_source_req,
+            "thomas_stieber_vclay_shale_endpoint": req.vclay_shale_endpoint,
         }
         if by_zone_mode and req.zone_params is not None:
             cfg_patch["thomas_stieber_zone_params"] = {
@@ -15476,6 +15580,9 @@ def workspace_thomas_stieber(
                 "triaxial_rv_curve": rv_col_resolved,
                 "triaxial_rh_curve": rh_col_resolved,
                 "triaxial_valid_count": int(triaxial_applied_mask.sum()),
+                "vsh_source_requested": vsh_source_req,
+                "vsh_source_used": vsh_source_used,
+                "vclay_shale_endpoint_used": vclay_shale_endpoint_used,
                 "lower_vertex_vsh": round(dry_sand_poro, 4),
                 "lower_vertex_phit": round(dry_sand_poro * dry_shale_poro, 4),
                 "upper_vertex_vsh": round(1.0 - dry_sand_poro, 4),

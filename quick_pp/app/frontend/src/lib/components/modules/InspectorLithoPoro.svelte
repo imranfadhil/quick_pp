@@ -261,6 +261,9 @@
 		triaxial_rv_curve?: string | null;
 		triaxial_rh_curve?: string | null;
 		triaxial_valid_count?: number;
+		vsh_source_requested?: string;
+		vsh_source_used?: string;
+		vclay_shale_endpoint_used?: number | null;
 	} | null>(null);
 
 	let hcSummary = $state<{
@@ -2192,6 +2195,8 @@
 					{
 						use_hc_corrected: lp.enableHcCorrection,
 						use_existing_phit_vsh: true,
+						vsh_source: ts.vshSource,
+						vclay_shale_endpoint: ts.vshSource === 'vclay_norm' ? ts.vclayShaleEndpoint : null,
 						dry_sand_poro: ts.drySandPoro,
 						dry_shale_poro: ts.dryShalePoro,
 						dry_sand_point: [lp.drySandNphi, lp.drySandRhob],
@@ -2315,7 +2320,9 @@
 					rvShale: ts.rvShale,
 					rhShale: ts.rhShale,
 					theta: ts.theta,
-					excludeTightBadhole: ts.excludeCoalBadhole
+					excludeTightBadhole: ts.excludeCoalBadhole,
+					vshSource: ts.vshSource,
+					vclayShaleEndpoint: ts.vclayShaleEndpoint
 				}
 			);
 			ts.zoneParams = { ...ts.zoneParams, ...picked };
@@ -2405,6 +2412,8 @@
 			{
 				excludeTightBadhole: ts.excludeCoalBadhole,
 				currentRvShale: ts.rvShale,
+				vshSource: ts.vshSource,
+				vclayShaleEndpoint: ts.vclayShaleEndpoint,
 				minSamples: 3
 			}
 		);
@@ -2431,6 +2440,8 @@
 			{
 				excludeTightBadhole: ts.excludeCoalBadhole,
 				currentRvShale: ts.rvShale,
+				vshSource: ts.vshSource,
+				vclayShaleEndpoint: ts.vclayShaleEndpoint,
 				minSamples: 3
 			}
 		);
@@ -2442,6 +2453,8 @@
 			{
 				excludeTightBadhole: ts.excludeCoalBadhole,
 				currentRvShale: prev?.rvShale ?? ts.rvShale,
+				vshSource: ts.vshSource,
+				vclayShaleEndpoint: ts.vclayShaleEndpoint,
 				fallback: {
 					drySandPoro: globalPick.drySandPoro ?? ts.drySandPoro,
 					dryShalePoro: globalPick.dryShalePoro ?? ts.dryShalePoro,
@@ -2546,11 +2559,15 @@
 		const clientZones: (string | null)[] = [];
 		const phitVals: (number | null)[] = [];
 		const vclayVals: (number | null)[] = [];
+		const vshaleVals: (number | null)[] = [];
+		const vshGrVals: (number | null)[] = [];
 		const coalVals: (number | null)[] = [];
 		const tightVals: (number | null)[] = [];
 		const badholeVals: (number | null)[] = [];
 		let hasPhit = false;
 		let hasVclay = false;
+		let hasVshale = false;
+		let hasVshGr = false;
 		let hasCoal = false;
 		let hasTight = false;
 		let hasBadhole = false;
@@ -2569,9 +2586,17 @@
 			if (p !== null) hasPhit = true;
 			phitVals.push(p);
 
-			const vc = sampleVal(['VCLAY', 'VSHALE'], idx, d);
+			const vc = sampleVal(['VCLAY'], idx, d);
 			if (vc !== null) hasVclay = true;
 			vclayVals.push(vc);
+
+			const vs = sampleVal(['VSHALE'], idx, d);
+			if (vs !== null) hasVshale = true;
+			vshaleVals.push(vs);
+
+			const vgr = sampleVal(['VSH_GR'], idx, d);
+			if (vgr !== null) hasVshGr = true;
+			vshGrVals.push(vgr);
 
 			const cf = sampleVal(['COAL_FLAG'], idx, d);
 			const vcoal = sampleVal(['VCOAL'], idx, d);
@@ -2601,6 +2626,8 @@
 			client_zones: hasZones ? clientZones : undefined,
 			phit: hasPhit ? phitVals : undefined,
 			vclay: hasVclay ? vclayVals : undefined,
+			vshale: hasVshale ? vshaleVals : undefined,
+			vsh_gr: hasVshGr ? vshGrVals : undefined,
 			coal_flag: hasCoal ? coalVals : undefined,
 			tight_flag: hasTight ? tightVals : undefined,
 			badhole_flag: hasBadhole ? badholeVals : undefined
@@ -2633,6 +2660,8 @@
 				{
 					use_hc_corrected: lp.enableHcCorrection,
 					use_existing_phit_vsh: true,
+					vsh_source: ts.vshSource,
+					vclay_shale_endpoint: ts.vshSource === 'vclay_norm' ? ts.vclayShaleEndpoint : null,
 					dry_sand_poro: ts.drySandPoro,
 					dry_shale_poro: ts.dryShalePoro,
 					dry_sand_point: [lp.drySandNphi, lp.drySandRhob],
@@ -6901,6 +6930,88 @@
 							: 'TS Xplot →'}
 					</button>
 				</div>
+			</div>
+
+			<div class="mb-1.5 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 py-1.5">
+				<div class="flex items-center justify-between gap-2">
+					<label
+						for="ts-vsh-source"
+						class="shrink-0 text-[10px] font-semibold text-[var(--text-secondary)]"
+					>
+						Vshale Basis
+					</label>
+					<select
+						id="ts-vsh-source"
+						bind:value={workbench.tsParams.vshSource}
+						onchange={() => {
+							if (workbench.tsParams.enabled) executeThomasStieber(false);
+						}}
+						class="h-6 min-w-0 flex-1 rounded-xs border border-[var(--border-strong)] bg-[var(--bg-surface)] px-1.5 text-[10.5px] font-medium text-[var(--text-primary)] focus:border-teal-600 focus:outline-none"
+					>
+						<option value="auto">Auto (VSH_GR → VSHALE → VCLAY)</option>
+						<option value="vsh_gr">GR Wet Shale (VSH_GR)</option>
+						<option value="vshale">SSC Bulk Shale (Vclay + Vsilt)</option>
+						<option value="vclay_norm">Shale-Normalized Clay (VCLAY / Vcl,sh)</option>
+						<option value="vclay">Raw Dry Clay (VCLAY)</option>
+					</select>
+				</div>
+				{#if workbench.tsParams.vshSource === 'vclay_norm'}
+					<div class="mt-1.5 flex items-center justify-between gap-2 text-[10px]">
+						<label
+							for="ts-vclay-sh-ep"
+							class="text-[var(--text-muted)]"
+							title="Pure-shale dry clay fraction (v/v). Leave blank to auto-estimate from P95 of valid VCLAY."
+						>
+							Pure-Shale Vclay (v/v)
+						</label>
+						<div class="flex items-center gap-1">
+							<input
+								id="ts-vclay-sh-ep"
+								type="number"
+								min="0.10"
+								max="1.00"
+								step="0.01"
+								placeholder="Auto P95"
+								value={workbench.tsParams.vclayShaleEndpoint ?? ''}
+								onchange={(e) => {
+									const raw = (e.currentTarget as HTMLInputElement).value.trim();
+									if (!raw) {
+										workbench.tsParams.vclayShaleEndpoint = null;
+									} else {
+										const parsed = Number(raw);
+										if (Number.isFinite(parsed)) {
+											workbench.tsParams.vclayShaleEndpoint = Number(
+												Math.max(0.1, Math.min(1.0, parsed)).toFixed(3)
+											);
+										}
+									}
+									if (workbench.tsParams.enabled) executeThomasStieber(false);
+								}}
+								class="mono-num h-6 w-20 rounded-xs border border-[var(--border-strong)] bg-[var(--bg-surface)] px-1.5 text-right text-[10.5px] text-[var(--text-primary)]"
+							/>
+							{#if workbench.tsParams.vclayShaleEndpoint !== null}
+								<button
+									type="button"
+									onclick={() => {
+										workbench.tsParams.vclayShaleEndpoint = null;
+										if (workbench.tsParams.enabled) executeThomasStieber(false);
+									}}
+									class="rounded-xs border border-[var(--border-hairline)] px-1 py-0.5 text-[9px] text-[var(--text-muted)] hover:bg-slate-100"
+								>
+									Auto
+								</button>
+							{/if}
+						</div>
+					</div>
+				{/if}
+				{#if tsSummary?.vsh_source_used}
+					<div class="mt-1 flex items-center justify-between text-[9.5px] text-[var(--text-muted)]">
+						<span>Active curve: <strong class="mono-num text-[var(--text-secondary)]">{tsSummary.vsh_source_used}</strong></span>
+						{#if tsSummary.vclay_shale_endpoint_used !== null && tsSummary.vclay_shale_endpoint_used !== undefined}
+							<span class="mono-num">Vcl,sh = {fmtNum(tsSummary.vclay_shale_endpoint_used, 3)} v/v</span>
+						{/if}
+					</div>
+				{/if}
 			</div>
 
 			{#if workbench.tsParams.mode === 'by_zone' && tsAvailableZones.length > 0}

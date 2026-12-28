@@ -2770,6 +2770,24 @@ class WellDataState {
 					? savedTsEnabled && hasLoadedTsCurves
 					: hasLoadedTsCurves;
 			workbench.tsParams.showOverlay = true;
+			const savedTsVshSource = tsCfg.thomas_stieber_vsh_source;
+			workbench.tsParams.vshSource =
+				savedTsVshSource === 'auto' ||
+				savedTsVshSource === 'vsh_gr' ||
+				savedTsVshSource === 'vshale' ||
+				savedTsVshSource === 'vclay' ||
+				savedTsVshSource === 'vclay_norm'
+					? savedTsVshSource
+					: 'auto';
+			const savedTsVclEp = Number(tsCfg.thomas_stieber_vclay_shale_endpoint);
+			workbench.tsParams.vclayShaleEndpoint =
+				tsCfg.thomas_stieber_vclay_shale_endpoint !== null &&
+				tsCfg.thomas_stieber_vclay_shale_endpoint !== undefined &&
+				Number.isFinite(savedTsVclEp) &&
+				savedTsVclEp > 0.05 &&
+				savedTsVclEp <= 1.0
+					? savedTsVclEp
+					: null;
 			const rawZoneParams = tsCfg.thomas_stieber_zone_params;
 			if (rawZoneParams && typeof rawZoneParams === 'object' && !Array.isArray(rawZoneParams)) {
 				const restored: Record<string, any> = {};

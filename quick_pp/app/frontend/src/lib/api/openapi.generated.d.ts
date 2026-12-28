@@ -22150,7 +22150,7 @@ export interface components {
             use_env_corrected: boolean;
             /**
              * Use Existing Phit Vsh
-             * @description Use existing evaluated PHIT and VCLAY/VSHALE curves if present
+             * @description Use existing evaluated PHIT and Vshale/Vclay curves if present
              * @default true
              */
             use_existing_phit_vsh: boolean;
@@ -22186,9 +22186,31 @@ export interface components {
             use_triaxial_rt: boolean;
             /**
              * Vclay
-             * @description Optional client-side VCLAY/VSHALE array override aligned to client_depths
+             * @description Optional client-side VCLAY array override aligned to client_depths
              */
             vclay?: (number | null)[] | null;
+            /**
+             * Vclay Shale Endpoint
+             * @description Optional pure-shale dry clay fraction VCLAY_shale (v/v) used when vsh_source='vclay_norm'. When omitted, auto-estimated from P95 of valid VCLAY.
+             */
+            vclay_shale_endpoint?: number | null;
+            /**
+             * Vsh Gr
+             * @description Optional client-side VSH_GR array override aligned to client_depths
+             */
+            vsh_gr?: (number | null)[] | null;
+            /**
+             * Vsh Source
+             * @description Shale volume basis for Thomas-Stieber (1975) partitioning: 'auto' (VSH_GR -> VSHALE -> VCLAY -> NPHI/RHOB), 'vsh_gr' (independent GR/CGR wet-shale VSH_GR), 'vshale' (SSC VCLAY+VSILT or bulk VSHALE), 'vclay' (raw dry clay VCLAY), or 'vclay_norm' (shale-normalized VCLAY / VCLAY_shale).
+             * @default auto
+             * @enum {string}
+             */
+            vsh_source: "auto" | "vsh_gr" | "vshale" | "vclay" | "vclay_norm";
+            /**
+             * Vshale
+             * @description Optional client-side VSHALE array override aligned to client_depths
+             */
+            vshale?: (number | null)[] | null;
             /**
              * Zone Params
              * @description Optional zone-specific Thomas-Stieber and Hagiwara parameters keyed by zone name; disabled zones are nullified

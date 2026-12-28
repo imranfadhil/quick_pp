@@ -462,10 +462,13 @@ export interface LithoQuickFlagRequest {
 
 export type TsMode = 'single' | 'by_zone';
 export type TsXplotColorBy = 'gr' | 'rt' | 'zone';
+export type TsVshSource = 'auto' | 'vsh_gr' | 'vshale' | 'vclay' | 'vclay_norm';
 
 export interface ThomasStieberParams {
 	enabled: boolean;
 	mode: TsMode;
+	vshSource: TsVshSource;
+	vclayShaleEndpoint: number | null;
 	activeZone: string | null;
 	zoneParams: Record<string, ThomasStieberZoneEntry>;
 	showContextZones: boolean;
@@ -2074,6 +2077,8 @@ class WorkbenchState {
 	tsParams = $state<ThomasStieberParams>({
 		enabled: false,
 		mode: 'single',
+		vshSource: 'auto',
+		vclayShaleEndpoint: null,
 		activeZone: null,
 		zoneParams: {},
 		showContextZones: true,
