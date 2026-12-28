@@ -36048,9 +36048,24 @@ def workspace_qaqc_reset(
                     project_id, wn, matched, save=req.save
                 )
                 if dropped:
+                    prov_view, stale_names, _warnings = (
+                        _sync_well_curve_provenance_and_staleness(
+                            project_id,
+                            wn,
+                            changed_curves=dropped,
+                            persist=req.save,
+                        )
+                    )
                     affected_wells += 1
                     all_cleared.update(dropped)
-                    well_summaries.append({"well_name": wn, "cleared_curves": dropped})
+                    well_summaries.append(
+                        {
+                            "well_name": wn,
+                            "cleared_curves": dropped,
+                            "curve_provenance": prov_view,
+                            "stale_curves": stale_names,
+                        }
+                    )
 
         return {
             "project_id": project_id,
@@ -39325,6 +39340,15 @@ def workspace_clear_calculated_curves(
                     persist_db=bool(req.save),
                 )
 
+            prov_view, stale_names, _warnings = (
+                _sync_well_curve_provenance_and_staleness(
+                    project_id,
+                    well_name,
+                    changed_curves=present_targets,
+                    persist=req.save,
+                )
+            )
+
             return {
                 "well_name": well_name,
                 "scope": "full",
@@ -39333,6 +39357,8 @@ def workspace_clear_calculated_curves(
                 "cleared_rows": int(len(full_df)) if not full_df.empty else 0,
                 "saved": req.save,
                 "stats": {},
+                "curve_provenance": prov_view,
+                "stale_curves": stale_names,
             }
 
         # Case 2: Partial clear (by formation/zone, depth interval, or explicit depths)

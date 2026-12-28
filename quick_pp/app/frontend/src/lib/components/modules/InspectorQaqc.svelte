@@ -391,6 +391,7 @@
 		}
 
 		enhSummary = null;
+		wellData.clearModuleProvenance('qaqc-enhance');
 	}
 
 	// Clear All Calculated Curves state (Full Well or By Formation)
@@ -1751,6 +1752,7 @@
 		if (workbench.badholeRhobLastMeta?.wellId === workbench.wellId) {
 			workbench.badholeRhobLastMeta = null;
 		}
+		wellData.clearModuleProvenance('qaqc-rhob-recon');
 	}
 
 	async function runEnvCorrections(persist: boolean = false) {
@@ -1876,6 +1878,10 @@
 	);
 
 	async function revertEnvCorrections() {
+		// Stop feeding *_ENV_CORR logs downstream first so dependent modules fall back
+		// cleanly to the raw/baseline curves before the corrected columns are dropped.
+		ep.useEnvCorrected = false;
+
 		const present = ENV_CORRECTION_CURVES.filter((c) => Boolean(wellData.curves[c]));
 		if (present.length > 0) {
 			const persist = !wellData.hasPendingComputed('qaqc-env');
@@ -1890,6 +1896,7 @@
 		envVendorDetected = {};
 		envAssumptions = [];
 		envInfo = null;
+		wellData.clearModuleProvenance('qaqc-env');
 	}
 
 	// --- Inter-Log Depth Alignment QC & Conditioning ---
@@ -2202,13 +2209,31 @@
 	);
 
 	async function revertDepthAlignment() {
-		const targets =
-			alignedOriCurves.length > 0 ? alignedOriCurves : wellData.oriBackedUpCurves;
+		// Always include every backed-up raw curve (not just those visible in the current
+		// depth/zone filter or reference-curve table) so filtered-out shifted curves cannot linger.
+		const targets = Array.from(
+			new Set([...alignedOriCurves, ...wellData.oriBackedUpCurves])
+		);
 		if (targets.length === 0) return;
 		const persist = !wellData.hasPendingComputed('qaqc-align');
 		const restored = await wellData.restoreMultipleCurvesFromOri(targets, persist, true);
+		selectedAlignCurves = {};
+		dap.perCurveModes = {};
+		dap.manualShiftsM = {};
+		dap.manualTiePoints = {};
+		dap.linkedGroups = {};
+		workbench.cancelLogAlignTiePick();
+		wellData.clearModuleProvenance('qaqc-align');
 		if (restored.length > 0) {
-			alignStatusMsg = `Restored ${restored.join(', ')} to unaligned raw depth ✓`;
+			const downstreamConditioned = [
+				...ENV_CORRECTION_CURVES,
+				...RHOB_RECON_CURVES,
+				...ENHANCEMENT_CURVES
+			].filter((c) => Boolean(wellData.curves[c]));
+			alignStatusMsg =
+				downstreamConditioned.length > 0
+					? `Restored ${restored.join(', ')} to unaligned raw depth ✓ (${downstreamConditioned.length} conditioned curve(s) marked stale — re-run or reset them)`
+					: `Restored ${restored.join(', ')} to unaligned raw depth ✓`;
 		}
 	}
 	let qaqcProvenanceEnvelope = $derived.by((): CalculationProvenanceEnvelope => {
