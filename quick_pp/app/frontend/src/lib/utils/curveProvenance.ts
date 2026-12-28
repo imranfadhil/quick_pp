@@ -16,7 +16,8 @@ export type CurveProvenanceOrigin =
 	| 'outer_limits'
 	| 'unit_scale'
 	| 'manual_override'
-	| 'core_shift';
+	| 'core_shift'
+	| 'core_corr';
 
 export interface CurveProvenanceHistoryItem {
 	origin?: string;
@@ -60,7 +61,57 @@ export interface CurveEditBadgeInfo {
 	isImportOnly?: boolean;
 }
 
-const CORE_LOG_CURVES = new Set(['CPORE', 'CPERM', 'CPOR', 'CKHA', 'CKVA']);
+const CORE_LOG_CURVES = new Set(['CPORE', 'CPERM', 'CPERMV', 'CPOR', 'CKHA', 'CKVA', 'CGD']);
+
+const RAW_BACKUP_SUFFIXES = ['_ORI', '_UNSHIFTED', '_AMB', '_AIR'];
+
+const CORE_CORRECTED_SUFFIXES = [
+	'_SHIFTED',
+	'_NOBP',
+	'_KLINK',
+	'_KLINKENBERG',
+	'_RES',
+	'_LIQUID',
+	'_OVERBURDEN',
+	'_CORR'
+];
+
+export function isRawBackupMnemonic(curveName: string): boolean {
+	const up = cleanMnem(curveName);
+	if (!up) return false;
+	return RAW_BACKUP_SUFFIXES.some((suf) => up.endsWith(suf));
+}
+
+const CONDITIONED_RAW_SUFFIXES: ReadonlyArray<{ suffix: string; label: string; desc: string }> = [
+	{ suffix: '_ENV_CORR', label: 'env corr', desc: 'Environmental borehole correction' },
+	{ suffix: '_DEN_CORR', label: 'den corr', desc: 'Density badhole correction' },
+	{ suffix: '_NEU_CORR', label: 'neu corr', desc: 'Neutron badhole correction' },
+	{ suffix: '_HC', label: 'hc corr', desc: 'Hydrocarbon effect correction' },
+	{ suffix: '_NORM', label: 'normalized', desc: 'Multi-well log normalization' },
+	{ suffix: '_ENH', label: 'enhanced', desc: 'Resolution enhancement' },
+	{ suffix: '_RECON', label: 'badhole recon', desc: 'Badhole log reconstruction' },
+	{ suffix: '_IMP', label: 'imputed', desc: 'Imputed raw log' },
+	{ suffix: '_FILLED', label: 'filled', desc: 'Gap-filled raw log' }
+];
+
+const CONDITIONED_RAW_NAMES = new Set(['DTC_CORR', 'DTS_CORR']);
+
+export function isConditionedRawMnemonic(curveName: string): boolean {
+	const up = cleanMnem(curveName);
+	if (!up || isRawBackupMnemonic(up)) return false;
+	if (CONDITIONED_RAW_NAMES.has(up)) return true;
+	return CONDITIONED_RAW_SUFFIXES.some((item) => up.endsWith(item.suffix));
+}
+export function isCoreCorrectedMnemonic(curveName: string): boolean {
+	const up = cleanMnem(curveName);
+	if (!up || isRawBackupMnemonic(up)) return false;
+	for (const base of CORE_LOG_CURVES) {
+		if (up.startsWith(`${base}_`) && CORE_CORRECTED_SUFFIXES.some((suf) => up.endsWith(suf))) {
+			return true;
+		}
+	}
+	return false;
+}
 
 function cleanMnem(s: unknown): string {
 	return String(s ?? '')
@@ -164,10 +215,52 @@ export function resolveCurveEditInfo(
 		curves?: Record<string, unknown> | null;
 		pendingQaqcEditCurves?: string[] | null;
 		coreShiftApplied?: boolean;
+		coreSamples?: Array<Record<string, any>> | null;
 	}
 ): CurveEditBadgeInfo {
 	const up = cleanMnem(curveName);
-	if (!up || up.endsWith('_ORI')) return { edited: false };
+	if (!up || isRawBackupMnemonic(up)) return { edited: false };
+
+	if (isCoreCorrectedMnemonic(up)) {
+		const isShift = up.endsWith('_SHIFTED');
+		const isKlink = up.endsWith('_KLINK') || up.endsWith('_KLINKENBERG') || up.endsWith('_LIQUID');
+		const label = isShift ? 'core shifted' : isKlink ? 'klinkenberg' : 'core corr';
+		return {
+			edited: true,
+			tone: 'analyst',
+			label,
+			tooltip: `Shifted/corrected core curve (${up})`,
+			reason: label,
+			origin: isShift ? 'core_shift' : 'core_corr',
+			isImportOnly: false
+		};
+	}
+
+	if (isConditionedRawMnemonic(up)) {
+		if (CONDITIONED_RAW_NAMES.has(up)) {
+			return {
+				edited: true,
+				tone: 'analyst',
+				label: 'sonic corr',
+				tooltip: `Conditioned / corrected sonic log (${up})`,
+				reason: 'sonic correction',
+				origin: 'transform',
+				isImportOnly: false
+			};
+		}
+		const match = CONDITIONED_RAW_SUFFIXES.find((item) => up.endsWith(item.suffix));
+		if (match) {
+			return {
+				edited: true,
+				tone: 'analyst',
+				label: match.label,
+				tooltip: `${match.desc} (${up})`,
+				reason: match.label,
+				origin: 'transform',
+				isImportOnly: false
+			};
+		}
+	}
 
 	const hasOriBackup = Boolean(ctx.curves && ctx.curves[`${up}_ORI`]);
 	const pendingEntry = ctx.pendingCurveProvenance?.[up];
@@ -299,17 +392,60 @@ export function resolveCurveEditInfo(
 		};
 	}
 
-	// Core depth shift applied
-	if (ctx.coreShiftApplied && CORE_LOG_CURVES.has(up)) {
-		return {
-			edited: true,
-			tone: 'analyst',
-			label: 'core shifted',
-			tooltip: `Core depth shift applied to ${up}`,
-			reason: 'core depth shifted',
-			origin: 'core_shift',
-			isImportOnly: false
-		};
+	// Core depth shift and/or stress/Klinkenberg correction applied
+	if (CORE_LOG_CURVES.has(up)) {
+		const hasUnshifted = Boolean(ctx.curves && ctx.curves[`${up}_UNSHIFTED`]);
+		const hasAmb = Boolean(ctx.curves && ctx.curves[`${up}_AMB`]);
+		const hasAir = Boolean(ctx.curves && ctx.curves[`${up}_AIR`]);
+		const samplePorAmb =
+			up === 'CPORE' &&
+			Array.isArray(ctx.coreSamples) &&
+			ctx.coreSamples.some((s) => s && s.porosity_amb != null);
+		const samplePermAir =
+			up === 'CPERM' &&
+			Array.isArray(ctx.coreSamples) &&
+			ctx.coreSamples.some((s) => s && s.perm_air != null);
+
+		const shifted = Boolean(ctx.coreShiftApplied || hasUnshifted);
+		const stressCorr = Boolean(hasAmb || samplePorAmb);
+		const klinkCorr = Boolean(hasAir || samplePermAir);
+
+		if (shifted || stressCorr || klinkCorr) {
+			const tags: string[] = [];
+			const reasons: string[] = [];
+			if (shifted) {
+				tags.push('core shifted');
+				reasons.push('Core depth shift applied');
+			}
+			if (stressCorr) {
+				tags.push('stress corr');
+				reasons.push('Overburden stress correction applied');
+			}
+			if (klinkCorr) {
+				tags.push('klinkenberg');
+				reasons.push('Klinkenberg / stress correction applied');
+			}
+			const backupCurve = hasUnshifted
+				? `${up}_UNSHIFTED`
+				: hasAmb
+					? `${up}_AMB`
+					: hasAir
+						? `${up}_AIR`
+						: null;
+			const label = tags.length > 1 ? 'shifted + corr' : tags[0];
+			const tooltipLines = [`${reasons.join(' & ')} on ${up}`];
+			if (backupCurve) tooltipLines.push(`Raw backup: ${backupCurve}`);
+			return {
+				edited: true,
+				tone: 'analyst',
+				label,
+				tooltip: tooltipLines.join('\n'),
+				reason: reasons.join(', '),
+				origin: shifted ? 'core_shift' : 'core_corr',
+				backupCurve,
+				isImportOnly: false
+			};
+		}
 	}
 
 	return { edited: false };

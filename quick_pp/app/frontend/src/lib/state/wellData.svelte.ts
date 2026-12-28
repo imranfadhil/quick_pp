@@ -12,6 +12,9 @@ import {
 	type CalculationProvenanceEnvelope
 } from '$lib/utils/provenanceHelpers';
 import {
+	isConditionedRawMnemonic,
+	isCoreCorrectedMnemonic,
+	isRawBackupMnemonic,
 	resolveCurveEditInfo,
 	type CurveEditBadgeInfo,
 	type CurveProvenanceEntry
@@ -376,8 +379,11 @@ export const CALCULATED_CURVE_GROUPS: Record<
 			'BADHOLE_BASE',
 			'BADHOLE_SEV',
 			'BADHOLE_REASON',
+			'BADHOLE_DEWEIGHTED',
 			'BAD_HOLE',
 			'BAD_HOLE_FLAG',
+			'SHIFT_M',
+			'CORE_SHIFT',
 			'BS',
 			'DCALI',
 			'CALI_OVALITY',
@@ -494,12 +500,25 @@ export const CALCULATED_CURVE_GROUPS: Record<
 			'VKAOLINITE',
 			'VGLAUCONITE',
 			'COAL_FLAG',
+			'COAL_FLAG_BASE',
+			'TIGHT_FLAG_BASE',
 			'VSH_GR',
 			'VSH_DN',
 			'VSH_SP',
 			'VSH_RT',
 			'VCL_GR',
 			'VCL_DN',
+			'IGR',
+			'GR_CLEAN_LINE',
+			'GR_SHALE_LINE',
+			'AVG_ERROR',
+			'CHI2_ERROR',
+			'MISFIT_RMS',
+			'MM_LOW_CONF',
+			'BVW_MM',
+			'N_LOGS_USED',
+			'OPTIMIZER_SUCCESS',
+			'RHOM',
 			'PHIT',
 			'PHIE',
 			'PHID',
@@ -569,6 +588,7 @@ export const CALCULATED_CURVE_GROUPS: Record<
 			'SWT',
 			'SWE',
 			'SWA',
+			'SWB',
 			'SWT_ARCHIE',
 			'SWT_WAXMAN',
 			'SWT_SIMANDOUX',
@@ -600,9 +620,16 @@ export const CALCULATED_CURVE_GROUPS: Record<
 			'QV',
 			'QV_CORE',
 			'QVN',
+			'M_CALC',
+			'N_CALC',
+			'A_CALC',
 			'M_STAR',
 			'VCL_OVER_PHI',
 			'CWA',
+			'RWA',
+			'RWB',
+			'RSH_TREND',
+			'RW_SAL',
 			'SHF',
 			'SW_SHF',
 			'SW_CHOO',
@@ -632,6 +659,12 @@ export const CALCULATED_CURVE_GROUPS: Record<
 			'RES_FLAG',
 			'PAY_FLAG',
 			'PAY_FLAGS',
+			'CELL_ID',
+			'DZ_CELL',
+			'SATNUM',
+			'ZONE_ID',
+			'TOP_FAULT_BLOCK',
+			'TOP_PRESSURE_SYSTEM',
 			'PHIT_BLK',
 			'PHIE_BLK',
 			'VCLAY_BLK',
@@ -658,27 +691,35 @@ export const ALL_CALCULATED_CURVE_SET: Set<string> = new Set(ALL_CALCULATED_CURV
 export function isCalculatedCurveMnemonic(c: string): boolean {
 	if (!c) return false;
 	const up = c.trim().toUpperCase();
+	if (isRawBackupMnemonic(up) || isCoreCorrectedMnemonic(up)) return false;
 	if (ALL_CALCULATED_CURVE_SET.has(up)) return true;
 	// Mineral and lithology volumetrics (e.g. VALBI, VANKE, VSAND, VCLAY, VSHALE, etc.)
 	if (
-		/^V(SAND|SILT|CLAY|SHALE|CALC|DOLO|KAOL|FELD|ANHY|GYPS|HALI|PYRI|COAL|ILLI|SMEC|CHLO|GLAUC|MUSC|BIOT|KFELD|ALBI|SIDE|ANKE|KERO|SH_|CL_|POR_|VOL_|QUARTZ|CALCITE|DOLOMITE|SIDERITE|ANHYDRITE|PYRITE|HALITE|GYPSUM|FELDSPAR|PLAGIOCLASE|CHLORITE|ILLITE|SMECTITE|KAOLINITE|GLAUCONITE)/i.test(
+		/^V(SAND|SILT|CLAY|SHALE|CALC|DOLO|KAOL|FELD|ANHY|GYPS|HALI|PYRI|COAL|ILLI|SMEC|CHLO|GLAUC|MUSC|BIOT|KFELD|ALBI|SIDE|ANKE|KERO|WATER|OIL|GAS|UNC|SH_|CL_|POR_|VOL_|QUARTZ|CALCITE|DOLOMITE|SIDERITE|ANHYDRITE|PYRITE|HALITE|GYPSUM|FELDSPAR|PLAGIOCLASE|CHLORITE|ILLITE|SMECTITE|KAOLINITE|GLAUCONITE)/i.test(
 			up
 		)
 	) {
 		return true;
 	}
 	if (up.endsWith('_VOL') || up.endsWith('_VOLUME')) return true;
-	// Flags & anomalies
-	if (/(?:_FLAG|_FLAGS)$/i.test(up) || /^FLAG_/i.test(up)) return true;
-	// Normalizations, corrections, enhancements, predictions, reconstructions, synthetic models
+	// Flags & anomalies (including pre-override *_FLAG_BASE / *_FLAG_RAW)
+	if (/(?:_FLAG|_FLAGS|_FLAG_BASE|_FLAG_RAW)$/i.test(up) || /^FLAG_/i.test(up)) return true;
+	// Fluid hydrogen index & density / temperature / environment / saturation / residual prefixes
 	if (
-		/(?:_NORM|_ENV_CORR|_DEN_CORR|_HC|_BLK|_SYN|_RECON|_ENH|_IMP|_PRED|_ML|_CONSTRUCTED|_P10|_P50|_P90|_QC_CONF|_QC_STATUS|_SIGMA|_CORR_DELTA|_EST)$/i.test(
+		/^(?:HI_|RHO_|TEMP_|PRESSURE_|ENV_|SWT_|SWE_|SW_|SXO_|VSH_|VCL_|PERM_|PROJ_|RESID_)/i.test(
 			up
 		)
 	) {
 		return true;
 	}
-	if (/^PROJ_/i.test(up)) return true;
+	// Normalizations, corrections, enhancements, predictions, reconstructions, synthetic models, upscaling
+	if (
+		/(?:_NORM|_ENV_CORR|_DEN_CORR|_NEU_CORR|_HC|_BLK|_UPSCALED|_SYN|_RECON|_RECONSTRUCTED|_ENH|_IMP|_PRED|_ML|_CONSTRUCTED|_P10|_P50|_P90|_QC_CONF|_QC_STATUS|_SIGMA|_CORR_DELTA|_EST)$/i.test(
+			up
+		)
+	) {
+		return true;
+	}
 	return false;
 }
 
@@ -857,6 +898,8 @@ class WellDataState {
 	config = $state<Record<string, any>>({});
 	renamedCurves = $state<Record<string, string>>({});
 	curveProvenance = $state<Record<string, CurveProvenanceEntry>>({});
+	/** Authoritative backend SSOT curve categories ('raw' | 'edited' | 'computed') from DB CalcRun + provenance */
+	curveCategories = $state<Record<string, 'raw' | 'edited' | 'computed'>>({});
 	pendingCurveProvenance = $state<Record<string, CurveProvenanceEntry>>({});
 	lastUnitWarning = $state<string | null>(null);
 
@@ -1308,8 +1351,10 @@ class WellDataState {
 
 	calculatedCurvesPresent = $derived.by(() => {
 		const calcSet = ALL_CALCULATED_CURVE_SET;
-		const pendingSet = new Set(
-			Object.values(this.pendingModuleCurves).flatMap((cols) => cols)
+		const pendingComputedSet = new Set(
+			Object.entries(this.pendingModuleCurves)
+				.filter(([mod]) => mod !== 'qaqc-edit')
+				.flatMap(([, cols]) => cols)
 		);
 		return Object.keys(this.curves).filter(
 			(k) =>
@@ -1317,11 +1362,52 @@ class WellDataState {
 				k !== 'DEPTH' &&
 				k !== 'WELL_NAME' &&
 				k !== 'ZONES' &&
-				(calcSet.has(k) || isCalculatedCurveMnemonic(k) || pendingSet.has(k)) &&
+				!isRawBackupMnemonic(k) &&
+				!isCoreCorrectedMnemonic(k) &&
+				(this.curveCategories[k] === 'computed' ||
+					calcSet.has(k) ||
+					isCalculatedCurveMnemonic(k) ||
+					pendingComputedSet.has(k)) &&
 				Array.isArray(this.curves[k]) &&
 				this.curves[k].some((v) => typeof v === 'number' && Number.isFinite(v))
 		);
 	});
+
+	/**
+	 * Classify a curve into 'raw' | 'edited' | 'computed' using backend SSOT
+	 * `curveCategories` overlaid with live unsaved in-session edits/computations.
+	 */
+	classifyCurveCategory(c: string): 'raw' | 'edited' | 'computed' {
+		const up = c.trim().toUpperCase();
+		if (!up || isRawBackupMnemonic(up)) return 'raw';
+
+		// Live unsaved user edits/renames/splices/core-shifts and conditioned raw log variants
+		if (
+			this.pendingCurveProvenance[up] ||
+			this.pendingModuleCurves['qaqc-edit']?.includes(up) ||
+			isCoreCorrectedMnemonic(up) ||
+			isConditionedRawMnemonic(up)
+		) {
+			return 'edited';
+		}
+
+		// Live unsaved computed curves from calculation previews
+		for (const [mod, cols] of Object.entries(this.pendingModuleCurves)) {
+			if (mod !== 'qaqc-edit' && cols.includes(c)) return 'computed';
+		}
+
+		// Authoritative backend provenance-first classification (CalcRun + curve_provenance + SSOT)
+		const backendCat = this.curveCategories[c] ?? this.curveCategories[up];
+		if (backendCat === 'computed') return 'computed';
+		if (backendCat === 'edited') return 'edited';
+
+		// Live reactivity for core shift or in-place edits applied during the session
+		if (this.isCurveEdited(c).edited) return 'edited';
+		if (backendCat === 'raw') return 'raw';
+
+		if (isCalculatedCurveMnemonic(c)) return 'computed';
+		return 'raw';
+	}
 
 	/**
 	 * Determines whether a curve has been edited or mapped (LAS alias, duplicate,
@@ -1338,7 +1424,8 @@ class WellDataState {
 				: null,
 			curves: this.curves,
 			pendingQaqcEditCurves: this.pendingModuleCurves['qaqc-edit'] ?? null,
-			coreShiftApplied: this.coreShiftApplied
+			coreShiftApplied: this.coreShiftApplied,
+			coreSamples: this.coreSamples
 		});
 	}
 
@@ -2740,6 +2827,10 @@ class WellDataState {
 				((data as any).header?.curve_provenance as Record<string, CurveProvenanceEntry>) ||
 				{};
 			this.curveProvenance = { ...loadedProv };
+			this.curveCategories =
+				(data as any).curve_categories && typeof (data as any).curve_categories === 'object'
+					? { ...((data as any).curve_categories as Record<string, 'raw' | 'edited' | 'computed'>) }
+					: {};
 			this.pendingCurveProvenance = {};
 			this.lastUnitWarning = null;
 
@@ -7239,6 +7330,7 @@ class WellDataState {
 		this.config = {};
 		this.renamedCurves = {};
 		this.curveProvenance = {};
+		this.curveCategories = {};
 		this.pendingCurveProvenance = {};
 		this.lastUnitWarning = null;
 		this.porosityComparison = null;

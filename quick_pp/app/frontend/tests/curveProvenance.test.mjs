@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
 	formatCompactInputSource,
+	isCoreCorrectedMnemonic,
+	isRawBackupMnemonic,
 	resolveCurveEditInfo
 } from '../src/lib/utils/curveProvenance.ts';
 
@@ -81,4 +83,56 @@ test('resolveCurveEditInfo overlays pending unsaved edits cleanly over committed
 	assert.equal(pendingSplice.tone, 'pending');
 	assert.equal(pendingSplice.label, 'spliced: ILD + LLD');
 	assert.match(pendingSplice.tooltip ?? '', /Unsaved preview/);
+});
+
+test('resolveCurveEditInfo keeps raw core and raw backups in raw, while classifying shifted/corrected core as edited', () => {
+	// Unmodified raw core stays raw
+	assert.equal(
+		resolveCurveEditInfo('CPORE', { curves: { CPORE: [0.2], CPERM: [50] } }).edited,
+		false
+	);
+	assert.equal(
+		resolveCurveEditInfo('CPERM', { curves: { CPORE: [0.2], CPERM: [50] } }).edited,
+		false
+	);
+
+	// Raw backups (_UNSHIFTED, _AMB, _AIR, _ORI) stay raw
+	for (const backup of ['CPORE_UNSHIFTED', 'CPORE_AMB', 'CPERM_AIR', 'GR_ORI']) {
+		assert.equal(isRawBackupMnemonic(backup), true);
+		assert.equal(resolveCurveEditInfo(backup, { coreShiftApplied: true }).edited, false);
+	}
+
+	// Shifted core (via _UNSHIFTED backup) is edited with 'core shifted' badge
+	const shiftedCore = resolveCurveEditInfo('CPORE', {
+		curves: { CPORE: [0.2], CPORE_UNSHIFTED: [0.2] }
+	});
+	assert.equal(shiftedCore.edited, true);
+	assert.equal(shiftedCore.label, 'core shifted');
+	assert.equal(shiftedCore.backupCurve, 'CPORE_UNSHIFTED');
+
+	// Stress/Klinkenberg corrected core (via _AMB/_AIR backup or sample metadata) is edited
+	const stressCore = resolveCurveEditInfo('CPORE', {
+		curves: { CPORE: [0.19], CPORE_AMB: [0.2] }
+	});
+	assert.equal(stressCore.edited, true);
+	assert.equal(stressCore.label, 'stress corr');
+
+	const klinkCore = resolveCurveEditInfo('CPERM', {
+		curves: { CPERM: [42] },
+		coreSamples: [{ perm_air: 55 }]
+	});
+	assert.equal(klinkCore.edited, true);
+	assert.equal(klinkCore.label, 'klinkenberg');
+
+	// Explicitly suffixed shifted/corrected core curves
+	assert.equal(isCoreCorrectedMnemonic('CPORE_NOBP'), true);
+	assert.equal(isCoreCorrectedMnemonic('CPERM_KLINK'), true);
+	assert.equal(resolveCurveEditInfo('CPERM_KLINK', {}).label, 'klinkenberg');
+
+	// Conditioned/corrected raw log variants get clear edited badges
+	assert.equal(resolveCurveEditInfo('GR_ENV_CORR', {}).label, 'env corr');
+	assert.equal(resolveCurveEditInfo('RHOB_DEN_CORR', {}).label, 'den corr');
+	assert.equal(resolveCurveEditInfo('RHOB_HC', {}).label, 'hc corr');
+	assert.equal(resolveCurveEditInfo('GR_NORM', {}).label, 'normalized');
+	assert.equal(resolveCurveEditInfo('DTC_CORR', {}).label, 'sonic corr');
 });

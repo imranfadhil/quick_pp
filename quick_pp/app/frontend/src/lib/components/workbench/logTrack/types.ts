@@ -1,0 +1,95 @@
+export interface LogTrackBuildResult {
+	traces: any[];
+	layout: any;
+	cporeTraceIdx: number;
+	cpermTraceIdx: number;
+}
+
+export interface LogTrackBuildCtx {
+	opts: any;
+	DRHO_ALIASES: any;
+	DTC_ALIASES: any;
+	PEF_ALIASES: any;
+	POTA_ALIASES: any;
+	RM_ALIASES: any;
+	RS_ALIASES: any;
+	RT_ALIASES: any;
+	RXO_ALIASES: any;
+	THOR_ALIASES: any;
+	URAN_ALIASES: any;
+	activeLithoSpecs: any;
+	activeMudGasPeaks: any;
+	activePerforations: any;
+	activeRockTypeInfo: any;
+	activeSxoMnem: any;
+	buildCoreGhostMarkerData: any;
+	buildCoreMarkerData: any;
+	bulkVolScaleMax: any;
+	bulkVolTrackVisible: any;
+	cpiUncertaintyActive: any;
+	depthGutterWidth: any;
+	depthIndex: any;
+	effectiveDepthIndex: any;
+	enhancedOverlayActive: any;
+	formatLogDepth: any;
+	fptActiveFilterOpts: any;
+	fptOverlayResult: any;
+	fptOverlayScope: any;
+	fptTrackMode: any;
+	fptTrackVisible: any;
+	getWellTvdssArray: any;
+	hasCgr: any;
+	hasFptContactsInActiveZone: any;
+	hasObmHoleSection: any;
+	hasPota: any;
+	hasSp: any;
+	hasThor: any;
+	hasTvdss: any;
+	hasUran: any;
+	hcCorrectionActive: any;
+	imputedOverlayActive: any;
+	logBlockingActive: any;
+	mdToTvdss: any;
+	mobilityData: any;
+	mudGasAnalysis: any;
+	mudGasTrackMode: any;
+	mudGasTrackVisible: any;
+	rhobScale: any;
+	rockFlagTrackVisible: any;
+	showBadholeRecon: any;
+	showDtc: any;
+	showEnvCorrections: any;
+	showFluidInPore: any;
+	showFptContacts: any;
+	showMobility: any;
+	showSp: any;
+	showSpectralGr: any;
+	showSwChooCurve: any;
+	showSwirrCurve: any;
+	showSxo: any;
+	showToc: any;
+	spCurveKey: any;
+	spTrackRange: any;
+	trackLayout: any;
+	tsOverlayActive: any;
+	tvdssToMd: any;
+	yRange: any;
+}
+
+export interface LogTrackBuildShared {
+	fluidEnc: any;
+	currentYRange: [number, number];
+	indices: number[];
+	deptAll: number[];
+	plotDepthsAll: number[];
+	depth: number[];
+	pick: (mnemonic: string) => (number | null)[];
+	svgStride: number;
+	sampleGrid: { depth: number; visIdx: number; visEndIdx: number }[];
+	svgDepth: number[];
+	decimateSvg: <T>(arr: T[]) => (T | null)[];
+	buildZeroPinchedFill: (vals: (number | null)[], depths: number[], baseline?: number) => { x: number[]; y: number[] };
+	buildPairPinchedFill: (baseVals: (number | null)[], topVals: (number | null)[], depths: number[], fallbackVal?: number) => { baseX: number[]; topX: number[]; y: number[] };
+	traces: any[];
+	gr: (number | null)[];
+}

@@ -12,8 +12,9 @@ This module lives in ``quick_pp/core/`` and MUST remain featherlight (stdlib +
 
 from __future__ import annotations
 
+import re
 from datetime import datetime, timezone
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 from quick_pp.core.units import (
     CANONICAL_UNITS,
@@ -537,8 +538,604 @@ def build_unit_update_tuple(
     return src_u, compat
 
 
+# ---------------------------------------------------------------------------
+# Canonical Provenance-First Curve Classification (RAW / EDITED / COMPUTED)
+# ---------------------------------------------------------------------------
+
+RAW_BACKUP_SUFFIXES: Tuple[str, ...] = (
+    "_ORI",
+    "_UNSHIFTED",
+    "_AMB",
+    "_AIR",
+)
+
+CORE_RAW_MNEMONICS: frozenset[str] = frozenset(
+    {
+        "CPORE",
+        "CPERM",
+        "CPERMV",
+        "CPOR",
+        "CKHA",
+        "CKVA",
+        "CGD",
+        "CSW",
+        "CSO",
+    }
+)
+
+# Canonical raw wireline / LWD measurement mnemonics that must never be
+# reclassified into COMPUTED by a pass-through CalcRun.last_calc_run_id.
+RAW_WIRELINE_MNEMONICS: frozenset[str] = frozenset(
+    {
+        "GR",
+        "CGR",
+        "SGR",
+        "GRD",
+        "GRL",
+        "GRS",
+        "RHOB",
+        "NPHI",
+        "RT",
+        "RM",
+        "RS",
+        "RXO",
+        "LLD",
+        "LLS",
+        "MLL",
+        "ILD",
+        "ILM",
+        "MSFL",
+        "MINV",
+        "MNOR",
+        "DTC",
+        "DTS",
+        "DT",
+        "PEF",
+        "CALI",
+        "CALS",
+        "DRHO",
+        "SP",
+    }
+)
+
+# Backups that indicate a core curve has been shifted or stress/Klinkenberg-corrected in place
+_CORE_BACKUP_MAP: Dict[str, Tuple[str, ...]] = {
+    "CPORE": ("CPORE_UNSHIFTED", "CPORE_AMB", "CPORE_ORI"),
+    "CPERM": ("CPERM_UNSHIFTED", "CPERM_AIR", "CPERM_ORI"),
+    "CPERMV": ("CPERMV_UNSHIFTED", "CPERMV_AIR", "CPERMV_ORI"),
+    "CGD": ("CGD_UNSHIFTED", "CGD_ORI"),
+    "CPOR": ("CPOR_UNSHIFTED", "CPOR_AMB", "CPOR_ORI"),
+    "CKHA": ("CKHA_UNSHIFTED", "CKHA_AIR", "CKHA_ORI"),
+    "CKVA": ("CKVA_UNSHIFTED", "CKVA_AIR", "CKVA_ORI"),
+}
+
+CORE_CORRECTED_SUFFIXES: Tuple[str, ...] = (
+    "_SHIFTED",
+    "_NOBP",
+    "_KLINK",
+    "_KLINKENBERG",
+    "_RES",
+    "_LIQUID",
+    "_OVERBURDEN",
+)
+
+RAW_INGEST_CALC_MODULES: frozenset[str] = frozenset(
+    {
+        "las_ingest",
+        "core_prep",
+        "core_import",
+        "survey_import",
+    }
+)
+
+EDIT_CALC_MODULES: frozenset[str] = frozenset(
+    {
+        "qaqc-edit",
+        "manual_override",
+        "core_shift",
+        "core_depth_shift",
+        "core_corr",
+        "core_stress_corr",
+        "core_klinkenberg",
+    }
+)
+
+COMPUTED_CURVE_PREFIXES: Tuple[str, ...] = (
+    "SWT_",
+    "SWE_",
+    "SW_",
+    "SXO_",
+    "PRESSURE_",
+    "HI_",
+    "RHO_",
+    "TEMP_",
+    "TOC_",
+    "VCL_",
+    "VSH_",
+    "ENV_",
+    "INVASION_",
+    "GAS_",
+    "PERM_",
+    "PROJ_",
+    "FLAG_",
+    "RESID_",
+)
+
+# Conditioned / corrected variants of raw wireline logs -> EDITED / CORRECTED
+EDITED_CONDITIONED_SUFFIXES: Tuple[str, ...] = (
+    "_ENV_CORR",
+    "_DEN_CORR",
+    "_NEU_CORR",
+    "_HC",
+    "_ENH",
+    "_NORM",
+    "_RECON",
+    "_IMP",
+    "_FILLED",
+)
+
+EDITED_CONDITIONED_NAMES: frozenset[str] = frozenset(
+    {
+        "DTC_CORR",
+        "DTS_CORR",
+    }
+)
+
+COMPUTED_CURVE_SUFFIXES: Tuple[str, ...] = (
+    "_CORR_DELTA",
+    "_SIGMA",
+    "_QC_CONF",
+    "_QC_STATUS",
+    "_RECONSTRUCTED",
+    "_SYN",
+    "_PRED",
+    "_ML",
+    "_CONSTRUCTED",
+    "_UPSCALED",
+    "_BLK",
+    "_P10",
+    "_P50",
+    "_P90",
+    "_EST",
+    "_VOL",
+    "_VOLUME",
+    "_FLAG",
+    "_FLAGS",
+    "_FLAG_BASE",
+    "_FLAG_RAW",
+)
+
+COMPUTED_CURVE_NAMES: frozenset[str] = frozenset(
+    {
+        # QAQC & conditioning derived curves
+        "BADHOLE",
+        "BADHOLE_BASE",
+        "BADHOLE_SEV",
+        "BADHOLE_REASON",
+        "BADHOLE_DEWEIGHTED",
+        "BAD_HOLE",
+        "BAD_HOLE_FLAG",
+        "BS",
+        "DCALI",
+        "CALI_OVALITY",
+        "RHOB_DTC_PRED",
+        "RHOB_DTC_RESID",
+        "HOLE_SEVERITY",
+        "RXO_EST",
+        "DI_EST",
+        "SHC_INV",
+        "DECONV_WEIGHT",
+        "SHIFT_M",
+        "CORE_SHIFT",
+        # Vshale & lithology / multi-mineral
+        "VCLAY",
+        "VSHALE",
+        "VSH_SP",
+        "VSH_GR_SP",
+        "VSH_TS",
+        "_REPORT_VSHALE",
+        "IGR",
+        "GR_CLEAN_LINE",
+        "GR_SHALE_LINE",
+        "VSAND",
+        "VSILT",
+        "VCALC",
+        "VDOLO",
+        "VKAOL",
+        "VFELD",
+        "VANHY",
+        "VGYPS",
+        "VHALI",
+        "VPYRI",
+        "VCOAL",
+        "VILLI",
+        "VSMEC",
+        "VCHLO",
+        "VGLAUC",
+        "VMUSC",
+        "VBIOT",
+        "VKFELD",
+        "VALBI",
+        "VSIDE",
+        "VANKE",
+        "VKERO",
+        "VGAS",
+        "VOIL",
+        "VWATER",
+        "VUNC",
+        "VSAND_DIS",
+        "RSAND_TS",
+        "RT_MOD",
+        "AVG_ERROR",
+        "CHI2_ERROR",
+        "MISFIT_RMS",
+        "MM_LOW_CONF",
+        "BVW_MM",
+        "N_LOGS_USED",
+        "OPTIMIZER_SUCCESS",
+        # Porosity
+        "PHIT",
+        "PHIE",
+        "PHID",
+        "PHIN",
+        "PHIS",
+        "PHI_VUG",
+        "PHI_SEC",
+        "PHI_MATRIX",
+        "PHIT_SH",
+        "PHIT_SAND",
+        "PHISAND_TS",
+        "PHIT_TS",
+        "PHIE_TS",
+        "PHID_RAW_100",
+        "PHIT_CONSTRUCTED",
+        "RHOM",
+        # Permeability & rock typing
+        "PERM",
+        "PERM_TRANS",
+        "PERM_TRANSFORM",
+        "ROCK_FLAG",
+        "ROCK_FLAG_CUTOFF",
+        "ROCK_FLAG_ML",
+        "DRT",
+        "FZI",
+        "R35",
+        "RFN",
+        "VDL",
+        "KTIM",
+        "KSDR",
+        "SWIRR_BUCKLES",
+        # Saturation & fluid properties
+        "SW",
+        "SWT",
+        "SWE",
+        "SWA",
+        "SWB",
+        "SXO",
+        "SXOT",
+        "SXOE",
+        "SXO_TIER",
+        "SWIRR",
+        "SHF",
+        "CBW",
+        "BVW",
+        "BVWE",
+        "BVW_CBW",
+        "BVH",
+        "BVHC",
+        "BVH_RES",
+        "BVH_MOV",
+        "RW",
+        "RWA",
+        "RWB",
+        "RW_SAL",
+        "RSH_TREND",
+        "RMF",
+        "B",
+        "QV",
+        "QV_CORE",
+        "QVN",
+        "M_CALC",
+        "M_STAR",
+        "N_CALC",
+        "A_CALC",
+        "CWA",
+        "VCL_OVER_PHI",
+        "FLUID_TYPE",
+        # Source rock & geomechanics / environment / trajectory / upscaling
+        "TOC",
+        "DELTA_LOG_R",
+        "TOP_NAME",
+        "TVD",
+        "TVDSS",
+        "TEMP",
+        "TEMP_C",
+        "TEMP_FL",
+        "TEMP_GRAD",
+        "PRES_FL",
+        "PP_EST",
+        "SV_EST",
+        "NCS_EST",
+        "Z_FACTOR",
+        "NU_DYN",
+        "CELL_ID",
+        "DZ_CELL",
+        "SATNUM",
+        "ZONE_ID",
+        "TOP_FAULT_BLOCK",
+        "TOP_PRESSURE_SYSTEM",
+        "PAY_PROB",
+        "SWOF",
+        "SGOF",
+    }
+)
+
+_MINERAL_VOLUME_RE = re.compile(
+    r"^V(SAND|SILT|CLAY|SHALE|CALC|DOLO|KAOL|FELD|ANHY|GYPS|HALI|PYRI|COAL|"
+    r"ILLI|SMEC|CHLO|GLAUC|MUSC|BIOT|KFELD|ALBI|SIDE|ANKE|KERO|WATER|OIL|GAS|UNC|"
+    r"SH_|CL_|POR_|VOL_|QUARTZ|CALCITE|DOLOMITE|SIDERITE|ANHYDRITE|PYRITE|HALITE|"
+    r"GYPSUM|FELDSPAR|PLAGIOCLASE|CHLORITE|ILLITE|SMECTITE|KAOLINITE|GLAUCONITE)",
+    re.IGNORECASE,
+)
+
+
+def is_raw_backup_mnemonic(curve_name: str) -> bool:
+    """Return True if ``curve_name`` is an immutable raw/unshifted/ambient backup."""
+    up = _clean_mnem(curve_name)
+    if not up:
+        return False
+    return up.endswith(RAW_BACKUP_SUFFIXES)
+
+
+def is_core_raw_mnemonic(curve_name: str) -> bool:
+    """Return True if ``curve_name`` is a canonical raw core measurement mnemonic."""
+    return _clean_mnem(curve_name) in CORE_RAW_MNEMONICS
+
+
+def is_core_corrected_mnemonic(curve_name: str) -> bool:
+    """Return True if ``curve_name`` is an explicitly shifted/corrected core curve."""
+    up = _clean_mnem(curve_name)
+    if not up or is_raw_backup_mnemonic(up):
+        return False
+    for base in CORE_RAW_MNEMONICS:
+        if up.startswith(f"{base}_") and (
+            up.endswith(CORE_CORRECTED_SUFFIXES) or up.endswith("_CORR")
+        ):
+            return True
+    return False
+
+
+def is_conditioned_raw_mnemonic(curve_name: str) -> bool:
+    """Return True if ``curve_name`` is a conditioned/corrected variant of a raw log."""
+    up = _clean_mnem(curve_name)
+    if not up or is_raw_backup_mnemonic(up):
+        return False
+    if up in EDITED_CONDITIONED_NAMES:
+        return True
+    return up.endswith(EDITED_CONDITIONED_SUFFIXES)
+
+
+def is_computed_curve_mnemonic(curve_name: str) -> bool:
+    """Return True if ``curve_name`` matches the canonical SSOT computed-curve registry.
+
+    Used as a fallback when a curve has no explicit ``CalcRun`` provenance record
+    (e.g. legacy projects or pre-computed curves imported from LAS).
+    Raw backups (``*_ORI``, ``*_UNSHIFTED``, ``*_AMB``, ``*_AIR``), unmodified
+    raw core curves (``CPORE``, ``CPERM``, etc.), and conditioned raw log variants
+    (``*_ENV_CORR``, ``*_DEN_CORR``, ``*_HC``, ``*_NORM``, etc.) return ``False``.
+    """
+    up = _clean_mnem(curve_name)
+    if not up or up in PROTECTED_INDEX_COLUMNS:
+        return False
+    if (
+        is_raw_backup_mnemonic(up)
+        or is_core_raw_mnemonic(up)
+        or is_core_corrected_mnemonic(up)
+        or is_conditioned_raw_mnemonic(up)
+    ):
+        return False
+    if up in COMPUTED_CURVE_NAMES:
+        return True
+    if _MINERAL_VOLUME_RE.match(up):
+        return True
+    if up.startswith(COMPUTED_CURVE_PREFIXES):
+        return True
+    if up.endswith(COMPUTED_CURVE_SUFFIXES):
+        return True
+    return False
+
+
+def classify_curve_category(
+    curve_name: str,
+    *,
+    present_curves: Optional[Iterable[str]] = None,
+    curve_provenance: Optional[Dict[str, Dict[str, Any]]] = None,
+    curve_lineage: Optional[Sequence[Dict[str, Any]]] = None,
+    calc_run_curves: Optional[Iterable[str]] = None,
+    edited_calc_run_curves: Optional[Iterable[str]] = None,
+    core_shift_applied: bool = False,
+) -> str:
+    """Classify a single curve into ``'raw'``, ``'edited'``, or ``'computed'``.
+
+    Provenance-first priority:
+    1. Raw backups (``*_ORI``, ``*_UNSHIFTED``, ``*_AMB``, ``*_AIR``) -> ``'raw'``.
+    2. Core curves (``CPORE``, ``CPERM``, etc.):
+       - Explicitly shifted/corrected suffixes (``CPORE_NOBP``, ``CPERM_KLINK``, etc.)
+         or core curves with active shift/correction backups/provenance -> ``'edited'``.
+       - Unmodified raw core curves -> ``'raw'``.
+    3. Curves written by a non-ingest, non-edit ``CalcRun`` -> ``'computed'``.
+    4. Curves matching the SSOT computed-curve registry -> ``'computed'``.
+    5. Curves with active edit/remap/shift/correction provenance, ``*_ORI`` backup,
+       or ``edited_calc_run_curves`` membership -> ``'edited'``.
+    6. Everything else -> ``'raw'``.
+    """
+    up = _clean_mnem(curve_name)
+    if not up or up in PROTECTED_INDEX_COLUMNS:
+        return "raw"
+
+    present_set: Set[str] = (
+        {_clean_mnem(c) for c in present_curves if _clean_mnem(c)}
+        if present_curves is not None
+        else set()
+    )
+    calc_set: Set[str] = (
+        {_clean_mnem(c) for c in calc_run_curves if _clean_mnem(c)}
+        if calc_run_curves is not None
+        else set()
+    )
+    edited_calc_set: Set[str] = (
+        {_clean_mnem(c) for c in edited_calc_run_curves if _clean_mnem(c)}
+        if edited_calc_run_curves is not None
+        else set()
+    )
+
+    # 1. Immutable raw / unshifted / ambient backups always stay in RAW
+    if is_raw_backup_mnemonic(up):
+        return "raw"
+
+    # 2. Core measurements: raw core stays RAW; shifted/corrected core goes to EDITED
+    if is_core_corrected_mnemonic(up):
+        return "edited"
+
+    prov_entry = (
+        curve_provenance.get(up)
+        if isinstance(curve_provenance, dict)
+        and isinstance(curve_provenance.get(up), dict)
+        and not curve_provenance[up].get("deleted")
+        else None
+    )
+
+    if is_core_raw_mnemonic(up):
+        has_core_backup = any(b in present_set for b in _CORE_BACKUP_MAP.get(up, ()))
+        if (
+            core_shift_applied
+            or has_core_backup
+            or up in edited_calc_set
+            or prov_entry is not None
+        ):
+            return "edited"
+        return "raw"
+
+    # 2b. Conditioned / corrected raw log variants (e.g. RHOB_DEN_CORR, GR_ENV_CORR,
+    #     RHOB_HC, GR_NORM, RHOB_RECON, DTC_CORR) belong in EDITED / CORRECTED
+    if is_conditioned_raw_mnemonic(up):
+        return "edited"
+
+    # 3. SSOT computed-curve mnemonic check (explicitly derived petrophysical curves)
+    if is_computed_curve_mnemonic(up):
+        return "computed"
+
+    # 4. Edited / conditioned / remapped raw curves (checked BEFORE pass-through CalcRun
+    #    so edited/aliased raw curves like RT from LLD stay in EDITED, never COMPUTED)
+    if prov_entry is not None or up in edited_calc_set or f"{up}_ORI" in present_set:
+        return "edited"
+
+    # Legacy fallback: mapped alias recorded in immutable curve_lineage
+    if isinstance(curve_lineage, (list, tuple)):
+        for entry in reversed(curve_lineage):
+            if not isinstance(entry, dict):
+                continue
+            stored = _clean_mnem(entry.get("stored_curve"))
+            src = _clean_mnem(entry.get("source_mnemonic") or entry.get("raw_curve"))
+            if stored == up and src and src != up:
+                return "edited"
+
+    # 5. Canonical raw wireline logs never flip to COMPUTED due to pass-through CalcRun
+    if up in RAW_WIRELINE_MNEMONICS:
+        return "raw"
+
+    # 6. Provenance-first COMPUTED from DB CalcRun (catches custom/new derived curves)
+    if up in calc_set:
+        return "computed"
+
+    # 7. Original unmodified raw curve
+    return "raw"
+
+
+def classify_well_curves(
+    curve_names: Sequence[str],
+    *,
+    curve_provenance: Optional[Dict[str, Dict[str, Any]]] = None,
+    curve_lineage: Optional[Sequence[Dict[str, Any]]] = None,
+    calc_run_curves: Optional[Iterable[str]] = None,
+    edited_calc_run_curves: Optional[Iterable[str]] = None,
+    core_shift_applied: bool = False,
+) -> Dict[str, str]:
+    """Return ``{mnemonic: 'raw' | 'edited' | 'computed'}`` for all non-index curves."""
+    present_set = {_clean_mnem(c) for c in curve_names if _clean_mnem(c)}
+    calc_set = (
+        {_clean_mnem(c) for c in calc_run_curves if _clean_mnem(c)}
+        if calc_run_curves is not None
+        else set()
+    )
+    edited_calc_set = (
+        {_clean_mnem(c) for c in edited_calc_run_curves if _clean_mnem(c)}
+        if edited_calc_run_curves is not None
+        else set()
+    )
+    norm_prov: Dict[str, Dict[str, Any]] = {}
+    if isinstance(curve_provenance, dict):
+        for k, v in curve_provenance.items():
+            ku = _clean_mnem(k)
+            if ku and isinstance(v, dict) and not v.get("deleted"):
+                norm_prov[ku] = v
+
+    out: Dict[str, str] = {}
+    for c in curve_names:
+        raw_name = str(c)
+        up = _clean_mnem(raw_name)
+        if not up or up in PROTECTED_INDEX_COLUMNS:
+            continue
+        out[raw_name] = classify_curve_category(
+            raw_name,
+            present_curves=present_set,
+            curve_provenance=norm_prov,
+            curve_lineage=curve_lineage,
+            calc_run_curves=calc_set,
+            edited_calc_run_curves=edited_calc_set,
+            core_shift_applied=core_shift_applied,
+        )
+    return out
+
+
+def group_well_curves(
+    curve_names: Sequence[str],
+    *,
+    curve_provenance: Optional[Dict[str, Dict[str, Any]]] = None,
+    curve_lineage: Optional[Sequence[Dict[str, Any]]] = None,
+    calc_run_curves: Optional[Iterable[str]] = None,
+    edited_calc_run_curves: Optional[Iterable[str]] = None,
+    core_shift_applied: bool = False,
+) -> Dict[str, List[str]]:
+    """Group curve names into ``{'raw': [...], 'edited': [...], 'computed': [...]}``."""
+    categories = classify_well_curves(
+        curve_names,
+        curve_provenance=curve_provenance,
+        curve_lineage=curve_lineage,
+        calc_run_curves=calc_run_curves,
+        edited_calc_run_curves=edited_calc_run_curves,
+        core_shift_applied=core_shift_applied,
+    )
+    grouped: Dict[str, List[str]] = {"raw": [], "edited": [], "computed": []}
+    for name, cat in categories.items():
+        grouped[cat].append(name)
+    return grouped
+
+
 __all__ = [
     "MAX_PROVENANCE_HISTORY",
+    "PROTECTED_INDEX_COLUMNS",
+    "RAW_BACKUP_SUFFIXES",
+    "CORE_RAW_MNEMONICS",
+    "RAW_WIRELINE_MNEMONICS",
+    "CORE_CORRECTED_SUFFIXES",
+    "EDITED_CONDITIONED_SUFFIXES",
+    "EDITED_CONDITIONED_NAMES",
+    "RAW_INGEST_CALC_MODULES",
+    "EDIT_CALC_MODULES",
+    "COMPUTED_CURVE_PREFIXES",
+    "COMPUTED_CURVE_SUFFIXES",
+    "COMPUTED_CURVE_NAMES",
     "check_curve_unit_compatibility",
     "seed_provenance_from_lineage",
     "record_curve_provenance",
@@ -547,4 +1144,12 @@ __all__ = [
     "public_provenance_view",
     "resolve_curve_unit_from_header",
     "build_unit_update_tuple",
+    "is_raw_backup_mnemonic",
+    "is_core_raw_mnemonic",
+    "is_core_corrected_mnemonic",
+    "is_conditioned_raw_mnemonic",
+    "is_computed_curve_mnemonic",
+    "classify_curve_category",
+    "classify_well_curves",
+    "group_well_curves",
 ]
