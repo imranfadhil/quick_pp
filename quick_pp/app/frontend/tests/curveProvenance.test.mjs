@@ -128,4 +128,11 @@ test('resolveCurveEditInfo keeps raw core and raw backups in raw, while classify
 	assert.equal(isCoreCorrectedMnemonic('CPORE_NOBP'), true);
 	assert.equal(isCoreCorrectedMnemonic('CPERM_KLINK'), true);
 	assert.equal(resolveCurveEditInfo('CPERM_KLINK', {}).label, 'klinkenberg');
+
+	// Conditioned/corrected raw log variants get clear edited badges
+	assert.equal(resolveCurveEditInfo('GR_ENV_CORR', {}).label, 'env corr');
+	assert.equal(resolveCurveEditInfo('RHOB_DEN_CORR', {}).label, 'den corr');
+	assert.equal(resolveCurveEditInfo('RHOB_HC', {}).label, 'hc corr');
+	assert.equal(resolveCurveEditInfo('GR_NORM', {}).label, 'normalized');
+	assert.equal(resolveCurveEditInfo('DTC_CORR', {}).label, 'sonic corr');
 });

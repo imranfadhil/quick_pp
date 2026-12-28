@@ -563,6 +563,41 @@ CORE_RAW_MNEMONICS: frozenset[str] = frozenset(
     }
 )
 
+# Canonical raw wireline / LWD measurement mnemonics that must never be
+# reclassified into COMPUTED by a pass-through CalcRun.last_calc_run_id.
+RAW_WIRELINE_MNEMONICS: frozenset[str] = frozenset(
+    {
+        "GR",
+        "CGR",
+        "SGR",
+        "GRD",
+        "GRL",
+        "GRS",
+        "RHOB",
+        "NPHI",
+        "RT",
+        "RM",
+        "RS",
+        "RXO",
+        "LLD",
+        "LLS",
+        "MLL",
+        "ILD",
+        "ILM",
+        "MSFL",
+        "MINV",
+        "MNOR",
+        "DTC",
+        "DTS",
+        "DT",
+        "PEF",
+        "CALI",
+        "CALS",
+        "DRHO",
+        "SP",
+    }
+)
+
 # Backups that indicate a core curve has been shifted or stress/Klinkenberg-corrected in place
 _CORE_BACKUP_MAP: Dict[str, Tuple[str, ...]] = {
     "CPORE": ("CPORE_UNSHIFTED", "CPORE_AMB", "CPORE_ORI"),
@@ -623,6 +658,27 @@ COMPUTED_CURVE_PREFIXES: Tuple[str, ...] = (
     "PERM_",
     "PROJ_",
     "FLAG_",
+    "RESID_",
+)
+
+# Conditioned / corrected variants of raw wireline logs -> EDITED / CORRECTED
+EDITED_CONDITIONED_SUFFIXES: Tuple[str, ...] = (
+    "_ENV_CORR",
+    "_DEN_CORR",
+    "_NEU_CORR",
+    "_HC",
+    "_ENH",
+    "_NORM",
+    "_RECON",
+    "_IMP",
+    "_FILLED",
+)
+
+EDITED_CONDITIONED_NAMES: frozenset[str] = frozenset(
+    {
+        "DTC_CORR",
+        "DTS_CORR",
+    }
 )
 
 COMPUTED_CURVE_SUFFIXES: Tuple[str, ...] = (
@@ -630,16 +686,8 @@ COMPUTED_CURVE_SUFFIXES: Tuple[str, ...] = (
     "_SIGMA",
     "_QC_CONF",
     "_QC_STATUS",
-    "_RECON",
     "_RECONSTRUCTED",
-    "_ENV_CORR",
-    "_DEN_CORR",
-    "_NEU_CORR",
-    "_HC",
-    "_ENH",
-    "_NORM",
     "_SYN",
-    "_IMP",
     "_PRED",
     "_ML",
     "_CONSTRUCTED",
@@ -677,8 +725,6 @@ COMPUTED_CURVE_NAMES: frozenset[str] = frozenset(
         "DI_EST",
         "SHC_INV",
         "DECONV_WEIGHT",
-        "DTC_CORR",
-        "DTS_CORR",
         "SHIFT_M",
         "CORE_SHIFT",
         # Vshale & lithology / multi-mineral
@@ -725,6 +771,7 @@ COMPUTED_CURVE_NAMES: frozenset[str] = frozenset(
         "MISFIT_RMS",
         "MM_LOW_CONF",
         "BVW_MM",
+        "N_LOGS_USED",
         "OPTIMIZER_SUCCESS",
         # Porosity
         "PHIT",
@@ -763,6 +810,7 @@ COMPUTED_CURVE_NAMES: frozenset[str] = frozenset(
         "SWT",
         "SWE",
         "SWA",
+        "SWB",
         "SXO",
         "SXOT",
         "SXOE",
@@ -779,7 +827,9 @@ COMPUTED_CURVE_NAMES: frozenset[str] = frozenset(
         "BVH_MOV",
         "RW",
         "RWA",
+        "RWB",
         "RW_SAL",
+        "RSH_TREND",
         "RMF",
         "B",
         "QV",
@@ -810,6 +860,10 @@ COMPUTED_CURVE_NAMES: frozenset[str] = frozenset(
         "NU_DYN",
         "CELL_ID",
         "DZ_CELL",
+        "SATNUM",
+        "ZONE_ID",
+        "TOP_FAULT_BLOCK",
+        "TOP_PRESSURE_SYSTEM",
         "PAY_PROB",
         "SWOF",
         "SGOF",
@@ -851,13 +905,24 @@ def is_core_corrected_mnemonic(curve_name: str) -> bool:
     return False
 
 
+def is_conditioned_raw_mnemonic(curve_name: str) -> bool:
+    """Return True if ``curve_name`` is a conditioned/corrected variant of a raw log."""
+    up = _clean_mnem(curve_name)
+    if not up or is_raw_backup_mnemonic(up):
+        return False
+    if up in EDITED_CONDITIONED_NAMES:
+        return True
+    return up.endswith(EDITED_CONDITIONED_SUFFIXES)
+
+
 def is_computed_curve_mnemonic(curve_name: str) -> bool:
     """Return True if ``curve_name`` matches the canonical SSOT computed-curve registry.
 
     Used as a fallback when a curve has no explicit ``CalcRun`` provenance record
     (e.g. legacy projects or pre-computed curves imported from LAS).
-    Raw backups (``*_ORI``, ``*_UNSHIFTED``, ``*_AMB``, ``*_AIR``) and unmodified
-    raw core curves (``CPORE``, ``CPERM``, etc.) always return ``False``.
+    Raw backups (``*_ORI``, ``*_UNSHIFTED``, ``*_AMB``, ``*_AIR``), unmodified
+    raw core curves (``CPORE``, ``CPERM``, etc.), and conditioned raw log variants
+    (``*_ENV_CORR``, ``*_DEN_CORR``, ``*_HC``, ``*_NORM``, etc.) return ``False``.
     """
     up = _clean_mnem(curve_name)
     if not up or up in PROTECTED_INDEX_COLUMNS:
@@ -866,6 +931,7 @@ def is_computed_curve_mnemonic(curve_name: str) -> bool:
         is_raw_backup_mnemonic(up)
         or is_core_raw_mnemonic(up)
         or is_core_corrected_mnemonic(up)
+        or is_conditioned_raw_mnemonic(up)
     ):
         return False
     if up in COMPUTED_CURVE_NAMES:
@@ -950,15 +1016,17 @@ def classify_curve_category(
             return "edited"
         return "raw"
 
-    # 3. Provenance-first COMPUTED from DB CalcRun
-    if up in calc_set:
-        return "computed"
+    # 2b. Conditioned / corrected raw log variants (e.g. RHOB_DEN_CORR, GR_ENV_CORR,
+    #     RHOB_HC, GR_NORM, RHOB_RECON, DTC_CORR) belong in EDITED / CORRECTED
+    if is_conditioned_raw_mnemonic(up):
+        return "edited"
 
-    # 4. SSOT computed-curve mnemonic fallback (legacy wells & pre-computed LAS)
+    # 3. SSOT computed-curve mnemonic check (explicitly derived petrophysical curves)
     if is_computed_curve_mnemonic(up):
         return "computed"
 
-    # 5. Edited / conditioned / remapped raw curves
+    # 4. Edited / conditioned / remapped raw curves (checked BEFORE pass-through CalcRun
+    #    so edited/aliased raw curves like RT from LLD stay in EDITED, never COMPUTED)
     if prov_entry is not None or up in edited_calc_set or f"{up}_ORI" in present_set:
         return "edited"
 
@@ -972,7 +1040,15 @@ def classify_curve_category(
             if stored == up and src and src != up:
                 return "edited"
 
-    # 6. Original unmodified raw curve
+    # 5. Canonical raw wireline logs never flip to COMPUTED due to pass-through CalcRun
+    if up in RAW_WIRELINE_MNEMONICS:
+        return "raw"
+
+    # 6. Provenance-first COMPUTED from DB CalcRun (catches custom/new derived curves)
+    if up in calc_set:
+        return "computed"
+
+    # 7. Original unmodified raw curve
     return "raw"
 
 
@@ -1051,7 +1127,10 @@ __all__ = [
     "PROTECTED_INDEX_COLUMNS",
     "RAW_BACKUP_SUFFIXES",
     "CORE_RAW_MNEMONICS",
+    "RAW_WIRELINE_MNEMONICS",
     "CORE_CORRECTED_SUFFIXES",
+    "EDITED_CONDITIONED_SUFFIXES",
+    "EDITED_CONDITIONED_NAMES",
     "RAW_INGEST_CALC_MODULES",
     "EDIT_CALC_MODULES",
     "COMPUTED_CURVE_PREFIXES",
@@ -1068,6 +1147,7 @@ __all__ = [
     "is_raw_backup_mnemonic",
     "is_core_raw_mnemonic",
     "is_core_corrected_mnemonic",
+    "is_conditioned_raw_mnemonic",
     "is_computed_curve_mnemonic",
     "classify_curve_category",
     "classify_well_curves",

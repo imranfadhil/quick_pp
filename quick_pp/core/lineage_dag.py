@@ -124,6 +124,7 @@ CURVE_TO_STAGE: Dict[str, str] = {
     "MISFIT_RMS": "LITHO",
     "MM_LOW_CONF": "LITHO",
     "BVW_MM": "LITHO",
+    "N_LOGS_USED": "LITHO",
     "OPTIMIZER_SUCCESS": "LITHO",
     # Porosity
     "RHOM": "POROSITY",
@@ -159,6 +160,9 @@ CURVE_TO_STAGE: Dict[str, str] = {
     "SW": "SATURATION",
     "SWT": "SATURATION",
     "SWE": "SATURATION",
+    "SWB": "SATURATION",
+    "RWB": "SATURATION",
+    "RSH_TREND": "SATURATION",
     "SW_UNCLIPPED": "SATURATION",
     "SWT_ARCHIE": "SATURATION",
     "SWT_WAXMAN": "SATURATION",
@@ -215,6 +219,10 @@ CURVE_TO_STAGE: Dict[str, str] = {
     "PAY_PROB": "RESSUM",
     "DZ_CELL": "RESSUM",
     "CELL_ID": "UPSCALING",
+    "SATNUM": "UPSCALING",
+    "ZONE_ID": "RESSUM",
+    "TOP_FAULT_BLOCK": "RESSUM",
+    "TOP_PRESSURE_SYSTEM": "RESSUM",
     "PHIT_UPSCALED": "UPSCALING",
     "SW_UPSCALED": "UPSCALING",
     "PERM_KH_UPSCALED": "UPSCALING",
@@ -276,6 +284,8 @@ def get_stage_for_curve(curve_name: str) -> str:
         return "RECON"
     if key.startswith("HI_"):
         return "POROSITY"
+    if key.startswith("RESID_"):
+        return "LITHO"
     if key.startswith("VSH") or key.startswith("VCL"):
         return "VSH"
     if key.startswith("PHI"):

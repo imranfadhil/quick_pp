@@ -12,6 +12,7 @@ import {
 	type CalculationProvenanceEnvelope
 } from '$lib/utils/provenanceHelpers';
 import {
+	isConditionedRawMnemonic,
 	isCoreCorrectedMnemonic,
 	isRawBackupMnemonic,
 	resolveCurveEditInfo,
@@ -515,6 +516,7 @@ export const CALCULATED_CURVE_GROUPS: Record<
 			'MISFIT_RMS',
 			'MM_LOW_CONF',
 			'BVW_MM',
+			'N_LOGS_USED',
 			'OPTIMIZER_SUCCESS',
 			'RHOM',
 			'PHIT',
@@ -586,6 +588,7 @@ export const CALCULATED_CURVE_GROUPS: Record<
 			'SWT',
 			'SWE',
 			'SWA',
+			'SWB',
 			'SWT_ARCHIE',
 			'SWT_WAXMAN',
 			'SWT_SIMANDOUX',
@@ -624,6 +627,8 @@ export const CALCULATED_CURVE_GROUPS: Record<
 			'VCL_OVER_PHI',
 			'CWA',
 			'RWA',
+			'RWB',
+			'RSH_TREND',
 			'RW_SAL',
 			'SHF',
 			'SW_SHF',
@@ -656,6 +661,10 @@ export const CALCULATED_CURVE_GROUPS: Record<
 			'PAY_FLAGS',
 			'CELL_ID',
 			'DZ_CELL',
+			'SATNUM',
+			'ZONE_ID',
+			'TOP_FAULT_BLOCK',
+			'TOP_PRESSURE_SYSTEM',
 			'PHIT_BLK',
 			'PHIE_BLK',
 			'VCLAY_BLK',
@@ -695,8 +704,12 @@ export function isCalculatedCurveMnemonic(c: string): boolean {
 	if (up.endsWith('_VOL') || up.endsWith('_VOLUME')) return true;
 	// Flags & anomalies (including pre-override *_FLAG_BASE / *_FLAG_RAW)
 	if (/(?:_FLAG|_FLAGS|_FLAG_BASE|_FLAG_RAW)$/i.test(up) || /^FLAG_/i.test(up)) return true;
-	// Fluid hydrogen index & density / temperature / environment / saturation prefixes
-	if (/^(?:HI_|RHO_|TEMP_|PRESSURE_|ENV_|SWT_|SWE_|SW_|SXO_|VSH_|VCL_|PERM_|PROJ_)/i.test(up)) {
+	// Fluid hydrogen index & density / temperature / environment / saturation / residual prefixes
+	if (
+		/^(?:HI_|RHO_|TEMP_|PRESSURE_|ENV_|SWT_|SWE_|SW_|SXO_|VSH_|VCL_|PERM_|PROJ_|RESID_)/i.test(
+			up
+		)
+	) {
 		return true;
 	}
 	// Normalizations, corrections, enhancements, predictions, reconstructions, synthetic models, upscaling
@@ -1368,11 +1381,12 @@ class WellDataState {
 		const up = c.trim().toUpperCase();
 		if (!up || isRawBackupMnemonic(up)) return 'raw';
 
-		// Live unsaved user edits/renames/splices/core-shifts take immediate precedence
+		// Live unsaved user edits/renames/splices/core-shifts and conditioned raw log variants
 		if (
 			this.pendingCurveProvenance[up] ||
 			this.pendingModuleCurves['qaqc-edit']?.includes(up) ||
-			isCoreCorrectedMnemonic(up)
+			isCoreCorrectedMnemonic(up) ||
+			isConditionedRawMnemonic(up)
 		) {
 			return 'edited';
 		}

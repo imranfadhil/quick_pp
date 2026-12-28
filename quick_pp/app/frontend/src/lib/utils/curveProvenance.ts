@@ -82,6 +82,26 @@ export function isRawBackupMnemonic(curveName: string): boolean {
 	return RAW_BACKUP_SUFFIXES.some((suf) => up.endsWith(suf));
 }
 
+const CONDITIONED_RAW_SUFFIXES: ReadonlyArray<{ suffix: string; label: string; desc: string }> = [
+	{ suffix: '_ENV_CORR', label: 'env corr', desc: 'Environmental borehole correction' },
+	{ suffix: '_DEN_CORR', label: 'den corr', desc: 'Density badhole correction' },
+	{ suffix: '_NEU_CORR', label: 'neu corr', desc: 'Neutron badhole correction' },
+	{ suffix: '_HC', label: 'hc corr', desc: 'Hydrocarbon effect correction' },
+	{ suffix: '_NORM', label: 'normalized', desc: 'Multi-well log normalization' },
+	{ suffix: '_ENH', label: 'enhanced', desc: 'Resolution enhancement' },
+	{ suffix: '_RECON', label: 'badhole recon', desc: 'Badhole log reconstruction' },
+	{ suffix: '_IMP', label: 'imputed', desc: 'Imputed raw log' },
+	{ suffix: '_FILLED', label: 'filled', desc: 'Gap-filled raw log' }
+];
+
+const CONDITIONED_RAW_NAMES = new Set(['DTC_CORR', 'DTS_CORR']);
+
+export function isConditionedRawMnemonic(curveName: string): boolean {
+	const up = cleanMnem(curveName);
+	if (!up || isRawBackupMnemonic(up)) return false;
+	if (CONDITIONED_RAW_NAMES.has(up)) return true;
+	return CONDITIONED_RAW_SUFFIXES.some((item) => up.endsWith(item.suffix));
+}
 export function isCoreCorrectedMnemonic(curveName: string): boolean {
 	const up = cleanMnem(curveName);
 	if (!up || isRawBackupMnemonic(up)) return false;
@@ -214,6 +234,32 @@ export function resolveCurveEditInfo(
 			origin: isShift ? 'core_shift' : 'core_corr',
 			isImportOnly: false
 		};
+	}
+
+	if (isConditionedRawMnemonic(up)) {
+		if (CONDITIONED_RAW_NAMES.has(up)) {
+			return {
+				edited: true,
+				tone: 'analyst',
+				label: 'sonic corr',
+				tooltip: `Conditioned / corrected sonic log (${up})`,
+				reason: 'sonic correction',
+				origin: 'transform',
+				isImportOnly: false
+			};
+		}
+		const match = CONDITIONED_RAW_SUFFIXES.find((item) => up.endsWith(item.suffix));
+		if (match) {
+			return {
+				edited: true,
+				tone: 'analyst',
+				label: match.label,
+				tooltip: `${match.desc} (${up})`,
+				reason: match.label,
+				origin: 'transform',
+				isImportOnly: false
+			};
+		}
 	}
 
 	const hasOriBackup = Boolean(ctx.curves && ctx.curves[`${up}_ORI`]);

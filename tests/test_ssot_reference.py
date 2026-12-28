@@ -393,10 +393,11 @@ def test_all_tier2_method_files_registered_in_mkdocs():
 
 
 def test_gate_checks_parity_with_codebase():
-    """Every CHK-* in report.py and GATE-* in deliverables/validators.py must be documented in Tier 2."""
-    report_src = (
-        REPO_ROOT / "quick_pp" / "app" / "backend" / "services" / "report.py"
-    ).read_text(encoding="utf-8")
+    """Every CHK-* in services/report/ and GATE-* in deliverables/validators.py must be documented in Tier 2."""
+    report_dir = REPO_ROOT / "quick_pp" / "app" / "backend" / "services" / "report"
+    report_src = "\n".join(
+        p.read_text(encoding="utf-8") for p in sorted(report_dir.glob("*.py"))
+    )
     validators_src = (
         REPO_ROOT / "quick_pp" / "deliverables" / "validators.py"
     ).read_text(encoding="utf-8")

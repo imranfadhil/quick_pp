@@ -40,6 +40,18 @@ def test_leaked_computed_curves_classify_as_computed_not_raw():
         "M_CALC",
         "NPHI_RECONSTRUCTED",
         "N_CALC",
+        "N_LOGS_USED",
+        "RESID_DTC",
+        "RESID_GR",
+        "RESID_NPHI",
+        "RESID_RHOB",
+        "RSH_TREND",
+        "RWB",
+        "SATNUM",
+        "SWB",
+        "TOP_FAULT_BLOCK",
+        "TOP_PRESSURE_SYSTEM",
+        "ZONE_ID",
     ]
     cats = classify_well_curves(computed_curves)
     for curve in computed_curves:
@@ -117,20 +129,42 @@ def test_shifted_and_corrected_core_moves_to_edited_while_raw_backups_stay_raw()
 
 
 def test_provenance_first_calc_run_and_curve_provenance():
-    """DB CalcRun membership classifies custom computed outputs even when mnemonic is unknown."""
+    """DB CalcRun membership classifies custom computed outputs without hijacking raw/edited logs."""
     cats = classify_well_curves(
-        ["GR", "GR_ORI", "RT", "CUSTOM_SOLVER_OUT", "CPORE"],
+        ["GR", "GR_ORI", "RT", "RHOB", "CUSTOM_SOLVER_OUT", "CPORE"],
         curve_provenance={
             "RT": {"origin": "duplicate", "sources": ["LLD"], "root_source": "LLD"},
         },
-        calc_run_curves={"CUSTOM_SOLVER_OUT"},
+        # Pass-through CalcRun stamps on RT/RHOB/GR must NOT reclassify them as computed
+        calc_run_curves={"RT", "RHOB", "GR", "CUSTOM_SOLVER_OUT"},
         edited_calc_run_curves={"CPORE"},
     )
     assert cats["GR_ORI"] == "raw"
     assert cats["GR"] == "edited"  # backed up by GR_ORI
-    assert cats["RT"] == "edited"  # duplicated from LLD
+    assert cats["RT"] == "edited"  # duplicated/aliased from LLD, stays in edited
+    assert cats["RHOB"] == "raw"  # unmodified raw wireline log stays in raw
     assert cats["CUSTOM_SOLVER_OUT"] == "computed"  # written by CalcRun
     assert cats["CPORE"] == "edited"  # edited via core correction run
+
+
+def test_conditioned_raw_logs_classify_as_edited_not_computed():
+    """Conditioned/corrected raw log variants belong in edited/corrected, not computed."""
+    conditioned = [
+        "GR_ENV_CORR",
+        "RHOB_DEN_CORR",
+        "NPHI_NEU_CORR",
+        "RHOB_HC",
+        "NPHI_HC",
+        "GR_NORM",
+        "RHOB_ENH",
+        "RHOB_RECON",
+        "NPHI_IMP",
+        "DTC_CORR",
+        "DTS_CORR",
+    ]
+    cats = classify_well_curves(conditioned, calc_run_curves=set(conditioned))
+    for curve in conditioned:
+        assert cats[curve] == "edited", f"Expected {curve} -> edited, got {cats[curve]}"
 
 
 def test_report_classify_curve_provenance_uses_ssot():
