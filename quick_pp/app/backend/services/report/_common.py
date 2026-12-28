@@ -651,10 +651,20 @@ def _load_saved_project_module_entry(
 
 
 def _classify_curve_provenance(curve_names: Sequence[str]) -> Dict[str, List[str]]:
-    """Split curve mnemonics into raw, edited/corrected, and computed via Python SSOT."""
+    """Split curve mnemonics into raw, edited/corrected, and computed via Python SSOT.
+
+    For report inventory tables, ``*_ORI`` backup columns (e.g. ``RHOB_ORI``) are
+    grouped with ``edited`` so they are not double-counted as extra raw measurements.
+    """
     from quick_pp.core.curve_provenance import group_well_curves
 
-    return group_well_curves(curve_names)
+    grouped = group_well_curves(curve_names)
+    ori_backups = [c for c in grouped["raw"] if str(c).strip().upper().endswith("_ORI")]
+    if ori_backups:
+        ori_set = set(ori_backups)
+        grouped["raw"] = [c for c in grouped["raw"] if c not in ori_set]
+        grouped["edited"] = list(grouped["edited"]) + ori_backups
+    return grouped
 
 
 _REPORT_TIGHT_CEMENT_COLS = ("VCALC", "VDOLO", "VANHY", "VANKE", "VSIDE")
