@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { onMount, untrack } from 'svelte';
-	import logo from '$lib/assets/logo.png';
+	import BrandLogo from '$lib/components/shell/BrandLogo.svelte';
 	import { authState } from '$lib/state/auth.svelte';
 	import { demoSession } from '$lib/state/demoSession.svelte';
 	import { projectData } from '$lib/state/projectData.svelte';
@@ -574,7 +574,7 @@
 	<!-- Left Group: Brand, Project Combobox, Scope Toggle, Well Switcher -->
 	<div class="flex min-w-0 items-center gap-2">
 		<div class="flex shrink-0 items-center gap-1.5 pr-1">
-			<img src={logo} alt="quick_pp logo" class="h-6 w-6 shrink-0 rounded-xs object-contain" />
+			<BrandLogo variant="dark" class="h-6 w-6 shrink-0" />
 			<span class="hidden text-xs font-bold tracking-tight text-white md:inline">quick_pp</span
 			>
 			{#if authState.appVersion}

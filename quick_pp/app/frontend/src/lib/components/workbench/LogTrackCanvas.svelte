@@ -140,7 +140,7 @@
 		type WellPlotLayerId,
 		type WellPlotPresetId
 	} from '$lib/utils/wellPlotLayers';
-	import quickPpLogo from '$lib/assets/logo.png';
+	import quickPpLogo from '$lib/assets/logo-light.svg';
 	import { authState } from '$lib/state/auth.svelte';
 	import {
 		DUAL_DEPTH_WIDTH,

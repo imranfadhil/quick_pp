@@ -4,6 +4,7 @@
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
 	import favicon from '$lib/assets/favicon.ico';
+	import faviconSvg from '$lib/assets/favicon.svg';
 	import TopContextBar from '$lib/components/shell/TopContextBar.svelte';
 	import WorkflowStepper from '$lib/components/shell/WorkflowStepper.svelte';
 	import StatusBar from '$lib/components/shell/StatusBar.svelte';
@@ -52,7 +53,8 @@
 </script>
 
 <svelte:head>
-	<link rel="icon" href={favicon} />
+	<link rel="icon" type="image/svg+xml" href={faviconSvg} />
+	<link rel="icon" href={favicon} sizes="any" />
 	<title>quick_pp — Subsurface Petrophysical Workbench</title>
 </svelte:head>
 
