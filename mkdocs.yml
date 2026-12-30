@@ -168,6 +168,13 @@ nav:
       - Rock Physics (rock_physics): api/rock_physics.md
       - Machine Learning & Conformal (machine_learning): api/machine_learning.md
       - Plotting, LAS, Handover & Utilities: api/plotter.md
+  - Architecture & Engineering:
+      - System Overview: architecture/system-overview.md
+      - Backend Architecture Guide: architecture/backend-guide.md
+      - Frontend Architecture Guide: architecture/frontend-guide.md
+      - Anatomy of a Feature: architecture/anatomy-of-a-feature.md
+      - Why We Built It This Way (ADRs): architecture/why-we-built-it-this-way.md
+      - Student Code Tour: architecture/student-code-tour.md
   - Community:
       - Contributing: community/contributing.md
       - Changelog: community/changelog.md

@@ -2,6 +2,8 @@
 
 All numbered notebooks in `notebooks/` (01 to 05 series) are rendered directly into this documentation site with their full code, mathematical explanations, and visual plots.
 
+> **Want to see how the full-stack codebase works?** Follow the 4-level [**Student Code Tour**](../architecture/student-code-tour.md) and [**Anatomy of a Feature**](../architecture/anatomy-of-a-feature.md) after completing the `01`–`03` notebook series.
+
 ## 05 Series — Rock Physics & Geomechanics
 
 Both tutorials use the compressional and shear sonic of Volve well 15/9-19 A. 05.1 needs `rockphypy`, which is in the `dev` extra.

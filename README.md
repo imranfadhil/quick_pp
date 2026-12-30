@@ -225,6 +225,7 @@ Troubleshooting & tips
 Further reading
 - API docs are available when the backend is running: `http://localhost:6312/docs`.
 - Project documentation: https://quick-pp.readthedocs.io/en/latest/index.html
+- Full-stack architecture & onboarding: [System Overview](docs/architecture/system-overview.md), [Backend Guide](quick_pp/app/backend/README.md), [Frontend Guide](quick_pp/app/frontend/README.md), [Anatomy of a Feature](docs/architecture/anatomy-of-a-feature.md), and the 4-level [Student Code Tour](docs/architecture/student-code-tour.md).
 
 License
 - See the `LICENSE` file in the repository root.
