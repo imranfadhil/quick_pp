@@ -84,11 +84,25 @@ For full worked examples with real Volve and carbonate datasets, continue to the
 ## Track B: Interactive Web Workstation
 
 1. **Start the platform:**
-   - **Docker (recommended):** `quick_pp docker up -d` → open `http://localhost:8080`
+   - **Docker (recommended):** `docker compose -f quick_pp/app/docker/docker-compose.yaml up -d` → open `http://localhost:8080`
    - **Local dev:** run `quick_pp backend --debug` (`:6312`) and `quick_pp frontend --dev` (`:5173`) in separate terminals.
-2. **Create or open a project:** Sign in (create an admin account via `quick_pp create-admin` if authentication is enabled) and create a new project—or import an existing `.qpp` Handover Package.
+2. **Create or open a project:** Sign in with your `.env` admin credentials (or reset via `quick_pp create-admin`) and create a new project—or import an existing `.qpp` Handover Package.
 3. **Import well data:** Upload LAS 2.0/3.0, DLIS, or LIS79 well logs along with optional directional surveys, formation tops, Hole Sections, and core/SCAL/FPT tables in **Step 1 (Well & Ancillary)**.
 4. **Step through the evaluation:** Follow the top workflow stepper from **Step 2 (Data & QA/QC)** through **Step 7 (Well CPI Report)**—then switch to the **Multi-Well Field** space for normalization, rock typing, saturation-height modeling, volumetrics, and FDP reporting.
+
+=== "Single-Well Workspace"
+
+    <div class="qpp-screenshot-card" markdown>
+    ![quick_pp Single-Well Workbench](../assets/images/single-well-workbench.png){ .qpp-screenshot loading=lazy }
+    <p class="qpp-screenshot-caption">Single-Well CPI workbench with synchronized depth tracks, core plugs, DST intervals, and zonal summary metrics. <em>Click to expand.</em></p>
+    </div>
+
+=== "Multi-Well Field Workspace"
+
+    <div class="qpp-screenshot-card" markdown>
+    ![quick_pp Multi-Well Field Workbench](../assets/images/multi-well-workbench.png){ .qpp-screenshot loading=lazy }
+    <p class="qpp-screenshot-caption">Multi-Well Field workspace with structural TVDSS correlation, saturation-height (SHF) modeling, and SCAL tables. <em>Click to expand.</em></p>
+    </div>
 
 ---
 

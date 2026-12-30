@@ -88,7 +88,7 @@
     modalEl.className = "qpp-mermaid-modal";
     modalEl.setAttribute("role", "dialog");
     modalEl.setAttribute("aria-modal", "true");
-    modalEl.setAttribute("aria-label", "Expanded Mermaid diagram viewer");
+    modalEl.setAttribute("aria-label", "Expanded diagram and screenshot viewer");
     modalEl.hidden = true;
 
     modalEl.innerHTML = `
@@ -319,8 +319,53 @@
     host.addEventListener("click", () => openModal(host, frame?.querySelector(".qpp-mermaid-btn")));
   }
 
+  function openImageModal(imgEl) {
+    if (!imgEl || !imgEl.src) return;
+    ensureModal();
+    lastTriggerEl = imgEl;
+    canvasShadow.innerHTML = "";
+
+    const clone = document.createElement("img");
+    clone.src = imgEl.currentSrc || imgEl.src;
+    clone.alt = imgEl.alt || "Expanded screenshot";
+    const w = imgEl.naturalWidth || imgEl.getBoundingClientRect().width || 1600;
+    const h = imgEl.naturalHeight || imgEl.getBoundingClientRect().height || 900;
+    state.svgW = w;
+    state.svgH = h;
+    clone.width = w;
+    clone.height = h;
+    clone.draggable = false;
+    clone.style.display = "block";
+    clone.style.maxWidth = "none";
+    clone.style.borderRadius = "6px";
+    canvasShadow.appendChild(clone);
+
+    modalEl.hidden = false;
+    document.body.style.overflow = "hidden";
+    requestAnimationFrame(() => {
+      fitToStage();
+      modalEl.querySelector('[data-action="close"]')?.focus();
+    });
+  }
+
+  function enhanceScreenshot(img) {
+    if (!img || img.dataset.qppZoomBound === "1") return;
+    img.dataset.qppZoomBound = "1";
+    if (!img.hasAttribute("tabindex")) img.setAttribute("tabindex", "0");
+    if (!img.hasAttribute("role")) img.setAttribute("role", "button");
+    img.setAttribute("title", "Click to expand and zoom");
+    img.addEventListener("click", () => openImageModal(img));
+    img.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        openImageModal(img);
+      }
+    });
+  }
+
   function scanMermaid() {
     document.querySelectorAll("div.mermaid").forEach(enhanceMermaidHost);
+    document.querySelectorAll("img.qpp-screenshot").forEach(enhanceScreenshot);
   }
 
   let bodyObserver = null;

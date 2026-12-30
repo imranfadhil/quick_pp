@@ -10,6 +10,20 @@
 
 **`quick_pp`** is an open-source **scientific Python package** and **full-stack petrophysical web workstation** for single-well formation evaluation, multi-well reservoir characterization, Special Core Analysis (SCAL), probabilistic volumetrics, and static-to-dynamic geomodel handover.
 
+=== "Single-Well Evaluation Workbench"
+
+    <div class="qpp-screenshot-card" markdown>
+    ![quick_pp Single-Well Petrophysical Workbench showing multi-track CPI logs, core data overlay, DST intervals, and zonal reservoir metrics](assets/images/single-well-workbench.png){ .qpp-screenshot loading=lazy }
+    <p class="qpp-screenshot-caption"><strong>Single-Well Space:</strong> 7-step deterministic workflow, dual MD/TVDSS log tracks with core &amp; DST overlays, lithology/saturation/permeability curves, and live zonal metrics. <em>Click image to expand &amp; zoom.</em></p>
+    </div>
+
+=== "Multi-Well Field & SHF Workbench"
+
+    <div class="qpp-screenshot-card" markdown>
+    ![quick_pp Multi-Well Field Workbench showing structural TVDSS well-section correlation, Choo saturation-height modeling, Sw vs. height crossplot, and SCAL capillary pressure table](assets/images/multi-well-workbench.png){ .qpp-screenshot loading=lazy }
+    <p class="qpp-screenshot-caption"><strong>Multi-Well Field Space:</strong> Structural TVDSS well-section correlation, saturation-height &amp; FWL optimization, interactive <em>S<sub>w</sub></em> vs. height crossplots, and field-wide SCAL capillary pressure tables. <em>Click image to expand &amp; zoom.</em></p>
+    </div>
+
 ---
 
 ## Choose Your Path
