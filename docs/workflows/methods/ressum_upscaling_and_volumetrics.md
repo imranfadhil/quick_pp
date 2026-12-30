@@ -70,3 +70,18 @@ Sweeps 50 steps per cutoff against baseline $\text{HCPV} = \sum h\,\phi\,(1 - S_
 
 - **Right-pane views:** Cutoff sensitivity curves, exceedance S-curves, Tornado sensitivity charts, and blocked vs. fine well tracks.
 - **Related Gates:** [`CHK-04`](gate_checks_and_deliverables.md#method-report-gate-checks) (monotonic `P90 ≤ P50 ≤ P10`), [`CHK-05`](gate_checks_and_deliverables.md#method-report-gate-checks) (zero-pay consistency), [`GATE-02`](gate_checks_and_deliverables.md#method-deliverables-gate-checks) (water-leg `NTG_RES`), [`GATE-07`](gate_checks_and_deliverables.md#method-deliverables-gate-checks) (upscaling bias), and [`GATE-08`](gate_checks_and_deliverables.md#method-deliverables-gate-checks) (4-stage Static-vs-Dynamic STOIIP reconciliation).
+
+---
+
+## Primary References
+
+- Cannon, S. (2016). *Petrophysics: A Practical Guide*. Wiley-Blackwell (pore-volume weighted saturation averaging).
+- Cardwell, W. T., Jr., & Parsons, R. L. (1945). Average Permeabilities of Heterogeneous Oil Sands. *Trans. AIME*, 160(1), 34–42.
+- Deutsch, C. V. (2002). *Geostatistical Reservoir Modeling*. Oxford University Press.
+- Iman, R. L., & Conover, W. J. (1982). A Distribution-Free Approach to Inducing Rank Correlation Among Input Variables. *Communications in Statistics — Simulation and Computation*, 11(3), 311–334.
+- Matheron, G. (1967). *Éléments pour une Théorie des Milieux Poreux*. Masson, Paris.
+- McKay, M. D., Beckman, R. J., & Conover, W. J. (1979). A Comparison of Three Methods for Selecting Values of Input Variables in the Analysis of Output from a Computer Code. *Technometrics*, 21(2), 239–245.
+- Sobol, I. M. (2001). Global Sensitivity Indices for Nonlinear Mathematical Models and Their Monte Carlo Estimates. *Mathematics and Computers in Simulation*, 55(1–3), 271–280.
+- SPE, WPC, AAPG, SPEE, SEG, SPWLA, & EAGE (2018). *Petroleum Resources Management System (PRMS)*, Version 1.01.
+- Worthington, P. F., & Cosentino, L. (2005). The Role of Cutoffs in Integrated Reservoir Studies. *SPE Reservoir Evaluation & Engineering*, 8(4), 276–290.
+- See [Literature & Standards Bibliography](../references.md).

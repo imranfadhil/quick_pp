@@ -10,34 +10,34 @@ Below, we follow **Depth-Interval Trimming & Nullification**—the workflow that
 
 ```mermaid
 sequenceDiagram
-    actor U as Petrophysicist / Student
-    participant UI as DepthIntervalTrimPanel.svelte
-    participant Store as wellData.svelte.ts
-    participant API as api/v1/routers/wells.py
-    participant Svc as depth_interval_service.py
-    participant Core as quick_pp/core/depth_interval.py
-    participant StoreIO as SQL + ParquetCurveStore
+    actor U as User
+    participant UI as Trim Panel<br/>(Svelte)
+    participant Store as State Store<br/>(wellData)
+    participant API as v1 Router<br/>(wells.py)
+    participant Svc as Service<br/>(depth_interval)
+    participant Core as Core Math<br/>(quick_pp.core)
+    participant StoreIO as Storage<br/>(SQL + Parquet)
 
-    U->>UI: Choose mode ("trim_well"), condition ("below"), cutoff & unit (ft/m)
-    UI->>UI: computeTrimPreviewBandsM() draws red shaded band on LogTrackCanvas
+    U->>UI: Choose mode, condition,<br/>cutoff & unit (ft/m)
+    UI->>UI: Draw shaded preview<br/>band on LogTrackCanvas
     U->>UI: Click "Preview Impact"
-    UI->>Store: wellData.previewDepthInterval(...)
-    Store->>API: POST /api/v1/wells/projects/{pid}/wells/{well}/depth-interval/preview
-    API->>Svc: preview_depth_interval(...) [RBAC: require_well_read_access]
-    Svc->>Core: resolve_depth_interval_bounds_m() + build_depth_interval_mask()
-    Core-->>Svc: Canonical metres + boolean mask (NaN-safe)
-    Svc-->>API: Affected curves & sample counts
+    UI->>Store: previewDepthInterval(...)
+    Store->>API: POST .../depth-interval/preview
+    API->>Svc: preview_depth_interval()<br/>[RBAC: well read]
+    Svc->>Core: resolve bounds (m) +<br/>build NaN-safe mask
+    Core-->>Svc: Canonical metres + mask
+    Svc-->>API: Affected curves & counts
     API-->>Store: sanitize_json_value(result)
     Store-->>UI: Render dry-run impact table
 
-    U->>UI: Confirm checkbox + click "Apply"
-    UI->>Store: wellData.applyDepthInterval(..., confirm=true)
-    Store->>API: POST .../depth-interval/apply [RBAC: require_well_write_access]
+    U->>UI: Confirm + click "Apply"
+    UI->>Store: applyDepthInterval(confirm=true)
+    Store->>API: POST .../depth-interval/apply<br/>[RBAC: well write]
     API->>Svc: apply_depth_interval(...)
-    Svc->>StoreIO: Write immutable vN.parquet backup BEFORE mutating SQL curves
-    Svc->>StoreIO: Trim/nullify curves + mark downstream lineage stale
-    API-->>Store: Updated summary + snapshot version (logged to audit_log)
-    Store-->>UI: Reload well curves & refresh snapshots list
+    Svc->>StoreIO: Write vN.parquet backup<br/>BEFORE mutating SQL
+    Svc->>StoreIO: Trim/nullify curves +<br/>mark lineage stale
+    API-->>Store: Summary + snapshot vN<br/>(recorded in audit_log)
+    Store-->>UI: Reload curves & snapshots
 ```
 
 ---

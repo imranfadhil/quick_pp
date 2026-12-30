@@ -87,15 +87,20 @@ markdown_extensions:
   - toc:
       permalink: true
 
+extra_css:
+  - stylesheets/extra.css
+
 extra_javascript:
   - javascripts/mathjax.js
   - https://unpkg.com/mathjax@3/es5/tex-mml-chtml.js
+  - javascripts/mermaid-zoom.js
 
 nav:
   - Home: index.md
   - Getting Started:
       - Installation: getting-started/installation.md
-      - Quickstart & CLI: getting-started/usage.md
+      - 5-Minute Quickstart: getting-started/quickstart.md
+      - CLI & ML Pipelines: getting-started/usage.md
       - AI Assistant & MCP: getting-started/ai-assistant.md
   - Workflows & Technical Foundations:
       - Overview: workflows/index.md
@@ -116,6 +121,7 @@ nav:
           - Reservoir Summary, Upscaling & Volumetrics: workflows/methods/ressum_upscaling_and_volumetrics.md
           - Supervised RT Classifier & Conformal PIML: workflows/methods/ml_rock_typing_and_conformal.md
           - Subsurface Gate Checks & Deliverables Export: workflows/methods/gate_checks_and_deliverables.md
+      - Literature & Standards Bibliography: workflows/references.md
   - Visual Tutorials (Notebooks):
       - Overview: tutorials/index.md
       - "05 — Rock Physics & Geomechanics":
@@ -176,6 +182,7 @@ nav:
       - Why We Built It This Way (ADRs): architecture/why-we-built-it-this-way.md
       - Student Code Tour: architecture/student-code-tour.md
   - Community:
+      - Citation & Publications: community/citation.md
       - Contributing: community/contributing.md
       - Changelog: community/changelog.md
       - Credits: community/authors.md

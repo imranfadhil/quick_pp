@@ -81,3 +81,15 @@ The solver auto-degrades **independently at every depth sample**, so a single ru
 
 - **Diagnostic curves:** `PHID`, `PHID_RAW_100`, `RHO_FL`, `RHO_MF`, `SXO_EST`, `RHO_FL_TIER` are returned under `rho_fl_diagnostics` and kept off the primary well-log track to avoid clutter.
 - **Right-pane view:** *Porosity methods* plots `RHO_FL` and `RHO_MF` on the density axis alongside `RHOM` and the scalar baseline, plus `PHID` vs. `PHID_RAW_100` against core `CPORE`.
+
+---
+
+## Primary References
+
+- Arps, J. J. (1953). The Effect of Temperature on the Density and Electrical Resistivity of Sodium Chloride Solutions. *Trans. AIME*, 198, 327–330.
+- Batzle, M., & Wang, Z. (1992). Seismic Properties of Pore Fluids. *Geophysics*, 57(11), 1396–1408.
+- Ellis, D. V., & Singer, J. M. (2007). *Well Logging for Earth Scientists* (2nd ed.), Ch. 10–11. Springer.
+- Gaymard, R., & Poupon, A. (1968). Response of Neutron and Formation Density Logs in Hydrocarbon Bearing Formations. *The Log Analyst*, 9(5), 3–12.
+- Kleinberg, R. L., & Vinegar, H. J. (1996). NMR Properties of Reservoir Fluids. *The Log Analyst*, 37(6), 20–32.
+- Schlumberger (1989). *Log Interpretation Principles/Applications*, Ch. 5.
+- See [Literature & Standards Bibliography](../references.md).

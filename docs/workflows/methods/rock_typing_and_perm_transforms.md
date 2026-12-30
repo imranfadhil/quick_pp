@@ -74,3 +74,15 @@
 
 - **Right-pane views:** *Porosity vs permeability* (with fit curves or Cloud P10/P50/P90 envelopes) and *Core parity* (`CPERM` vs. `PERM_TRANS`).
 - **Related Gates:** [`CHK-09`](gate_checks_and_deliverables.md#method-report-gate-checks) (core perm parity + Cloud P10–P90/VarRatio/Lorenz), [`CHK-10`](gate_checks_and_deliverables.md#method-report-gate-checks) (project-calibrated DRTs & Facies concordance), and [`GATE-05`](gate_checks_and_deliverables.md#method-deliverables-gate-checks) (`ROCK_FLAG → SATNUM` coverage).
+
+---
+
+## Primary References
+
+- Amaefule, J. O., Altunbay, M., Tiab, D., Kersey, D. G., & Keelan, D. K. (1993). Enhanced Reservoir Description: Using Core and Log Data to Identify Hydraulic (Flow) Units and Predict Permeability in Uncored Intervals/Wells. *SPE 26436*.
+- Bashore, W. M., et al. (1994). Geostatistical Cloud Transform workflow for stochastic permeability simulation.
+- Gunter, G. W., Finneran, J. M., Hartmann, D. J., & Miller, J. D. (1997). Early Determination of Reservoir Flow Units Using an Integrated Petrophysical Method. *SPE 38679*.
+- Jennings, J. W., Jr., & Lucia, F. J. (2003). Predicting Permeability from Well Logs in Carbonates with a Link to Geology for Interwell Permeability Mapping. *SPE Reservoir Evaluation & Engineering*.
+- Kolodzie, S., Jr. (1980) & Pittman, E. D. (1992). Winland $r_{35}$ pore-throat radius correlations (*SPE 9382*; *AAPG Bulletin*, 76(2), 191–198).
+- Lucia, F. J. (1995, 2007). Carbonate rock-fabric classification (*AAPG Bulletin*, 79(9), 1275–1300; *Carbonate Reservoir Characterization*, 2nd ed., Springer).
+- See [Literature & Standards Bibliography](../references.md).

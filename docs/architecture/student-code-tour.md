@@ -115,7 +115,7 @@ npm run dev     # Launch interactive UI at http://localhost:5173
 
 ## For Instructors & University Labs
 
-`quick_pp` was built with petrophysics education in mind (see Fadhil, 2025, *Petrophysics* 66(5), 807–838, cited in [Quickstart & CLI](../getting-started/usage.md)), and includes multi-tenant cohort provisioning in `quick_pp/app/backend/api/v1/routers/admin_cohorts.py` plus sizing guidance for 50+ concurrent students in `deploy/README.md`.
+`quick_pp` was built with petrophysics education in mind (see Fadhil, 2025, *Petrophysics* 66(5), 807–838, in [Citation & Publications](../community/citation.md)), and includes multi-tenant cohort provisioning in `quick_pp/app/backend/api/v1/routers/admin_cohorts.py` plus sizing guidance for 50+ concurrent students in `deploy/README.md`.
 
 Great scoped assignment or starter-PR ideas mapped to the 4 levels:
 

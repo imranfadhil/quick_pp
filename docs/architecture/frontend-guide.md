@@ -50,7 +50,7 @@ Shared reactive state lives in `src/lib/state/*.svelte.ts` using Svelte 5 runes 
 ```mermaid
 flowchart TB
     API["src/lib/api/client.ts<br/>(openapi-fetch + auth headers)"]
-    State["src/lib/state/*.svelte.ts<br/>(projectData, wellData, workbench, depthDisplay, moduleParams)"]
+    State["src/lib/state/*.svelte.ts<br/>(projectData, wellData, workbench,<br/>depthDisplay, moduleParams)"]
     Inspector["components/modules/Inspector*.svelte<br/>(left parameter pane)"]
     Canvas["components/workbench/*Canvas.svelte<br/>(center log tracks & crossplots)"]
     Utils["src/lib/utils/*.ts<br/>(pure TS helpers + numericGuards)"]

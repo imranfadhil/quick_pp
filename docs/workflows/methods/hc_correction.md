@@ -62,3 +62,15 @@ When anchoring to `VSH_GR` (`crossplot` and `invaded_zone_standard`), `target_mo
 - **Shale cutoff (`hcShaleCutoff`):** `sxo_hc_correction` gates correction to clean/shaly sands below the shale threshold to prevent resistivity noise in shales from shifting `NPHI`/`RHOB`.
 - **Downstream wiring:** Downstream lithology, porosity, and RT Classifier modules can consume `NPHI_HC` and `RHOB_HC` explicitly.
 - **Right-pane view:** *HC correction* displays raw $(\phi_N, \rho_b)$ vs. corrected $(\text{NPHI\_HC}, \text{RHOB\_HC})$ displacement vectors on the N-D crossplot and depth tracks.
+
+---
+
+## Primary References
+
+- Batzle, M., & Wang, Z. (1992). Seismic Properties of Pore Fluids. *Geophysics*, 57(11), 1396–1408.
+- Ellis, D. V., & Singer, J. M. (2007). *Well Logging for Earth Scientists* (2nd ed.), Ch. 10–11. Springer.
+- Gaymard, R., & Poupon, A. (1968). Response of Neutron and Formation Density Logs in Hydrocarbon Bearing Formations. *The Log Analyst*, 9(5), 3–12.
+- Kleinberg, R. L., & Vinegar, H. J. (1996). NMR Properties of Reservoir Fluids. *The Log Analyst*, 37(6), 20–32.
+- Schlumberger (1989). *Log Interpretation Principles/Applications*, Ch. 5.
+- Segesman, F., & Liu, O. (1971). The Excavation Effect. *SPWLA 12th Annual Logging Symposium*, Paper N.
+- See [Literature & Standards Bibliography](../references.md).

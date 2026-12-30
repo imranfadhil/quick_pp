@@ -94,3 +94,20 @@ $$
 
 - **Right-pane views:** *NPHI-RHOB*, *RHOB-PEF*, *M-N*, *Th-K*, *PEF-K*, *PEF-Th/K*, *Vsh calibration*, *Thomas-Stieber*, and *Porosity methods* (comparing all 7 methods + Core Grain Density `CGD` / `RHOM` overlay vs. `CPORE` within $0.5\,\text{m}$, excluding `COAL_FLAG` and `BADHOLE`).
 - **Related Report Gate:** [`CHK-03`](gate_checks_and_deliverables.md#method-report-gate-checks) (Core-to-Log Porosity parity $R^2 \ge 0.40$, $\text{RMSE} \le 0.040\,\text{v/v}$).
+
+---
+
+## Primary References
+
+- Asquith, G., & Krygowski, D. (2004). *Basic Well Log Analysis* (2nd ed.). AAPG Methods in Exploration 16.
+- Bateman, R. M. (2012). *Openhole Log Analysis and Formation Evaluation* (2nd ed.). SPE.
+- Hagiwara, T. (1995, 1997). Thinly laminated sand/shale induction & macroscopic anisotropy analysis (*SPE Formation Evaluation*; SPE 38669-MS).
+- Kuttan, K., Stockbridge, C. P., Crocker, H., & Remfry, J. G. (1980). Log Interpretation in the Malay Basin. *SPWLA 21st Annual Logging Symposium*, pp. 1–27.
+- Larionov, V. V. (1969), Stieber, S. J. (1970), & Clavier, C. (1971). Nonlinear gamma-ray shale-volume transforms.
+- Lucia, F. J., & Conti, R. D. (1987). *Rock Fabric, Permeability, and Log Relationships in an Upward-Shoaling, Vuggy Carbonate Sequence*. Geological Circular 87-5, Bureau of Economic Geology, UT Austin.
+- Moran, J. H., & Gianzero, S. (1979). Effects of Formation Anisotropy on Resistivity-Logging Measurements. *Geophysics*, 44(7), 1266–1286.
+- Passey, Q. R., et al. (1990) & Schmoker, J. W. (1979). Organic richness and kerogen density modeling (*AAPG Bulletin*, 74(12) & 63(9)).
+- Ramli, A. H. A., Untam, E. F., Kyi, K. K., & Bonnye, Y. (2008). Sand Silt Clay Petrophysical Model for Evaluating Shaly Sand Reservoirs in the Malay Basin. *SPWLA Regional Technical Forum*, Bangkok.
+- Raymer, L. L., Hunt, E. R., & Gardner, J. S. (1980). An Improved Sonic Transit Time-to-Porosity Transform. *SPWLA 21st Annual Logging Symposium*, Paper P.
+- Thomas, E. C., & Stieber, S. J. (1975). The Distribution of Shale in Sandstone Reservoirs and Its Effect upon Porosity. *SPWLA 16th Annual Logging Symposium* / SPE 4735.
+- See [Literature & Standards Bibliography](../references.md).
