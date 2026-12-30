@@ -21,8 +21,11 @@ test.describe('quick_pp Workbench E2E Smoke', () => {
 		await expect(page).not.toHaveURL(/\/login/);
 		await expect(page.locator('header, [role="banner"]').first()).toBeVisible();
 
-		// Pre-seeded project & well controls become available
-		await expect(page.getByText(/VOLVE_COSTA_DEMO|Single-Well|Multi-Well/i).first()).toBeVisible({
+		// Pre-seeded project selector & workbench scope controls become available
+		const projectSelect = page.getByRole('combobox', { name: /^Project$/i });
+		await expect(projectSelect).toBeVisible({ timeout: 20_000 });
+		await expect(projectSelect).toContainText(/VOLVE_COSTA_DEMO/i, { timeout: 20_000 });
+		await expect(page.getByRole('group', { name: /Workbench scope/i })).toBeVisible({
 			timeout: 20_000
 		});
 
@@ -37,26 +40,30 @@ test.describe('quick_pp Workbench E2E Smoke', () => {
 		await page.goto('/');
 		await page.waitForLoadState('networkidle');
 
-		const multiWellBtn = page.getByRole('button', { name: /Multi-Well/i }).first();
-		if (await multiWellBtn.isVisible()) {
-			await multiWellBtn.click();
-			await expect(page.locator('[data-scope="multi-well"]').first()).toBeVisible({
-				timeout: 10_000
-			});
+		const scopeGroup = page.getByRole('group', { name: /Workbench scope/i });
+		await expect(scopeGroup).toBeVisible({ timeout: 20_000 });
 
-			const singleWellBtn = page.getByRole('button', { name: /Single-Well/i }).first();
-			await singleWellBtn.click();
-			await expect(page.locator('[data-scope="single-well"]').first()).toBeVisible({
-				timeout: 10_000
-			});
-		}
+		const multiWellBtn = scopeGroup.getByRole('button', { name: /^Multi(?:-Well\s*Field)?$/i });
+		await expect(multiWellBtn).toBeVisible({ timeout: 10_000 });
+		await multiWellBtn.click();
+		await expect(page.locator('[data-scope="multi-well"]').first()).toBeVisible({
+			timeout: 10_000
+		});
+
+		const singleWellBtn = scopeGroup.getByRole('button', { name: /^Single(?:\s*Well)?$/i });
+		await expect(singleWellBtn).toBeVisible({ timeout: 10_000 });
+		await singleWellBtn.click();
+		await expect(page.locator('[data-scope="single-well"]').first()).toBeVisible({
+			timeout: 10_000
+		});
 	});
 
 	test('backend health and OpenAPI constants endpoints respond cleanly from browser context', async ({
 		request
 	}) => {
 		const env =
-			(globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env ?? {};
+			(globalThis as { process?: { env?: Record<string, string | undefined> } }).process
+				?.env ?? {};
 		const backendUrl =
 			env.VITE_BACKEND_URL || `http://127.0.0.1:${env.QPP_E2E_BACKEND_PORT || '6312'}`;
 
