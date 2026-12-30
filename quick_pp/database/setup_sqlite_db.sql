@@ -279,6 +279,29 @@ CREATE TABLE IF NOT EXISTS "perforations" (
 );
 
 -- -----------------------------------------------------------------------------
+-- TABLE: mud_gas_peaks
+-- Stores discrete mud-gas chromatograph peak or show intervals.
+-- -----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS "mud_gas_peaks" (
+    "peak_id" INTEGER PRIMARY KEY AUTOINCREMENT,
+    "well_id" INTEGER NOT NULL REFERENCES "wells"("well_id") ON DELETE CASCADE,
+    "name" TEXT,
+    "depth" REAL NOT NULL,
+    "depth_bottom" REAL,
+    "tgas" REAL,
+    "c1" REAL,
+    "c2" REAL,
+    "c3" REAL,
+    "ic4" REAL,
+    "nc4" REAL,
+    "c4" REAL,
+    "ic5" REAL,
+    "nc5" REAL,
+    "c5" REAL,
+    "remarks" TEXT
+);
+
+-- -----------------------------------------------------------------------------
 -- TABLE: hole_sections
 -- Stores wellbore hole sections & mud program intervals.
 -- -----------------------------------------------------------------------------
@@ -421,6 +444,7 @@ CREATE INDEX IF NOT EXISTS "idx_electrical_zones_project_id" ON "electrical_zone
 CREATE INDEX IF NOT EXISTS "idx_pressure_tests_well_id" ON "pressure_tests" ("well_id");
 CREATE INDEX IF NOT EXISTS "idx_well_surveys_well_id" ON "well_surveys" ("well_id");
 CREATE INDEX IF NOT EXISTS "idx_perforations_well_id" ON "perforations" ("well_id");
+CREATE INDEX IF NOT EXISTS "idx_mud_gas_peaks_well_id" ON "mud_gas_peaks" ("well_id");
 CREATE INDEX IF NOT EXISTS "idx_hole_sections_well_id" ON "hole_sections" ("well_id");
 CREATE INDEX IF NOT EXISTS "idx_core_samples_well_id" ON "core_samples" ("well_id");
 CREATE INDEX IF NOT EXISTS "idx_core_measurements_sample_id" ON "core_measurements" ("sample_id");

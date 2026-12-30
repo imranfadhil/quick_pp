@@ -2797,7 +2797,14 @@ def _get_merged_dataframe_sync(
             _SHARED_CACHE_DIR / "inv_global.stamp",
         ):
             if stamp_p.exists():
-                inv_ts = max(inv_ts, stamp_p.stat().st_mtime)
+                # Read the `time.time()` float written into the stamp file instead of
+                # `st_mtime`, because Windows NTFS `st_mtime` can be ahead of `time.time()`
+                # by up to ~15 ms and falsely evict immediately-restored cache entries.
+                try:
+                    stamp_val = float(stamp_p.read_text(encoding="utf-8").strip())
+                except Exception:
+                    stamp_val = stamp_p.stat().st_mtime
+                inv_ts = max(inv_ts, stamp_val)
         if mem_pkl_path.exists():
             mem_ts = mem_pkl_path.stat().st_mtime
     except Exception:
