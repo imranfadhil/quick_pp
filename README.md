@@ -3,11 +3,25 @@
 [![CI](https://github.com/imranfadhil/quick_pp/actions/workflows/ci.yml/badge.svg)](https://github.com/imranfadhil/quick_pp/actions/workflows/ci.yml)
 [![PyPI version](https://badge.fury.io/py/quick-pp.svg)](https://badge.fury.io/py/quick-pp)
 [![Documentation Status](https://readthedocs.org/projects/quick-pp/badge/?version=latest)](https://quick-pp.readthedocs.io/en/latest/?badge=latest)
+[![Live Demo](https://img.shields.io/badge/Live_Demo-demo.quick--pp.com-0ea5e9)](https://demo.quick-pp.com)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
 An open-source Python library and full-stack web workstation for deterministic and probabilistic petrophysical evaluation.
 
 `quick_pp` pairs a modular, literature-backed Python calculation core (`quick_pp/`) with an optional FastAPI backend (`quick_pp/app/backend`), SvelteKit 5 interactive workstation (`quick_pp/app/frontend`), and MLflow machine-learning pipelines (`quick_pp/machine_learning`).
+
+> **Try the Live Community Sandbox:** **[demo.quick-pp.com](https://demo.quick-pp.com)** — pre-loaded with read-only **Volve** & **Costa** benchmark datasets and pre-trained Conformal PIML models (no signup required).
+> *Note: Hosted on a modest shared community server with active-session limits, a 5 MB upload cap, and ML training disabled, so you may notice occasional lag under concurrent load. For heavy multi-well workloads, model training, or private data, run locally via [Docker](#option-2-full-stack-web-workstation-via-docker-recommended).*
+
+### Workstation Preview
+
+**Single-Well Evaluation Workbench** — 7-step deterministic workflow, dual MD/TVDSS log tracks with core & DST overlays, lithology/saturation/permeability curves, and live zonal reservoir metrics:
+
+![quick_pp Single-Well Petrophysical Workbench](https://raw.githubusercontent.com/imranfadhil/quick_pp/main/docs/assets/images/single-well-workbench.png)
+
+**Multi-Well Field & SHF Workbench** — structural TVDSS well-section correlation, saturation-height & FWL optimization, interactive *S<sub>w</sub>* vs. height crossplots, and field-wide SCAL capillary pressure tables:
+
+![quick_pp Multi-Well Field Workbench](https://raw.githubusercontent.com/imranfadhil/quick_pp/main/docs/assets/images/multi-well-workbench.png)
 
 ## What It Covers
 

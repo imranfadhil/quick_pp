@@ -7,8 +7,14 @@
 
 [![PyPI version](https://img.shields.io/pypi/v/quick_pp.svg)](https://pypi.org/project/quick-pp/)
 [![Documentation Status](https://readthedocs.org/projects/quick-pp/badge/?version=latest)](https://quick-pp.readthedocs.io/en/latest/?version=latest)
+[![Live Demo](https://img.shields.io/badge/Live_Demo-demo.quick--pp.com-0ea5e9)](https://demo.quick-pp.com)
 
 **`quick_pp`** is an open-source **scientific Python package** and **full-stack petrophysical web workstation** for single-well formation evaluation, multi-well reservoir characterization, Special Core Analysis (SCAL), probabilistic volumetrics, and static-to-dynamic geomodel handover.
+
+!!! tip "Try the Live Community Sandbox"
+    Explore the interactive workstation immediately at **[demo.quick-pp.com](https://demo.quick-pp.com)** — pre-loaded with read-only **Volve** & **Costa** benchmark datasets and pre-trained Conformal PIML models (no signup required).
+
+    *Hosted on a modest shared community server with active-session limits, a 5 MB upload cap, and ML training disabled, so occasional lag may occur under concurrent load. For heavy multi-well workloads, model training, or private data, run locally via [Docker](getting-started/installation.md).*
 
 === "Single-Well Evaluation Workbench"
 
@@ -40,7 +46,7 @@
 
     Launch the SvelteKit + FastAPI workbench locally or via Docker for log plots, interactive crossplots, multi-well stick plots, and automated PDF CPI/FDP reports.
 
-    [→ Installation & Docker Setup](getting-started/installation.md) · [CLI & ML Pipelines](getting-started/usage.md)
+    [→ Live Demo](https://demo.quick-pp.com) · [Installation & Docker Setup](getting-started/installation.md) · [CLI & ML Pipelines](getting-started/usage.md)
 
 -   **Technical Methodology (SSOT)**
 

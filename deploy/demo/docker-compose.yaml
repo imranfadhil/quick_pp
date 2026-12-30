@@ -48,6 +48,9 @@ services:
     restart: unless-stopped
     depends_on:
       - qpp-demo
+    mem_limit: 128m
+    memswap_limit: 128m
+    pids_limit: 64
     security_opt:
       - no-new-privileges:true
     logging:
