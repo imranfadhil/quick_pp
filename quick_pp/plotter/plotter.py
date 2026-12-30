@@ -308,22 +308,35 @@ def neutron_density_xplot(
     wet_clay_point: tuple = (),
     dry_silt_point: tuple = (),
     responsive: bool = True,
+    height: int = 560,
     **kwargs,
 ):
     """Neutron-Density crossplot with lithology lines based on specified end points.
     This plot is a standard petrophysical tool used to identify lithology and porosity.
 
     Args:
-        nphi (np.ndarray or float): Neutron porosity log values.
-        rhob (np.ndarray or float): Bulk density log values.
+        nphi (np.ndarray or float): Neutron porosity log values (v/v).
+        rhob (np.ndarray or float): Bulk density log values (g/cm3).
         dry_min1_point (tuple): (NPHI, RHOB) coordinates for the primary matrix mineral.
         dry_clay_point (tuple): (NPHI, RHOB) coordinates for dry clay.
         fluid_point (tuple, optional): (NPHI, RHOB) coordinates for the formation fluid. Defaults to (1.0, 1.0).
         wet_clay_point (tuple, optional): (NPHI, RHOB) coordinates for wet clay. Defaults to ().
         dry_silt_point (tuple, optional): (NPHI, RHOB) coordinates for dry silt. Defaults to ().
+        responsive (bool, optional): If True, sets responsive horizontal autosize while preserving
+            an explicit pixel height so Jupyter/MkDocs containers do not collapse. Defaults to True.
+        height (int, optional): Figure height in pixels. Defaults to 560.
 
     Returns:
-        matplotlib.figure.Figure: The generated Neutron-Density crossplot figure.
+        plotly.graph_objects.Figure: The generated Neutron-Density crossplot figure.
+
+    References:
+        Schlumberger (1989). *Log Interpretation Charts* (Chart CP-1).
+        Poupon, A., Clavier, C., Dumanoir, J., Gaymard, R., & Misk, A. (1970).
+            Log Analysis of Sand-Shale Sequences — A Systematic Approach.
+            *Journal of Petroleum Technology*, 22(7), 867–881.
+
+    Assumptions:
+        NPHI is in limestone-equivalent porosity fraction (v/v) and RHOB is in g/cm3.
     """
     logger.info("Generating neutron-density crossplot (Plotly).")
     A = dry_min1_point
@@ -469,8 +482,8 @@ def neutron_density_xplot(
     # Build layout dict so we can toggle fixed pixel size vs responsive autosize
     layout = {
         "title": "NPHI-RHOB Crossplot",
-        "xaxis": {"title": "NPHI", "range": [-0.10, 1]},
-        "yaxis": {"title": "RHOB", "autorange": False, "range": [3, 0]},
+        "xaxis": {"title": "NPHI (v/v)", "range": [-0.10, 1]},
+        "yaxis": {"title": "RHOB (g/cm³)", "autorange": False, "range": [3, 0]},
         "legend": {
             "orientation": "v",
             "yanchor": "top",
@@ -479,18 +492,18 @@ def neutron_density_xplot(
             "x": 0.01,
         },
         "template": "plotly_white",
-        "margin": {"l": 40, "r": 10, "t": 40, "b": 40},
+        "margin": {"l": 50, "r": 16, "t": 44, "b": 44},
+        "height": int(height),
     }
 
     if responsive:
-        # Let plotly.js adapt to container size. The frontend should pass
-        # `config = { responsive: true }` when calling `newPlot`/`react`.
+        # Let plotly.js adapt width to container size while keeping an explicit pixel
+        # height so static/auto-height notebook containers (Jupyter, mkdocs-jupyter)
+        # do not collapse the chart to a 40px scrollbar strip.
         layout["autosize"] = True
-        # Do not set `width`/`height` here; the container (CSS) controls width.
     else:
-        # Fixed pixel size (square) when not responsive
-        layout["width"] = 600
-        layout["height"] = 600
+        # Fixed pixel size when not responsive
+        layout["width"] = 640
 
     fig.update_layout(**layout)
 

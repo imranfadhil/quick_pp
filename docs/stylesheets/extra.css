@@ -7,6 +7,37 @@
   max-width: 78rem;
 }
 
+/* Keep the header brand mark crisp and evenly sized */
+.md-header__button.md-logo img,
+.md-header__button.md-logo svg {
+  height: 1.55rem;
+  width: auto;
+}
+
+/* Compact inline full-color brand mark on the Home page heading */
+.qpp-home-hero {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  margin-bottom: 0.75rem;
+}
+
+.qpp-home-hero p {
+  margin: 0;
+  line-height: 0;
+}
+
+.qpp-home-hero h1 {
+  margin: 0;
+}
+
+.qpp-home-logo {
+  width: 3rem;
+  height: 3rem;
+  flex-shrink: 0;
+  vertical-align: middle;
+}
+
 /* Mermaid diagram card container */
 .qpp-mermaid-frame {
   position: relative;
@@ -163,4 +194,17 @@
   left: 0;
   transform-origin: 0 0;
   will-change: transform;
+}
+
+/* Prevent responsive Plotly embeds in mkdocs-jupyter outputs from collapsing vertically */
+.jp-OutputArea-output .plotly-graph-div {
+  min-height: 460px;
+  width: 100% !important;
+}
+
+.jp-OutputArea-output > div:has(> .plotly-graph-div) {
+  min-height: 460px;
+  width: 100%;
+  background: #ffffff;
+  border-radius: 0.35rem;
 }

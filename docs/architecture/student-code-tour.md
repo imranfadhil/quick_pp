@@ -29,7 +29,7 @@ python scripts/qpp_dev.py test-fast
 
 1. `quick_pp/constants.py` — Single Source of Truth for physical constants (matrix densities, geothermal defaults, unit factors).
 2. `quick_pp/porosity.py` — Clean NumPy functions with Google docstrings, `References:`, `Assumptions:`, and physical bounds.
-3. `notebooks/01_1_volve_data_loading.ipynb` & `notebooks/03_qpp_ssc_single.ipynb` — See how the same functions are called in an interactive evaluation.
+3. `notebooks/01_1_volve_data_loading.ipynb` & `notebooks/03_2_clastic_sand_silt_clay.ipynb` — See how the same functions are called in an interactive evaluation.
 
 **Hands-on exercise:**
 

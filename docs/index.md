@@ -1,4 +1,9 @@
+<div class="qpp-home-hero" markdown>
+![quick_pp logo](assets/images/logo-light.svg#only-light){ .qpp-home-logo width="52" }
+![quick_pp logo](assets/images/logo-dark.svg#only-dark){ .qpp-home-logo width="52" }
+
 # quick_pp
+</div>
 
 [![PyPI version](https://img.shields.io/pypi/v/quick_pp.svg)](https://pypi.org/project/quick-pp/)
 [![Documentation Status](https://readthedocs.org/projects/quick-pp/badge/?version=latest)](https://quick-pp.readthedocs.io/en/latest/?version=latest)
