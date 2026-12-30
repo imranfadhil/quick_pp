@@ -1,12 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createServer } from 'vite';
+import { createViteTestServer } from './_viteHelper.mjs';
 
 test('single-well focus depth is isolated from multi-well depthFilter across well and scope switches', async () => {
-	const server = await createServer({
-		server: { middlewareMode: true, hmr: false },
-		appType: 'custom'
-	});
+	const server = await createViteTestServer();
 	try {
 		const { workbench } = await server.ssrLoadModule('/src/lib/state/workbench.svelte.ts');
 		const { wellData } = await server.ssrLoadModule('/src/lib/state/wellData.svelte.ts');

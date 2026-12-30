@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 from typing import List, Optional, Sequence
 from urllib.parse import urlparse
+from urllib.request import url2pathname
 
 
 class UnsafeModelArtifactError(ValueError):
@@ -64,8 +65,20 @@ def validate_mlflow_model_uri(
             f"Path traversal ('..') is forbidden in MLflow model URI: {uri!r}"
         )
 
-    parsed = urlparse(uri)
-    scheme = (parsed.scheme or "").lower()
+    # Treat Windows drive-letter local paths (e.g. `C:\mlruns\...` or `D:/mlruns/...`)
+    # as local filesystem paths instead of letting `urlparse` misread the drive letter as a URI scheme.
+    is_windows_drive_path = (
+        len(uri) >= 2
+        and uri[0].isalpha()
+        and uri[1] == ":"
+        and (len(uri) == 2 or uri[2] in ("\\", "/"))
+    )
+    if is_windows_drive_path:
+        parsed = None
+        scheme = ""
+    else:
+        parsed = urlparse(uri)
+        scheme = (parsed.scheme or "").lower()
 
     if scheme == "models":
         if not allow_registry_models:
@@ -82,7 +95,7 @@ def validate_mlflow_model_uri(
         return uri
 
     if scheme in ("", "file"):
-        raw_path = parsed.path if scheme == "file" else uri
+        raw_path = url2pathname(parsed.path) if (scheme == "file" and parsed is not None) else uri
         resolved = Path(raw_path).expanduser().resolve()
         roots = _resolve_allowed_roots(allowed_roots)
         if not any(resolved == root or root in resolved.parents for root in roots):

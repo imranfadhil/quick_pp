@@ -939,8 +939,9 @@ def workspace_clear_calculated_curves(
                 invalidate_well_cache(project_id=project_id, well_name=well_name)
                 # Restore non-cleared unsaved in-memory curves (e.g. COAL_FLAG, BADHOLE, PHIT)
                 # so clearing one subset (such as Reset TS) does not silently wipe other preview curves.
+                restore_ts = time.time() + 1e-6
                 for key, preserved_df in preserved_cache.items():
-                    _merged_data_cache[key] = (time.time(), preserved_df)
+                    _merged_data_cache[key] = (restore_ts, preserved_df)
 
             if set(target_candidates) & {"PHIT_SAND", "VSH_LAM", "RT_MOD"}:
                 _record_well_model_config(
@@ -1152,7 +1153,7 @@ def workspace_clear_calculated_curves(
                     session.flush()
             invalidate_well_cache(project_id=project_id, well_name=well_name)
             _merged_data_cache[f"{project_id}_{well_name}_0.16"] = (
-                time.time(),
+                time.time() + 1e-6,
                 updated_full.copy(),
             )
 

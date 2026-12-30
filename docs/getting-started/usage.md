@@ -32,24 +32,76 @@ df_blocked = qpp.block_logs(df_well, n_layers=20, kh_anisotropy_ratio=0.1)
 
 ## Command-Line Interface (CLI)
 
-When installed with `quick-pp[app]` or `quick-pp[all]`, the `quick_pp` CLI manages the full-stack web platform and MLflow pipelines:
+When installed with `quick-pp[app]` or `quick-pp[all]`, the `quick_pp` CLI (or `python main.py` from a source checkout) manages the web platform, background worker, Docker stack, MCP server, and MLflow pipelines:
 
 ```bash
-# Start both FastAPI backend (:6312) and SvelteKit frontend (:5469)
+# Start both FastAPI backend (:6312) and pre-built SvelteKit frontend (:5469)
+# (run `npm run build` in quick_pp/app/frontend first; pass --open to launch browser tabs)
 quick_pp app
 
-# Start FastAPI backend only with auto-reload
+# Start FastAPI backend only with auto-reload (:6312, docs at /docs)
 quick_pp backend --debug
 
 # Start SvelteKit frontend in development mode (:5173)
 quick_pp frontend --dev
 
-# Launch local MLflow tracking UI (:5015)
-quick_pp mlflow_server
+# Start the Redis background heavy-job worker
+quick_pp worker
 
-# Show all CLI commands
+# Manage the Docker Compose stack (loads .env from repo root)
+quick_pp docker up -d
+quick_pp docker logs -f
+quick_pp docker down
+
+# Create or reset a global Administrator account (UAM)
+quick_pp create-admin
+
+# Start the Petrophysical MCP Server over stdio (Claude Desktop / Cursor / VS Code)
+quick_pp mcp
+
+# Show all CLI commands and options
 quick_pp --help
 ```
+
+---
+
+## Machine Learning CLI (Train, Predict & Deploy)
+
+With `quick-pp[ml]` (or `quick-pp[all]`) installed, `quick_pp` provides MLflow-integrated training, prediction, and model-serving commands:
+
+1. **Prepare input data**:
+   - Place training/prediction Parquet input under `data/input/<data_hash>___.parquet` (running `train` copies the default `config.py` and `mock_data.parquet` if missing).
+   - Ensure input columns match the feature set configured in `quick_pp/machine_learning/config.py` (`MODELLING_CONFIG`).
+
+2. **Start the local MLflow tracking UI (`http://localhost:5015`)** *(optional)*:
+
+   ```bash
+   quick_pp mlflow_server
+   ```
+
+3. **Train a model**:
+
+   ```bash
+   quick_pp train <model_config> <data_hash>
+   # Example using the bundled mock dataset:
+   quick_pp train mock mock
+   ```
+
+4. **Run predictions** *(pass `--plot` to save diagnostic visual outputs)*:
+
+   ```bash
+   quick_pp predict <model_config> <data_hash> [output_file_name] [--plot]
+   # Example:
+   quick_pp predict mock mock results_test --plot
+   ```
+
+5. **Serve registered MLflow models (`http://localhost:5555`)**:
+
+   ```bash
+   quick_pp model_deployment
+   ```
+
+> **Note:** From a local source checkout without installing the console script, replace `quick_pp` with `python main.py` (for example, `python main.py train mock mock`). Pass `remote` as the optional `env` argument on `mlflow_server`, `train`, or `predict` to target a configured remote MLflow tracking server.
 
 ---
 

@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createServer } from 'vite';
+import { createViteTestServer } from './_viteHelper.mjs';
 
 test('splicing applies per-run intervals to previews, overlaps and saved values', async () => {
-	const server = await createServer({ server: { middlewareMode: true, hmr: false }, appType: 'custom' });
+	const server = await createViteTestServer();
 	const originalFetch = globalThis.fetch;
 	try {
 		const { wellData } = await server.ssrLoadModule('/src/lib/state/wellData.svelte.ts');

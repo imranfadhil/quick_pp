@@ -1,12 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createServer } from 'vite';
+import { createViteTestServer } from './_viteHelper.mjs';
 
 test('deleteProject clears selection to no project and never reloads the deleted project', async () => {
-	const server = await createServer({
-		server: { middlewareMode: true, hmr: false },
-		appType: 'custom'
-	});
+	const server = await createViteTestServer();
 	const originalFetch = globalThis.fetch;
 	const requests = [];
 	globalThis.fetch = async (input, init) => {

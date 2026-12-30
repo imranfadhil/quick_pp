@@ -90,14 +90,14 @@ def test_volumetric_closure_and_effective_porosity_bounds(
     assert np.isclose(float(unnorm["vsand"]), m_sand, atol=1e-6)
     assert np.isclose(float(unnorm["vclay"]), m_clay, atol=1e-6)
 
-    phie = float(
-        np.clip(
-            effective_porosity(phit, phi_shale=phi_sh, vshale=float(norm["vclay"])),
-            0.0,
-            1.0,
-        )
+    raw_phie = float(
+        effective_porosity(phit, phi_shale=phi_sh, vshale=float(norm["vclay"]))
     )
-    assert 0.0 <= phie <= phit + 1e-9
+    expected_phie = phit - float(norm["vclay"]) * phi_sh
+    assert np.isclose(raw_phie, expected_phie, atol=1e-9)
+    assert raw_phie <= phit + 1e-9
+    if phit >= float(norm["vclay"]) * phi_sh:
+        assert 0.0 <= raw_phie <= phit + 1e-9
 
 
 # ---------------------------------------------------------------------------

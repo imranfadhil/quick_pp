@@ -92,20 +92,28 @@ def test_batch_preview_store_never_evicts_running_previews(tmp_path):
 
 
 def test_no_zero_await_async_handlers_in_backend_services():
-    services_dir = REPO_ROOT / "quick_pp" / "app" / "backend" / "services"
+    backend_dir = REPO_ROOT / "quick_pp" / "app" / "backend"
+    scan_dirs = [
+        backend_dir / "services",
+        backend_dir / "api" / "v1" / "routers",
+    ]
     offenders: list[str] = []
-    for py_file in sorted(services_dir.glob("*.py")):
-        tree = ast.parse(py_file.read_text(encoding="utf-8"))
-        for node in tree.body:
-            if isinstance(node, ast.AsyncFunctionDef):
-                has_async_op = any(
-                    isinstance(child, (ast.Await, ast.AsyncFor, ast.AsyncWith))
-                    for child in ast.walk(node)
-                )
-                if not has_async_op:
-                    offenders.append(f"{py_file.name}:{node.lineno}:{node.name}")
+    for scan_dir in scan_dirs:
+        for py_file in sorted(scan_dir.rglob("*.py")):
+            if "__pycache__" in py_file.parts:
+                continue
+            tree = ast.parse(py_file.read_text(encoding="utf-8"))
+            for node in tree.body:
+                if isinstance(node, ast.AsyncFunctionDef):
+                    has_async_op = any(
+                        isinstance(child, (ast.Await, ast.AsyncFor, ast.AsyncWith))
+                        for child in ast.walk(node)
+                    )
+                    if not has_async_op:
+                        rel = py_file.relative_to(backend_dir).as_posix()
+                        offenders.append(f"{rel}:{node.lineno}:{node.name}")
     assert not offenders, (
-        "Found zero-await async def handlers in backend services (use plain `def` "
+        "Found zero-await async def handlers in backend services/routers (use plain `def` "
         f"so FastAPI runs them in the threadpool): {offenders}"
     )
 

@@ -564,3 +564,37 @@ def test_source_file_size_guardrail():
         + "\n".join(violations)
         + "\nFix: extract cohesive submodules/helpers rather than growing monolithic files."
     )
+
+
+def test_architecture_docs_reference_existing_repo_paths():
+    """Architecture guides and app folder READMEs must not reference stale or nonexistent repo paths."""
+    doc_files = [
+        *sorted((REPO_ROOT / "docs" / "architecture").glob("*.md")),
+        REPO_ROOT / "quick_pp" / "app" / "backend" / "README.md",
+        REPO_ROOT / "quick_pp" / "app" / "frontend" / "README.md",
+    ]
+    assert len(doc_files) >= 8, (
+        "Expected docs/architecture/*.md and backend/frontend READMEs to exist."
+    )
+
+    repo_path_re = re.compile(
+        r"`((?:quick_pp|tests|scripts|deploy|notebooks|docs)/[A-Za-z0-9_./-]+)`"
+    )
+    missing: List[str] = []
+    for doc_file in doc_files:
+        assert doc_file.is_file(), (
+            f"Missing documentation file: {doc_file.relative_to(REPO_ROOT)}"
+        )
+        text = doc_file.read_text(encoding="utf-8")
+        for match in repo_path_re.finditer(text):
+            raw = match.group(1).rstrip("/")
+            if "*" in raw or "{" in raw or "..." in raw:
+                continue
+            target = REPO_ROOT / raw
+            if not target.exists():
+                missing.append(f"{doc_file.relative_to(REPO_ROOT).as_posix()}: `{raw}`")
+
+    assert not missing, (
+        "Architecture documentation references nonexistent repository paths:\n"
+        + "\n".join(sorted(set(missing)))
+    )

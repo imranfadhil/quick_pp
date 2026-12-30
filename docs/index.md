@@ -56,3 +56,14 @@
     pip install "quick-pp[app]"
     pip install "quick-pp[all]"
     ```
+
+---
+
+## Architecture & Student Code Tour
+
+Exploring how `quick_pp` works as a full-stack scientific platform—or using the repository to learn real-world software engineering?
+
+- [**System Architecture Overview**](architecture/system-overview.md) — How pure Python physics, FastAPI, PostgreSQL + Apache Parquet, Redis workers, and SvelteKit 5 connect.
+- [**Backend Architecture Guide**](architecture/backend-guide.md) & [**Frontend Architecture Guide**](architecture/frontend-guide.md) — Request lifecycle, RBAC, OpenAPI contract lock, Svelte 5 runes, and null safety.
+- [**Anatomy of a Feature**](architecture/anatomy-of-a-feature.md) — One complete vertical slice traced from core Python to browser pixels.
+- [**Student Code Tour**](architecture/student-code-tour.md) — A 4-level progressive reading and hands-on exercise guide.

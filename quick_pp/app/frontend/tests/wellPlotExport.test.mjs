@@ -1,16 +1,24 @@
 import assert from 'node:assert/strict';
-import test from 'node:test';
-import { createServer } from 'vite';
+import test, { after, before, beforeEach } from 'node:test';
+import { createViteTestServer, resetSsrModules } from './_viteHelper.mjs';
+
+const STATE_URLS = ['/src/lib/state/wellData.svelte.ts', '/src/lib/state/workbench.svelte.ts'];
+
+let server;
+before(async () => {
+	server = await createViteTestServer();
+});
+after(async () => {
+	await server?.close();
+});
+beforeEach(() => {
+	resetSsrModules(server, STATE_URLS);
+});
 
 test('computeZoneColumnLayout separates clustered tops and preserves exact spaced tops', async () => {
-	const server = await createServer({
-		server: { middlewareMode: true, hmr: false },
-		appType: 'custom'
-	});
-	try {
-		const { computeZoneColumnLayout } = await server.ssrLoadModule(
-			'/src/lib/utils/wellPlotExport.ts'
-		);
+	const { computeZoneColumnLayout } = await server.ssrLoadModule(
+		'/src/lib/utils/wellPlotExport.ts'
+	);
 
 		const zones = [
 			{ name: 'S1.2B', topM: 1020, botM: 1040, color: 'rgba(37,99,235,0.08)', tooltip: 'S1.2B' },
@@ -45,20 +53,12 @@ test('computeZoneColumnLayout separates clustered tops and preserves exact space
 		assert.ok(s15t && !s15t.shifted);
 		const shiftedCluster = layout.labels.filter((l) => l.name.startsWith('S3.') && l.shifted);
 		assert.ok(shiftedCluster.length >= 2);
-	} finally {
-		await server.close();
-	}
 });
 
 test('computeZoneColumnLayout pins enclosing zone when zoomed inside a single interval', async () => {
-	const server = await createServer({
-		server: { middlewareMode: true, hmr: false },
-		appType: 'custom'
-	});
-	try {
-		const { computeZoneColumnLayout } = await server.ssrLoadModule(
-			'/src/lib/utils/wellPlotExport.ts'
-		);
+	const { computeZoneColumnLayout } = await server.ssrLoadModule(
+		'/src/lib/utils/wellPlotExport.ts'
+	);
 
 		const zones = [
 			{ name: 'S2.6T', topM: 1200, botM: 1400, color: 'rgba(37,99,235,0.08)', tooltip: 'S2.6T' },
@@ -72,18 +72,10 @@ test('computeZoneColumnLayout pins enclosing zone when zoomed inside a single in
 		assert.equal(layout.labels.length, 1);
 		assert.equal(layout.labels[0].name, 'S2.6T');
 		assert.equal(layout.labels[0].pinned, true);
-	} finally {
-		await server.close();
-	}
 });
 
 test('simplifyDepthPairs collapses vertical wells and preserves deviated wells within tolerance', async () => {
-	const server = await createServer({
-		server: { middlewareMode: true, hmr: false },
-		appType: 'custom'
-	});
-	try {
-		const { simplifyDepthPairs } = await server.ssrLoadModule('/src/lib/utils/wellPlotExport.ts');
+	const { simplifyDepthPairs } = await server.ssrLoadModule('/src/lib/utils/wellPlotExport.ts');
 
 		// Vertical well: TVDSS = MD - 25
 		const vertical = Array.from({ length: 500 }, (_, i) => ({
@@ -117,19 +109,11 @@ test('simplifyDepthPairs collapses vertical wells and preserves deviated wells w
 			const interp = z0 + ((p.md - m0) / (m1 - m0)) * (z1 - z0);
 			assert.ok(Math.abs(interp - p.tvdss) <= 0.015);
 		}
-	} finally {
-		await server.close();
-	}
 });
 
 test('buildGutterDecor keeps dual depth and zone labels strictly in left gutter (x <= 0)', async () => {
-	const server = await createServer({
-		server: { middlewareMode: true, hmr: false },
-		appType: 'custom'
-	});
-	try {
-		const { buildGutterDecor, computeZoneColumnLayout, DUAL_DEPTH_WIDTH, ZONE_COLUMN_WIDTH } =
-			await server.ssrLoadModule('/src/lib/utils/wellPlotExport.ts');
+	const { buildGutterDecor, computeZoneColumnLayout, DUAL_DEPTH_WIDTH, ZONE_COLUMN_WIDTH } =
+		await server.ssrLoadModule('/src/lib/utils/wellPlotExport.ts');
 
 		const ticks = {
 			primary: [
@@ -171,19 +155,11 @@ test('buildGutterDecor keeps dual depth and zone labels strictly in left gutter 
 		for (const a of decor.annotations) {
 			assert.ok(a.xshift < 0, `annotation ${a.text} should sit in left gutter`);
 		}
-	} finally {
-		await server.close();
-	}
 });
 
 test('buildInteractiveHtml embeds dual depth and zone gutter with valid inline JS', async () => {
-	const server = await createServer({
-		server: { middlewareMode: true, hmr: false },
-		appType: 'custom'
-	});
-	try {
-		const { buildInteractiveHtml, DUAL_DEPTH_WIDTH, ZONE_COLUMN_WIDTH } =
-			await server.ssrLoadModule('/src/lib/utils/wellPlotExport.ts');
+	const { buildInteractiveHtml, DUAL_DEPTH_WIDTH, ZONE_COLUMN_WIDTH } =
+		await server.ssrLoadModule('/src/lib/utils/wellPlotExport.ts');
 
 		const html = buildInteractiveHtml({
 			title: 'BAYAN-005 well log',
@@ -229,18 +205,11 @@ test('buildInteractiveHtml embeds dual depth and zone gutter with valid inline J
 		const scripts = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map((m) => m[1]);
 		assert.equal(scripts.length, 2);
 		assert.doesNotThrow(() => new Function(scripts[1]));
-	} finally {
-		await server.close();
-	}
 });
 
 test('LogTrackCanvas SSR renders dedicated ZONES column when tops exist and omits it when empty', async () => {
 	const previousCancelAnimationFrame = globalThis.cancelAnimationFrame;
 	globalThis.cancelAnimationFrame = () => {};
-	const server = await createServer({
-		server: { middlewareMode: true, hmr: false },
-		appType: 'custom'
-	});
 
 	try {
 		const { wellData } = await server.ssrLoadModule('/src/lib/state/wellData.svelte.ts');
@@ -272,20 +241,14 @@ test('LogTrackCanvas SSR renders dedicated ZONES column when tops exist and omit
 		const withoutTopsHtml = render(LogTrackCanvas).body;
 		assert.doesNotMatch(withoutTopsHtml, />ZONES</);
 	} finally {
-		await server.close();
 		globalThis.cancelAnimationFrame = previousCancelAnimationFrame;
 	}
 });
 
 test('caliInToTrack1X and buildCaliBsFillSeries map 6-16 in to right half with crossing interpolation', async () => {
-	const server = await createServer({
-		server: { middlewareMode: true, hmr: false },
-		appType: 'custom'
-	});
-	try {
-		const { caliInToTrack1X, buildCaliBsFillSeries } = await server.ssrLoadModule(
-			'/src/lib/utils/trackLayout.ts'
-		);
+	const { caliInToTrack1X, buildCaliBsFillSeries } = await server.ssrLoadModule(
+		'/src/lib/utils/trackLayout.ts'
+	);
 
 		assert.equal(caliInToTrack1X(6), 100);
 		assert.equal(caliInToTrack1X(8.5), 125);
@@ -321,26 +284,18 @@ test('caliInToTrack1X and buildCaliBsFillSeries map 6-16 in to right half with c
 			assert.ok(res.washoutX[i] >= res.bsX[i] && res.washoutX[i] <= 200);
 			assert.ok(res.mudcakeX[i] <= res.bsX[i] && res.mudcakeX[i] >= 100);
 		}
-	} finally {
-		await server.close();
-	}
 });
 
 test('computePerfColumnLayout de-collides close DST/perf intervals and renders strictly in left gutter', async () => {
-	const server = await createServer({
-		server: { middlewareMode: true, hmr: false },
-		appType: 'custom'
-	});
-	try {
-		const {
-			computePerfColumnLayout,
-			computeZoneColumnLayout,
-			buildGutterDecor,
-			buildInteractiveHtml,
-			DUAL_DEPTH_WIDTH,
-			ZONE_COLUMN_WIDTH,
-			PERF_COLUMN_WIDTH
-		} = await server.ssrLoadModule('/src/lib/utils/wellPlotExport.ts');
+	const {
+		computePerfColumnLayout,
+		computeZoneColumnLayout,
+		buildGutterDecor,
+		buildInteractiveHtml,
+		DUAL_DEPTH_WIDTH,
+		ZONE_COLUMN_WIDTH,
+		PERF_COLUMN_WIDTH
+	} = await server.ssrLoadModule('/src/lib/utils/wellPlotExport.ts');
 
 		const perfs = [
 			{ name: 'DST2', topM: 3180, botM: 3560, tooltip: 'DST2' },
@@ -413,18 +368,11 @@ test('computePerfColumnLayout de-collides close DST/perf intervals and renders s
 		assert.match(html, /"name":"DST2"/);
 		const scripts = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map((m) => m[1]);
 		assert.doesNotThrow(() => new Function(scripts[1]));
-	} finally {
-		await server.close();
-	}
 });
 
 test('LogTrackCanvas SSR renders PERF/DST rail when perforations exist and collapses when empty', async () => {
 	const previousCancelAnimationFrame = globalThis.cancelAnimationFrame;
 	globalThis.cancelAnimationFrame = () => {};
-	const server = await createServer({
-		server: { middlewareMode: true, hmr: false },
-		appType: 'custom'
-	});
 	try {
 		const { wellData } = await server.ssrLoadModule('/src/lib/state/wellData.svelte.ts');
 		const { workbench } = await server.ssrLoadModule('/src/lib/state/workbench.svelte.ts');
@@ -449,18 +397,12 @@ test('LogTrackCanvas SSR renders PERF/DST rail when perforations exist and colla
 		const withoutPerfHtml = render(LogTrackCanvas).body;
 		assert.doesNotMatch(withoutPerfHtml, />PERF</);
 	} finally {
-		await server.close();
 		globalThis.cancelAnimationFrame = previousCancelAnimationFrame;
 	}
 });
 
 test('rhobToTrack3X maps Standard (1.95-2.95) and Unconsolidated Sandstone (1.85-2.85) scales onto Track 3', async () => {
-	const server = await createServer({
-		server: { middlewareMode: true, hmr: false },
-		appType: 'custom'
-	});
-	try {
-		const { rhobToTrack3X } = await server.ssrLoadModule('/src/lib/utils/trackLayout.ts');
+	const { rhobToTrack3X } = await server.ssrLoadModule('/src/lib/utils/trackLayout.ts');
 		const near = (a, b) => Math.abs(a - b) < 1e-9;
 
 		// Standard 1.95..2.95 -> NPHI 0.45..-0.15
@@ -474,18 +416,11 @@ test('rhobToTrack3X maps Standard (1.95-2.95) and Unconsolidated Sandstone (1.85
 		// Quartz matrix (2.65 g/cc) aligns with limestone-calibrated NPHI = -0.03 v/v
 		assert.ok(near(rhobToTrack3X(2.65, 'unconsolidated'), -0.03));
 		assert.equal(rhobToTrack3X(null, 'unconsolidated'), null);
-	} finally {
-		await server.close();
-	}
 });
 
 test('LogTrackCanvas hides absent curves from track headers and annotates active RHOB_DEN_CORR', async () => {
 	const previousCancelAnimationFrame = globalThis.cancelAnimationFrame;
 	globalThis.cancelAnimationFrame = () => {};
-	const server = await createServer({
-		server: { middlewareMode: true, hmr: false },
-		appType: 'custom'
-	});
 	try {
 		const { wellData } = await server.ssrLoadModule('/src/lib/state/wellData.svelte.ts');
 		const { workbench } = await server.ssrLoadModule('/src/lib/state/workbench.svelte.ts');
@@ -539,7 +474,6 @@ test('LogTrackCanvas hides absent curves from track headers and annotates active
 		assert.match(richHtml, /RHOB_DEN_CORR \/ SYN ►/);
 		assert.match(richHtml, /PHIT\/CORE/);
 	} finally {
-		await server.close();
 		globalThis.cancelAnimationFrame = previousCancelAnimationFrame;
 	}
 });
@@ -548,12 +482,8 @@ test('LogTrackCanvas hides FPT, Mud Gas, PERF, and curve headers when data exist
 	const previousCancelAnimationFrame = globalThis.cancelAnimationFrame;
 	globalThis.cancelAnimationFrame = () => {};
 	const renderForSelectedZone = async (selectedZones) => {
-		const server = await createServer({
-			server: { middlewareMode: true, hmr: false },
-			appType: 'custom'
-		});
-		try {
-			const { wellData } = await server.ssrLoadModule('/src/lib/state/wellData.svelte.ts');
+		resetSsrModules(server, STATE_URLS);
+		const { wellData } = await server.ssrLoadModule('/src/lib/state/wellData.svelte.ts');
 			const { workbench } = await server.ssrLoadModule('/src/lib/state/workbench.svelte.ts');
 			const { default: LogTrackCanvas } = await server.ssrLoadModule(
 				'/src/lib/components/workbench/LogTrackCanvas.svelte'
@@ -586,9 +516,6 @@ test('LogTrackCanvas hides FPT, Mud Gas, PERF, and curve headers when data exist
 			workbench.selectedZones = selectedZones;
 			workbench.depthFilter = null;
 			return render(LogTrackCanvas).body;
-		} finally {
-			await server.close();
-		}
 	};
 
 	try {
@@ -615,19 +542,14 @@ test('LogTrackCanvas hides FPT, Mud Gas, PERF, and curve headers when data exist
 });
 
 test('publication print typography scale, auto zone width, and standalone vector SVG composition', async () => {
-	const server = await createServer({
-		server: { middlewareMode: true, hmr: false },
-		appType: 'custom'
-	});
-	try {
-		const {
-			computePrintTypographyScale,
-			computeZoneColumnWidthForLabels,
-			buildGutterDecor,
-			computeZoneColumnLayout,
-			composeStaticSvg,
-			ZONE_COLUMN_WIDTH
-		} = await server.ssrLoadModule('/src/lib/utils/wellPlotExport.ts');
+	const {
+		computePrintTypographyScale,
+		computeZoneColumnWidthForLabels,
+		buildGutterDecor,
+		computeZoneColumnLayout,
+		composeStaticSvg,
+		ZONE_COLUMN_WIDTH
+	} = await server.ssrLoadModule('/src/lib/utils/wellPlotExport.ts');
 
 		// Screen mode -> 1.0x
 		assert.equal(computePrintTypographyScale(1280, null), 1);
@@ -691,20 +613,12 @@ test('publication print typography scale, auto zone width, and standalone vector
 		assert.match(svg, /<g class="qpp-header">/);
 		assert.match(svg, /2\/05-H1/);
 		assert.match(svg, /<g transform="translate\(0, 120\)"><g class="cartesianlayer">/);
-	} finally {
-		await server.close();
-	}
 });
 
 test('colorblind-safe fluid encoding separates oil, gas, and bad-hole via Okabe-Ito hues and patterns', async () => {
-	const server = await createServer({
-		server: { middlewareMode: true, hmr: false },
-		appType: 'custom'
-	});
-	try {
-		const { getFluidVisualEncoding } = await server.ssrLoadModule(
-			'/src/lib/utils/petrophysicsColors.ts'
-		);
+	const { getFluidVisualEncoding } = await server.ssrLoadModule(
+		'/src/lib/utils/petrophysicsColors.ts'
+	);
 		const { buildBulkVolumeTraces, computeBulkVolumeSeries } = await server.ssrLoadModule(
 			'/src/lib/utils/bulkVolumes.ts'
 		);
@@ -731,18 +645,11 @@ test('colorblind-safe fluid encoding separates oil, gas, and bad-hole via Okabe-
 		const gasTrace = traces.find((t) => t.name === 'BV_OBM_GAS_FILL');
 		assert.ok(gasTrace, 'Expected BV_OBM_GAS_FILL trace');
 		assert.equal(gasTrace.fillpattern?.shape, '.');
-	} finally {
-		await server.close();
-	}
 });
 
 test('LogTrackCanvas expands Track 3 header height beyond 76px when all 7 density-neutron-sonic rows are present', async () => {
 	const previousCancelAnimationFrame = globalThis.cancelAnimationFrame;
 	globalThis.cancelAnimationFrame = () => {};
-	const server = await createServer({
-		server: { middlewareMode: true, hmr: false },
-		appType: 'custom'
-	});
 	try {
 		const { wellData } = await server.ssrLoadModule('/src/lib/state/wellData.svelte.ts');
 		const { workbench } = await server.ssrLoadModule('/src/lib/state/workbench.svelte.ts');
@@ -775,7 +682,6 @@ test('LogTrackCanvas expands Track 3 header height beyond 76px when all 7 densit
 		assert.match(html, /NPHI_NEU_CORR/);
 		assert.match(html, /DRHO \(g\/cc\)/);
 	} finally {
-		await server.close();
 		globalThis.cancelAnimationFrame = previousCancelAnimationFrame;
 	}
 });

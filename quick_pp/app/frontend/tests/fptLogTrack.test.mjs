@@ -1,11 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createServer } from 'vite';
+import { createViteTestServer } from './_viteHelper.mjs';
 
-const vite = await createServer({
+const vite = await createViteTestServer({
 	root: process.cwd(),
-	logLevel: 'error',
-	server: { middlewareMode: true, hmr: false }
+	logLevel: 'error'
 });
 
 test.after(async () => {
