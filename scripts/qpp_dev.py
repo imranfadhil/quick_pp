@@ -64,8 +64,29 @@ def _find_ruff() -> List[str]:
     return [_find_python(), "-m", "ruff"]
 
 
-def _find_npm() -> str:
-    return shutil.which("npm") or ("npm.cmd" if os.name == "nt" else "npm")
+def _find_npm() -> Optional[str]:
+    node_dir = os.environ.get("QPP_NODE_DIR", "").strip()
+    if node_dir:
+        names = ("npm.cmd", "npm") if os.name == "nt" else ("npm",)
+        for name in names:
+            cand = Path(node_dir) / name
+            if cand.is_file():
+                return str(cand)
+    if os.name == "nt":
+        # Prefer npm.cmd over the extensionless POSIX shim to avoid WinError 193.
+        return shutil.which("npm.cmd") or shutil.which("npm")
+    return shutil.which("npm")
+
+
+def _node_env_for(tool_path: Optional[str]) -> Optional[Dict[str, str]]:
+    if not tool_path:
+        return None
+    tool_dir = str(Path(tool_path).resolve().parent)
+    cur_path = os.environ.get("PATH", "")
+    parts = cur_path.split(os.pathsep) if cur_path else []
+    if tool_dir not in parts:
+        return {"PATH": f"{tool_dir}{os.pathsep}{cur_path}" if cur_path else tool_dir}
+    return None
 
 
 def _find_openapi_ts_cmd(schema_json: Path, ts_out: Path) -> List[str]:
@@ -79,7 +100,11 @@ def _find_openapi_ts_cmd(schema_json: Path, ts_out: Path) -> List[str]:
     for bin_path in local_bins:
         if bin_path.is_file():
             return [str(bin_path), str(schema_json), "-o", str(ts_out)]
-    npx = shutil.which("npx") or ("npx.cmd" if os.name == "nt" else "npx")
+    npx = (
+        (shutil.which("npx.cmd") or shutil.which("npx"))
+        if os.name == "nt"
+        else shutil.which("npx")
+    ) or ("npx.cmd" if os.name == "nt" else "npx")
     return [
         npx,
         "--prefix",
@@ -100,12 +125,18 @@ def _run(
     hint: str = "",
 ) -> int:
     if step:
-        print(f"\n==> {step}")
-    print(f"    $ {' '.join(cmd)}")
+        print(f"\n==> {step}", flush=True)
+    print(f"    $ {' '.join(cmd)}", flush=True)
     env = os.environ.copy()
     if env_extra:
         env.update(env_extra)
-    proc = subprocess.run(cmd, cwd=str(cwd), env=env)
+    try:
+        proc = subprocess.run(cmd, cwd=str(cwd), env=env)
+    except OSError as exc:
+        print(f"\n[error] Failed to execute '{cmd[0]}': {exc}", file=sys.stderr)
+        if hint:
+            print(f"[hint] {hint}", file=sys.stderr)
+        return 127
     if proc.returncode != 0 and hint:
         print(f"\n[hint] {hint}", file=sys.stderr)
     return proc.returncode
@@ -165,6 +196,7 @@ def cmd_sync_api(_args: argparse.Namespace) -> int:
             return rc
         return _run(
             _find_openapi_ts_cmd(schema_json, OPENAPI_TS_OUT),
+            env_extra=_node_env_for(_find_npm()),
             step="Regenerating frontend OpenAPI TypeScript contract",
             hint="Ensure frontend dependencies are installed (`cd quick_pp/app/frontend && npm ci`).",
         )
@@ -191,10 +223,24 @@ def cmd_guardrails(_args: argparse.Namespace) -> int:
 
 def cmd_frontend(args: argparse.Namespace) -> int:
     npm = _find_npm()
+    if not npm:
+        print(
+            "\n[error] `npm` was not found on PATH; cannot run frontend checks.",
+            file=sys.stderr,
+        )
+        print(
+            "[hint] Add Node.js to PATH (in PowerShell: `$env:PATH = \"<node_dir>;$env:PATH\"`; "
+            "note that running a `.cmd` script in PowerShell does not persist PATH), "
+            "set `QPP_NODE_DIR=<node_dir>`, or skip frontend checks with `--backend-only`.",
+            file=sys.stderr,
+        )
+        return 127
+    node_env = _node_env_for(npm)
     if not getattr(args, "check_only", False):
         rc = _run(
             [npm, "test"],
             cwd=FRONTEND_DIR,
+            env_extra=node_env,
             step="Frontend unit & golden parity tests",
         )
         if rc != 0:
@@ -202,6 +248,7 @@ def cmd_frontend(args: argparse.Namespace) -> int:
     rc = _run(
         [npm, "run", "check"],
         cwd=FRONTEND_DIR,
+        env_extra=node_env,
         step="Frontend SvelteKit type, A11y & zero-warning check",
         hint="Fix all TypeScript and Svelte a11y warnings (`svelte-check --fail-on-warnings`).",
     )
@@ -211,6 +258,7 @@ def cmd_frontend(args: argparse.Namespace) -> int:
         return _run(
             [npm, "run", "build"],
             cwd=FRONTEND_DIR,
+            env_extra=node_env,
             step="Frontend production build",
         )
     return 0
