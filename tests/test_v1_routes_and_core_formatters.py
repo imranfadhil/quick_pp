@@ -215,13 +215,14 @@ def test_v1_admin_cohort_unfreeze_batch_export_and_revoke_invite(
     # 4. Admin enqueues cohort batch export job (mocking enqueue to avoid background thread DB contention)
     monkeypatch.setattr(
         jm_mod.AsyncJobManager,
-        "submit",
-        lambda self, job_type, project_id, payload, **kw: {
+        "submit_task",
+        lambda self, *, project_id, job_type, task_name, task_payload, **kw: {
             "job_id": "job_cohort_export_1",
             "job_type": job_type,
             "project_id": project_id,
             "status": "queued",
-            "progress_pct": 0,
+            "progress": 0,
+            "stage": kw.get("initial_stage", ""),
         },
     )
     r_batch = client.post(
@@ -229,6 +230,7 @@ def test_v1_admin_cohort_unfreeze_batch_export_and_revoke_invite(
         headers={"Authorization": f"Bearer {seeded['admin_token']}"},
     )
     assert r_batch.status_code == 200, r_batch.text
+    assert r_batch.json()["job_id"] == "job_cohort_export_1"
     assert r_batch.json()["job_type"] == "cohort_batch_export"
 
 
@@ -311,15 +313,16 @@ def test_v1_qaqc_workflow_basis_jobs_and_core_parity_figure(
 
     monkeypatch.setattr(
         jm_mod.AsyncJobManager,
-        "submit",
-        lambda self, job_type, project_id, payload, **kw: {
+        "submit_task",
+        lambda self, *, project_id, job_type, task_name, task_payload, **kw: {
             "job_id": "job_import_handover_1",
             "job_type": job_type,
             "project_id": project_id,
             "status": "queued",
-            "progress_pct": 0,
-            "created_at": datetime.now(timezone.utc).isoformat(),
-            "updated_at": datetime.now(timezone.utc).isoformat(),
+            "progress": 0,
+            "stage": kw.get("initial_stage", ""),
+            "created_at": datetime.now(timezone.utc).timestamp(),
+            "updated_at": datetime.now(timezone.utc).timestamp(),
         },
     )
     r_imp = client.post(
@@ -328,6 +331,7 @@ def test_v1_qaqc_workflow_basis_jobs_and_core_parity_figure(
         headers={"Authorization": f"Bearer {seeded['admin_token']}"},
     )
     assert r_imp.status_code == 200, r_imp.text
+    assert r_imp.json()["job_id"] == "job_import_handover_1"
     assert r_imp.json()["job_type"] == "import_handover"
 
 
