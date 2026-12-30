@@ -83,6 +83,9 @@ For full worked examples with real Volve and carbonate datasets, continue to the
 
 ## Track B: Interactive Web Workstation
 
+!!! tip "Want to explore the UI before installing?"
+    Try the hosted community sandbox at **[demo.quick-pp.com](https://demo.quick-pp.com)** (pre-loaded with read-only **Volve** & **Costa** projects, no signup required). It runs on a shared server with session caps and a 5 MB upload limit—for full performance, ML training, or private data, start it locally below.
+
 1. **Start the platform:**
    - **Docker (recommended):** `docker compose -f quick_pp/app/docker/docker-compose.yaml up -d` → open `http://localhost:8080`
    - **Local dev:** run `quick_pp backend --debug` (`:6312`) and `quick_pp frontend --dev` (`:5173`) in separate terminals.
