@@ -27,14 +27,18 @@ theme:
         name: Switch to light mode
   features:
     - navigation.tabs
+    - navigation.tabs.sticky
     - navigation.sections
     - navigation.expand
+    - navigation.path
     - navigation.top
+    - navigation.footer
     - navigation.indexes
     - search.suggest
     - search.highlight
     - content.code.copy
     - content.code.annotate
+    - content.tabs.link
     - toc.follow
 
 hooks:
@@ -97,6 +101,17 @@ extra_javascript:
   - https://unpkg.com/mathjax@3/es5/tex-mml-chtml.js
   - javascripts/mermaid-zoom.js
 
+copyright: Copyright &copy; 2026 Imran M. Fadhil · MIT License
+
+extra:
+  social:
+    - icon: fontawesome/brands/github
+      link: https://github.com/imranfadhil/quick_pp
+      name: quick_pp on GitHub
+    - icon: fontawesome/brands/python
+      link: https://pypi.org/project/quick-pp/
+      name: quick-pp on PyPI
+
 nav:
   - Home: index.md
   - Getting Started:
@@ -104,7 +119,8 @@ nav:
       - 5-Minute Quickstart: getting-started/quickstart.md
       - CLI & ML Pipelines: getting-started/usage.md
       - AI Assistant & MCP: getting-started/ai-assistant.md
-  - Workflows & Technical Foundations:
+      - Troubleshooting & FAQ: getting-started/troubleshooting.md
+  - Workflows:
       - Overview: workflows/index.md
       - Single-Well Petrophysics: workflows/single_well.md
       - Multi-Well Field Evaluation: workflows/multi_well.md
@@ -124,7 +140,7 @@ nav:
           - Supervised RT Classifier & Conformal PIML: workflows/methods/ml_rock_typing_and_conformal.md
           - Subsurface Gate Checks & Deliverables Export: workflows/methods/gate_checks_and_deliverables.md
       - Literature & Standards Bibliography: workflows/references.md
-  - Visual Tutorials (Notebooks):
+  - Tutorials:
       - Overview: tutorials/index.md
       - "01 — Data Loading & Exploration (Volve)":
           - "01.1 Loading LAS, Surveys, Core & Facies": tutorials/01_1_volve_data_loading.ipynb
@@ -173,7 +189,7 @@ nav:
       - Rock Physics (rock_physics): api/rock_physics.md
       - Machine Learning & Conformal (machine_learning): api/machine_learning.md
       - Plotting, LAS, Handover & Utilities: api/plotter.md
-  - Architecture & Engineering:
+  - Architecture:
       - System Overview: architecture/system-overview.md
       - Backend Architecture Guide: architecture/backend-guide.md
       - Frontend Architecture Guide: architecture/frontend-guide.md

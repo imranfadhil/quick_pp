@@ -1,6 +1,15 @@
 # Visual Tutorials (Jupyter Notebooks)
 
-All numbered notebooks in `notebooks/` (`01` through `05` series) are self-contained, run directly from Git-tracked raw data or synthetic ground truth (no local database required), and render directly into this documentation site with interactive Plotly logs/crossplots, equations, and primary literature citations.
+All numbered notebooks in [`notebooks/`](https://github.com/imranfadhil/quick_pp/tree/main/notebooks) (`01` through `05` series) are self-contained, run directly from Git-tracked raw data or synthetic ground truth (no local database required), and render directly into this documentation site with interactive Plotly logs/crossplots, equations, and primary literature citations.
+
+!!! tip "How to Run These Notebooks Locally"
+    ```bash
+    git clone https://github.com/imranfadhil/quick_pp.git
+    cd quick_pp
+    uv pip install -e ".[all]"      # or: pip install -e ".[all]"  (use ".[all,dev]" for 05.1 rockphypy)
+    jupyter lab notebooks/
+    ```
+    Every notebook in `01`–`05` loads bundled Volve/COSTA data or synthetic ground truth directly from the repository—no database or external downloads required.
 
 > **Want to see how the full-stack codebase works?** Follow the 4-level [**Student Code Tour**](../architecture/student-code-tour.md) and [**Anatomy of a Feature**](../architecture/anatomy-of-a-feature.md) after completing the `01`–`03` notebook series.
 

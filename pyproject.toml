@@ -146,7 +146,7 @@ test = [
     "pytest-xdist>=3.0",
 ]
 docs = [
-    "mkdocs>=1.6",
+    "mkdocs>=1.6,<2.0",
     "mkdocs-jupyter>=0.24",
     "mkdocs-material>=9.5",
     "mkdocstrings[python]>=0.25",

@@ -145,10 +145,11 @@ make test           # Full CI parity (lint + full pytest + sync-api + frontend t
 
 ## Documentation & Resources
 
-- **Documentation site**: [quick-pp.readthedocs.io](https://quick-pp.readthedocs.io/en/latest/)
-- **CLI & ML Pipelines** (`train`, `predict`, `mlflow_server`, `model_deployment`, `worker`, `mcp`): [Quickstart & CLI Guide](https://quick-pp.readthedocs.io/en/latest/getting-started/usage/) ([source](https://github.com/imranfadhil/quick_pp/blob/main/docs/getting-started/usage.md))
-- **Jupyter Notebooks** (`01`–`05` workflow series covering Volve EDA, conditioning, clastic/carbonate CPI, FDP/SCAL/PIML, rock physics & geomechanics): [notebooks/README.md](https://github.com/imranfadhil/quick_pp/blob/main/notebooks/README.md)
-- **Full-Stack Architecture**: [System Overview](https://github.com/imranfadhil/quick_pp/blob/main/docs/architecture/system-overview.md) · [Backend Guide](https://github.com/imranfadhil/quick_pp/blob/main/quick_pp/app/backend/README.md) · [Frontend Guide](https://github.com/imranfadhil/quick_pp/blob/main/quick_pp/app/frontend/README.md) · [Student Code Tour](https://github.com/imranfadhil/quick_pp/blob/main/docs/architecture/student-code-tour.md)
+- **Documentation site**: [quick-pp.readthedocs.io](https://quick-pp.readthedocs.io/en/latest/) — [5-Minute Quickstart](https://quick-pp.readthedocs.io/en/latest/getting-started/quickstart/) · [Troubleshooting & FAQ](https://quick-pp.readthedocs.io/en/latest/getting-started/troubleshooting/)
+- **CLI & ML Pipelines** (`train`, `predict`, `mlflow_server`, `model_deployment`, `worker`, `mcp`): [CLI & ML Guide](https://quick-pp.readthedocs.io/en/latest/getting-started/usage/) ([source](https://github.com/imranfadhil/quick_pp/blob/main/docs/getting-started/usage.md))
+- **Jupyter Notebooks** (`01`–`05` workflow series covering Volve EDA, conditioning, clastic/carbonate CPI, FDP/SCAL/PIML, rock physics & geomechanics): [Visual Tutorials](https://quick-pp.readthedocs.io/en/latest/tutorials/) · [notebooks/README.md](https://github.com/imranfadhil/quick_pp/blob/main/notebooks/README.md)
+- **Workflows, Equations & Literature**: [Workflows & Method Specs](https://quick-pp.readthedocs.io/en/latest/workflows/) · [Literature & Standards Bibliography](https://quick-pp.readthedocs.io/en/latest/workflows/references/) · [Citation & Publications](https://quick-pp.readthedocs.io/en/latest/community/citation/)
+- **Full-Stack Architecture**: [System Overview](https://quick-pp.readthedocs.io/en/latest/architecture/system-overview/) · [Backend Guide](https://github.com/imranfadhil/quick_pp/blob/main/quick_pp/app/backend/README.md) · [Frontend Guide](https://github.com/imranfadhil/quick_pp/blob/main/quick_pp/app/frontend/README.md) · [Student Code Tour](https://quick-pp.readthedocs.io/en/latest/architecture/student-code-tour/)
 - **Repository Guardrails**: [AGENTS.md](https://github.com/imranfadhil/quick_pp/blob/main/AGENTS.md)
 
 ---
