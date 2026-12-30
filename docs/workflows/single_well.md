@@ -19,34 +19,36 @@ Zone-filtered workspace calculations require resolved zone labels for the select
 #### Level 1: Macro Workflow
 
 ```mermaid
-flowchart LR
+flowchart TB
     subgraph PrimarySeq["Primary Sequential Workflow (Steps 1–7)"]
-        A["1. Well & Ancillary\n(Header, Hole Sections, Tops, Trajectory)"] --> B["2. Data & QA/QC\n(Bad-Hole, Env & Invasion Corr, Deconv, Repair)"]
-        B --> C["3. Lithology & Porosity\n(Vsh, SSC, Thomas-Stieber, Multi-Mineral, Phit/Phie)"]
-        C --> D["4. Saturation\n(Archie, Waxman-Smits, Simandoux, Indonesian, Dual Water)"]
-        D --> E["5. Permeability\n(Choo, Kozeny-Carman, Timur, Tixier, Coates, Morris-Biggs)"]
-        E --> F["6. Reservoir Summary\n(Cutoffs, Sensitivity, Zonal Sums, Log Blocking)"]
-        F --> G["7. Well CPI Report\n(Automated CPI Dossier, QC Gate Checks, PDF)"]
+        direction TB
+        A["1. Well & Ancillary<br/>(Header, Hole Sections, Tops, Trajectory)"] --> B["2. Data & QA/QC<br/>(Bad-Hole, Env & Invasion Corr, Deconv, Repair)"]
+        B --> C["3. Lithology & Porosity<br/>(Vsh, SSC, Thomas-Stieber, Multi-Mineral, Phit/Phie)"]
+        C --> D["4. Saturation<br/>(Archie, Waxman-Smits, Simandoux, Indonesian, Dual Water)"]
+        D --> E["5. Permeability<br/>(Choo, Kozeny-Carman, Timur, Tixier, Coates, Morris-Biggs)"]
+        E --> F["6. Reservoir Summary<br/>(Cutoffs, Sensitivity, Zonal Sums, Log Blocking)"]
+        F --> G["7. Well CPI Report<br/>(Automated CPI Dossier, QC Gate Checks, PDF)"]
     end
 
     subgraph StandaloneMods["Standalone Specialized Modules"]
-        LAB["Core & Pc Prep\n(Depth Shift, Stress & Klinkenberg, Lab Pc, Grain Density)"]
-        TOC["Source Rock & TOC\n(Passey Delta Log R, Hood LOM & Core Calibration)"]
+        direction TB
+        LAB["Core & Pc Prep<br/>(Depth Shift, Stress & Klinkenberg,<br/>Lab Pc, Grain Density)"]
+        TOC["Source Rock & TOC<br/>(Passey Delta Log R,<br/>Hood LOM & Core Calibration)"]
     end
 
     LAB -.->|Depth-Aligned Core & Rho_ma| C
     LAB -.->|Stress-Corrected Perm| E
     TOC -.->|TOC & Source Flags| C
 
-    style A fill:#f8fafc,stroke:#475569,stroke-width:1.5px
-    style B fill:#f0f9ff,stroke:#0284c7,stroke-width:1.5px
-    style C fill:#f0fdf4,stroke:#16a34a,stroke-width:1.5px
-    style D fill:#fefce8,stroke:#ca8a04,stroke-width:1.5px
-    style E fill:#fff1f2,stroke:#e11d48,stroke-width:1.5px
-    style F fill:#fef3c7,stroke:#d97706,stroke-width:1.5px
-    style G fill:#eff6ff,stroke:#2563eb,stroke-width:2px
-    style LAB fill:#faf5ff,stroke:#9333ea,stroke-width:1.5px,stroke-dasharray: 4 4
-    style TOC fill:#ecfdf5,stroke:#059669,stroke-width:1.5px,stroke-dasharray: 4 4
+    style A fill:#f8fafc,stroke:#475569,stroke-width:1.5px,color:#0f172a
+    style B fill:#f0f9ff,stroke:#0284c7,stroke-width:1.5px,color:#0f172a
+    style C fill:#f0fdf4,stroke:#16a34a,stroke-width:1.5px,color:#0f172a
+    style D fill:#fefce8,stroke:#ca8a04,stroke-width:1.5px,color:#0f172a
+    style E fill:#fff1f2,stroke:#e11d48,stroke-width:1.5px,color:#0f172a
+    style F fill:#fef3c7,stroke:#d97706,stroke-width:1.5px,color:#0f172a
+    style G fill:#eff6ff,stroke:#2563eb,stroke-width:2px,color:#0f172a
+    style LAB fill:#faf5ff,stroke:#9333ea,stroke-width:1.5px,stroke-dasharray: 4 4,color:#0f172a
+    style TOC fill:#ecfdf5,stroke:#059669,stroke-width:1.5px,stroke-dasharray: 4 4,color:#0f172a
 ```
 
 #### Level 2: Sub-Process & Curve Handoff Architecture
@@ -54,63 +56,63 @@ flowchart LR
 ```mermaid
 flowchart TD
     subgraph S1["1. Well & Ancillary Data (InspectorAncillary)"]
-        HDR["Well Header & Datum\n(KB/DF, Water Depth, BHT, Mud Type, Rmf ↔ Salinity)"]
-        HSEC["Hole Sections Table\n(Interval BS, Mud Type/Weight/Salinity, Rmf)"]
-        SURV["Directional Survey\n(MD, INC, AZI)"] --> MINCURV["Minimum Curvature Solver\nTVD, TVDSS, DX, DY, DLS"]
-        TOPS["Stratigraphic Tops, Fluid Contacts,\nRCA Core, SCAL Pc & FPT Mobility"]
+        HDR["Well Header & Datum<br/>(KB/DF, Water Depth, BHT, Mud Type, Rmf ↔ Salinity)"]
+        HSEC["Hole Sections Table<br/>(Interval BS, Mud Type/Weight/Salinity, Rmf)"]
+        SURV["Directional Survey<br/>(MD, INC, AZI)"] --> MINCURV["Minimum Curvature Solver<br/>TVD, TVDSS, DX, DY, DLS"]
+        TOPS["Stratigraphic Tops, Fluid Contacts,<br/>RCA Core, SCAL Pc & FPT Mobility"]
     end
 
     subgraph S2["2. Data & QA/QC (InspectorQaqc)"]
-        LAS["Raw LAS/DLIS Curves\n(GR, RHOB, DRHO, NPHI, RT, RMED, RXO, DTC, CALI)"]
-        HSEC & LAS --> BAD["4-Criterion Bad-Hole Flag (BADHOLE)\nΔCALI, |DRHO|, RHOB/NPHI Bounds & Rugosity"]
-        HDR & HSEC & LAS --> ENVCORR["Borehole Env & Invasion Corrections\n(*_ENV_CORR, *_SIGMA, *_QC_CONF, RT/RXO/DI_IN)"]
-        LAS --> DECONV["1D Bounded Huber Deconvolution\n(GR_ENH, NPHI_ENH, RHOB_ENH)"]
-        BAD & LAS --> REPAIR["Imputation, Splice Runs & Curve Repair\n(*_IMP, *_ORI, Multi-Log Reconstruction)"]
+        LAS["Raw LAS/DLIS Curves<br/>(GR, RHOB, DRHO, NPHI, RT, RMED, RXO, DTC, CALI)"]
+        HSEC & LAS --> BAD["4-Criterion Bad-Hole Flag (BADHOLE)<br/>ΔCALI, |DRHO|, RHOB/NPHI Bounds & Rugosity"]
+        HDR & HSEC & LAS --> ENVCORR["Borehole Env & Invasion Corrections<br/>(*_ENV_CORR, *_SIGMA, *_QC_CONF, RT/RXO/DI_IN)"]
+        LAS --> DECONV["1D Bounded Huber Deconvolution<br/>(GR_ENH, NPHI_ENH, RHOB_ENH)"]
+        BAD & LAS --> REPAIR["Imputation, Splice Runs & Curve Repair<br/>(*_IMP, *_ORI, Multi-Log Reconstruction)"]
     end
 
     subgraph S3["3. Lithology & Porosity Evaluation (InspectorLithoPoro)"]
-        ENVCORR & DECONV & REPAIR --> VSH_MOD["Shale Volume (VSH_GR)\nLinear, Larionov, Clavier, Stieber (GR/CGR/SGR/CGR_SYN)"]
+        ENVCORR & DECONV & REPAIR --> VSH_MOD["Shale Volume (VSH_GR)<br/>Linear, Larionov, Clavier, Stieber (GR/CGR/SGR/CGR_SYN)"]
         ENVCORR & VSH_MOD --> LITHO_SOLVER{"Lithology Engine"}
-        LITHO_SOLVER -->|Sand-Silt-Clay| SSC["SSC Ternary Model\n(VSAND, VSILT, VCLAY)"]
-        LITHO_SOLVER -->|Thin Beds| TB["Thomas-Stieber Tensor Model\n(VSH_LAM, VSH_DIS, VSH_STR, PHIT_SAND)"]
-        LITHO_SOLVER -->|Multi-Mineral| MM["SLSQP Matrix Inversion\nSelectable Input Logs"]
-        SSC & TB & MM --> PORO_CALC["Total & Effective Porosity\n(PHIT, PHIE) + Continuous RHO_FL & Coal/Badhole Overrides"]
+        LITHO_SOLVER -->|Sand-Silt-Clay| SSC["SSC Ternary Model<br/>(VSAND, VSILT, VCLAY)"]
+        LITHO_SOLVER -->|Thin Beds| TB["Thomas-Stieber Tensor Model<br/>(VSH_LAM, VSH_DIS, VSH_STR, PHIT_SAND)"]
+        LITHO_SOLVER -->|Multi-Mineral| MM["SLSQP Matrix Inversion<br/>Selectable Input Logs"]
+        SSC & TB & MM --> PORO_CALC["Total & Effective Porosity (PHIT, PHIE)<br/>+ Continuous RHO_FL & Coal/Badhole Overrides"]
     end
 
     subgraph S4["4. Fluid Saturation Evaluation (InspectorSaturation)"]
-        MINCURV & HDR --> TEMP_GRAD["Geothermal Gradient & Rw(T)\nArps / Bateman-Konen Conversion"]
+        MINCURV & HDR --> TEMP_GRAD["Geothermal Gradient & Rw(T)<br/>Arps / Bateman-Konen Conversion"]
         PORO_CALC & TB & TEMP_GRAD --> SAT_ENGINE{"Saturation & Fluid Typing"}
-        SAT_ENGINE -->|Clean / Carbonate| ARCHIE["Archie + Continuous m(φ)\n(Calibrated Water-Leg, Borai, Shell/Lucia)"]
-        SAT_ENGINE -->|Shaly Sand| SHALY["Waxman-Smits / Simandoux / Indonesian / Dual Water"]
-        ARCHIE & SHALY --> FTYPE["Fluid Typing & Manual Overrides\n(FLUID_TYPE, GAS_FLAG, SWT/SWE, Bulk Volumes)"]
+        SAT_ENGINE -->|Clean / Carbonate| ARCHIE["Archie + Continuous m(φ)<br/>(Calibrated Water-Leg, Borai, Shell/Lucia)"]
+        SAT_ENGINE -->|Shaly Sand| SHALY["Waxman-Smits / Simandoux /<br/>Indonesian / Dual Water"]
+        ARCHIE & SHALY --> FTYPE["Fluid Typing & Manual Overrides<br/>(FLUID_TYPE, GAS_FLAG, SWT/SWE, Bulk Volumes)"]
     end
 
     subgraph S5["5. Permeability Estimation (InspectorPerm)"]
         PORO_CALC & SSC & TB & FTYPE --> PERM_ENGINE{"Single-Well Empirical Perm"}
-        PERM_ENGINE -->|Sand-Silt-Clay| CHOO["Choo Model: f(PHIT, VCLAY, VSILT, m, A, B, C)"]
-        PERM_ENGINE -->|Clean Sand| KC["Kozeny-Carman: f(PHIT, S)"]
-        PERM_ENGINE -->|Swirr Empirical| TIM_TIX_COA["Timur / Tixier / Coates / Morris-Biggs / Mod. M-B: f(φ, Buckles/Curve Swirr, GAS_FLAG)"]
+        PERM_ENGINE -->|Sand-Silt-Clay| CHOO["Choo Model<br/>f(PHIT, VCLAY, VSILT, m, A, B, C)"]
+        PERM_ENGINE -->|Clean Sand| KC["Kozeny-Carman<br/>f(PHIT, S)"]
+        PERM_ENGINE -->|Swirr Empirical| TIM_TIX_COA["Timur / Tixier / Coates / Morris-Biggs<br/>f(φ, Buckles/Curve Swirr, GAS_FLAG)"]
     end
 
     subgraph S6["6. Reservoir Summary & Log Blocking (InspectorResSum)"]
-        PORO_CALC & PERM_ENGINE & FTYPE & TOPS --> CUTOFFS["Rock, Reservoir & Pay Cutoffs\n+ 95% HCPV Cutoff Sensitivity"]
-        CUTOFFS --> SUMMARY["Zonal Summary & Stochastic MC Uncertainty\n(Gross, Net, NTG, Phit, Swt, BVHC, Perm Proxies)"]
-        CUTOFFS --> BLOCKING["Cardwell-Parsons Log Blocking\nArithmetic, Geometric, Harmonic, Power-Law ω"]
+        PORO_CALC & PERM_ENGINE & FTYPE & TOPS --> CUTOFFS["Rock, Reservoir & Pay Cutoffs<br/>+ 95% HCPV Cutoff Sensitivity"]
+        CUTOFFS --> SUMMARY["Zonal Summary & Stochastic MC Uncertainty<br/>(Gross, Net, NTG, Phit, Swt, BVHC, Perm Proxies)"]
+        CUTOFFS --> BLOCKING["Cardwell-Parsons Log Blocking<br/>Arithmetic, Geometric, Harmonic, Power-Law ω"]
     end
 
     subgraph S7["7. Well CPI Report (InspectorReport)"]
-        ENVCORR & SUMMARY & BLOCKING --> DOSSIER["Single-Well CPI Dossier, Env/Invasion QC Audit,\nSubsurface Gate Checks (CHK-01+) & A4 PDF"]
+        ENVCORR & SUMMARY & BLOCKING --> DOSSIER["Single-Well CPI Dossier, Env/Invasion QC Audit,<br/>Subsurface Gate Checks (CHK-01+) & A4 PDF"]
     end
 
     subgraph S_LAB["Standalone: Core & Pc Prep (InspectorScal)"]
-        CORE_RAW["RCA Core Plugs\n(CPORE, CPERM, CGD)"] --> SHIFT["Core-to-Log Depth Shift Δz(MD)"]
+        CORE_RAW["RCA Core Plugs<br/>(CPORE, CPERM, CGD)"] --> SHIFT["Core-to-Log Depth Shift Δz(MD)"]
         CORE_RAW --> STRESS["Overburden Stress & Klinkenberg Slippage"]
         CORE_RAW --> RHO_MA["Multi-Log Huber/Ridge Grain Density (RHOM)"]
         PC_LAB["Lab Capillary Pressure (Pc)"] --> PC_SCALE["Lab-to-Reservoir Pc Scaling"]
     end
 
     subgraph S_TOC["Standalone: Source Rock & TOC (InspectorToc)"]
-        TOC_IN["RT + Sonic/Density/Neutron\n+ Ro% / LOM + Core TOC"] --> PASSEY["Passey ΔlogR & Continuous TOC (wt%)"]
+        TOC_IN["RT + Sonic/Density/Neutron<br/>+ Ro% / LOM + Core TOC"] --> PASSEY["Passey ΔlogR & Continuous TOC (wt%)"]
     end
 
     SHIFT & RHO_MA -.-> PORO_CALC

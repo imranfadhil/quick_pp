@@ -179,7 +179,7 @@ def depth_matches_condition(
             and bottom_m is not None
             and (depth_m < top_m or depth_m > bottom_m)
         )
-    return False
+    return False  # type: ignore[unreachable]
 
 
 def estimate_median_depth_step(depths: np.ndarray) -> float:

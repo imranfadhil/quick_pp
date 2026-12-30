@@ -90,3 +90,11 @@ When `lambda_reg` is omitted, $\lambda$ is auto-tuned by 6-step log-space bisect
 | **Bulk volume & TS collapse** | $|\text{relative\_volume\_bias\_pct}| < 0.5\%$; reduced Thomas-Stieber laminated-line scatter |
 
 - **Right-pane view:** *Enhanced vs raw* overlays raw curves, `*_ENH`, and forward-convolved parity `*_RECON` against depth.
+
+---
+
+## Primary References
+
+- Ellis, D. V., & Singer, J. M. (2007). *Well Logging for Earth Scientists* (2nd ed.). Springer (nuclear-tool vertical response functions).
+- Thomas, E. C., & Stieber, S. J. (1975). The Distribution of Shale in Sandstone Reservoirs and Its Effect upon Porosity. *SPWLA 16th Annual Logging Symposium* / SPE 4735 (thin-bed laminated vs. dispersed crossplot resolution sensitivity).
+- See [Literature & Standards Bibliography](../references.md).

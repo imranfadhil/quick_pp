@@ -111,3 +111,22 @@ $$
 
 - **Right-pane views:** *Pickett / Hingle*, *BQv*, *Water-leg m*, *Fluid typing*, *Bulk Vol* (provenance strip, Buckles $\phi$–$S_w$ hyperbolas, $S_{xo}$ vs. $S_w$ mobility QC), *Mud gas*, and *Sw composite*.
 - **Center-pane tracks:** Dedicated *Bulk Fluid Volume* and *Mud-Gas Analysis* tracks.
+
+---
+
+## Primary References
+
+- Archie, G. E. (1942). The Electrical Resistivity Log as an Aid in Determining Some Reservoir Characteristics. *Trans. AIME*, 146(1), 54–62.
+- Borai, A. M. (1987). A New Correlation for the Cementation Factor in Low-Porosity Carbonates. *SPE Formation Evaluation*, 2(4), 495–499.
+- Buckles, R. S. (1965). Correlating and Averaging Connate Water Saturation Data. *Journal of Canadian Petroleum Technology*, 4(1), 42–52.
+- Clavier, C., Coates, G., & Dumanoir, J. (1984). Theoretical and Experimental Bases for the Dual-Water Model for Interpretation of Shaly Sands. *SPE Journal*, 24(2), 153–168.
+- Gondouin, M., Tixier, M. P., & Simard, G. L. (1957). An Experimental Study on the Influence of the Chemical Composition of Electrolytes on the SP Curve. *JPT*.
+- Haworth, J. H., Sellens, M. P., & Whittaker, A. (1985). Mud-gas hydrocarbon composition ratios ($W_h$, $B_h$, $C_h$).
+- Hill, H. J., Shirley, O. J., & Klein, G. E. (1979). Bound Water in Shaly Sands — Its Relation to $Q_v$ and Other Formation Properties. *The Log Analyst*, 20(3), 3–19.
+- Hingle, A. T. (1959) & Pickett, G. R. (1973). Resistivity-porosity graphical evaluation (*SEG 29th Annual Meeting*; *The Log Analyst*, 14(4), 3–11).
+- Juhasz, I. (1981). Normalised $Q_v$ — The Key to Shaly Sand Evaluation Using the Waxman-Smits Equation in the Absence of Core Data. *SPWLA 22nd Annual Logging Symposium*, Paper Z.
+- Poupon, A., & Leveaux, J. (1971). Evaluation of Water Saturation in Shaly Formations. *The Log Analyst*, 12(4).
+- Sethi, D. K. (1979), Winsauer, W. O., et al. (1952), Rasmus, J. C. (1983), & Byrnes, A. P., et al. (2009). Cementation exponent $m(\phi)$ correlations.
+- Simandoux, P. (1963). Mesures diélectriques en milieu poreux. *Revue de l'IFP*, Supplementary Issue, 193–215.
+- Waxman, M. H., & Smits, L. J. M. (1968). Electrical Conductivities in Oil-Bearing Shaly Sands. *SPE Journal*, 8(2), 107–122.
+- See [Literature & Standards Bibliography](../references.md).

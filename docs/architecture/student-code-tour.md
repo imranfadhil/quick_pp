@@ -29,7 +29,7 @@ python scripts/qpp_dev.py test-fast
 
 1. `quick_pp/constants.py` — Single Source of Truth for physical constants (matrix densities, geothermal defaults, unit factors).
 2. `quick_pp/porosity.py` — Clean NumPy functions with Google docstrings, `References:`, `Assumptions:`, and physical bounds.
-3. `notebooks/01_1_volve_data_loading.ipynb` & `notebooks/03_qpp_ssc_single.ipynb` — See how the same functions are called in an interactive evaluation.
+3. `notebooks/01_1_volve_data_loading.ipynb` & `notebooks/03_2_clastic_sand_silt_clay.ipynb` — See how the same functions are called in an interactive evaluation.
 
 **Hands-on exercise:**
 
@@ -115,7 +115,7 @@ npm run dev     # Launch interactive UI at http://localhost:5173
 
 ## For Instructors & University Labs
 
-`quick_pp` was built with petrophysics education in mind (see Fadhil, 2025, *Petrophysics* 66(5), 807–838, cited in [Quickstart & CLI](../getting-started/usage.md)), and includes multi-tenant cohort provisioning in `quick_pp/app/backend/api/v1/routers/admin_cohorts.py` plus sizing guidance for 50+ concurrent students in `deploy/README.md`.
+`quick_pp` was built with petrophysics education in mind (see Fadhil, 2025, *Petrophysics* 66(5), 807–838, in [Citation & Publications](../community/citation.md)), and includes multi-tenant cohort provisioning in `quick_pp/app/backend/api/v1/routers/admin_cohorts.py` plus sizing guidance for 50+ concurrent students in `deploy/README.md`.
 
 Great scoped assignment or starter-PR ideas mapped to the 4 levels:
 

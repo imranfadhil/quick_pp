@@ -64,27 +64,27 @@ Good small examples to read first:
 
 ```mermaid
 sequenceDiagram
-    participant C as Client / Browser
-    participant M as Middleware (main.py)
-    participant D as RBAC Deps (api/v1/deps.py)
-    participant R as v1 Router (def handler)
-    participant P as Core Physics + DB/Parquet
+    participant C as Client /<br/>Browser
+    participant M as Middleware<br/>(main.py)
+    participant D as RBAC Deps<br/>(deps.py)
+    participant R as v1 Router<br/>(def handler)
+    participant P as Core Physics +<br/>DB / Parquet
 
     C->>M: POST /api/v1/wells/projects/1/wells/W1/depth-interval/apply
     M->>M: Assign/validate X-Request-Id (audit.py)
     M->>D: Depends(require_well_write_access)
-    D->>D: Decode JWT + check project RBAC + verify W1 belongs to Project 1
+    D->>D: Decode JWT + check project RBAC +<br/>verify W1 belongs to Project 1
     alt Unauthorized or wrong project (IDOR)
-        D-->>C: 401 / 403 application/problem+json (TenantAccessDeniedError)
+        D-->>C: 401 / 403 application/problem+json<br/>(TenantAccessDeniedError)
     else Authorized
-        D->>R: AuthorizedWellContext(project_id, well_id, well_name, user, role)
-        R->>P: Validate units, run physics, snapshot Parquet, update SQL + lineage
+        D->>R: AuthorizedWellContext<br/>(project, well, user, role)
+        R->>P: Validate units, run physics,<br/>snapshot Parquet, update SQL + lineage
         alt PetrophysicsDomainError raised
-            P-->>M: Typed exception (UnitConversionError, PhysicalBoundsError, ...)
-            M-->>C: 400/422 application/problem+json (RFC 7807)
+            P-->>M: Typed domain error<br/>(UnitConversionError, PhysicalBoundsError, ...)
+            M-->>C: 400 / 422 application/problem+json<br/>(RFC 7807)
         else Success
             P-->>R: Result dict
-            R-->>M: sanitize_json_value(result) (NaN -> null)
+            R-->>M: sanitize_json_value(result)<br/>(NaN → null)
             M->>M: Record AuditLog row asynchronously
             M-->>C: 200 OK + X-Request-Id header
         end

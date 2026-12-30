@@ -14,6 +14,7 @@ import os
 
 import numpy as np
 import pandas as pd
+import pytest
 from hypothesis import HealthCheck, assume, given, settings
 from hypothesis import strategies as st
 
@@ -34,6 +35,8 @@ from quick_pp.upscaling import (
     harm_upscale,
     upscale_logs,
 )
+
+pytestmark = pytest.mark.slow
 
 settings.register_profile(
     "dev",

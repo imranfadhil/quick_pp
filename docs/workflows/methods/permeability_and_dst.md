@@ -73,3 +73,20 @@ Timur, Tixier, Coates, Morris-Biggs, and Modified Morris-Biggs accept three `Swi
 
 - **Right-pane view:** *Permeability methods* overlays Choo, Kozeny-Carman, Timur, Tixier, and Coates-Dumanoir on a $0.1\text{–}100{,}000\,\text{mD}$ log scale against `CPERM` (matched within $0.5\,\text{m}$, reporting $\log_{10}$ RMSE, bias, and factor error $10^{\text{RMSE}}$).
 - **Related Gates:** [`CHK-09`](gate_checks_and_deliverables.md#method-report-gate-checks) (core permeability parity $R^2 \ge 0.40$, factor error $\le 5\times$).
+
+---
+
+## Primary References
+
+- API RP 40 (1998). *Recommended Practices for Core Analysis* (2nd ed.). American Petroleum Institute.
+- Buckles, R. S. (1965). Correlating and Averaging Connate Water Saturation Data. *Journal of Canadian Petroleum Technology*, 4(1), 42–52.
+- Carman, P. C. (1937) & Kozeny, J. (1927). Granular-bed permeability theory (*Trans. Inst. Chem. Eng.*, 15; *Sitzungsber. Akad. Wiss. Wien*, 136(2a)).
+- Choo, C. F. (2010). State-of-the-Art Permeability Determination from Well Logs to Predict Drainage Capillary Water Saturation in Clastic Rocks. *SPWLA 51st Annual Logging Symposium*, SPWLA-2010-68417.
+- Coates, G. R., & Dumanoir, J. L. (1974). A New Approach to Improved Log-Derived Permeability. *The Log Analyst*, 15(1), 17–31.
+- Corey, A. T. (1954). The Interrelation Between Gas and Oil Relative Permeabilities. *Producers Monthly*, 19(1), 38–41.
+- Craft, B. C., & Hawkins, M. F. (1991). *Applied Petroleum Reservoir Engineering* (2nd ed.). Prentice Hall.
+- Earlougher, R. C., Jr. (1977). *Advances in Well Test Analysis*. SPE Monograph Vol. 5.
+- Morris, R. L., & Biggs, W. P. (1967). Using Log-Derived Values of Water Saturation and Porosity. *SPWLA 8th Annual Logging Symposium*, Paper X.
+- Timur, A. (1968). An Investigation of Permeability, Porosity, and Residual Water Saturation Relationships for Sandstone Reservoirs. *The Log Analyst*, 9(4), 8–17.
+- Tixier, M. P. (1949). Evaluation of Permeability from Electric-Log Resistivity Gradients. *Oil and Gas Journal*, 48(6), 113–122.
+- See [Literature & Standards Bibliography](../references.md).

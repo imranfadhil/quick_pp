@@ -89,3 +89,16 @@ Analytical, resistivity-independent dual-water saturation-height function (`sw_s
 
 - **Right-pane & center views:** *FPT Plot* (`FptPlotCanvas` + center-pane *FPT Analysis Track*), *SHF*, and *Multi-Well Section* (`WellSectionCanvas` with 5 track presets and progressive LOD tiering).
 - **Related Gates:** [`CHK-02`](gate_checks_and_deliverables.md#method-report-gate-checks), [`CHK-07`](gate_checks_and_deliverables.md#method-report-gate-checks), [`CHK-08`](gate_checks_and_deliverables.md#method-report-gate-checks), [`CHK-11`](gate_checks_and_deliverables.md#method-report-gate-checks), and [`GATE-06`](gate_checks_and_deliverables.md#method-deliverables-gate-checks).
+
+---
+
+## Primary References
+
+- Brown, A. (2003). Improved Interpretation of Wireline Pressure Data. *AAPG Bulletin*, 87(2), 295–311.
+- Choo, C. F. (2010). State-of-the-Art Permeability Determination from Well Logs to Predict Drainage Capillary Water Saturation in Clastic Rocks. *SPWLA 51st Annual Logging Symposium*, SPWLA-2010-68417.
+- Dake, L. P. (1978). *Fundamentals of Reservoir Engineering*, Ch. 1. Elsevier.
+- Harrison, B., & Jing, X. D. (2001). Saturation Height Methods and Their Impact on Volumetric Hydrocarbon in Place Estimates. *SPE ATCE*.
+- Leverett, M. C. (1941). Capillary Behavior in Porous Solids. *Trans. AIME*, 142(1), 152–169.
+- Skelt, C., & Harrison, B. (1995). An Integrated Approach to Saturation Height Analysis. *SPWLA 36th Annual Logging Symposium*, Paper NNN.
+- Wright, H. T., Jr., & Woody, L. D., Jr. (1955). Formation Evaluation of the Borregos and Seeligson Field. *Petroleum Transactions AIME*, SPE-512-G.
+- See [Literature & Standards Bibliography](../references.md).

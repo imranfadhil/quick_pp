@@ -99,3 +99,18 @@ Overrides mineral-model $\rho_{ma}$ in Step 3 density porosity and persists `RHO
 
 - **Right-pane views:** *Core QC*, *Grain density*, *Swirr & Pc fit*, *Pore Throat by PRT*, and *Rel-Perm*.
 - **Related Gates:** [`CHK-03`](gate_checks_and_deliverables.md#method-report-gate-checks), [`GATE-03`](gate_checks_and_deliverables.md#method-deliverables-gate-checks) (`SWOF`/`SGOF` monotonicity), and [`GATE-04`](gate_checks_and_deliverables.md#method-deliverables-gate-checks) (uncalibrated fallback disclosure).
+
+---
+
+## Primary References
+
+- API RP 40 (1998). *Recommended Practices for Core Analysis* (2nd ed.). American Petroleum Institute.
+- Brooks, R. H., & Corey, A. T. (1964). *Hydraulic Properties of Porous Media*. Hydrology Paper No. 3, Colorado State University.
+- Corey, A. T. (1954). The Interrelation Between Gas and Oil Relative Permeabilities. *Producers Monthly*, 19(1), 38–41.
+- Hill, H. J., Shirley, O. J., & Klein, G. E. (1979). Bound Water in Shaly Sands — Its Relation to $Q_v$ and Other Formation Properties. *The Log Analyst*, 20(3), 3–19.
+- Klinkenberg, L. J. (1941), Jones, F. O., & Owens, W. W. (1980), & Sampath, K., & Keighin, C. W. (1982). Gas-slippage and overburden-stress core permeability corrections.
+- Leverett, M. C. (1941). Capillary Behavior in Porous Solids. *Trans. AIME*, 142(1), 152–169.
+- Lomeland, F., Ebeltoft, E., & Thomas, W. H. (2005). LET 3-parameter relative permeability correlation.
+- Thomeer, J. H. M. (1960). Introduction of a Pore Geometrical Factor Defined by the Capillary Pressure Curve. *JPT*, 12(3), 73–77.
+- Washburn, E. W. (1921) & Purcell, W. R. (1949). Mercury-injection capillary pressure and pore-throat radius (*Physical Review*, 17(3); *Trans. AIME*, 186).
+- See [Literature & Standards Bibliography](../references.md).

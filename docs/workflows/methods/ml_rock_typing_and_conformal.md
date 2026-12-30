@@ -60,3 +60,12 @@ Because intervals scale locally with $\hat{\sigma}(\mathbf{x})$, washed-out or c
 ## QC & Diagnostics
 
 - **Views:** Confusion matrix & *RT Explainability* (`RtExplainabilityCanvas`) for the RT Classifier; coverage & parity summaries for Conformal PIML.
+
+---
+
+## Primary References
+
+- Amaefule, J. O., et al. (1993) & Lucia, F. J. (1995). Hydraulic flow units and carbonate rock-fabric classes (*SPE 26436*; *AAPG Bulletin*, 79(9)).
+- Gardner, G. H. F., Gardner, L. W., & Gregory, A. R. (1974). Formation Velocity and Density — The Diagnostic Basics for Stratigraphic Traps. *Geophysics*, 39(6), 770–780 (synthetic acoustic impedance feature when sonic is absent).
+- Wyllie, M. R. J., Gregory, A. R., & Gardner, L. W. (1956). Elastic Wave Velocities in Heterogeneous and Porous Media. *Geophysics*, 21(1), 41–70.
+- See [Literature & Standards Bibliography](../references.md).

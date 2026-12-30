@@ -21,8 +21,8 @@
                 SW6 --> SW7["7. Well CPI Report"]
             end
             subgraph SW_Stand["Standalone Specialized Modules"]
-                SW_LAB["Core & Pc Prep\n(Depth Shift, Stress Corrections, Lab Pc, Grain Density)"]
-                SW_TOC["Source Rock & TOC\n(Passey Delta Log R, LOM & Maturity)"]
+                SW_LAB["Core & Pc Prep<br/>(Depth Shift, Stress Corrections,<br/>Lab Pc, Grain Density)"]
+                SW_TOC["Source Rock & TOC<br/>(Passey Delta Log R,<br/>LOM & Maturity)"]
             end
             SW_LAB -.->|Calibrated Core & Rho_ma| SW3
             SW_LAB -.->|Calibrated Core Perm| SW5
@@ -40,11 +40,11 @@
                 MW6 --> MW7["7. FDP Report"]
             end
             subgraph MW_Stand["Standalone Specialized Modules"]
-                MW_BATCH["Multi-Well Evaluation\n(Shared single-well models)"]
-                MW_SCAL["SCAL & Rel-Perm\n(Swirr, Corey, LET, SWOF Deck)"]
-                MW_FPT["Pressure & Contacts\n(MDT/RFT Gradients, FWL/OWC/GOC)"]
-                MW_RT["RT Classifier\n(Discrete Rock Type Predictor)"]
-                MW_PIML["Conformal ML Trainer\n(P10–P90 Physics ML Bounds)"]
+                MW_BATCH["Multi-Well Evaluation<br/>(Shared single-well models)"]
+                MW_SCAL["SCAL & Rel-Perm<br/>(Swirr, Corey, LET, SWOF Deck)"]
+                MW_FPT["Pressure & Contacts<br/>(MDT/RFT Gradients, FWL/OWC/GOC)"]
+                MW_RT["RT Classifier<br/>(Discrete Rock Type Predictor)"]
+                MW_PIML["Conformal ML Trainer<br/>(P10–P90 Physics ML Bounds)"]
             end
             MW_FPT -.->|FWL & Fluid Densities| MW5
             MW_FPT -.->|Contacts & Uncertainties| MW6
@@ -56,12 +56,12 @@
         SingleWellSpace -.->|Calibrated Key Wells, Curves & Cutoffs| MultiWellSpace
         MultiWellSpace -.->|Normalized Logs, PERM_TRANS & Contacts| SingleWellSpace
 
-        style SingleWellSpace fill:#f8fafc,stroke:#0284c7,stroke-width:2px
-        style MultiWellSpace fill:#f0fdf4,stroke:#16a34a,stroke-width:2px
-        style SW_Seq fill:#ffffff,stroke:#0284c7,stroke-width:1px
-        style SW_Stand fill:#f0f9ff,stroke:#0284c7,stroke-width:1px,stroke-dasharray: 4 4
-        style MW_Seq fill:#ffffff,stroke:#16a34a,stroke-width:1px
-        style MW_Stand fill:#f0fdf4,stroke:#16a34a,stroke-width:1px,stroke-dasharray: 4 4
+        style SingleWellSpace fill:#f8fafc,stroke:#0284c7,stroke-width:2px,color:#0f172a
+        style MultiWellSpace fill:#f0fdf4,stroke:#16a34a,stroke-width:2px,color:#0f172a
+        style SW_Seq fill:#ffffff,stroke:#0284c7,stroke-width:1px,color:#0f172a
+        style SW_Stand fill:#f0f9ff,stroke:#0284c7,stroke-width:1px,stroke-dasharray: 4 4,color:#0f172a
+        style MW_Seq fill:#ffffff,stroke:#16a34a,stroke-width:1px,color:#0f172a
+        style MW_Stand fill:#f0fdf4,stroke:#16a34a,stroke-width:1px,stroke-dasharray: 4 4,color:#0f172a
     ```
 
 === "Petrophysical Interpretation Workflow"
@@ -210,3 +210,7 @@ Deep-dive specifications comparing algorithmic modes, fallback tiers, P-T / basi
 | **Reserves & Upscaling** | [Reservoir Summary, Cutoff Sensitivity, Upscaling & Volumetrics](methods/ressum_upscaling_and_volumetrics.md) | 4-level flagging, 3-stage cascaded cutoff sensitivity, Cardwell-Parsons blocking, single-well LHS CPI & multi-well `log_average` vs. 1D hypsometric `shf` |
 | **Machine Learning** | [Supervised Rock-Type Classification & Conformal PIML](methods/ml_rock_typing_and_conformal.md) | 3 RT ensemble classifiers (15 features, core QC filters), Conformal PIML (7 physics features, locally weighted `[P10, P90]`, mineral closure) |
 | **QA Gates & Handover** | [Automated Subsurface Gate Checks & Deliverables Export](methods/gate_checks_and_deliverables.md) | Complete catalog of `CHK-01`–`CHK-13` & `GATE-01`–`GATE-11` (incl. 4-stage STOIIP reconciliation & ASCII deck gate), 6 export profiles, `SATNUM` lumping |
+
+### Literature & Standards Bibliography
+
+- [**Literature & Standards Bibliography**](references.md): Consolidated primary citations for all petrophysical equations, empirical correlations, SCAL/SHF models, rock-physics transforms, uncertainty methods, and formal industry specifications (API RP 40, CWLS LAS, Energistics UoM, SPE-PRMS). Each Tier 2 method specification also lists its domain-specific primary references.

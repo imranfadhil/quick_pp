@@ -8,6 +8,8 @@ edit_uri: blob/main/docs/
 
 theme:
   name: material
+  logo: assets/images/logo-mono-light.svg
+  favicon: assets/images/favicon.svg
   palette:
     - media: "(prefers-color-scheme: light)"
       scheme: default
@@ -25,14 +27,18 @@ theme:
         name: Switch to light mode
   features:
     - navigation.tabs
+    - navigation.tabs.sticky
     - navigation.sections
     - navigation.expand
+    - navigation.path
     - navigation.top
+    - navigation.footer
     - navigation.indexes
     - search.suggest
     - search.highlight
     - content.code.copy
     - content.code.annotate
+    - content.tabs.link
     - toc.follow
 
 hooks:
@@ -87,17 +93,34 @@ markdown_extensions:
   - toc:
       permalink: true
 
+extra_css:
+  - stylesheets/extra.css
+
 extra_javascript:
   - javascripts/mathjax.js
   - https://unpkg.com/mathjax@3/es5/tex-mml-chtml.js
+  - javascripts/mermaid-zoom.js
+
+copyright: Copyright &copy; 2026 Imran M. Fadhil · MIT License
+
+extra:
+  social:
+    - icon: fontawesome/brands/github
+      link: https://github.com/imranfadhil/quick_pp
+      name: quick_pp on GitHub
+    - icon: fontawesome/brands/python
+      link: https://pypi.org/project/quick-pp/
+      name: quick-pp on PyPI
 
 nav:
   - Home: index.md
   - Getting Started:
       - Installation: getting-started/installation.md
-      - Quickstart & CLI: getting-started/usage.md
+      - 5-Minute Quickstart: getting-started/quickstart.md
+      - CLI & ML Pipelines: getting-started/usage.md
       - AI Assistant & MCP: getting-started/ai-assistant.md
-  - Workflows & Technical Foundations:
+      - Troubleshooting & FAQ: getting-started/troubleshooting.md
+  - Workflows:
       - Overview: workflows/index.md
       - Single-Well Petrophysics: workflows/single_well.md
       - Multi-Well Field Evaluation: workflows/multi_well.md
@@ -116,35 +139,33 @@ nav:
           - Reservoir Summary, Upscaling & Volumetrics: workflows/methods/ressum_upscaling_and_volumetrics.md
           - Supervised RT Classifier & Conformal PIML: workflows/methods/ml_rock_typing_and_conformal.md
           - Subsurface Gate Checks & Deliverables Export: workflows/methods/gate_checks_and_deliverables.md
-  - Visual Tutorials (Notebooks):
+      - Literature & Standards Bibliography: workflows/references.md
+  - Tutorials:
       - Overview: tutorials/index.md
-      - "05 — Rock Physics & Geomechanics":
-          - "05.1 Rock Physics Models": tutorials/05_1_rock_physics_models.ipynb
-          - "05.2 Geomechanics & Mud-Weight Window": tutorials/05_2_geomechanics.ipynb
-      - "04 — FDP & PIML Showcase":
-          - Master FDP & PIML Showcase: tutorials/04_fdp_and_piml_showcase.ipynb
-          - "04.1 Probabilistic CPI & FWL Optimization": tutorials/04_1_probabilistic_cpi_and_fwl_optimization.ipynb
-          - "04.2 SCAL, RelPerm & Log Blocking": tutorials/04_2_scal_relperm_and_log_blocking.ipynb
-          - "04.3 PIML & Conformal Prediction": tutorials/04_3_piml_and_conformal_prediction.ipynb
-      - "03 — Deterministic & Carbonate Workflows":
-          - "03.1 Carbonate Lithology & Porosity": tutorials/03_1_carbonate_lithology_porosity.ipynb
-          - "03.2 Carbonate Rock Typing (FZI)": tutorials/03_2_carbonate_rock_typing_fzi.ipynb
-          - "03.3 Carbonate Saturation (J-Function)": tutorials/03_3_carbonate_saturation_j_fzi.ipynb
-          - "03.4 Carbonate Single-Well Evaluation": tutorials/03_4_carbonate_single.ipynb
-          - "03.5 Carbonate Multi-Well Batch": tutorials/03_5_carbonate_batch.ipynb
-          - "03.6 Carbonate Volume Uncertainty": tutorials/03_6_carbonate_volume_uncertainty.ipynb
-          - "Clastic Sand-Silt-Clay (Single Well)": tutorials/03_qpp_ssc_single.ipynb
-          - "Clastic Sand-Silt-Clay (Multi-Well Batch)": tutorials/03_qpp_ssc_batch.ipynb
-          - "Sand-Shale Evaluation": tutorials/03_qpp_ss_single.ipynb
-          - "Thin-Bed Evaluation": tutorials/03_qpp_ts_single.ipynb
-      - "02 — Log Conditioning & Environmental Corrections":
+      - "01 — Data Loading & Exploration (Volve)":
+          - "01.1 Loading LAS, Surveys, Core & Facies": tutorials/01_1_volve_data_loading.ipynb
+          - "01.2 Exploratory Data Analysis": tutorials/01_2_volve_eda.ipynb
+      - "02 — Log Conditioning & Fluid/Pressure Analysis":
           - "02.1 Bad Hole Flagging & Reconstruction": tutorials/02_1_badhole_flagging_and_reconstruction.ipynb
           - "02.2 Resistivity Invasion Profile": tutorials/02_2_invasion_profile.ipynb
           - "02.3 Depth-Based Fluid & Rw Estimates": tutorials/02_3_depth_based_fluid_and_rw_estimates.ipynb
           - "02.4 Pressure Gradients & Fluid Contacts": tutorials/02_4_pressure_gradients_and_fluid_contacts.ipynb
-      - "01 — Data Loading & Exploration (Volve)":
-          - "01.1 Loading LAS, Surveys, Core & Facies": tutorials/01_1_volve_data_loading.ipynb
-          - "01.2 Exploratory Data Analysis": tutorials/01_2_volve_eda.ipynb
+      - "03 — Deterministic & Multi-Mineral Petrophysics":
+          - "03.1 Clastic Sand-Shale Evaluation": tutorials/03_1_clastic_sand_shale.ipynb
+          - "03.2 Clastic Sand-Silt-Clay (Modified Kuttan)": tutorials/03_2_clastic_sand_silt_clay.ipynb
+          - "03.3 Thin-Bed Evaluation (Thomas-Stieber)": tutorials/03_3_clastic_thin_beds.ipynb
+          - "03.4 Multi-Mineral Inversion": tutorials/03_4_multi_mineral_inversion.ipynb
+          - "03.5 Carbonate Lithology & Porosity": tutorials/03_5_carbonate_lithology_porosity.ipynb
+          - "03.6 Carbonate Rock Typing (FZI, R35 & RFN)": tutorials/03_6_carbonate_rock_typing_fzi.ipynb
+          - "03.7 Carbonate Saturation (Archie & Leverett-J)": tutorials/03_7_carbonate_saturation_j_fzi.ipynb
+          - "03.8 Carbonate Contacts, Cutoffs & Volumetrics": tutorials/03_8_carbonate_volume_uncertainty.ipynb
+      - "04 — Field Development Planning & PIML":
+          - "04.1 Probabilistic CPI & FWL Optimization": tutorials/04_1_probabilistic_cpi_and_fwl_optimization.ipynb
+          - "04.2 SCAL, RelPerm, GATE-11 & Log Blocking": tutorials/04_2_scal_relperm_and_log_blocking.ipynb
+          - "04.3 PIML & Conformal Prediction": tutorials/04_3_piml_and_conformal_prediction.ipynb
+      - "05 — Rock Physics & Geomechanics":
+          - "05.1 Rock Physics Models": tutorials/05_1_rock_physics_models.ipynb
+          - "05.2 Geomechanics & Mud-Weight Window": tutorials/05_2_geomechanics.ipynb
   - API Reference:
       - Package Overview: api/overview.md
       - Core Contracts, Constants & Units (core): api/core.md
@@ -168,7 +189,7 @@ nav:
       - Rock Physics (rock_physics): api/rock_physics.md
       - Machine Learning & Conformal (machine_learning): api/machine_learning.md
       - Plotting, LAS, Handover & Utilities: api/plotter.md
-  - Architecture & Engineering:
+  - Architecture:
       - System Overview: architecture/system-overview.md
       - Backend Architecture Guide: architecture/backend-guide.md
       - Frontend Architecture Guide: architecture/frontend-guide.md
@@ -176,6 +197,7 @@ nav:
       - Why We Built It This Way (ADRs): architecture/why-we-built-it-this-way.md
       - Student Code Tour: architecture/student-code-tour.md
   - Community:
+      - Citation & Publications: community/citation.md
       - Contributing: community/contributing.md
       - Changelog: community/changelog.md
       - Credits: community/authors.md

@@ -84,32 +84,30 @@ def _resolve_zones_per_depth(
     if zones is not None and len(zones) == n:
         zone_out = [str(z or "").strip() for z in zones]
 
-    sorted_tops = sorted(
-        [
-            {
-                "name": str(t.get("name") or t.get("zone_name") or "").strip(),
-                "depth": _to_finite_float(
-                    t.get("depth") if "depth" in t else t.get("top")
-                ),
-                "pressure_system": str(t.get("pressure_system") or "").strip() or None,
-            }
-            for t in (tops or [])
-            if _to_finite_float(t.get("depth") if "depth" in t else t.get("top"))
-            is not None
-        ],
-        key=lambda t: float(t["depth"]),
-    )
+    parsed_tops: List[Tuple[float, str, Optional[str]]] = []
+    for t in tops or []:
+        depth_val = _to_finite_float(t.get("depth") if "depth" in t else t.get("top"))
+        if depth_val is None:
+            continue
+        parsed_tops.append(
+            (
+                depth_val,
+                str(t.get("name") or t.get("zone_name") or "").strip(),
+                str(t.get("pressure_system") or "").strip() or None,
+            )
+        )
+    parsed_tops.sort(key=lambda item: item[0])
 
-    if not sorted_tops:
+    if not parsed_tops:
         return zone_out, ps_out
 
-    top_depths = np.array([float(t["depth"]) for t in sorted_tops], dtype=np.float64)
+    top_depths = np.array([item[0] for item in parsed_tops], dtype=np.float64)
     finite_mask = np.isfinite(depths)
     if np.any(finite_mask):
         idxs = np.searchsorted(top_depths, depths[finite_mask], side="right") - 1
         finite_positions = np.flatnonzero(finite_mask)
-        top_names = [t["name"] for t in sorted_tops]
-        top_ps = [t["pressure_system"] for t in sorted_tops]
+        top_names = [item[1] for item in parsed_tops]
+        top_ps = [item[2] for item in parsed_tops]
         hit_mask = idxs >= 0
         for pos, top_idx in zip(
             finite_positions[hit_mask], idxs[hit_mask], strict=True

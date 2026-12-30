@@ -7,23 +7,43 @@
 ## High-Level Architecture
 
 ```mermaid
-flowchart LR
-    User["User / Student Browser"] --> Nginx["Nginx Reverse Proxy (:8080)<br/>quick_pp/app/docker/nginx.conf"]
+flowchart TB
+    User["User / Student Browser"] --> Nginx["Nginx Reverse Proxy<br/>(:8080)"]
 
-    Nginx -- "/ (GET/HEAD)" --> FE["SvelteKit 5 Frontend (:5469 / :5173)<br/>quick_pp/app/frontend"]
-    Nginx -- "/api/v1/*, /quick_pp/*, /docs" --> BE["FastAPI Backend (:6312)<br/>quick_pp/app/backend"]
+    subgraph AppTier["Web & API Tier"]
+        direction LR
+        FE["SvelteKit 5 Frontend<br/>(:5469 / :5173)"]
+        BE["FastAPI Backend<br/>(:6312)"]
+        BE -. "make sync-api<br/>(OpenAPI → TS)" .-> FE
+    end
 
-    BE --> Core["Core Physics & Contracts<br/>quick_pp/ (pure Python + NumPy/SciPy)"]
-    BE --> DB["PostgreSQL 17 / SQLite<br/>quick_pp/database/models.py"]
-    BE --> Parquet["Apache Parquet Curve Store<br/>quick_pp/database/parquet_store.py"]
-    BE --> ReportPool["Report Worker Pool<br/>services/report_worker.py<br/>(ProcessPoolExecutor)"]
-    BE <--> Redis["Redis 7 Broker & State<br/>services/job_manager.py"]
-    Redis <--> Worker["qpp-worker Replicas<br/>quick_pp/app/backend/worker.py"]
+    Nginx -- "/ (GET/HEAD)" --> FE
+    Nginx -- "/api/v1/*, /quick_pp/*, /docs" --> BE
+
+    subgraph ComputeTier["Async & Report Compute"]
+        direction LR
+        ReportPool["Report Worker Pool<br/>(ProcessPoolExecutor)"]
+        Redis["Redis 7<br/>Broker & Job State"]
+        Worker["qpp-worker<br/>Replicas"]
+        Redis <--> Worker
+    end
+
+    BE --> ReportPool
+    BE <--> Redis
+
+    subgraph DataTier["Core Physics & Persistence"]
+        direction LR
+        Core["Core Physics & Contracts<br/>(pure Python + NumPy/SciPy)"]
+        DB["PostgreSQL 17 / SQLite<br/>(SQLAlchemy ORM)"]
+        Parquet["Apache Parquet<br/>Curve Store"]
+    end
+
+    BE --> Core
+    BE --> DB
+    BE --> Parquet
     Worker --> Core
     Worker --> DB
     Worker --> Parquet
-
-    BE -. "make sync-api<br/>(OpenAPI -> TS types)" .-> FE
 ```
 
 ---

@@ -3,12 +3,16 @@ import os
 import threading
 import time
 from contextlib import contextmanager
-from typing import Any, Generator
+from contextvars import ContextVar
+from typing import Any, Callable, Generator, Optional
 
 from quick_pp.database.db_connector import DBConnector
 
 log = logging.getLogger(__name__)
 _db_lock = threading.RLock()
+_db_session_override: ContextVar[Optional[Callable[[], Any]]] = ContextVar(
+    "_qpp_db_session_override", default=None
+)
 
 
 def _allow_sqlite_fallback(db_url: str) -> bool:
@@ -86,6 +90,18 @@ _DB_URL, _connector = _init_connector(_INITIAL_DB_URL)
 
 
 @contextmanager
+def use_db_session_override(
+    session_factory: Callable[[], Any],
+) -> Generator[None, None, None]:
+    """Temporarily route all ``get_db()`` calls in this context/threadpool to ``session_factory``."""
+    token = _db_session_override.set(session_factory)
+    try:
+        yield
+    finally:
+        _db_session_override.reset(token)
+
+
+@contextmanager
 def get_db() -> Generator[Any, None, None]:
     """Yield a SQLAlchemy session from the app DBConnector.
 
@@ -93,6 +109,11 @@ def get_db() -> Generator[Any, None, None]:
         with get_db() as db:
             ...
     """
+    override = _db_session_override.get()
+    if override is not None:
+        with override() as session:
+            yield session
+        return
     global _DB_URL, _connector
     env_url = DBConnector.normalize_db_url(
         os.environ.get("QPP_DATABASE_URL") or _FALLBACK_SQLITE_URL
@@ -125,4 +146,4 @@ def dispose() -> None:
         log.exception("Failed to dispose DBConnector")
 
 
-__all__ = ["get_db", "dispose", "_connector"]
+__all__ = ["get_db", "dispose", "_connector", "use_db_session_override"]

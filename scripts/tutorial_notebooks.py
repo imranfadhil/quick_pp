@@ -17,7 +17,6 @@ import base64
 import io
 import json
 import re
-import sys
 from pathlib import Path
 from typing import Any
 
@@ -42,11 +41,19 @@ LEAKED_PATH_PATTERNS = (
     re.compile(r"[A-Za-z]:\\\\Users\\\\"),
 )
 
+BANNED_CITATION_DOMAINS = (
+    "petroshine.com",
+    "petrosync.com",
+)
+
+RAW_SUPERSCRIPT_URL_RE = re.compile(r"[¹²³⁴⁵⁶⁷⁸⁹]\(https?://")
+
 NOISY_STDERR_SUBSTRINGS = (
     "pkg_resources is deprecated as an API",
     "Matplotlib created a temporary cache directory",
     "from pkg_resources import get_distribution",
     "Plotly CPI export disabled: Chrome/Chromium is not installed",
+    "Generating well-based features:",
 )
 
 
@@ -157,12 +164,22 @@ def audit_notebook(nb_path: Path, *, max_size_kb: float = DEFAULT_MAX_SIZE_KB) -
     size_kb = nb_path.stat().st_size / 1024.0
 
     code_cells = [c for c in nb.get("cells", []) if c.get("cell_type") == "code"]
+    md_cells = [c for c in nb.get("cells", []) if c.get("cell_type") == "markdown"]
+    code_text = "\n".join("".join(c.get("source", [])) for c in code_cells)
+    md_text = "\n".join("".join(c.get("source", [])) for c in md_cells)
+
     executed_cells = sum(1 for c in code_cells if c.get("outputs"))
     counts = [c.get("execution_count") for c in code_cells if "".join(c.get("source", [])).strip()]
     has_errors = any(
         o.get("output_type") == "error"
         for c in code_cells
         for o in c.get("outputs", [])
+    )
+    stderr_text = "\n".join(
+        "".join(o.get("text", []))
+        for c in code_cells
+        for o in c.get("outputs", [])
+        if o.get("output_type") == "stream" and o.get("name") == "stderr"
     )
     leaked_paths = [pat.pattern for pat in LEAKED_PATH_PATTERNS if pat.search(raw_text)]
 
@@ -171,6 +188,10 @@ def audit_notebook(nb_path: Path, *, max_size_kb: float = DEFAULT_MAX_SIZE_KB) -
         not non_null_counts
         or non_null_counts == list(range(1, len(non_null_counts) + 1))
     )
+
+    h1_headings = re.findall(r"(?m)^#\s+\S", md_text)
+    has_references = bool(re.search(r"(?im)^##\s+References\b", md_text))
+    banned_domains = [d for d in BANNED_CITATION_DOMAINS if d in md_text.lower()]
 
     issues: list[str] = []
     if size_kb > max_size_kb:
@@ -183,6 +204,30 @@ def audit_notebook(nb_path: Path, *, max_size_kb: float = DEFAULT_MAX_SIZE_KB) -
         issues.append("non-sequential execution counts")
     if "Interactive Plotly Figure" in raw_text:
         issues.append("contains non-rendering Plotly placeholder")
+    if '<div style="height:100%; width:100%;">' in raw_text and "plotly-graph-div" in raw_text:
+        issues.append("contains collapsed height:100% Plotly embed")
+    has_plotly_json_only = any(
+        "application/vnd.plotly.v1+json" in o.get("data", {})
+        and "text/html" not in o.get("data", {})
+        for c in code_cells
+        for o in c.get("outputs", [])
+    )
+    if has_plotly_json_only:
+        issues.append("contains Plotly JSON output without text/html (won't render in MkDocs)")
+    if not has_references:
+        issues.append("missing '## References' section")
+    if banned_domains:
+        issues.append(f"low-authority citation domain ({', '.join(banned_domains)})")
+    if RAW_SUPERSCRIPT_URL_RE.search(md_text):
+        issues.append("contains raw non-Markdown superscript URL")
+    if len(h1_headings) > 1:
+        issues.append(f"multiple H1 headings ({len(h1_headings)})")
+    if "%load_ext autoreload" in code_text:
+        issues.append("contains %load_ext autoreload dev magic")
+    if "DBConnector" in code_text or ".qppm" in code_text or "pickle.load" in code_text:
+        issues.append("depends on untracked local DB or pickle artifact")
+    if "DeprecationWarning" in stderr_text or "RuntimeWarning" in stderr_text:
+        issues.append("contains DeprecationWarning/RuntimeWarning in stderr")
 
     return {
         "name": nb_path.name,

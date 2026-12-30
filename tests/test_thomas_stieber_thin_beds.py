@@ -8,8 +8,9 @@ from sqlalchemy.pool import StaticPool
 
 from quick_pp.app.backend.main import app
 from quick_pp.app.backend.services import database as db_service
-from quick_pp.app.backend.services import rock_typing as rt_service
 from quick_pp.app.backend.services import workspace as ws_service
+from quick_pp.app.backend.utils import auth as auth_mod
+from quick_pp.app.backend.utils.db import use_db_session_override
 from quick_pp.database.models import Base
 from quick_pp.database.objects import Project, Well
 from quick_pp.lithology.thin_beds import ThinBeds
@@ -152,20 +153,13 @@ def ts_workspace_client(monkeypatch):
         def __exit__(self, exc_type, exc, tb):
             return False
 
-    monkeypatch.setattr(db_service, "get_db", lambda: DummyCtx(session))
-    monkeypatch.setattr(ws_service, "get_db", lambda: DummyCtx(session))
-    monkeypatch.setattr(rt_service, "get_db", lambda: DummyCtx(session))
-    from quick_pp.app.backend.utils import auth as auth_mod
-    from quick_pp.app.backend.utils import db as utils_db
-
-    monkeypatch.setattr(auth_mod, "get_db", lambda: DummyCtx(session))
     monkeypatch.setattr(auth_mod, "bootstrap_default_admin", lambda: None)
-    monkeypatch.setattr(utils_db, "get_db", lambda: DummyCtx(session))
     db_service.invalidate_well_cache()
     ws_service._batch_previews.clear()
 
-    client = TestClient(app)
-    yield client, proj.project_id, depths
+    with use_db_session_override(lambda: DummyCtx(session)):
+        client = TestClient(app)
+        yield client, proj.project_id, depths
     session.close()
 
 

@@ -93,3 +93,15 @@ Bad-hole reconstruction runs in a strict physical dependency order **`DTC` $\to$
 
 - **Right-pane view:** *Badhole reconstruction* compares raw vs. repaired `DTC_CORR`, `RHOB_DEN_CORR`, `RHOB_SYN`, `NPHI_NEU_CORR`, and `DTS_CORR` with model selection & CV diagnostics.
 - **Downstream safety:** HC correction automatically skips `COAL_FLAG` and `BADHOLE`; Multi-Mineral SLSQP down-weights pad logs in bad hole (`0.05` vs. `0.30`/`0.50`).
+
+---
+
+## Primary References
+
+- Beard, D. C., & Weyl, P. K. (1973). Influence of Texture on Porosity and Permeability of Unconsolidated Sand. *AAPG Bulletin*, 57(2), 349–369.
+- Castagna, J. P., Batzle, M. L., & Eastwood, R. L. (1985). Relationships Between Compressional-Wave and Shear-Wave Velocities in Clastic Silicate Rocks. *Geophysics*, 50(4), 571–581.
+- Gardner, G. H. F., Gardner, L. W., & Gregory, A. R. (1974). Formation Velocity and Density — The Diagnostic Basics for Stratigraphic Traps. *Geophysics*, 39(6), 770–780.
+- Raymer, L. L., Hunt, E. R., & Gardner, J. S. (1980). An Improved Sonic Transit Time-to-Porosity Transform. *SPWLA 21st Annual Logging Symposium*, Paper P.
+- Worden, R. H., Morrall, G. T., Kelly, S., McArdle, P., & Barshep, D. V. (2019). A Renewed Look at Calcite Cement in Marine-Deltaic Sandstones: The Brent Reservoir, Heather Field, Northern North Sea, UK. *Geological Society, London, Special Publications*.
+- Wyllie, M. R. J., Gregory, A. R., & Gardner, L. W. (1956). Elastic Wave Velocities in Heterogeneous and Porous Media. *Geophysics*, 21(1), 41–70.
+- See [Literature & Standards Bibliography](../references.md).

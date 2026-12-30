@@ -69,3 +69,14 @@ Before rendering, `validate_fdp_report_payload` runs **13 automated subsurface g
 
 - **`build_rt_to_satnum_mapping` (`dynamic_model.py`):** Maps positive `ROCK_FLAG`s to contiguous `SATNUM 1..K` respecting interactive user lumping (defaults to single `SATNUM 1` when no `ROCK_FLAG` exists), resolving per-`SATNUM` tables from saved rel-perm RT sets $\to$ lab SCAL $\to$ SHF curves.
 - **3D Static Handoff Scenarios (`uncertainty_matrix.py`):** Combines OAT sensitivity Tornado, correlated LHS, and bundled **Low / Base / High** deterministic 3D handoff realizations (Low = $\phi - 0.015$, $V_{\text{sh}} + 0.04$, $S_{\text{wirr}} + 0.03$, $a + 15\%$, $0.60\times k$, shallower FWL; High = opposite).
+
+---
+
+## Primary References
+
+- API RP 40 (1998). *Recommended Practices for Core Analysis* (2nd ed.). American Petroleum Institute.
+- Cardwell, W. T., Jr., & Parsons, R. L. (1945). Average Permeabilities of Heterogeneous Oil Sands. *Trans. AIME*, 160(1), 34–42.
+- CWLS LAS 2.0/3.0 & Energistics Units of Measure (UoM) specifications.
+- SPE, WPC, AAPG, SPEE, SEG, SPWLA, & EAGE (2018). *Petroleum Resources Management System (PRMS)*, Version 1.01.
+- Worthington, P. F., & Cosentino, L. (2005). The Role of Cutoffs in Integrated Reservoir Studies. *SPE Reservoir Evaluation & Engineering*, 8(4), 276–290.
+- See [Literature & Standards Bibliography](../references.md).

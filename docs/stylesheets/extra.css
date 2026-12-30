@@ -1,0 +1,246 @@
+/* ==========================================================================
+   quick_pp Documentation Layout & Mermaid Readability Enhancements
+   ========================================================================== */
+
+/* Give desktop readers more horizontal room for diagrams, tables, and API docs */
+.md-grid {
+  max-width: 78rem;
+}
+
+/* Keep the header brand mark crisp and evenly sized */
+.md-header__button.md-logo img,
+.md-header__button.md-logo svg {
+  height: 1.55rem;
+  width: auto;
+}
+
+/* Compact inline full-color brand mark on the Home page heading */
+.qpp-home-hero {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  margin-bottom: 0.75rem;
+}
+
+.qpp-home-hero p {
+  margin: 0;
+  line-height: 0;
+}
+
+.qpp-home-hero h1 {
+  margin: 0;
+}
+
+.qpp-home-logo {
+  width: 3rem;
+  height: 3rem;
+  flex-shrink: 0;
+  vertical-align: middle;
+}
+
+/* Framed workstation screenshots with click-to-zoom affordance */
+.qpp-screenshot-card {
+  margin: 0.75rem 0 0.5rem;
+}
+
+.qpp-screenshot-card img.qpp-screenshot {
+  display: block;
+  width: 100%;
+  height: auto;
+  border-radius: 0.55rem;
+  border: 1px solid #cbd5e1;
+  box-shadow: 0 10px 28px rgba(15, 23, 42, 0.12), 0 2px 6px rgba(15, 23, 42, 0.06);
+  cursor: zoom-in;
+  transition: transform 0.18s ease, box-shadow 0.18s ease, border-color 0.18s ease;
+}
+
+[data-md-color-scheme="slate"] .qpp-screenshot-card img.qpp-screenshot {
+  border-color: rgba(255, 255, 255, 0.16);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+}
+
+.qpp-screenshot-card img.qpp-screenshot:hover,
+.qpp-screenshot-card img.qpp-screenshot:focus-visible {
+  border-color: var(--md-primary-fg-color);
+  box-shadow: 0 14px 36px rgba(15, 23, 42, 0.18);
+  outline: 2px solid var(--md-primary-fg-color);
+  outline-offset: 2px;
+}
+
+.qpp-screenshot-caption {
+  margin: 0.55rem 0 0;
+  font-size: 0.72rem;
+  color: var(--md-default-fg-color--light);
+  text-align: center;
+}
+
+/* Mermaid diagram card container */
+.qpp-mermaid-frame {
+  position: relative;
+  margin: 1.25rem 0;
+  padding: 1rem 1rem 0.75rem;
+  border: 1px solid var(--md-default-fg-color--lightest);
+  border-radius: 0.5rem;
+  background-color: var(--md-default-bg-color);
+  overflow-x: auto;
+}
+
+[data-md-color-scheme="default"] .qpp-mermaid-frame {
+  background-color: #fbfcfd;
+  border-color: #d7e2e8;
+}
+
+[data-md-color-scheme="slate"] .qpp-mermaid-frame {
+  background-color: rgba(255, 255, 255, 0.025);
+  border-color: rgba(255, 255, 255, 0.14);
+}
+
+.qpp-mermaid-frame .mermaid {
+  display: flex;
+  justify-content: center;
+  cursor: zoom-in;
+}
+
+/* Subtle top-right toolbar on each diagram */
+.qpp-mermaid-toolbar {
+  display: flex;
+  justify-content: flex-end;
+  gap: 0.4rem;
+  margin-bottom: 0.5rem;
+}
+
+.qpp-mermaid-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  padding: 0.25rem 0.6rem;
+  border: 1px solid var(--md-default-fg-color--lighter);
+  border-radius: 0.35rem;
+  background: var(--md-default-bg-color);
+  color: var(--md-default-fg-color--light);
+  font-family: var(--md-text-font-family);
+  font-size: 0.68rem;
+  font-weight: 600;
+  line-height: 1.2;
+  cursor: pointer;
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.qpp-mermaid-btn:hover,
+.qpp-mermaid-btn:focus-visible {
+  border-color: var(--md-primary-fg-color);
+  color: var(--md-primary-fg-color);
+  outline: 2px solid transparent;
+}
+
+.qpp-mermaid-btn:focus-visible {
+  outline: 2px solid var(--md-primary-fg-color);
+  outline-offset: 2px;
+}
+
+/* Fullscreen Interactive Zoom/Pan Lightbox */
+.qpp-mermaid-modal {
+  position: fixed;
+  inset: 0;
+  z-index: 9999;
+  display: flex;
+  flex-direction: column;
+  background: rgba(15, 23, 42, 0.82);
+  backdrop-filter: blur(3px);
+  padding: 1rem;
+}
+
+.qpp-mermaid-modal[hidden] {
+  display: none;
+}
+
+.qpp-mermaid-modal-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: 0.55rem 0.9rem;
+  border-radius: 0.5rem 0.5rem 0 0;
+  background: #0f172a;
+  color: #f8fafc;
+  border: 1px solid rgba(255, 255, 255, 0.15);
+  border-bottom: none;
+  font-size: 0.75rem;
+}
+
+.qpp-mermaid-modal-hint {
+  color: #cbd5e1;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.qpp-mermaid-modal-controls {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  flex-shrink: 0;
+}
+
+.qpp-mermaid-modal-controls .qpp-mermaid-btn {
+  background: #1e293b;
+  color: #f8fafc;
+  border-color: #475569;
+  min-width: 2rem;
+  justify-content: center;
+}
+
+.qpp-mermaid-modal-controls .qpp-mermaid-btn:hover,
+.qpp-mermaid-modal-controls .qpp-mermaid-btn:focus-visible {
+  background: #0f766e;
+  border-color: #14b8a6;
+  color: #ffffff;
+}
+
+.qpp-mermaid-modal-scale {
+  min-width: 3.2rem;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+  color: #e2e8f0;
+}
+
+.qpp-mermaid-stage {
+  position: relative;
+  flex: 1 1 auto;
+  overflow: hidden;
+  border-radius: 0 0 0.5rem 0.5rem;
+  border: 1px solid rgba(255, 255, 255, 0.15);
+  background: #ffffff;
+  cursor: grab;
+  touch-action: none;
+}
+
+[data-md-color-scheme="slate"] .qpp-mermaid-stage {
+  background: #1e2129;
+}
+
+.qpp-mermaid-stage.is-dragging {
+  cursor: grabbing;
+}
+
+.qpp-mermaid-canvas {
+  position: absolute;
+  top: 0;
+  left: 0;
+  transform-origin: 0 0;
+  will-change: transform;
+}
+
+/* Prevent responsive Plotly embeds in mkdocs-jupyter outputs from collapsing vertically */
+.jp-OutputArea-output .plotly-graph-div {
+  min-height: 460px;
+  width: 100% !important;
+}
+
+.jp-OutputArea-output > div:has(> .plotly-graph-div) {
+  min-height: 460px;
+  width: 100%;
+  background: #ffffff;
+  border-radius: 0.35rem;
+}

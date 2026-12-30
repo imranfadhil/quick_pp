@@ -15,24 +15,24 @@ The workflow is structured into **7 Primary Sequential Steps** for end-to-end fi
 High-level progression from field data ingestion to probabilistic reserves, showing the 7 sequential steps and the 5 standalone modules.
 
 ```mermaid
-flowchart TD
+flowchart TB
     subgraph Primary ["Primary Sequential Workflow (Steps 1 to 7)"]
-        direction LR
-        S1["1. Field Inventory\n(Multi-LAS, Hole Sections, Surveys, Tops)"] --> S2["2. Field QA/QC\n(Norm, Env/Badhole Conditioning, Imputation)"]
-        S2 --> S3["3. Rock Typing\n(FZI, Winland r35, Lucia RFN, Vshale DRT)"]
-        S3 --> S4["4. Perm Transform\n(Power-Law / Semi-Log / Cloud → PERM_TRANS)"]
-        S4 --> S5["5. Saturation Height\n(Leverett J, Pseudo-J, Skelt-Harrison, Stick Plot)"]
-        S5 --> S6["6. Volumetrics\n(LHS STOIIP/GIIP, Hypsometric SHF, Cutoffs)"]
-        S6 --> S7["7. FDP Report\n(Executive Dossier, Gate Checks, PDF)"]
+        direction TB
+        S1["1. Field Inventory<br/>(Multi-LAS, Hole Sections, Surveys, Tops)"] --> S2["2. Field QA/QC<br/>(Norm, Env/Badhole Conditioning, Imputation)"]
+        S2 --> S3["3. Rock Typing<br/>(FZI, Winland r35, Lucia RFN, Vshale DRT)"]
+        S3 --> S4["4. Perm Transform<br/>(Power-Law / Semi-Log / Cloud → PERM_TRANS)"]
+        S4 --> S5["5. Saturation Height<br/>(Leverett J, Pseudo-J, Skelt-Harrison, Stick Plot)"]
+        S5 --> S6["6. Volumetrics<br/>(LHS STOIIP/GIIP, Hypsometric SHF, Cutoffs)"]
+        S6 --> S7["7. FDP Report<br/>(Executive Dossier, Gate Checks, PDF)"]
     end
 
     subgraph Standalone ["Standalone Specialized Modules"]
         direction TB
-        M_BATCH["Multi-Well Evaluation\n(Shared single-well models)"]
-        M_SCAL["SCAL & Rel-Perm\n(Swirr Fit, PRT PTSD, Corey, LET, SWOF)"]
-        M_FPT["Pressure & Contacts (FPT)\n(Tops-Grouped MDT/RFT on TVDSS, FWL/OWC/GOC)"]
-        M_CLF["RT Classifier\n(Supervised RF/GBM, Model Registry)"]
-        M_ML["Conformal ML Trainer\n(PIML Continuous Regressors, P10-P90)"]
+        M_BATCH["Multi-Well Evaluation<br/>(Shared single-well models)"]
+        M_SCAL["SCAL & Rel-Perm<br/>(Swirr Fit, PRT PTSD, Corey, LET, SWOF)"]
+        M_FPT["Pressure & Contacts (FPT)<br/>(Tops-Grouped MDT/RFT on TVDSS, FWL/OWC/GOC)"]
+        M_CLF["RT Classifier<br/>(Supervised RF/GBM, Model Registry)"]
+        M_ML["Conformal ML Trainer<br/>(PIML Continuous Regressors, P10-P90)"]
     end
 
     M_BATCH -.->|"Evaluated PHIT, PERM & SWT"| S3
@@ -42,19 +42,19 @@ flowchart TD
     M_CLF -.->|"Propagated ROCK_FLAG_ML"| S4
     M_ML -.->|"Conformal Uncertainty Bounds"| S6
 
-    style S1 fill:#f8fafc,stroke:#475569,stroke-width:1.5px
-    style S2 fill:#f0f9ff,stroke:#0284c7,stroke-width:1.5px
-    style S3 fill:#fefce8,stroke:#ca8a04,stroke-width:1.5px
-    style S4 fill:#f0fdf4,stroke:#16a34a,stroke-width:1.5px
-    style S5 fill:#fff7ed,stroke:#ea580c,stroke-width:1.5px
-    style S6 fill:#fef3c7,stroke:#d97706,stroke-width:1.5px
-    style S7 fill:#eff6ff,stroke:#2563eb,stroke-width:2px
+    style S1 fill:#f8fafc,stroke:#475569,stroke-width:1.5px,color:#0f172a
+    style S2 fill:#f0f9ff,stroke:#0284c7,stroke-width:1.5px,color:#0f172a
+    style S3 fill:#fefce8,stroke:#ca8a04,stroke-width:1.5px,color:#0f172a
+    style S4 fill:#f0fdf4,stroke:#16a34a,stroke-width:1.5px,color:#0f172a
+    style S5 fill:#fff7ed,stroke:#ea580c,stroke-width:1.5px,color:#0f172a
+    style S6 fill:#fef3c7,stroke:#d97706,stroke-width:1.5px,color:#0f172a
+    style S7 fill:#eff6ff,stroke:#2563eb,stroke-width:2px,color:#0f172a
 
-    style M_BATCH fill:#f0fdfa,stroke:#0d9488,stroke-dasharray: 4 4
-    style M_SCAL fill:#fffbeb,stroke:#b45309,stroke-dasharray: 4 4
-    style M_FPT fill:#fff1f2,stroke:#be123c,stroke-dasharray: 4 4
-    style M_CLF fill:#f0fdfa,stroke:#0f766e,stroke-dasharray: 4 4
-    style M_ML fill:#faf5ff,stroke:#7e22ce,stroke-dasharray: 4 4
+    style M_BATCH fill:#f0fdfa,stroke:#0d9488,stroke-dasharray: 4 4,color:#0f172a
+    style M_SCAL fill:#fffbeb,stroke:#b45309,stroke-dasharray: 4 4,color:#0f172a
+    style M_FPT fill:#fff1f2,stroke:#be123c,stroke-dasharray: 4 4,color:#0f172a
+    style M_CLF fill:#f0fdfa,stroke:#0f766e,stroke-dasharray: 4 4,color:#0f172a
+    style M_ML fill:#faf5ff,stroke:#7e22ce,stroke-dasharray: 4 4,color:#0f172a
 ```
 
 #### Level 2: Data Flow, Integration & Reconciliation Architecture
@@ -65,65 +65,65 @@ Detailed interaction showing how primary steps interact with the standalone modu
 flowchart TD
     subgraph S1_BOX["Step 1: Multi-Well Inventory (MultiWellInventory)"]
         LAS_IN["Multi-Well LAS/DLIS Catalog, Hole Sections & Surveys"]
-        ALIAS["Mnemonic Aliasing & Canonical Mapping\n(GR, RHOB, NPHI, RT, DTC, CALI, PEF)"]
+        ALIAS["Mnemonic Aliasing & Canonical Mapping<br/>(GR, RHOB, NPHI, RT, DTC, CALI, PEF)"]
         LAS_IN --> ALIAS
     end
 
     subgraph S2_BOX["Step 2: Field QA/QC & Normalization (MultiWellQaqc)"]
         COND["Field Bad-Hole & Borehole Env Conditioning"]
-        MARKER["Stratigraphic Anchor Selection\n(Key Well & Marker Zone Quantiles)"]
-        NORM["Two-Point Quantile Rescaling\n(GR_NORM, NPHI_NORM, RHOB_NORM)"]
+        MARKER["Stratigraphic Anchor Selection<br/>(Key Well & Marker Zone Quantiles)"]
+        NORM["Two-Point Quantile Rescaling<br/>(GR_NORM, NPHI_NORM, RHOB_NORM)"]
         COND --> MARKER --> NORM
     end
 
     subgraph S3_BOX["Step 3: Core & Log Rock Typing (MultiWellRockTyping)"]
-        PHI_K_SRC["Dual Input Source: Core (CPORE, CPERM)\nor Calculated Logs (project-basis PHI, PERM)"]
+        PHI_K_SRC["Dual Input Source: Core (CPORE, CPERM)<br/>or Calculated Logs (project-basis PHI, PERM)"]
         FZI_M["Amaefule FZI & RQI"]
         WIN_M["Winland r35 Pore-Throat Radius"]
         LUC_M["Lucia RFN (Interparticle φ_ip)"]
         VSH_M["Vshale DRT (Clay/Shale Quality Classes)"]
         PHI_K_SRC --> FZI_M & WIN_M & LUC_M & VSH_M
-        FZI_M & WIN_M & LUC_M & VSH_M --> DISCRETE_RTS["GMM / Lorenz / K-Means Cutoffs + Core Facies QC\nROCK_FLAG (RT 1..K + RT 0 Non-Res)"]
+        FZI_M & WIN_M & LUC_M & VSH_M --> DISCRETE_RTS["GMM / Lorenz / K-Means Cutoffs + Core Facies QC<br/>ROCK_FLAG (RT 1..K + RT 0 Non-Res)"]
     end
 
     subgraph S4_BOX["Step 4: Field Permeability Transforms (MultiWellPermTransform)"]
-        RT_REGS["Global or Per-RT Power-Law, Semi-Log, Multivariate\n& Geostatistical Cloud Transform (p-Field P10/P50/P90)"]
+        RT_REGS["Global or Per-RT Power-Law, Semi-Log, Multivariate<br/>& Geostatistical Cloud Transform (p-Field P10/P50/P90)"]
         PROP_MODE["Propagation Mode: Cutoff-Only, Hybrid, or Full ML"]
         RT_REGS & PROP_MODE --> PERM_TRANS["Continuous Field Permeability (PERM_TRANS)"]
     end
 
     subgraph S5_BOX["Step 5: Saturation Height Function (MultiWellShf)"]
         LEV_J["Reservoir-Rebased Leverett J, Log Pseudo-J & Skelt-Harrison"]
-        STICK["Multi-Well Stick Plot\n(TVDSS Zonal Correlation, GR/Coal, Contacts)"]
-        RECON["Log Sw vs Capillary Sw_SHF Reconciliation\n& Fluid Limits (GUT/GDT/GOC/GWC, OUT/ODT/OWC, WUT/FWL)"]
+        STICK["Multi-Well Stick Plot<br/>(TVDSS Zonal Correlation, GR/Coal, Contacts)"]
+        RECON["Log Sw vs Capillary Sw_SHF Reconciliation<br/>& Fluid Limits (GUT/GDT/GOC/GWC, OUT/ODT/OWC, WUT/FWL)"]
         LEV_J & STICK --> RECON
     end
 
     subgraph S6_BOX["Step 6: Volumetrics & Uncertainty (MultiWellVolumetrics)"]
         CUT_SENS["Multi-Well 95% HCPV Cutoff Sensitivity"]
-        SAT_MODE["Log-Average vs 1D Hypsometric SHF Integration\n(AREA or GRV · Inherited Contacts)"]
-        LHS_SIM["Latin Hypercube Monte Carlo + Iman-Conover\nP90 / P50 / P10 STOIIP, GIIP & Tornado"]
+        SAT_MODE["Log-Average vs 1D Hypsometric SHF Integration<br/>(AREA or GRV · Inherited Contacts)"]
+        LHS_SIM["Latin Hypercube Monte Carlo + Iman-Conover<br/>P90 / P50 / P10 STOIIP, GIIP & Tornado"]
         CUT_SENS & SAT_MODE --> LHS_SIM
     end
 
     subgraph S7_BOX["Step 7: Field FDP Report (InspectorReport)"]
-        DOSSIER["FDP_FULL / QAQC_SUMMARY / RESSUM_ONLY Dossier,\nSubsurface Gate Checks (CHK-01+) & A4 PDF"]
+        DOSSIER["FDP_FULL / QAQC_SUMMARY / RESSUM_ONLY Dossier,<br/>Subsurface Gate Checks (CHK-01+) & A4 PDF"]
     end
 
     subgraph SA_FPT["Standalone: Pressure & Contacts (MultiWellFpt)"]
-        FPT_CONTACT["Zone-Filtered MDT/RFT on TVDSS\nGradients, Excess Pressure & FWL/GOC/OWC ±1σ"]
+        FPT_CONTACT["Zone-Filtered MDT/RFT on TVDSS<br/>Gradients, Excess Pressure & FWL/GOC/OWC ±1σ"]
     end
 
     subgraph SA_SCAL["Standalone: SCAL & Rel-Perm (MultiWellSwirr)"]
-        SWOF_DECK["Swirr Fit, PRT PTSD, Corey/LET Rel-Perm\n& ECLIPSE SWOF Deck"]
+        SWOF_DECK["Swirr Fit, PRT PTSD, Corey/LET Rel-Perm<br/>& ECLIPSE SWOF Deck"]
     end
 
     subgraph SA_CLF["Standalone: RT Classifier (MultiWellRtClassifierTrainer)"]
-        CLF_REG["Supervised RF / GBM Training,\nConfusion Matrix & ROCK_FLAG_ML Registry"]
+        CLF_REG["Supervised RF / GBM Training,<br/>Confusion Matrix & ROCK_FLAG_ML Registry"]
     end
 
     subgraph SA_ML["Standalone: Conformal ML Trainer (MultiWellMlTrainer)"]
-        INTERVALS["Physics-Informed Regressors &\nSplit Conformal [P10, P90] Bounds"]
+        INTERVALS["Physics-Informed Regressors &<br/>Split Conformal [P10, P90] Bounds"]
     end
 
     ALIAS --> COND
@@ -388,21 +388,21 @@ flowchart TD
 The Multi-Well workspace provides 5 standalone specialized modules accessible at any point during field evaluation.
 
 ```mermaid
-graph LR
+flowchart TB
     subgraph Standalone_Modules ["Multi-Well Standalone Specialized Modules"]
         direction TB
-        M0["Multi-Well Evaluation\n(MultiWellEvaluation.svelte)\n#mw-standalone-batch-evaluation"]
-        M1["SCAL & Rel-Perm\n(MultiWellSwirr.svelte)\n#mw-standalone-scal-relperm"]
-        M2["Pressure & Contacts (FPT)\n(MultiWellFpt.svelte)\n#mw-standalone-fpt"]
-        M3["RT Classifier Trainer\n(MultiWellRtClassifierTrainer.svelte)\n#mw-standalone-rt-classifier"]
-        M4["Conformal ML Trainer\n(MultiWellMlTrainer.svelte)\n#mw-standalone-ml-training"]
+        M0["Multi-Well Evaluation<br/>(MultiWellEvaluation.svelte)<br/>#mw-standalone-batch-evaluation"]
+        M1["SCAL & Rel-Perm<br/>(MultiWellSwirr.svelte)<br/>#mw-standalone-scal-relperm"]
+        M2["Pressure & Contacts (FPT)<br/>(MultiWellFpt.svelte)<br/>#mw-standalone-fpt"]
+        M3["RT Classifier Trainer<br/>(MultiWellRtClassifierTrainer.svelte)<br/>#mw-standalone-rt-classifier"]
+        M4["Conformal ML Trainer<br/>(MultiWellMlTrainer.svelte)<br/>#mw-standalone-ml-training"]
     end
 
-    style M0 fill:#f0fdfa,stroke:#0f766e,stroke-width:1.5px
-    style M1 fill:#fffbeb,stroke:#b45309,stroke-width:1.5px
-    style M2 fill:#fff1f2,stroke:#be123c,stroke-width:1.5px
-    style M3 fill:#f0fdfa,stroke:#0f766e,stroke-width:1.5px
-    style M4 fill:#faf5ff,stroke:#7e22ce,stroke-width:1.5px
+    style M0 fill:#f0fdfa,stroke:#0f766e,stroke-width:1.5px,color:#0f172a
+    style M1 fill:#fffbeb,stroke:#b45309,stroke-width:1.5px,color:#0f172a
+    style M2 fill:#fff1f2,stroke:#be123c,stroke-width:1.5px,color:#0f172a
+    style M3 fill:#f0fdfa,stroke:#0f766e,stroke-width:1.5px,color:#0f172a
+    style M4 fill:#faf5ff,stroke:#7e22ce,stroke-width:1.5px,color:#0f172a
 ```
 
 ---

@@ -125,3 +125,14 @@ Every environmentally conditioned sensor emits per-sample uncertainty and reliab
 
 - **Right-pane views:** *Env correction*, *Invasion Profile*, *Temperature & Pressure*, *Depth alignment*, *Distribution* (multi-well box/violin/histogram/CDF/N-D), and *Missing Matrix*.
 - **Related Report Gates:** [`CHK-12`](gate_checks_and_deliverables.md#method-report-gate-checks) (sensor confidence, unreliable fraction $\le 10\%$, `RES_MUD_MISMATCH`, barite PEF) and [`CHK-13`](gate_checks_and_deliverables.md#method-report-gate-checks) (depth alignment $|\Delta z| \le 0.25\,\text{m}$).
+
+---
+
+## Primary References
+
+- Arps, J. J. (1953). The Effect of Temperature on the Density and Electrical Resistivity of Sodium Chloride Solutions. *Trans. AIME*, 198, 327–330.
+- Bateman, R. M., & Konen, C. E. (1977). The Log Analyst and the Programmable Pocket Calculator. *The Log Analyst*, 18(5).
+- Ellis, D. V., & Singer, J. M. (2007). *Well Logging for Earth Scientists* (2nd ed.). Springer.
+- Overton, H. L., & Lipson, L. B. (1958). A Correlation of the Electrical Properties of Drilling Fluids with Solids Content. *Trans. AIME*, 213, 333–336.
+- Schlumberger (1989, 2009). *Log Interpretation Principles/Applications* & *Log Interpretation Charts* (Charts Gen-7, Gen-9).
+- Energistics UoM & CWLS LAS 2.0/3.0 specifications. See [Literature & Standards Bibliography](../references.md).
