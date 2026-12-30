@@ -1,9 +1,25 @@
 import assert from 'node:assert/strict';
-import test from 'node:test';
-import { createServer } from 'vite';
+import test, { after, before, beforeEach } from 'node:test';
+import { createViteTestServer, resetSsrModules } from './_viteHelper.mjs';
+
+const STATE_URLS = [
+	'/src/lib/state/wellData.svelte.ts',
+	'/src/lib/state/workbench.svelte.ts',
+	'/src/lib/state/moduleParams.svelte.ts'
+];
+
+let server;
+before(async () => {
+	server = await createViteTestServer();
+});
+after(async () => {
+	await server?.close();
+});
+beforeEach(() => {
+	resetSsrModules(server, STATE_URLS);
+});
 
 test('mergeComputedCurves and saveModuleComputed preserve FLUID_TYPE text curves', async () => {
-	const server = await createServer({ server: { middlewareMode: true, hmr: false }, appType: 'custom' });
 	const originalFetch = globalThis.fetch;
 	try {
 		const { wellData } = await server.ssrLoadModule('/src/lib/state/wellData.svelte.ts');
@@ -59,18 +75,15 @@ test('mergeComputedCurves and saveModuleComputed preserve FLUID_TYPE text curves
 		assert.deepEqual(capturedPayload['SWT'], [0.2, 0.25, 0.3, 1.0]);
 	} finally {
 		globalThis.fetch = originalFetch;
-		await server.close();
 	}
 });
 
 test('manual overrides in saturation are isolated per well and do not leak across wells', async () => {
-	const server = await createServer({ server: { middlewareMode: true, hmr: false }, appType: 'custom' });
-	try {
-		const { wellData } = await server.ssrLoadModule('/src/lib/state/wellData.svelte.ts');
-		const { workbench } = await server.ssrLoadModule('/src/lib/state/workbench.svelte.ts');
-		const { moduleParams } = await server.ssrLoadModule('/src/lib/state/moduleParams.svelte.ts');
+	const { wellData } = await server.ssrLoadModule('/src/lib/state/wellData.svelte.ts');
+	const { workbench } = await server.ssrLoadModule('/src/lib/state/workbench.svelte.ts');
+	const { moduleParams } = await server.ssrLoadModule('/src/lib/state/moduleParams.svelte.ts');
 
-		workbench.projectId = 'test-proj';
+	workbench.projectId = 'test-proj';
 		workbench.wellId = '44-22-3';
 
 		const overrideA = [
@@ -124,13 +137,9 @@ test('manual overrides in saturation are isolated per well and do not leak acros
 		workbench.saturationParams.manualOverrides = workbench.getWellManualOverrides('44-22-1');
 		assert.equal(workbench.saturationParams.manualOverrides.length, 1);
 		assert.equal(workbench.saturationParams.manualOverrides[0].top, 2500.0);
-	} finally {
-		await server.close();
-	}
 });
 
 test('saturation manual overrides persist directly at well level and survive zone changes and hard refresh', async () => {
-	const server = await createServer({ server: { middlewareMode: true, hmr: false }, appType: 'custom' });
 	const originalFetch = globalThis.fetch;
 	try {
 		const { wellData } = await server.ssrLoadModule('/src/lib/state/wellData.svelte.ts');
@@ -183,6 +192,5 @@ test('saturation manual overrides persist directly at well level and survive zon
 		assert.equal(workbench.saturationParams.manualOverrides[0].comment, 'below OWC');
 	} finally {
 		globalThis.fetch = originalFetch;
-		await server.close();
 	}
 });

@@ -1,9 +1,12 @@
 """Pytest configuration and lightweight ASGI TestClient fallback when httpx2 is not installed."""
 
 import asyncio
+import atexit
 import json as std_json
 import os
+import shutil
 import sys
+import tempfile
 import types
 import urllib.parse
 from pathlib import Path
@@ -14,7 +17,37 @@ _mpl_dir = _cache_dir / "matplotlib"
 _mpl_dir.mkdir(parents=True, exist_ok=True)
 os.environ.setdefault("MPLCONFIGDIR", str(_mpl_dir))
 os.environ.setdefault("MLFLOW_DISABLE_AGENT_HINT", "1")
-os.environ["QPP_DATABASE_URL"] = "sqlite:///./data/quick_pp.db"
+
+# Isolate pytest from any developer `.env` PostgreSQL database or shared `./data/quick_pp.db`.
+# Honor explicit `sqlite:///:memory:` (set by CI and scripts/qpp_dev.py), otherwise allocate
+# a per-process temporary SQLite database cleaned up at session exit (safe for pytest-xdist).
+_PYTEST_DB_TMPDIR: Optional[Path] = None
+_env_db_url = os.environ.get("QPP_DATABASE_URL", "").strip()
+if _env_db_url != "sqlite:///:memory:":
+    _PYTEST_DB_TMPDIR = Path(tempfile.mkdtemp(prefix=f"qpp_pytest_{os.getpid()}_"))
+    os.environ["QPP_DATABASE_URL"] = (
+        f"sqlite:///{(_PYTEST_DB_TMPDIR / 'quick_pp_test.db').as_posix()}"
+    )
+
+
+def _cleanup_pytest_db_tmpdir() -> None:
+    if _PYTEST_DB_TMPDIR is None:
+        return
+    try:
+        from quick_pp.database.db_connector import DBConnector
+
+        if DBConnector._engine is not None:
+            DBConnector._engine.dispose()
+    except Exception:
+        pass
+    shutil.rmtree(_PYTEST_DB_TMPDIR, ignore_errors=True)
+
+
+atexit.register(_cleanup_pytest_db_tmpdir)
+
+
+def pytest_sessionfinish(session, exitstatus) -> None:  # noqa: ARG001
+    _cleanup_pytest_db_tmpdir()
 
 
 class _ASGIMockResponse:

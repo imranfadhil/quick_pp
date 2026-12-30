@@ -179,11 +179,13 @@ def cmd_guardrails(_args: argparse.Namespace) -> int:
             "pytest",
             "-q",
             "tests/test_repository_guardrails.py",
+            "tests/test_petrophysics_provenance_guardrails.py",
+            "tests/test_concurrency_and_scalability_guardrails.py",
             "tests/test_mutation_audit_middleware.py",
             "tests/test_ssot_reference.py",
         ],
         env_extra=_pytest_env(),
-        step="Static architecture guardrails, SSOT reference & mutation audit tests",
+        step="Static architecture, provenance, scalability, SSOT & mutation audit guardrails",
     )
 
 
@@ -241,6 +243,8 @@ def cmd_test_fast(args: argparse.Namespace) -> int:
             "pytest",
             "-q",
             "tests/test_repository_guardrails.py",
+            "tests/test_petrophysics_provenance_guardrails.py",
+            "tests/test_concurrency_and_scalability_guardrails.py",
             "tests/test_mutation_audit_middleware.py",
             "tests/test_golden_vectors.py",
             "tests/test_quick_pp.py",

@@ -1,9 +1,25 @@
 import assert from 'node:assert/strict';
-import test from 'node:test';
-import { createServer } from 'vite';
+import test, { after, before, beforeEach } from 'node:test';
+import { createViteTestServer, resetSsrModules } from './_viteHelper.mjs';
+
+const STATE_URLS = [
+	'/src/lib/state/wellData.svelte.ts',
+	'/src/lib/state/workbench.svelte.ts',
+	'/src/lib/state/moduleParams.svelte.ts'
+];
+
+let server;
+before(async () => {
+	server = await createViteTestServer();
+});
+after(async () => {
+	await server?.close();
+});
+beforeEach(() => {
+	resetSsrModules(server, STATE_URLS);
+});
 
 test('mergeComputedCurves and saveModuleComputed preserve COAL_FLAG and BADHOLE computed curves', async () => {
-	const server = await createServer({ server: { middlewareMode: true, hmr: false }, appType: 'custom' });
 	const originalFetch = globalThis.fetch;
 	try {
 		const { wellData } = await server.ssrLoadModule('/src/lib/state/wellData.svelte.ts');
@@ -65,18 +81,15 @@ test('mergeComputedCurves and saveModuleComputed preserve COAL_FLAG and BADHOLE 
 		assert.deepEqual(capturedPayload['BADHOLE'], [0.0, 1.0, 0.0, 0.0]);
 	} finally {
 		globalThis.fetch = originalFetch;
-		await server.close();
 	}
 });
 
 test('manual overrides in lithology & porosity are isolated per well and do not leak across wells', async () => {
-	const server = await createServer({ server: { middlewareMode: true, hmr: false }, appType: 'custom' });
-	try {
-		const { wellData } = await server.ssrLoadModule('/src/lib/state/wellData.svelte.ts');
-		const { workbench } = await server.ssrLoadModule('/src/lib/state/workbench.svelte.ts');
-		const { moduleParams } = await server.ssrLoadModule('/src/lib/state/moduleParams.svelte.ts');
+	const { wellData } = await server.ssrLoadModule('/src/lib/state/wellData.svelte.ts');
+	const { workbench } = await server.ssrLoadModule('/src/lib/state/workbench.svelte.ts');
+	const { moduleParams } = await server.ssrLoadModule('/src/lib/state/moduleParams.svelte.ts');
 
-		workbench.projectId = 'test-proj';
+	workbench.projectId = 'test-proj';
 		workbench.wellId = '44-22-3';
 
 		const overrideA = [
@@ -133,13 +146,9 @@ test('manual overrides in lithology & porosity are isolated per well and do not 
 		assert.equal(workbench.lithoParams.manualOverrides.length, 1);
 		assert.equal(workbench.lithoParams.manualOverrides[0].top, 3200.0);
 		assert.equal(workbench.lithoParams.manualOverrides[0].badholeMode, 'flag');
-	} finally {
-		await server.close();
-	}
 });
 
 test('litho manual overrides persist directly at well level and survive zone changes and hard refresh', async () => {
-	const server = await createServer({ server: { middlewareMode: true, hmr: false }, appType: 'custom' });
 	const originalFetch = globalThis.fetch;
 	try {
 		const { wellData } = await server.ssrLoadModule('/src/lib/state/wellData.svelte.ts');
@@ -264,12 +273,10 @@ test('litho manual overrides persist directly at well level and survive zone cha
 		);
 	} finally {
 		globalThis.fetch = originalFetch;
-		await server.close();
 	}
 });
 
 test('depth-filtered saveModuleComputed only posts evaluated depths and preserves out-of-filter rows', async () => {
-	const server = await createServer({ server: { middlewareMode: true, hmr: false }, appType: 'custom' });
 	const originalFetch = globalThis.fetch;
 	try {
 		const { wellData } = await server.ssrLoadModule('/src/lib/state/wellData.svelte.ts');
@@ -324,6 +331,5 @@ test('depth-filtered saveModuleComputed only posts evaluated depths and preserve
 		assert.equal(wellData.committedBaseCurves['VSAND'][1], 0.72);
 	} finally {
 		globalThis.fetch = originalFetch;
-		await server.close();
 	}
 });

@@ -1,5 +1,6 @@
 from uuid import uuid4
 
+import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -9,6 +10,20 @@ app = FastAPI()
 app.include_router(api_router)
 
 client = TestClient(app)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_ancillary_db(tmp_path, monkeypatch):
+    """Give every ancillary API test an isolated SQLite DB so tests never bleed state."""
+    from quick_pp.app.backend.services import database as db_service
+    from quick_pp.app.backend.utils import db as utils_db
+
+    db_file = tmp_path / "ancillary_test.db"
+    monkeypatch.setenv("QPP_DATABASE_URL", f"sqlite:///{db_file.as_posix()}")
+    db_service.invalidate_well_cache()
+    yield
+    utils_db.dispose()
+    db_service.invalidate_well_cache()
 
 
 def test_well_delete_clears_tops_and_surveys_before_reupload():
@@ -86,7 +101,7 @@ def test_formation_tops_lifecycle():
     res = client.get(f"/quick_pp/database/projects/{pid}/wells/Well-1/formation_tops")
     assert res.status_code == 200
     data = res.json()
-    assert len(data.get("tops", [])) >= 2
+    assert len(data.get("tops", [])) == 2
 
     # Delete a top
     res = client.delete(

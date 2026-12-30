@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createServer } from 'vite';
+import { createViteTestServer } from './_viteHelper.mjs';
 import {
 	computeMinTracksWidthPx,
 	computeRecommendedExportWidth,
@@ -220,10 +220,7 @@ test('computeBulkVolumeSeries collapses Residual and Movable HC to Total HC in O
 test('LogTrackCanvas SSR renders Bulk Volumes track header & inspection readout in WBM and OBM modes', async () => {
 	const previousCancelAnimationFrame = globalThis.cancelAnimationFrame;
 	globalThis.cancelAnimationFrame = () => {};
-	const server = await createServer({
-		server: { middlewareMode: true, hmr: false },
-		optimizeDeps: { noDiscovery: true },
-		appType: 'custom',
+	const server = await createViteTestServer({
 		plugins: [
 			{
 				name: 'enable-inspection-for-bulkvol-test',

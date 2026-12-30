@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createServer } from 'vite';
+import { createViteTestServer } from './_viteHelper.mjs';
 import {
 	MAX_PINNED_LAYERS,
 	WELL_PLOT_LAYERS,
@@ -201,9 +201,7 @@ test('countLayerStates and matchActivePreset evaluate only available layers', ()
 test('LogTrackCanvas SSR renders Layers control, context-aware HC/Blocked toggles, and gates blocked/HC readouts', async () => {
 	const previousCancelAnimationFrame = globalThis.cancelAnimationFrame;
 	globalThis.cancelAnimationFrame = () => {};
-	const server = await createServer({
-		server: { middlewareMode: true, hmr: false },
-		appType: 'custom',
+	const server = await createViteTestServer({
 		plugins: [
 			{
 				name: 'enable-inspection-for-layers-test',

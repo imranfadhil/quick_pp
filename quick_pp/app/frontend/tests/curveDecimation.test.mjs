@@ -1,13 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createServer } from 'vite';
+import { createViteTestServer } from './_viteHelper.mjs';
 
 test('curveDecimation preserves thin-bed spikes, enforces null/gap breaks, and reduces dense logs', async () => {
-	const server = await createServer({
-		server: { middlewareMode: true, hmr: false },
-		optimizeDeps: { noDiscovery: true },
-		appType: 'custom'
-	});
+	const server = await createViteTestServer();
 	try {
 		const { splitFiniteSegments, decimateMinMaxBuckets, decimateLttb } =
 			await server.ssrLoadModule('/src/lib/utils/curveDecimation.ts');

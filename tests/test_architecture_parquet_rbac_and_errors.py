@@ -67,6 +67,10 @@ def test_parquet_curve_store_atomic_versioning_pushdown_and_speed(tmp_path):
     assert meta_v2.curve_version == 2
     assert store.list_versions(10, 42) == [1, 2]
 
+    # Warm up PyArrow/filesystem cache once so cold DLL/FS latency doesn't flake wall-clock checks
+    _ = store.read_well_curves(
+        project_id=10, well_id=42, curve_version=2, columns=["DEPTH", "GR"]
+    )
     t0 = time.perf_counter()
     subset = store.read_well_curves(
         project_id=10, well_id=42, curve_version=2, columns=["DEPTH", "GR"]
@@ -111,15 +115,21 @@ def test_rfc7807_domain_errors_and_router_rbac_idor(tmp_path, monkeypatch):
     RBAC + cross-project IDOR enforcement.
     """
     monkeypatch.setenv("QPP_PARQUET_STORE_DIR", str(tmp_path / "parquet"))
+    monkeypatch.setenv(
+        "QPP_DATABASE_URL", f"sqlite:///{(tmp_path / 'arch_rbac.db').as_posix()}"
+    )
 
+    from quick_pp.app.backend import main as backend_main
     from quick_pp.app.backend.main import app, get_db_connector
     from quick_pp.app.backend.services.report_worker import shutdown_report_pool
     from quick_pp.app.backend.utils.auth import create_jwt_token, hash_password
+    from quick_pp.app.backend.utils.db import dispose as dispose_db
     from quick_pp.app.backend.utils.db import get_db
     from quick_pp.database import models as db_models
     from quick_pp.database.parquet_store import reset_parquet_curve_store
 
     reset_parquet_curve_store()
+    backend_main._db_connector_instance = None
     get_db_connector()
 
     now_iso = datetime.now(timezone.utc).isoformat()
@@ -315,3 +325,5 @@ def test_rfc7807_domain_errors_and_router_rbac_idor(tmp_path, monkeypatch):
     finally:
         shutdown_report_pool(wait=True)
         reset_parquet_curve_store()
+        dispose_db()
+        backend_main._db_connector_instance = None

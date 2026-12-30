@@ -1,13 +1,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createServer } from 'vite';
+import { createViteTestServer } from './_viteHelper.mjs';
 
 test('inspection boxes show available HC-corrected values only when the overlay is enabled', async () => {
 	const previousCancelAnimationFrame = globalThis.cancelAnimationFrame;
 	globalThis.cancelAnimationFrame = () => {};
-	const server = await createServer({
-		server: { middlewareMode: true, hmr: false },
-		appType: 'custom',
+	const server = await createViteTestServer({
 		plugins: [
 			{
 				name: 'enable-inspection-for-test',

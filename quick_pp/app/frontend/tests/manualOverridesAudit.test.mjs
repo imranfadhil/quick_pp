@@ -1,14 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
-import { createServer } from 'vite';
+import { createViteTestServer } from './_viteHelper.mjs';
 
 test('manualOverrides audit helpers match Python hash_curve_array and enforce rationale', async () => {
-	const server = await createServer({
-		server: { middlewareMode: true, hmr: false },
-		optimizeDeps: { noDiscovery: true },
-		appType: 'custom'
-	});
+	const server = await createViteTestServer();
 	try {
 		const { buildManualOverrideAuditPayload, computeCurveHashHex } =
 			await server.ssrLoadModule('/src/lib/utils/manualOverrides.ts');
