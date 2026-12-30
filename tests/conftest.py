@@ -216,3 +216,55 @@ except ImportError:
     # Lightweight guardrail runs (e.g. `uvx pytest tests/test_repository_guardrails.py`)
     # do not install FastAPI; skip TestClient fallback registration cleanly.
     pass
+
+
+try:
+    import pytest as _pytest
+
+    @_pytest.fixture
+    def isolated_db_session():
+        """Yield a fresh in-memory SQLAlchemy Session routed into all backend `get_db()` calls.
+
+        Eliminates multi-module `monkeypatch.setattr(..., "get_db", ...)` boilerplate while
+        guaranteeing full per-test isolation across services, routers, and auth helpers.
+        """
+        from contextlib import contextmanager
+
+        from sqlalchemy import create_engine, event
+        from sqlalchemy.orm import sessionmaker
+        from sqlalchemy.pool import StaticPool
+
+        from quick_pp.app.backend.services import database as db_service
+        from quick_pp.app.backend.utils.db import use_db_session_override
+        from quick_pp.database.models import Base
+
+        engine = create_engine(
+            "sqlite:///:memory:",
+            connect_args={"check_same_thread": False},
+            poolclass=StaticPool,
+        )
+
+        @event.listens_for(engine, "connect")
+        def _enable_sqlite_fk(dbapi_connection, _connection_record):
+            cursor = dbapi_connection.cursor()
+            cursor.execute("PRAGMA foreign_keys=ON")
+            cursor.close()
+
+        Base.metadata.create_all(engine)
+        SessionLocal = sessionmaker(bind=engine)
+        session = SessionLocal()
+
+        @contextmanager
+        def _yield_session():
+            yield session
+
+        db_service.invalidate_well_cache()
+        with use_db_session_override(_yield_session):
+            try:
+                yield session
+            finally:
+                db_service.invalidate_well_cache()
+                session.close()
+                engine.dispose()
+except ImportError:
+    pass

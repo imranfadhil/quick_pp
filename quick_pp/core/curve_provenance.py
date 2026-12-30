@@ -159,7 +159,7 @@ def seed_provenance_from_lineage(
             if present_set is not None and key not in present_set:
                 continue
             if not isinstance(raw_entry, dict):
-                continue
+                continue  # type: ignore[unreachable]
             # Skip tombstones when surfacing active provenance
             if raw_entry.get("deleted"):
                 continue

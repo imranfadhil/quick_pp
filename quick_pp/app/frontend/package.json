@@ -13,6 +13,8 @@
 		"format": "prettier --write .",
 		"lint": "prettier --check .",
 		"test": "node --test --test-concurrency=1 tests/*.test.mjs",
+		"test:cov": "node --test --experimental-test-coverage --test-concurrency=1 tests/*.test.mjs",
+		"test:e2e": "playwright test",
 		"gen:api": "openapi-typescript http://localhost:8000/openapi.json -o src/lib/api/openapi.generated.d.ts",
 		"gen:api:file": "openapi-typescript src/lib/api/openapi.generated.json -o src/lib/api/openapi.generated.d.ts"
 	},
@@ -22,6 +24,7 @@
 		"@dnd-kit/helpers": "^0.1.21",
 		"@internationalized/date": "^3.10.0",
 		"@lucide/svelte": "^0.544.0",
+		"@playwright/test": "^1.66.1",
 		"@sveltejs/adapter-node": "^5.5.8",
 		"@sveltejs/kit": "^2.70.4",
 		"@sveltejs/vite-plugin-svelte": "^6.2.1",

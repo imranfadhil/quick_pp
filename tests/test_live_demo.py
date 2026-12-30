@@ -11,6 +11,8 @@ from quick_pp.app.backend import main as backend_main
 from quick_pp.app.backend.main import app
 from quick_pp.machine_learning.train_pipeline import train_pipeline
 
+pytestmark = pytest.mark.slow
+
 
 @pytest.fixture(scope="module")
 def seeded_demo_paths(tmp_path_factory):

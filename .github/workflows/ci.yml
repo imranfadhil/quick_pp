@@ -120,7 +120,10 @@ jobs:
           fi
 
       - name: Run Static Architecture & Governance Guardrails
-        run: uvx pytest -q tests/test_repository_guardrails.py
+        run: uvx pytest -q tests/test_repository_guardrails.py tests/test_petrophysics_provenance_guardrails.py
+
+      - name: Run Scoped Mypy Type Checks (Core & Constants)
+        run: uvx mypy --follow-imports=silent --ignore-missing-imports quick_pp/core quick_pp/constants.py
 
   test:
     name: Test (Python ${{ matrix.python-version }})
@@ -149,14 +152,68 @@ jobs:
 
       - name: Install dependencies
         run: |
-          uv pip install --system -e ".[core,ml,app,test]"
+          uv sync --frozen --extra core --extra ml --extra app --extra test
 
-      - name: Run Pytest suite
+      - name: Run Pytest suite with coverage
         env:
           QPP_HYPOTHESIS_PROFILE: ci
           QPP_DATABASE_URL: "sqlite:///:memory:"
         run: |
-          pytest -q tests/
+          uv run --no-sync pytest -q --cov=quick_pp --cov-report=term-missing:skip-covered --cov-report=xml tests/
+
+  integration-pg-redis:
+    name: Integration (PostgreSQL + Redis)
+    needs: changes
+    if: needs.changes.outputs.python == 'true'
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: qpp_test
+          POSTGRES_PASSWORD: qpp_test_password
+          POSTGRES_DB: quick_pp_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U qpp_test -d quick_pp_test"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd="redis-cli ping"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          version: "latest"
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: uv sync --frozen --extra core --extra app --extra test
+
+      - name: Run PostgreSQL & Redis Integration Tests
+        env:
+          QPP_TEST_POSTGRES_URL: "postgresql+psycopg2://qpp_test:qpp_test_password@127.0.0.1:5432/quick_pp_test"
+          QPP_TEST_REDIS_URL: "redis://127.0.0.1:6379/0"
+          QPP_DATABASE_URL: "sqlite:///:memory:"
+        run: |
+          uv run --no-sync pytest -q -m integration tests/test_postgres_and_redis_integration.py
 
   frontend:
     name: Frontend Check & Build
@@ -181,8 +238,18 @@ jobs:
       - name: Install npm dependencies
         run: npm ci
 
-      - name: Run Frontend Unit & Golden Parity Tests
-        run: npm test
+      - name: Run Frontend Unit & Golden Parity Tests (with coverage)
+        run: npm run test:cov
+
+      - name: Prettier Formatting Check (PR Changed Files)
+        if: github.event_name == 'pull_request'
+        shell: bash
+        run: |
+          BASE_SHA="${{ github.event.pull_request.base.sha }}"
+          CHANGED_FE=$(git diff --name-only --diff-filter=ACM "$BASE_SHA" HEAD -- 'quick_pp/app/frontend/src/**' | sed 's|^quick_pp/app/frontend/||' | grep -E '\.(ts|svelte|css)$' || true)
+          if [ -n "$CHANGED_FE" ]; then
+            echo "$CHANGED_FE" | xargs npx prettier --check
+          fi
 
       - name: SvelteKit Type, A11y & Zero-Warning Check
         run: |
@@ -193,6 +260,77 @@ jobs:
 
       - name: Frontend Production Build
         run: npm run build
+
+  frontend-e2e:
+    name: Frontend Browser E2E Smoke (Playwright)
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          version: "latest"
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: "npm"
+          cache-dependency-path: quick_pp/app/frontend/package-lock.json
+
+      - name: Install Python app dependencies
+        run: uv sync --frozen --extra core --extra ml --extra app
+
+      - name: Install Frontend dependencies and Chromium
+        working-directory: quick_pp/app/frontend
+        run: |
+          npm ci
+          npx playwright install --with-deps chromium
+
+      - name: Build Frontend for E2E
+        working-directory: quick_pp/app/frontend
+        env:
+          VITE_BACKEND_URL: "http://127.0.0.1:6312"
+        run: npm run build
+
+      - name: Seed demo DB, start backend, and run Playwright smoke suite
+        env:
+          QPP_DEMO_MODE: "true"
+          QPP_DATABASE_URL: "sqlite:////tmp/qpp_e2e_demo.db"
+          QPP_E2E_BACKEND_PORT: "6312"
+          QPP_E2E_FRONTEND_PORT: "5173"
+          VITE_BACKEND_URL: "http://127.0.0.1:6312"
+        shell: bash
+        run: |
+          uv run --no-sync python deploy/demo/seed_demo.py
+          uv run --no-sync uvicorn quick_pp.app.backend.main:app --host 127.0.0.1 --port 6312 &
+          BACKEND_PID=$!
+          trap 'kill "$BACKEND_PID" 2>/dev/null || true' EXIT
+          for i in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:6312/quick_pp/database/health > /dev/null; then
+              break
+            fi
+            sleep 1
+          done
+          cd quick_pp/app/frontend
+          npm run test:e2e
+
+      - name: Upload Playwright report on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-report
+          path: quick_pp/app/frontend/playwright-report/
+          retention-days: 7
 
   openapi-contract:
     name: OpenAPI TypeScript Contract Check
