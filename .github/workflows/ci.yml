@@ -61,6 +61,10 @@ jobs:
                 BACKEND_API_CHANGED=true
                 FRONTEND_CHANGED=true
                 ;;
+              deploy/demo/*)
+                PYTHON_CHANGED=true
+                FRONTEND_CHANGED=true
+                ;;
               tests/golden/*)
                 PYTHON_CHANGED=true
                 FRONTEND_CHANGED=true
@@ -263,7 +267,8 @@ jobs:
 
   frontend-e2e:
     name: Frontend Browser E2E Smoke (Playwright)
-    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    needs: changes
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch' || needs.changes.outputs.frontend == 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
@@ -290,11 +295,22 @@ jobs:
       - name: Install Python app dependencies
         run: uv sync --frozen --extra core --extra ml --extra app
 
+      - name: Cache Playwright browsers
+        id: playwright-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('quick_pp/app/frontend/package-lock.json') }}
+
       - name: Install Frontend dependencies and Chromium
         working-directory: quick_pp/app/frontend
         run: |
           npm ci
-          npx playwright install --with-deps chromium
+          if [ "${{ steps.playwright-cache.outputs.cache-hit }}" = "true" ]; then
+            npx playwright install-deps chromium
+          else
+            npx playwright install --with-deps chromium
+          fi
 
       - name: Build Frontend for E2E
         working-directory: quick_pp/app/frontend
