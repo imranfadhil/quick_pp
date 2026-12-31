@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+## 0.3.14 (2026-12-31)
+- **Inter-Log Depth Alignment Auto-Calibration, Tie-Points, Explicit $V_{\text{sh}}$ Source & QA/QC Lineage Fixes (`quick_pp/depth_alignment.py`, `quick_pp/core/lineage_dag.py`, `quick_pp/app/backend/services/provenance.py`, `quick_pp/app/backend/api/v1/routers/workflow_basis.py`, `InspectorQaqc.svelte`, `InspectorLithoPoro.svelte`, `LogTrackCanvas.svelte`, `CalculationProvenanceDrawer.svelte`, `depthAlignmentQc.ts`, `thomasStieberZones.ts`, `tests/test_depth_alignment.py`, `tests/test_provenance_and_lineage_dag.py`, `tests/test_thomas_stieber_thin_beds.py`)**:
+  - Enhanced **Inter-Log Depth Alignment** with hybrid auto-calibration (`auto`/`hybrid`), combined two-stage bulk + strain-bounded residual dynamic shift-and-stretch (`dynamic`), co-recorded toolstring `linked_groups`, and editable piecewise-linear manual tie-points (`tie_points`, `seed_tie_points_from_alignment`) resampled from `*_ORI` backups.
+  - Enabled explicit **$V_{\text{sh}}$ source selection** (`vshale_source`) in Step 3 Lithology & Porosity / Thomas-Stieber thin-bed evaluation.
+  - Fixed false stale-step warnings in single-well evaluation steps, ensured Data & QA/QC reset clears edited/derived state cleanly (`qaqcResetAndBypass.test.mjs`), and fixed Data Provenance rerun & save so updated parameters persist reliably.
+  - Refined the Data & QA/QC curve classifier and missing-curve visibility under the Edited category.
+- **Modular Backend & Frontend Package Refactor (`quick_pp/app/backend/services/workspace/`, `quick_pp/app/backend/services/report/`, `CrossplotCanvas/`, `LogTrackCanvas/`)**:
+  - Split the monolithic `workspace.py`, `report.py`, `CrossplotCanvas.svelte`, and `LogTrackCanvas.svelte` modules into cohesive domain submodules to improve maintainability and enforce repository size guardrails without changing `/api/v1/` contracts.
+- **Documentation, ReadTheDocs, Tutorial Notebooks & Brand Identity (`README.md`, `mkdocs.yml`, `docs/index.md`, `docs/getting-started/`, `docs/tutorials/index.md`, `docs/workflows/`, `docs/assets/images/`, `notebooks/`, `deploy/demo/`)**:
+  - Revamped `README.md` with a live demo link, updated ReadTheDocs with single-well and multi-well workbench screenshots, interactive Mermaid diagram zoom (`mermaid-zoom.js`), expanded troubleshooting/installation guides, and light/dark `quick_pp` logo variants.
+  - Refreshed clastic, multi-mineral, and thin-bed tutorial notebooks (`notebooks/`) and synchronized Tier 1/Tier 2 SSOT workflow docs and Python docstrings (`docs/workflows/single_well.md`, `docs/workflows/methods/environment_and_borehole_qc.md`, `quick_pp/depth_alignment.py`).
+- **Test Quality, Python 3.12 Stability & Automated CI / Release Pipeline (`.github/workflows/ci.yml`, `.github/workflows/release.yml`, `.github/PULL_REQUEST_TEMPLATE.md`, `CONTRIBUTING.md`, `scripts/README.md`, `scripts/qpp_dev.py`, `tests/`, `quick_pp/app/frontend/tests/`)**:
+  - Added automated GitHub Release publishing workflow (`.github/workflows/release.yml`) for PyPI Trusted Publishing (OIDC), Docker Hub image builds, and GitHub Release wheel/sdist asset uploads, alongside leaner path-filtered CI, Playwright browser caching, and a streamlined PR template.
+  - Expanded backend and frontend unit/integration/E2E test suites (splitting `test_backend_workspace_api.py` into domain modules, adding Playwright smoke tests and PostgreSQL/Redis integration coverage) and resolved a Python 3.12 SQLite worker-thread teardown `SIGSEGV` race condition.
+  - Hardened `scripts/qpp_dev.py` when `npm` is not on `PATH` and tightened `safe_loader.py` and DB setup scripts.
+
 ## 0.3.13 (2026-12-27)
 - **Multi-Mineral Zone Configs, Raymer-Hunt-Gardner (1980) Sonic Model, Flag-Gated Sub-Models, Tight-Streak & CGD Comparison (`quick_pp/lithology/multi_mineral.py`, `quick_pp/machine_learning/feature_engineering.py`, `quick_pp/constants.py`, `quick_pp/app/backend/services/workspace.py`, `InspectorLithoPoro.svelte`, `PorosityComparisonCanvas.svelte`, `tests/test_multi_mineral.py`)**:
   - Extended `MultiMineral` with the **Raymer-Hunt-Gardner (1980)** compressional sonic forward model (`sonic_model='rhg'`, `raymer_hunt_gardner_dtc`), **flag-gated mineral sub-models**, **per-zone multi-mineral configurations** (`zone_configs`), and a redesigned Step 3 Multi-Mineral left pane.

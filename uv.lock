@@ -5330,7 +5330,7 @@ wheels = [
 
 [[package]]
 name = "quick-pp"
-version = "0.3.13"
+version = "0.3.14"
 source = { editable = "." }
 dependencies = [
     { name = "click" },

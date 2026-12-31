@@ -161,7 +161,7 @@ black --check quick_pp tests
 - **Branch cleanup:** Delete head branches after merge (automatically on GitHub) and prune merged local branches (`git branch -d <branch>`).
 
 ### 3. Releases & Hotfixes
-- **Standard release:** Branch `release/v<X.Y.Z>` from `main` → run `python scripts/release.py --bump <X.Y.Z>` and update `docs/community/changelog.md` → open a PR into `main` → merge once full CI passes → create and push the annotated tag `v<X.Y.Z>` on the merged `main` commit → publish to PyPI & Docker Hub. See [`scripts/README.md`](scripts/README.md) for the full release checklist.
+- **Standard release:** Branch `release/v<X.Y.Z>` from `main` → run `python scripts/release.py --bump <X.Y.Z>` and update `docs/community/changelog.md` → open a PR into `main` → merge once full CI passes → publish a GitHub Release for tag `v<X.Y.Z>` targeting `main`, which triggers `.github/workflows/release.yml` to verify, publish to PyPI (OIDC) & Docker Hub, and attach the wheel/sdist to the release. See [`scripts/README.md`](scripts/README.md) for the full release checklist and local fallback.
 - **Hotfix:** Normally land a `fix/...` PR on `main` and cut the next patch release. Only if `main` has unreleased changes that cannot ship yet, branch `hotfix/v<X.Y.Z>` from the latest release tag, apply the fix, tag and publish, and cherry-pick/PR the fix back into `main`.
 
 ---

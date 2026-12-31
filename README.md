@@ -188,7 +188,7 @@ If you use `quick_pp` in academic research, coursework, or technical evaluations
   publisher    = {GitHub},
   journal      = {GitHub repository},
   howpublished = {\url{https://github.com/imranfadhil/quick_pp}},
-  version      = {0.3.13}
+  version      = {0.3.14}
 }
 ```
 

@@ -1,0 +1,177 @@
+name: Release (PyPI, Docker Hub & GitHub Assets)
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Verify build, wheel audit, and Docker build without publishing"
+        required: true
+        type: boolean
+        default: true
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-verify:
+    name: Build, Audit & Smoke-Test Distributions
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      is_prerelease: ${{ steps.version.outputs.is_prerelease }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          version: "latest"
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: "npm"
+          cache-dependency-path: quick_pp/app/frontend/package-lock.json
+
+      - name: Verify release tag matches pyproject.toml version
+        id: version
+        shell: bash
+        run: |
+          PKG_VERSION=$(python3 -c 'import tomllib, pathlib; print(tomllib.loads(pathlib.Path("pyproject.toml").read_text())["project"]["version"])')
+          echo "version=${PKG_VERSION}" >> "$GITHUB_OUTPUT"
+
+          if [ "${{ github.event_name }}" = "release" ]; then
+            TAG_NAME="${{ github.event.release.tag_name }}"
+            EXPECTED_TAG="v${PKG_VERSION}"
+            if [ "$TAG_NAME" != "$EXPECTED_TAG" ]; then
+              echo "::error::Release tag '${TAG_NAME}' does not match pyproject.toml version '${PKG_VERSION}' (expected '${EXPECTED_TAG}')."
+              exit 1
+            fi
+            echo "is_prerelease=${{ github.event.release.prerelease }}" >> "$GITHUB_OUTPUT"
+            echo "Verified release tag ${TAG_NAME} matches pyproject.toml (${PKG_VERSION})."
+          else
+            echo "is_prerelease=true" >> "$GITHUB_OUTPUT"
+            echo "Dry-run workflow_dispatch for pyproject.toml version ${PKG_VERSION}."
+          fi
+
+      - name: Install Python dependencies
+        run: uv sync --frozen --extra core --extra ml --extra app --extra test
+
+      - name: Install Frontend dependencies
+        working-directory: quick_pp/app/frontend
+        run: npm ci
+
+      - name: Run Guardrails & Golden Parity Smoke Check
+        env:
+          QPP_DATABASE_URL: "sqlite:///:memory:"
+        run: uv run --no-sync pytest -q tests/test_repository_guardrails.py tests/test_golden_vectors.py
+
+      - name: Build Frontend, Wheel & Sdist + Audit & Smoke Test
+        run: uv run --no-sync python scripts/release.py --skip-tests
+
+      - name: Upload verified distributions
+        uses: actions/upload-artifact@v4
+        with:
+          name: quick-pp-dist
+          path: |
+            dist/*.whl
+            dist/*.tar.gz
+          retention-days: 7
+
+  publish-pypi:
+    name: Publish to PyPI (Trusted Publishing)
+    needs: build-and-verify
+    if: github.event_name == 'release'
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/quick-pp
+    permissions:
+      id-token: write
+    steps:
+      - name: Download verified distributions
+        uses: actions/download-artifact@v4
+        with:
+          name: quick-pp-dist
+          path: dist/
+
+      - name: Publish distributions to PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          skip-existing: true
+
+  publish-docker:
+    name: Build & Push Docker Image
+    needs: build-and-verify
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Compute Docker tags
+        id: docker_meta
+        shell: bash
+        run: |
+          REPO="imranfadhil86/quick_pp-backend"
+          VERSION="${{ needs.build-and-verify.outputs.version }}"
+          if [ "${{ needs.build-and-verify.outputs.is_prerelease }}" = "true" ]; then
+            TAGS="${REPO}:${VERSION}"
+          else
+            TAGS="${REPO}:${VERSION},${REPO}:latest"
+          fi
+          echo "tags=${TAGS}" >> "$GITHUB_OUTPUT"
+          echo "Docker tags: ${TAGS}"
+
+      - name: Log in to Docker Hub
+        if: github.event_name == 'release'
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_PASSWORD }}
+
+      - name: Build (and push on release) Docker image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: quick_pp/app/docker/Dockerfile
+          push: ${{ github.event_name == 'release' }}
+          tags: ${{ steps.docker_meta.outputs.tags }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  attach-release-assets:
+    name: Attach Wheel & Sdist to GitHub Release
+    needs: [build-and-verify, publish-pypi, publish-docker]
+    if: github.event_name == 'release'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download verified distributions
+        uses: actions/download-artifact@v4
+        with:
+          name: quick-pp-dist
+          path: dist/
+
+      - name: Upload wheel and sdist to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload "${{ github.event.release.tag_name }}" dist/*.whl dist/*.tar.gz --clobber
