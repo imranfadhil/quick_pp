@@ -927,6 +927,15 @@ def seed_tie_points_from_alignment(
 
     Useful for seeding manual inter-log tie-point editing from automated bulk or
     sliding-window residual dynamic estimates.
+
+    Args:
+        alignment_row: Single per-curve dictionary from ``evaluate_depth_alignment()["curves"]``.
+        max_knots: Maximum number of evenly spaced tie-point knots to emit (minimum 2).
+        min_conf: Minimum sliding-window alignment confidence required to include a window.
+
+    Returns:
+        List of ``(source_depth, ref_depth)`` tuples in the DataFrame's depth unit,
+        or an empty list if fewer than two reliable windows are available.
     """
     windows = [
         w

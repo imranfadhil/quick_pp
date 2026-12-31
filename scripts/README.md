@@ -48,27 +48,39 @@ This executes 6 automated checks before any upload:
 5. **Twine & Wheel Audit**: Runs `twine check` on the archives and inspects the `.whl` zip contents to guarantee no `node_modules/`, `.svelte-kit/`, `.env`, or `.db` files leaked.
 6. **Smoke Test**: Imports `quick_pp` and verifies `quick_pp.__version__` and the `quick_pp` CLI entrypoint.
 
-### Step B — Open Release PR, Merge into `main`, and Tag on `main`
+### Step B — Open Release PR & Merge into `main`
 Update [`docs/community/changelog.md`](../docs/community/changelog.md), then commit and push the release branch:
 ```bash
 git add pyproject.toml quick_pp/__init__.py CITATION.cff uv.lock docs/community/changelog.md \
   quick_pp/app/frontend/package.json quick_pp/app/frontend/package-lock.json \
   quick_pp/app/frontend/src/lib/state/auth.svelte.ts \
   quick_pp/app/frontend/src/lib/components/shell/WorkflowGuideSheet.svelte
-git commit -m "chore(release): bump version to 0.3.13"
-git push -u origin release/v0.3.13
+git commit -m "chore(release): bump version to 0.3.14"
+git push -u origin release/v0.3.14
 ```
 
-Open a PR from `release/v0.3.13` → `main` and wait for full CI to pass. Once merged, tag the **merged `main` commit** and push the tag:
+Open a PR from `release/v0.3.14` → `main` and wait for full CI to pass, then merge.
+
+### Step C — Publish via GitHub Release (Recommended — Automated CI)
+1. In GitHub, go to **Releases → Draft a new release**.
+2. Set the tag to `v0.3.14` (targeting `main`) and paste the matching section from [`docs/community/changelog.md`](../docs/community/changelog.md) into the release notes.
+3. Click **Publish release**.
+
+Publishing automatically triggers [`.github/workflows/release.yml`](../.github/workflows/release.yml), which:
+- Verifies that the release tag (`vX.Y.Z`) matches `pyproject.toml` and runs `scripts/release.py --skip-tests` (version sync, frontend build, wheel/sdist build, `twine check`, wheel audit, and import smoke test).
+- Publishes `dist/*` to **PyPI** via Trusted Publishing (OIDC) in the `pypi` GitHub environment.
+- Builds and pushes `imranfadhil86/quick_pp-backend:X.Y.Z` (and `:latest` for non-prereleases) to **Docker Hub** using `DOCKER_USERNAME` / `DOCKER_PASSWORD` repository secrets.
+- Attaches `dist/*.whl` and `dist/*.tar.gz` to the GitHub Release.
+
+> **One-time GitHub / PyPI setup:** Configure a Trusted Publisher on PyPI for `quick-pp` (`owner: imranfadhil`, `repo: quick_pp`, `workflow: release.yml`, `environment: pypi`), and add `DOCKER_USERNAME` + `DOCKER_PASSWORD` (Docker Hub access token) in GitHub **Settings → Secrets and variables → Actions**. You can also run **Actions → Release → Run workflow** (`dry_run: true`) to test the full build without publishing.
+
+### Local Fallback — Manual Publish from Tagged `main`
+If you ever need to publish manually from a tagged `main` commit instead of CI:
 ```bash
 git checkout main && git pull --ff-only
-git tag -a v0.3.13 -m "Release v0.3.13"
-git push origin v0.3.13
-```
+git tag -a v0.3.14 -m "Release v0.3.14"
+git push origin v0.3.14
 
-### Step C — Publish to PyPI & Docker Hub
-From the tagged `main` commit (after verifying `dist/` is built for the release version), publish without re-running tests:
-```bash
 # Optional: Upload to TestPyPI first
 python scripts/release.py --skip-tests --skip-frontend --testpypi
 

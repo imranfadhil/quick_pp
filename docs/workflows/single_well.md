@@ -184,7 +184,7 @@ flowchart TD
       Emits `BADHOLE` and baseline `BADHOLE_BASE`.
 
     * **Inter-Log Depth Alignment & Run Tie-In QC (`quick_pp.depth_alignment`):**
-      Evaluates gap-masked bed-boundary gradient (`|∂f/∂z|`) normalized cross-correlation (`evaluate_depth_alignment`, `apply_depth_alignment`) against a reference curve (typically `GR` or `RHOB`) across bulk shifts and sliding depth windows ($\Delta z(z)$) to diagnose and repair wireline run depth stretch/tie-in offsets while preserving `*_ORI` raw backups.
+      Evaluates gap-masked bed-boundary gradient (`|∂f/∂z|`) normalized cross-correlation (`evaluate_depth_alignment`, `apply_depth_alignment`, `seed_tie_points_from_alignment`) against a reference curve (typically `GR` or `RHOB`) across bulk shifts, strain-bounded two-stage bulk + residual dynamic shift-and-stretch (`auto`/`hybrid`/`dynamic`), toolstring `linked_groups`, and editable piecewise-linear `tie_points`, resampling from `*_ORI` backups so iterative refinements never double-interpolate.
 
     * **Spontaneous Potential (SP) Baseline Drift Removal & QC (`sp_baseline_shift`, `assess_sp_qc`, `is_conductive_mud`):**
       Detects conductive mud systems (`WBM` vs. `OBM`), removes linear or rolling-shale-baseline SP drift (`SP_NORM`), and qualifies SP suitability for downstream $V_{\text{sh,SP}}$ and $R_{w,\text{SP}}$ estimation.
@@ -279,7 +279,7 @@ flowchart TD
         Standard endpoints (Quartz: $M=0.810, N=0.898$; Calcite: $M=0.827, N=0.585$; Dolomite: $M=0.778, N=0.524$; Anhydrite: $M=0.702, N=0.505$) establish diagnostic ternary triangles and feed the dynamic `M_LITH`/`N_LITH` drivers for core grain-density calibration.
 
     * **Thin-Bed Thomas-Stieber & Hagiwara Tensor Resistivity:**
-      Partitions shale into laminated ($V_{\text{lam}}$), dispersed ($V_{\text{disp}}$), and structural ($V_{\text{struct}}$) forms (`VSH_LAM`, `VSH_DIS`, `VSH_STR`, `PHIT_SAND`, `RSAND_TS`). On the $\phi_t$ vs. $V_{\text{sh}}$ crossplot, points below the laminated line $\phi_{\text{lam}} = \phi_{\text{sd}} + (\phi_{\text{sh}} - \phi_{\text{sd}}) V_{\text{sh}}$ fall in the dispersed triangle ($V_{\text{lam}} + V_{\text{disp}}$); points above it fall in the structural triangle bounded by $\phi_{\text{str}} = \phi_{\text{sd}} + \phi_{\text{sh}} V_{\text{sh}}$ ($V_{\text{lam}} + V_{\text{struct}}$):
+      Partitions shale into laminated ($V_{\text{lam}}$), dispersed ($V_{\text{disp}}$), and structural ($V_{\text{struct}}$) forms (`VSH_LAM`, `VSH_DIS`, `VSH_STR`, `PHIT_SAND`, `RSAND_TS`), with explicit selection of the input $V_{\text{sh}}$ source curve (`vshale_source`, e.g., `VSHALE`, `VSH_GR`, `VSH_ND`, `VSH_SP`). On the $\phi_t$ vs. $V_{\text{sh}}$ crossplot, points below the laminated line $\phi_{\text{lam}} = \phi_{\text{sd}} + (\phi_{\text{sh}} - \phi_{\text{sd}}) V_{\text{sh}}$ fall in the dispersed triangle ($V_{\text{lam}} + V_{\text{disp}}$); points above it fall in the structural triangle bounded by $\phi_{\text{str}} = \phi_{\text{sd}} + \phi_{\text{sh}} V_{\text{sh}}$ ($V_{\text{lam}} + V_{\text{struct}}$):
 
         $$
         V_{\text{lam}} = \begin{cases} \dfrac{\phi_t - \phi_{\text{sd}} + V_{\text{sh}}(1-\phi_{\text{sh}})}{1-\phi_{\text{sd}}} & \phi_t \le \phi_{\text{lam}} \\[2ex] \dfrac{\phi_{\text{sd}} + V_{\text{sh}}\,\phi_{\text{sh}} - \phi_t}{\phi_{\text{sd}}} & \phi_t > \phi_{\text{lam}} \end{cases}, \quad V_{\text{disp}} + V_{\text{struct}} = V_{\text{sh}} - V_{\text{lam}}

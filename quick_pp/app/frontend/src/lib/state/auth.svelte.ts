@@ -80,7 +80,7 @@ export interface AuditLogItem {
 class AuthState {
 	user = $state<AuthUser | null>(null);
 	token = $state<string | null>(null);
-	appVersion = $state<string>('0.3.13');
+	appVersion = $state<string>('0.3.14');
 	isInitializing = $state<boolean>(true);
 	uamModalOpen = $state<boolean>(false);
 	accountModalOpen = $state<boolean>(false);
